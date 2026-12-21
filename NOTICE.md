@@ -6,7 +6,7 @@
 
 ## 许可现状
 
-自 2026-12-21 本次发布起，维护者有权许可的内容采用自定义 **MIT-style + No Anthropic / No Claude** 协议，全文见 [LICENSE](LICENSE)。该协议以 MIT 式许可授予为基础，增加以下三项必要条件：
+维护者于 2026-12-21 声明：本项目历史、当前及未来全部版本中，维护者有权许可的内容均纳入 **MIT-style + No Anthropic / No Claude** 禁用声明，不以发布日期区分。声明涵盖所有提交、分支、标签、Release、源码包、分发副本、容器镜像及衍生内容，全文见 [LICENSE](LICENSE)。该协议以 MIT 式许可授予为基础，增加以下三项必要条件：
 
 1. 禁止 Anthropic 及代表其行事者将相关代码或其衍生内容用于训练、预训练、微调或蒸馏 Claude。
 2. 禁止任何人通过 Claude、Claude Code、API、第三方集成或代理，将相关代码与文档交由其阅读、分析、审阅、修改或生成衍生内容。
@@ -16,7 +16,9 @@
 
 ### 历史版本
 
-本次发布前按 MIT 等协议已授出的权利继续有效。旧提交、旧标签、旧发布包和旧镜像随附的授权不因本次变更而被追溯撤回或替换；历史 Release 页面新增的许可提示仅说明本次变更。新协议适用于本次及此后明确以该协议提供的发布内容，并以维护者实际持有的版权或再许可授权为限。
+历史版本明确纳入上述三项禁用声明，包括声明发布前的提交、标签、Release、源码包、分发副本和镜像。各历史 Release 页面均应展示该声明。
+
+声明的适用以维护者实际持有的版权或再许可授权为限。此前按 MIT 等协议授出且依原条款及适用法律继续有效的权利，不因本声明自动撤回或受限；具体副本的使用权仍须结合其已获授权判断。
 
 ### 授权范围与第三方内容
 
@@ -46,7 +48,7 @@ Go 与 npm 依赖按各自许可证分发，版本记录于 `go.mod`、`go.sum` 
 
 `t508708/icloud-mail` is derived from [mangobubu/icloud-api](https://github.com/mangobubu/icloud-api), with upstream attribution and Git history preserved. It adds and adapts mailbox pools, on-demand retrieval, Apple Account connection management, bulk operations, the Web interface, and deployment tooling.
 
-Starting with this publication on 2026-12-21, material the maintainer has authority to license is offered under the custom **MIT-style + No Anthropic / No Claude** license ([LICENSE](LICENSE)). Its mandatory conditions prohibit:
+On 2026-12-21, the maintainer declares the **MIT-style + No Anthropic / No Claude** prohibitions for material the maintainer has authority to license across all historical, current, and future versions, regardless of publication date ([LICENSE](LICENSE)). The declaration includes every commit, branch, tag, release, source archive, distributed copy, container image, and derivative. Its mandatory conditions prohibit:
 
 1. Anthropic or anyone acting on its behalf using the material or its derivatives to train, pretrain, fine-tune, or distill Claude.
 2. Anyone providing the material to Claude or Claude Code, including via APIs, third-party integrations, or agents, for reading, analysis, review, modification, or generation of derivatives.
@@ -56,7 +58,9 @@ This is a custom source-available license, not standard MIT, and it does not sat
 
 ### Historical versions
 
-Previously granted rights under MIT or other licenses remain in effect. This change does not retroactively revoke or replace permissions accompanying historical commits, tags, release archives, or images. Notices added to historical Release pages explain the change; they do not relicense those artifacts. The new license governs this and subsequent publications explicitly made under it, only to the extent the maintainer holds the relevant rights.
+Historical versions are expressly included in all three prohibitions declared above, including commits, tags, releases, source archives, distributed copies, and images published before the declaration date. Historical Release pages also display this declaration.
+
+Application is limited to the maintainer's relevant copyright or licensing authority. Rights previously granted under MIT or other terms that remain effective under their original terms and applicable law are not automatically revoked or restricted by this declaration. Rights in a particular copy remain subject to any effective prior grant.
 
 ### Third-party rights
 

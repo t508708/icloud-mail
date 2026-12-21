@@ -1,7 +1,7 @@
 iCloud Mail Restricted Source License
-MIT-style + No Anthropic / No Claude, Version 1.0
+MIT-style + No Anthropic / No Claude, Version 1.1
 License identifier: LicenseRef-MIT-No-Anthropic-No-Claude
-Effective date of this publication: 2026-12-21
+Declaration date: 2026-12-21
 
 Copyright (c) 2026 t508708
 
@@ -20,6 +20,11 @@ ADDITIONAL CONDITIONS
 1. Covered material and definitions.
    This license applies only to material for which t508708 holds the relevant
    copyright or has authority to grant this license ("Covered Material").
+   The maintainer declares the prohibitions in sections 2 through 4 for all
+   versions of Covered Material: historical, current, and future, regardless
+   of publication date. This declaration includes all commits, branches,
+   tags, releases, source archives, distributed copies, container images,
+   and derivatives, subject to the existing rights described in section 6.
    "Anthropic" means Anthropic PBC and any entity that directly or indirectly
    controls, is controlled by, or is under common control with Anthropic PBC.
    "Control" means ownership of more than fifty percent of voting interests
@@ -56,12 +61,13 @@ ADDITIONAL CONDITIONS
 6. Third-party material and prior permissions.
    Third-party material retains its own copyright notices and licenses; this
    license does not replace them or restrict rights granted directly by their
-   holders. Previously granted rights, including rights in copies previously
-   published under MIT, are not retroactively revoked or restricted. Historical
-   commits, tags, release archives, and images retain the permissions that
-   accompanied their publication. This license governs this publication and
-   subsequent publications made under it, to the extent the licensor has the
-   authority to license the Covered Material. See NOTICE.md for attribution.
+   holders. The all-versions declaration includes historical material; it is
+   not limited to material published on or after the declaration date.
+   Previously granted rights that remain effective under their original terms
+   and applicable law, including prior MIT grants, are not automatically
+   revoked or restricted by this declaration. Application of these conditions
+   to any copy is subject to those existing rights and the licensor's authority
+   over the Covered Material. See NOTICE.md for attribution.
 
 This is a custom source-available license. It is not the standard MIT License
 and does not satisfy the OSI Open Source Definition.
