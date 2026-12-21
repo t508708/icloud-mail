@@ -1,16 +1,70 @@
-MIT License
+iCloud Mail Restricted Source License
+MIT-style + No Anthropic / No Claude, Version 1.0
+License identifier: LicenseRef-MIT-No-Anthropic-No-Claude
+Effective date of this publication: 2026-12-21
 
 Copyright (c) 2026 t508708
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
+in the Software, subject to every condition below, including the rights
 to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is
 furnished to do so, subject to the following conditions:
 
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
+
+ADDITIONAL CONDITIONS
+
+1. Covered material and definitions.
+   This license applies only to material for which t508708 holds the relevant
+   copyright or has authority to grant this license ("Covered Material").
+   "Anthropic" means Anthropic PBC and any entity that directly or indirectly
+   controls, is controlled by, or is under common control with Anthropic PBC.
+   "Control" means ownership of more than fifty percent of voting interests
+   or the power to direct an entity's management. "Claude" means Anthropic's
+   Claude models, services, APIs, and tools, including Claude Code and their
+   successors, whether accessed directly or through a third-party provider,
+   integration, agent, or intermediary.
+
+2. No training of Claude.
+   Anthropic, and anyone acting on its behalf, may not use Covered Material
+   or derivatives of Covered Material to train, pretrain, fine-tune, or distill
+   Claude. This includes incorporating Covered Material into training data.
+
+3. No use through Claude or Claude Code.
+   No person or entity may submit, upload, expose, or otherwise make Covered
+   Material available to Claude for reading, analysis, summarization, review,
+   modification, or generation of derivative code or documentation. This
+   includes providing repository access, agent access, retrieval context,
+   prompts, files, snippets, or patches to Claude or Claude Code.
+
+4. No use by Anthropic or its affiliates.
+   Anthropic may not use, copy, modify, merge, publish, distribute, sublicense,
+   sell, or otherwise exploit Covered Material. No person or entity may
+   exercise these permissions on Anthropic's behalf.
+
+5. Distribution and compliance.
+   These additional conditions are mandatory conditions of this permission,
+   not optional requests. Copies and substantial portions of Covered Material
+   and its derivatives must retain this entire license, including these
+   conditions. A sublicense must preserve these conditions for Covered
+   Material. Permissions granted by this license terminate upon breach of
+   these conditions.
+
+6. Third-party material and prior permissions.
+   Third-party material retains its own copyright notices and licenses; this
+   license does not replace them or restrict rights granted directly by their
+   holders. Previously granted rights, including rights in copies previously
+   published under MIT, are not retroactively revoked or restricted. Historical
+   commits, tags, release archives, and images retain the permissions that
+   accompanied their publication. This license governs this publication and
+   subsequent publications made under it, to the extent the licensor has the
+   authority to license the Covered Material. See NOTICE.md for attribution.
+
+This is a custom source-available license. It is not the standard MIT License
+and does not satisfy the OSI Open Source Definition.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,

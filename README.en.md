@@ -2,6 +2,8 @@
 
 **[简体中文](README.md) | English**
 
+> **License change (2026-12-21):** This publication and subsequent publications under the new terms use the custom **MIT-style + No Anthropic / No Claude** license for material the maintainer has authority to license. Training Claude, providing the material to Claude / Claude Code for reading or modification, and use by Anthropic or its affiliates are prohibited. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md#english), including the treatment of historical versions and third-party rights.
+
 # iCloud Mail
 
 **Manage iCloud Hide My Email addresses, receive mail, and retrieve verification codes through an API—all in one dashboard.**
@@ -177,7 +179,13 @@ Detailed documentation is currently in Chinese.
 
 ## Origin and Licensing
 
-See [LICENSE](LICENSE) for the MIT license text, and [NOTICE.md](NOTICE.md#english) for its scope, upstream attribution, and third-party licensing.
+This publication and subsequent publications made under the new license use the custom **MIT-style + No Anthropic / No Claude** license for material the maintainer has authority to license ([LICENSE](LICENSE)):
+
+- Anthropic and anyone acting on its behalf may not use the material to train, pretrain, fine-tune, or distill Claude.
+- No person or entity may provide the material to Claude, Claude Code, or their third-party integrations for reading, analysis, review, or modification.
+- Anthropic and its affiliates may not use, copy, modify, or distribute the material.
+
+This is a source-available license with use restrictions, not standard MIT or an OSI-approved open-source license. Rights previously granted for MIT-published copies remain in effect. Historical commits, tags, and release archives are not retroactively relicensed. See [NOTICE.md](NOTICE.md#english) for license scope, upstream attribution, and third-party licensing.
 
 <p align="right">
   <sub>Thanks to the original author, <a href="https://github.com/mangobubu">mangobubu</a>. Developed from <a href="https://github.com/mangobubu/icloud-api">icloud-api</a>, with upstream attribution and Git history preserved.</sub>
