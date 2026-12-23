@@ -5,11 +5,23 @@ umask 022
 usage() {
     cat <<'EOF'
 Usage:
-  bash scripts/stage-and-build-sidecar.sh --verify-only
-  bash scripts/stage-and-build-sidecar.sh --build [--tag IMAGE:TAG] [--from-base-image BASE_IMAGE] [--network=none]
+  bash scripts/stage-and-build-sidecar.sh [options]
+  bash scripts/stage-and-build-sidecar.sh --verify-only [options]
+  bash scripts/stage-and-build-sidecar.sh [--fetch] --build [options]
+
+Options:
+  --fetch                       Auto-fetch missing public upstream artifacts via scripts/fetch-sidecar-assets.sh
+  --verify-only                 Verify artifacts and staging layout without building a Docker image
+  --build                       Stage and build the local apple-device-sidecar Docker image (default if omitted)
+  --tag IMAGE:TAG               Output Docker image tag (default: apple-device-sidecar:local)
+  --from-base-image BASE_IMAGE  Overlay sidecar source & assets onto an existing local base image
+  --custom-openbubbles-so PATH  Use a source-built librust_lib_bluebubbles.so (sets SIDECAR_LIBRARY_SHA256)
+  --custom-unicorn-so PATH      Use a source-built libunicorn.so.2 (sets SIDECAR_UNICORN_LIBRARY_PATH)
+  --network=none|--offline      Pass --network=none to docker build
+  -h, --help                    Show this help
 
 Environment overrides:
-  SIDECAR_VENDOR_DIR   Offline vendor root (default: /opt/icloud-mail-vendor/sidecar)
+  SIDECAR_VENDOR_DIR   Vendor root override (auto-detects /opt/icloud-mail-vendor/sidecar, then <repo>/.local)
   PROJECT_HEAVY_LOCK   Heavy task flock file (default: <repo>/.local/project-heavy.lock)
   SIDECAR_MIN_MEM_KIB  Minimum MemAvailable in KiB for --build (default: 2097152 = 2 GiB)
   SIDECAR_MAX_LOAD1    Maximum 1-min loadavg for --build (default: 8)
@@ -17,12 +29,19 @@ EOF
 }
 
 mode=""
+do_fetch=false
 image_tag="apple-device-sidecar:local"
 base_image_override=""
 docker_network_flag=""
+custom_openbubbles_so=""
+custom_unicorn_so=""
 
 while (($# > 0)); do
     case "$1" in
+        --fetch)
+            do_fetch=true
+            shift
+            ;;
         --verify-only)
             [[ -z "$mode" ]] || { printf 'Conflicting mode flags.\n' >&2; exit 1; }
             mode="verify"
@@ -51,6 +70,24 @@ while (($# > 0)); do
             base_image_override="${1#--from-base-image=}"
             shift
             ;;
+        --custom-openbubbles-so)
+            (($# >= 2)) || { printf 'Missing value for --custom-openbubbles-so.\n' >&2; exit 1; }
+            custom_openbubbles_so="$2"
+            shift 2
+            ;;
+        --custom-openbubbles-so=*)
+            custom_openbubbles_so="${1#--custom-openbubbles-so=}"
+            shift
+            ;;
+        --custom-unicorn-so)
+            (($# >= 2)) || { printf 'Missing value for --custom-unicorn-so.\n' >&2; exit 1; }
+            custom_unicorn_so="$2"
+            shift 2
+            ;;
+        --custom-unicorn-so=*)
+            custom_unicorn_so="${1#--custom-unicorn-so=}"
+            shift
+            ;;
         --network=none|--offline)
             docker_network_flag="--network=none"
             shift
@@ -68,8 +105,7 @@ while (($# > 0)); do
 done
 
 if [[ -z "$mode" ]]; then
-    usage >&2
-    exit 1
+    mode="build"
 fi
 
 if [[ -z "$image_tag" || ! "$image_tag" =~ ^[a-zA-Z0-9._/-]+(:[a-zA-Z0-9._-]+)?$ ]]; then
@@ -84,7 +120,7 @@ sidecar_src_dir="$project_dir/sidecar/apple-device"
     exit 1
 }
 
-required_tools=(sha256sum tar awk find stat mktemp)
+required_tools=(sha256sum tar awk find stat mktemp install)
 if [[ "$mode" == "build" ]]; then
     required_tools+=(docker flock)
 fi
@@ -95,9 +131,49 @@ for tool in "${required_tools[@]}"; do
     }
 done
 
+custom_openbubbles_sha=""
+if [[ -n "$custom_openbubbles_so" ]]; then
+    [[ -f "$custom_openbubbles_so" && ! -L "$custom_openbubbles_so" ]] || {
+        printf 'Custom OpenBubbles library must be an existing regular file (not symlink): %s\n' "$custom_openbubbles_so" >&2
+        exit 1
+    }
+    custom_openbubbles_so=$(CDPATH= cd -- "$(dirname -- "$custom_openbubbles_so")" && printf '%s/%s\n' "$(pwd)" "$(basename -- "$custom_openbubbles_so")")
+    custom_openbubbles_sha=$(sha256sum "$custom_openbubbles_so" | awk '{print $1}')
+    printf '[sidecar-stage] Using custom OpenBubbles library: %s (sha256=%s)\n' "$custom_openbubbles_so" "$custom_openbubbles_sha"
+fi
+
+custom_unicorn_sha=""
+if [[ -n "$custom_unicorn_so" ]]; then
+    [[ -f "$custom_unicorn_so" && ! -L "$custom_unicorn_so" ]] || {
+        printf 'Custom Unicorn library must be an existing regular file (not symlink): %s\n' "$custom_unicorn_so" >&2
+        exit 1
+    }
+    custom_unicorn_so=$(CDPATH= cd -- "$(dirname -- "$custom_unicorn_so")" && printf '%s/%s\n' "$(pwd)" "$(basename -- "$custom_unicorn_so")")
+    custom_unicorn_sha=$(sha256sum "$custom_unicorn_so" | awk '{print $1}')
+    printf '[sidecar-stage] Using custom Unicorn library: %s (sha256=%s)\n' "$custom_unicorn_so" "$custom_unicorn_sha"
+fi
+
 default_vendor_dir="/opt/icloud-mail-vendor/sidecar"
 used_fallback_vendor=false
-if [[ -n "${SIDECAR_VENDOR_DIR:-}" ]]; then
+
+if [[ "$do_fetch" == true ]]; then
+    fetch_dest=""
+    if [[ -n "${SIDECAR_VENDOR_DIR:-}" ]]; then
+        fetch_dest="$SIDECAR_VENDOR_DIR"
+    elif [[ -d "$default_vendor_dir" && -w "$default_vendor_dir" ]]; then
+        fetch_dest="$default_vendor_dir"
+    else
+        fetch_dest="$project_dir/.local"
+    fi
+    fetch_cmd=(bash "$project_dir/scripts/fetch-sidecar-assets.sh" --dest "$fetch_dest")
+    [[ -n "$custom_openbubbles_so" ]] && fetch_cmd+=(--skip-openbubbles)
+    [[ -n "$custom_unicorn_so" ]] && fetch_cmd+=(--skip-unicorn)
+    "${fetch_cmd[@]}"
+    vendor_dir="$fetch_dest"
+    if [[ "$vendor_dir" == "$project_dir/.local" ]]; then
+        used_fallback_vendor=true
+    fi
+elif [[ -n "${SIDECAR_VENDOR_DIR:-}" ]]; then
     [[ -d "$SIDECAR_VENDOR_DIR" ]] || {
         printf 'Sidecar vendor directory not found: %s\n' "$SIDECAR_VENDOR_DIR" >&2
         exit 1
@@ -105,11 +181,13 @@ if [[ -n "${SIDECAR_VENDOR_DIR:-}" ]]; then
     vendor_dir="$SIDECAR_VENDOR_DIR"
 elif [[ -d "$default_vendor_dir" ]]; then
     vendor_dir="$default_vendor_dir"
-elif [[ -d "$project_dir/.local/openbubbles-linux" && -d "$project_dir/.local/sap-linux" ]]; then
+elif [[ -d "$project_dir/.local/sap-linux" && ( -d "$project_dir/.local/openbubbles-linux" || -n "$custom_openbubbles_so" ) ]]; then
     vendor_dir="$project_dir/.local"
     used_fallback_vendor=true
 else
-    printf 'Sidecar vendor directory not found: %s\n' "$default_vendor_dir" >&2
+    printf 'Sidecar vendor directory not found (%s or %s/.local).\n' "$default_vendor_dir" "$project_dir" >&2
+    printf 'Run `bash scripts/stage-and-build-sidecar.sh --fetch --build` to download and verify official upstream artifacts automatically,\n' >&2
+    printf 'or see sidecar/apple-device/build-upstream/README.md to build native libraries from open-source upstream code.\n' >&2
     exit 1
 fi
 
@@ -148,7 +226,12 @@ ORDERED_VENDOR_FILES=(
 
 printf '[sidecar-stage] vendor_dir=%s\n' "$vendor_dir"
 
-if [[ "$used_fallback_vendor" != true ]]; then
+has_custom_override=false
+if [[ -n "$custom_openbubbles_so" || -n "$custom_unicorn_so" ]]; then
+    has_custom_override=true
+fi
+
+if [[ "$used_fallback_vendor" != true && "$has_custom_override" != true ]]; then
     [[ -f "$vendor_dir/SHA256SUMS" ]] || {
         printf 'Missing SHA256SUMS in vendor directory: %s/SHA256SUMS\n' "$vendor_dir" >&2
         exit 1
@@ -166,6 +249,12 @@ if [[ "$used_fallback_vendor" != true ]]; then
         sha256sum --strict -c "$vendor_dir/SHA256SUMS" >/dev/null
     )
     printf '[sidecar-stage] SHA256SUMS check: OK\n'
+elif [[ -f "$vendor_dir/SHA256SUMS" && "$has_custom_override" != true ]]; then
+    (
+        cd "$vendor_dir"
+        sha256sum --strict -c "$vendor_dir/SHA256SUMS" >/dev/null
+    )
+    printf '[sidecar-stage] SHA256SUMS check: OK\n'
 fi
 
 # Cross-check bridge.py EXPECTED_LINUX_SHA256 against pinned contract
@@ -175,7 +264,15 @@ if [[ "$bridge_expected" != "${EXPECTED_SHA256["openbubbles-linux/librust_lib_bl
     exit 1
 fi
 
+verified_count=0
+verified_bytes=0
 for rel in "${ORDERED_VENDOR_FILES[@]}"; do
+    if [[ -n "$custom_openbubbles_so" && "$rel" == openbubbles-linux/* ]]; then
+        continue
+    fi
+    if [[ -n "$custom_unicorn_so" && "$rel" == sap-linux/ipatool/unicorn/* ]]; then
+        continue
+    fi
     full="$vendor_dir/$rel"
     [[ -f "$full" && ! -L "$full" ]] || {
         printf 'Missing or symlinked vendor file: %s\n' "$full" >&2
@@ -193,8 +290,19 @@ for rel in "${ORDERED_VENDOR_FILES[@]}"; do
         printf 'SHA-256 mismatch for %s: got %s, expected %s\n' "$rel" "$actual_sha" "$expected_sha" >&2
         exit 1
     }
+    verified_count=$((verified_count + 1))
+    verified_bytes=$((verified_bytes + actual_size))
 done
-printf '[sidecar-stage] Contract verification (%d files, 106747223 bytes): OK\n' "${#ORDERED_VENDOR_FILES[@]}"
+printf '[sidecar-stage] Contract verification (%d files, %d bytes): OK\n' "$verified_count" "$verified_bytes"
+
+notices_src="$vendor_dir/THIRD_PARTY_NOTICES.md"
+if [[ ! -f "$notices_src" ]]; then
+    notices_src="$sidecar_src_dir/THIRD_PARTY_NOTICES.md"
+fi
+[[ -f "$notices_src" ]] || {
+    printf 'THIRD_PARTY_NOTICES.md missing in both %s and %s\n' "$vendor_dir" "$sidecar_src_dir" >&2
+    exit 1
+}
 
 staging_dir=$(mktemp -d "${TMPDIR:-/tmp}/icloud-mail-sidecar-stage.XXXXXX")
 chmod 0700 "$staging_dir"
@@ -218,34 +326,47 @@ tar -C "$sidecar_src_dir" \
     --exclude='./libfence.so' \
     --exclude='./sap-signer' \
     --exclude='./sap-cache' \
+    --exclude='./build-upstream' \
+    --exclude='./vendor' \
     -cf - . | tar -C "$context_dir" -xf -
 
 # Keep Dockerfile outside build context so .dockerignore (which lists Dockerfile*) never hides it
 cp -p "$sidecar_src_dir/Dockerfile" "$staging_dir/Dockerfile"
 
 # Assemble offline binary & SAP/Unicorn XDG_CACHE_HOME hierarchy into build context
-install -m 0755 "$vendor_dir/openbubbles-linux/librust_lib_bluebubbles.so" "$context_dir/librust_lib_bluebubbles.so"
+if [[ -n "$custom_openbubbles_so" ]]; then
+    install -m 0755 "$custom_openbubbles_so" "$context_dir/librust_lib_bluebubbles.so"
+else
+    install -m 0755 "$vendor_dir/openbubbles-linux/librust_lib_bluebubbles.so" "$context_dir/librust_lib_bluebubbles.so"
+fi
+
 mkdir -p "$context_dir/sap-cache"
 cp -a "$vendor_dir/sap-linux/ipatool" "$context_dir/sap-cache/ipatool"
+if [[ -n "$custom_unicorn_so" ]]; then
+    mkdir -p "$context_dir/sap-cache/custom"
+    install -m 0755 "$custom_unicorn_so" "$context_dir/sap-cache/custom/libunicorn.so.2"
+fi
+
 chmod -R u+rwX,go+rX "$context_dir/sap-cache"
 find "$context_dir/sap-cache" -type d -exec chmod 0755 {} +
 find "$context_dir/sap-cache" -type f -exec chmod 0644 {} +
 find "$context_dir/sap-cache" -name 'libunicorn.so*' -exec chmod 0755 {} +
-[[ -f "$vendor_dir/THIRD_PARTY_NOTICES.md" ]] || {
-    printf 'Vendor third-party notices missing: %s/THIRD_PARTY_NOTICES.md\n' "$vendor_dir" >&2
-    exit 1
-}
-install -m 0644 "$vendor_dir/THIRD_PARTY_NOTICES.md" "$context_dir/THIRD_PARTY_NOTICES.md"
+install -m 0644 "$notices_src" "$context_dir/THIRD_PARTY_NOTICES.md"
 
 # Verify staged layout matches Dockerfile & sap-helper runtime expectations
+expected_staged_ob_sha="${custom_openbubbles_sha:-ce260415598b78c0810ae6b917145fbca804f6f19385ca9d34d55921d38210cf}"
 staged_checks=(
-    "librust_lib_bluebubbles.so:ce260415598b78c0810ae6b917145fbca804f6f19385ca9d34d55921d38210cf"
+    "librust_lib_bluebubbles.so:${expected_staged_ob_sha}"
     "sap-cache/ipatool/sap/apple-assets-v2/CommerceKit:b84ff12c21987856c0a17b78f1ad82b73195a6dec5f3b208a17d245555a2c8a2"
     "sap-cache/ipatool/sap/apple-assets-v2/CommerceCore:c5401e57402230f3c876409d295319ddf1e61287bc882683c5d61277be7bc1f2"
     "sap-cache/ipatool/sap/apple-assets-v2/CoreFP:f19141336be4198d0f8991bb00017c915efc7aeaece36c345f7faa1237ea6074"
     "sap-cache/ipatool/sap/apple-assets-v2/CoreFP.icxs:473e78af86979f5bd4f6269561caf770b3d16c098d918846eeac8cdd2fe6566a"
-    "sap-cache/ipatool/unicorn/2.1.4/ddb196ec82b52e502c18e4a34478bf7b9f61c83c2ebaa95c74d8ded45a95da9c/libunicorn.so.2:ddb196ec82b52e502c18e4a34478bf7b9f61c83c2ebaa95c74d8ded45a95da9c"
 )
+if [[ -n "$custom_unicorn_so" ]]; then
+    staged_checks+=("sap-cache/custom/libunicorn.so.2:${custom_unicorn_sha}")
+else
+    staged_checks+=("sap-cache/ipatool/unicorn/2.1.4/ddb196ec82b52e502c18e4a34478bf7b9f61c83c2ebaa95c74d8ded45a95da9c/libunicorn.so.2:ddb196ec82b52e502c18e4a34478bf7b9f61c83c2ebaa95c74d8ded45a95da9c")
+fi
 
 for item in "${staged_checks[@]}"; do
     rel_stage="${item%%:*}"
@@ -298,7 +419,7 @@ if [[ -n "$base_image_override" ]]; then
         printf 'Base image override not found locally: %s\n' "$base_image_override" >&2
         exit 1
     }
-    export PATH="/usr/local/btgo/bin:/usr/local/go/bin:$PATH"
+    export PATH="/opt/go-1.26/bin:/usr/local/btgo/bin:/usr/local/go/bin:$PATH"
     command -v go >/dev/null 2>&1 || {
         printf 'go toolchain is required for --from-base-image sap-signer rebuild\n' >&2
         exit 1
@@ -307,25 +428,24 @@ if [[ -n "$base_image_override" ]]; then
         cd "$context_dir/sap-helper"
         GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
             go build -trimpath -ldflags="-s -w" -o "$context_dir/sap-signer" .
+        GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags="-s -w" -o "$context_dir/nac-signer" ./cmd/nac-signer
     ) || {
-        printf 'Offline sap-signer build failed; refusing silent fallback to stale binary\n' >&2
+        printf 'Offline sap-signer/nac-signer build failed; refusing silent fallback to stale binary\n' >&2
         exit 1
     }
-    chmod 0755 "$context_dir/sap-signer"
+    chmod 0755 "$context_dir/sap-signer" "$context_dir/nac-signer"
     find "$context_dir/sap-cache" -type d -exec chmod 0755 {} +
     find "$context_dir/sap-cache" -type f -exec chmod 0644 {} +
     find "$context_dir/sap-cache" -name 'libunicorn.so*' -exec chmod 0755 {} +
-[[ -f "$vendor_dir/THIRD_PARTY_NOTICES.md" ]] || {
-    printf 'Vendor third-party notices missing: %s/THIRD_PARTY_NOTICES.md\n' "$vendor_dir" >&2
-    exit 1
-}
-install -m 0644 "$vendor_dir/THIRD_PARTY_NOTICES.md" "$context_dir/THIRD_PARTY_NOTICES.md"
+    install -m 0644 "$notices_src" "$context_dir/THIRD_PARTY_NOTICES.md"
     dockerfile_to_use="$staging_dir/Dockerfile.overlay"
     {
         printf 'FROM %s\n' "$base_image_override"
         printf 'USER root\n'
         printf 'WORKDIR /app\n'
         printf 'COPY --chmod=0755 sap-signer /app/sap-signer\n'
+        printf 'COPY --chmod=0755 nac-signer /app/nac-signer\n'
         printf 'COPY --chown=sidecar:sidecar --chmod=0644 bridge.py worker_provision.py worker_adi.py store_http.py store_sap.py server.py /app/\n'
         printf 'COPY --chmod=0755 librust_lib_bluebubbles.so /app/librust_lib_bluebubbles.so\n'
         printf 'RUN rm -rf /app/sap-cache && mkdir -p /app/sap-cache\n'
@@ -334,14 +454,26 @@ install -m 0644 "$vendor_dir/THIRD_PARTY_NOTICES.md" "$context_dir/THIRD_PARTY_N
             printf 'RUN mkdir -p /usr/share/licenses/icloud-mail/sidecar\n'
             printf 'COPY --chmod=0644 THIRD_PARTY_NOTICES.md /usr/share/licenses/icloud-mail/sidecar/THIRD_PARTY_NOTICES.md\n'
         fi
-        printf 'ENV SIDECAR_SAP_MAX_WORKERS=2 \\\n'
-        printf '    SIDECAR_SAP_MAX_SIGNERS_PER_WORKER=4\n'
+        printf 'ENV SIDECAR_SAP_MAX_WORKERS=4 \\\n'
+        printf '    SIDECAR_SAP_MAX_SIGNERS_PER_WORKER=8 \\\n'
+        printf '    SIDECAR_LIBRARY_SHA256=%s \\\n' "${custom_openbubbles_sha}"
+        if [[ -n "$custom_unicorn_so" ]]; then
+            printf '    SIDECAR_UNICORN_LIBRARY_PATH=/app/sap-cache/custom/libunicorn.so.2\n'
+        else
+            printf '    SIDECAR_UNICORN_LIBRARY_PATH=\n'
+        fi
         printf 'USER sidecar\n'
     } > "$dockerfile_to_use"
 fi
 
 printf '[sidecar-stage] Building %s (MemAvailable=%s KiB, load1=%s, network=%s)...\n' "$image_tag" "$available_kib" "$load_one" "${docker_network_flag:-default}"
 build_args=(--pull=false)
+if [[ -n "$custom_openbubbles_sha" ]]; then
+    build_args+=(--build-arg "SIDECAR_LIBRARY_SHA256=$custom_openbubbles_sha")
+fi
+if [[ -n "$custom_unicorn_so" ]]; then
+    build_args+=(--build-arg "SIDECAR_UNICORN_LIBRARY_PATH=/app/sap-cache/custom/libunicorn.so.2")
+fi
 if [[ -n "$docker_network_flag" ]]; then
     build_args+=("$docker_network_flag")
 elif [[ -n "$base_image_override" ]]; then

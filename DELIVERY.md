@@ -1,6 +1,6 @@
 # 安装与交付
 
-官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.4**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车与 Docker 编排定义，不含任何真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
+官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.5**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
 ## 1. 标准镜像安装（GHCR / 私有镜像仓库）
 
@@ -20,7 +20,7 @@ curl -fsS http://127.0.0.1:8788/healthz
 
 基础编排默认拉取 `ghcr.io/t508708/icloud-mail:latest` 与 `ghcr.io/t508708/icloud-mail-postgres:latest`。
 - **私人预发布镜像接入**：若使用私有 GitHub/GHCR 仓库做内部预发布，先在宿主机使用具备 `read:packages` 权限的 PAT 执行 `docker login ghcr.io`，再在 `.env` 中通过 `ICLOUD_API_IMAGE` 与 `ICLOUD_API_POSTGRES_IMAGE` 指定私有仓库镜像标签即可拉取启动。
-- **启用原生虚拟设备硬件证明边车（推荐）**：执行 `bash scripts/stage-and-build-sidecar.sh` 构建本地 `apple-device-sidecar:local`，在 `.env` 中配置 `ICLOUD_API_DEVICE_SIDECAR_TOKEN` 后使用叠加编排启动：
+- **启用原生虚拟设备硬件证明边车（推荐）**：直接执行 `bash scripts/stage-and-build-sidecar.sh --fetch --build`（自动从官方公开上游拉取全部 7 个运行组件并完成逐字节 SHA-256 强校验，随后在本地构建 `apple-device-sidecar:local`；若本机 `/opt/icloud-mail-vendor/sidecar` 已有离线资产可直接运行 `--build`；如需从上游开源仓库纯源码编译详见 [`sidecar/apple-device/build-upstream/README.md`](sidecar/apple-device/build-upstream/README.md)），在 `.env` 中配置 `ICLOUD_API_DEVICE_SIDECAR_TOKEN` 后使用叠加编排启动（单挂公开 `dadoum/anisette-v3-server` 会因 Apple 返回 `-29003` 无法完成新设备原生登录初始化）：
 
 ```sh
 docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait
@@ -73,8 +73,8 @@ docker compose up -d --wait
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-unzip icloud-mail-v0.3.0-rc.4-linux-amd64.zip
-cd icloud-mail-v0.3.0-rc.4
+unzip icloud-mail-v0.3.0-rc.5-linux-amd64.zip
+cd icloud-mail-v0.3.0-rc.5
 cp -n .env.example .env
 chmod 600 .env
 docker load -i images/linux-amd64.tar.gz
@@ -82,6 +82,11 @@ docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull n
 ```
 
 ## 发布记录
+
+### v0.3.0-rc.5（2026-12-23 · 预发布候选版）
+
+- **Sidecar 上游一键拉取校验与纯上游源码独立编译套件**：新增 `scripts/fetch-sidecar-assets.sh`、`sap-helper/cmd/fetch-assets` 与 `scripts/stage-and-build-sidecar.sh --fetch --build`，无需在公开仓库打包任何专有或第三方大二进制，即可一行命令从官方上游拉取并 SHA-256 强校验全部 7 个运行组件、在本地构建 `apple-device-sidecar:local`；同步附带 `sidecar/apple-device/build-upstream/`（OpenBubbles Linux + Unicorn 2.1.4 全源码编译 Dockerfile/脚本），打通 `--custom-openbubbles-so` / `--custom-unicorn-so` 替换自编译库，并修复 `compose.sidecar.yaml` 保留镜像内置 `SIDECAR_LIBRARY_SHA256` 与 `--from-base-image` 同步编译 `nac-signer`。
+- **单挂 Anisette 502 根因诊断与 Compose 编排修复**：识别 Apple `midFinishProvisioning` 返回 `-29003`（`environment mismatch`）并透传明确错误码 `ANISETTE_ENV_MISMATCH`、日志分类 `anisette_env_mismatch` 与排障指引；将 `compose.sidecar.yaml` 中 `anisette` 的 `pull_policy` 修复为 `if_not_present`；修复 Sidecar 镜像内 `/usr/share/licenses/icloud-mail/sidecar` 目录权限与 `.local/` 回退构建缺陷，并在 CI 增加归档二进制卫生拦截。
 
 ### v0.3.0-rc.4（2026-12-23 · 预发布候选版）
 

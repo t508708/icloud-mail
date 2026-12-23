@@ -25,6 +25,8 @@ services:
       SIDECAR_DATA_DIR: /data/profiles
       SIDECAR_LISTEN_ADDR: 0.0.0.0:7979
       SIDECAR_TOKEN: ${ICLOUD_API_DEVICE_SIDECAR_TOKEN:?ICLOUD_API_DEVICE_SIDECAR_TOKEN is required}
+      # Do not override SIDECAR_LIBRARY_SHA256 with an empty default here;
+      # source-built images (--custom-openbubbles-so) bake their verified SHA-256 into image ENV.
       SIDECAR_MAX_ADI_WORKERS: ${SIDECAR_MAX_ADI_WORKERS:-16}
       SIDECAR_MAX_PROVISION_CONCURRENCY: ${SIDECAR_MAX_PROVISION_CONCURRENCY:-2}
       SIDECAR_IDLE_TTL_SECONDS: ${SIDECAR_IDLE_TTL_SECONDS:-900}
@@ -44,9 +46,12 @@ services:
       options:
         max-size: ${ICLOUD_API_LOG_MAX_SIZE:-20m}
         max-file: ${ICLOUD_API_LOG_MAX_FILES:-5}
+  # Optional compatibility service for legacy remote_v3 devices.
+  # Note: Apple rejects standalone dadoum/anisette-v3-server provisioning with -29003;
+  # native sign-in & new virtual devices use device-sidecar above.
   anisette:
     image: ${ICLOUD_API_ANISETTE_IMAGE:-dadoum/anisette-v3-server:latest}
-    pull_policy: never
+    pull_policy: if_not_present
     restart: unless-stopped
     volumes:
       - anisette_data:/home/Alcoholic/.config/anisette-v3

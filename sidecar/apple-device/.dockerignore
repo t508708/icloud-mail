@@ -16,3 +16,5 @@ sap-helper/*_test.go
 sap-helper/**/*_test.go
 compose*.yaml
 Dockerfile*
+build-upstream
+vendor

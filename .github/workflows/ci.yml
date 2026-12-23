@@ -82,17 +82,29 @@ jobs:
           import fs from 'node:fs';
           import path from 'node:path';
           const root = process.argv[2];
-          const blockedNames = new Set(['.local', '.git', '.env', 'node_modules', 'access.json']);
+          const blockedNames = new Set(['.local', '.git', '.env', 'node_modules', 'access.json', 'CoreFP', 'CommerceKit', 'CommerceCore']);
+          const blockedRelativePrefixes = ['sidecar/apple-device/vendor'];
+          const maxFileBytes = 10 * 1024 * 1024;
           const violations = [];
           function walk(directory) {
             for (const entry of fs.readdirSync(directory, {withFileTypes: true})) {
               const full = path.join(directory, entry.name);
-              const relative = path.relative(root, full);
-              if (blockedNames.has(entry.name) || entry.isSymbolicLink() || /\.(?:db|sqlite|sqlite3|pem|crt|key|p12|pfx)$/i.test(entry.name)) {
+              const relative = path.relative(root, full).replace(/\\/g, '/');
+              if (
+                blockedNames.has(entry.name) ||
+                blockedRelativePrefixes.some((p) => relative === p || relative.startsWith(p + '/')) ||
+                entry.isSymbolicLink() ||
+                /\.(?:db|sqlite|sqlite3|pem|crt|key|p12|pfx|so|dylib|dll|icxs)(?:\.\d+)*$/i.test(entry.name)
+              ) {
                 violations.push(relative);
               } else if (entry.isDirectory()) {
                 walk(full);
               } else {
+                const stat = fs.statSync(full);
+                if (stat.size > maxFileBytes) {
+                  violations.push(`${relative} (${stat.size} bytes > ${maxFileBytes})`);
+                  continue;
+                }
                 const text = fs.readFileSync(full, 'utf8');
                 if (/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----\r?\n[A-Za-z0-9+/=\r\n]{32,}-----END|cfut_[A-Za-z0-9]{20,}/.test(text)) {
                   violations.push(relative);

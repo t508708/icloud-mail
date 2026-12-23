@@ -31,7 +31,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -r -g 10002 sidecar \
     && useradd -r -u 10002 -g sidecar -M -s /usr/sbin/nologin sidecar \
-    && mkdir -p /app /app/sap-cache /data/profiles \
+    && mkdir -p /app /app/sap-cache /data/profiles /usr/share/licenses/icloud-mail/sidecar \
+    && chmod 0755 /usr/share/licenses/icloud-mail /usr/share/licenses/icloud-mail/sidecar \
     && chown -R sidecar:sidecar /app /data
 
 WORKDIR /app
@@ -43,9 +44,14 @@ COPY --chmod=0755 librust_lib_bluebubbles.so /app/librust_lib_bluebubbles.so
 COPY --from=fence-builder --chown=sidecar:sidecar /build/sap-cache/ /app/sap-cache/
 COPY --chmod=0644 THIRD_PARTY_NOTICES.md /usr/share/licenses/icloud-mail/sidecar/THIRD_PARTY_NOTICES.md
 
+ARG SIDECAR_LIBRARY_SHA256=""
+ARG SIDECAR_UNICORN_LIBRARY_PATH=""
+
 ENV SIDECAR_LISTEN_ADDR=0.0.0.0:7979 \
     SIDECAR_DATA_DIR=/data/profiles \
     SIDECAR_LIBRARY_PATH=/app/librust_lib_bluebubbles.so \
+    SIDECAR_LIBRARY_SHA256=${SIDECAR_LIBRARY_SHA256} \
+    SIDECAR_UNICORN_LIBRARY_PATH=${SIDECAR_UNICORN_LIBRARY_PATH} \
     SIDECAR_FENCE_PATH=/app/libfence.so \
     SIDECAR_SAP_SIGNER_PATH=/app/sap-signer \
     SIDECAR_NAC_HELPER_BIN=/app/nac-signer \

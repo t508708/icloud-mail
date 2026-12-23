@@ -1,0 +1,93 @@
+# Reproducible Linux x86_64 source build for OpenBubbles native Rust FFI library
+# (librust_lib_bluebubbles.so + frb_generated.dart).
+#
+# Upstream open-source repositories pinned to official OpenBubbles v1.15.0+205:
+# - OpenBubbles/openbubbles-app   (Apache-2.0) : v1.15.0+205 / 852c9910f456492f7f840ac4ff2a8bad7a1ee8c8
+# - OpenBubbles/rustpush          (SSPL-1.0)   : 6b6d6b90136c6a0d6cb9956414c300f46431c315
+# - OpenBubbles/apple-private-apis (MPL-2.0)   : 60238d7562ecb29d81b01cbd4373690a3a7241fc
+
+ARG RUST_IMAGE=rust:1.85-bookworm
+FROM ${RUST_IMAGE} AS builder
+
+ARG OPENBUBBLES_APP_REPO=https://github.com/OpenBubbles/openbubbles-app.git
+ARG OPENBUBBLES_APP_REF=852c9910f456492f7f840ac4ff2a8bad7a1ee8c8
+ARG RUSTPUSH_REPO=https://github.com/OpenBubbles/rustpush.git
+ARG RUSTPUSH_REF=6b6d6b90136c6a0d6cb9956414c300f46431c315
+ARG APPLE_PRIVATE_APIS_REPO=https://github.com/OpenBubbles/apple-private-apis.git
+ARG APPLE_PRIVATE_APIS_REF=60238d7562ecb29d81b01cbd4373690a3a7241fc
+ARG EXPECTED_FRB_CONTENT_HASH=-208244658
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        clang \
+        cmake \
+        git \
+        libclang-dev \
+        libssl-dev \
+        perl \
+        pkg-config \
+        protobuf-compiler \
+        python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+RUN git init openbubbles-app \
+    && git -C openbubbles-app remote add origin "${OPENBUBBLES_APP_REPO}" \
+    && git -C openbubbles-app fetch --depth 1 origin "${OPENBUBBLES_APP_REF}" \
+    && git -C openbubbles-app checkout --detach FETCH_HEAD
+
+RUN git init rustpush \
+    && git -C rustpush remote add origin "${RUSTPUSH_REPO}" \
+    && git -C rustpush fetch --depth 1 origin "${RUSTPUSH_REF}" \
+    && git -C rustpush checkout --detach FETCH_HEAD
+
+RUN rm -rf rustpush/apple-private-apis \
+    && git init rustpush/apple-private-apis \
+    && git -C rustpush/apple-private-apis remote add origin "${APPLE_PRIVATE_APIS_REPO}" \
+    && git -C rustpush/apple-private-apis fetch --depth 1 origin "${APPLE_PRIVATE_APIS_REF}" \
+    && git -C rustpush/apple-private-apis checkout --detach FETCH_HEAD
+
+# Rewrite hardcoded maintainer local paths in upstream rust/Cargo.toml to container paths
+RUN python3 - <<'PY'
+from pathlib import Path
+p = Path("/src/openbubbles-app/rust/Cargo.toml")
+text = p.read_text(encoding="utf-8")
+replacements = {
+    "/home/tae/Documents/GitHub/rustpush": "/src/rustpush",
+    "/home/tae/Documents/GitHub/apple-private-apis/icloud-auth": "/src/rustpush/apple-private-apis/icloud-auth",
+}
+for old, new in replacements.items():
+    if old not in text:
+        raise RuntimeError(f"Expected upstream path not found in Cargo.toml: {old}")
+    text = text.replace(old, new)
+p.write_text(text, encoding="utf-8")
+PY
+
+WORKDIR /src/openbubbles-app/rust
+RUN cargo build --release --lib
+
+# Verify FRB ABI content hash matches bridge.py contract before exporting artifacts
+RUN python3 - <<'PY'
+import ctypes, os
+expected = int(os.environ["EXPECTED_FRB_CONTENT_HASH"])
+lib_path = "/src/openbubbles-app/rust/target/release/librust_lib_bluebubbles.so"
+lib = ctypes.CDLL(lib_path)
+lib.frb_get_rust_content_hash.restype = ctypes.c_int32
+got = lib.frb_get_rust_content_hash()
+if got != expected:
+    raise RuntimeError(f"FRB content hash mismatch: got {got}, expected {expected}")
+print(f"[openbubbles-build] Verified frb_get_rust_content_hash={got} OK")
+PY
+
+RUN mkdir -p /out/licenses \
+    && install -m 0755 /src/openbubbles-app/rust/target/release/librust_lib_bluebubbles.so /out/librust_lib_bluebubbles.so \
+    && install -m 0644 /src/openbubbles-app/lib/src/rust/frb_generated.dart /out/frb_generated.dart \
+    && cp -f /src/openbubbles-app/LICENSE /out/licenses/LICENSE-openbubbles-app.txt \
+    && cp -f /src/rustpush/LICENSE /out/licenses/LICENSE-rustpush-SSPL-1.0.txt \
+    && cp -f /src/rustpush/apple-private-apis/LICENSE /out/licenses/LICENSE-apple-private-apis-MPL-2.0.txt \
+    && (cd /out && sha256sum librust_lib_bluebubbles.so frb_generated.dart > SHA256SUMS)
+
+FROM scratch AS export
+COPY --from=builder /out/ /

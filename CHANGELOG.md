@@ -2,6 +2,11 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.5 - 2026-12-23
+
+- **Sidecar 公开上游一键拉取校验与纯上游源码独立构建套件（零专有二进制入库）**：新增 `scripts/fetch-sidecar-assets.sh`、`sidecar/apple-device/sap-helper/cmd/fetch-assets` 与 `scripts/stage-and-build-sidecar.sh --fetch --build`，公开仓库保持轻量化不打包任何 Apple 专有或大体积第三方二进制，部署者一行命令即可从 OpenBubbles Release、PyPI Unicorn 与 Apple 官方 CDN 拉取并完成全部 7 个运行组件的逐字节 SHA-256 强校验与本地镜像构建（若本机 `/opt/icloud-mail-vendor/sidecar` 已有缓存则直接离线复用）；同步附带 `sidecar/apple-device/build-upstream/`（OpenBubbles `v1.15.0+205` + `rustpush` + `apple-private-apis` 与 Unicorn `2.1.4` 纯源码独立编译脚本），在运行时（`bridge.py` / `server.py` / `store_sap.py` / `unicorn/cache_runtime.go` / `Dockerfile`）完整打通 `SIDECAR_LIBRARY_SHA256`、`SIDECAR_UNICORN_LIBRARY_PATH` 与 `--custom-openbubbles-so` / `--custom-unicorn-so` 源码自编译替换能力；移除 `compose.sidecar.yaml` 中会覆写自编译镜像 `ENV SIDECAR_LIBRARY_SHA256` 的空默认值，并修复 `--from-base-image` 叠加构建漏编 `nac-signer` 及 worker 默认参数漂移问题。
+- **单挂公网 Anisette 502 精确诊断、编排修复与 CI 卫生拦截**：新增 `ErrAnisetteEnvMismatch`（映射接口错误码 `ANISETTE_ENV_MISMATCH` 与结构化日志分类 `anisette_env_mismatch`），针对单挂 `dadoum/anisette-v3-server:latest` 被 Apple `midFinishProvisioning` 返回 `-29003`（`environment mismatch`）拒签的场景给出明确中文排障指引；将 `compose.sidecar.yaml` 中 `anisette` 的 `pull_policy` 从 `never` 修复为 `if_not_present`；修复容器内 `/usr/share/licenses/icloud-mail/sidecar` 目录权限与回退构建时缺失 `THIRD_PARTY_NOTICES.md` 的缺陷，补齐第三方溯源与许可清单，并在 CI 归档卫生检查中新增大二进制与专有资产拦截。
+
 ## v0.3.0-rc.4 - 2026-12-23
 
 - **多层稳定性保护、独立虚拟设备自动生成与家庭组/转发闭环修复**：新增虚拟 Mac 机型与设备码自动生成、两跳链式代理与五维出口体检、Safari/NSURLSession TLS 指纹仿生（支持 `ICLOUD_API_APPLE_TLS_PROFILE=stdlib` 一键回退）、Sidecar 代理围栏与持久化出口级联熔断、一键全局急停与风控自检驾驶舱；修复 Apple 家庭组退出/移出（切换 macOS 原生 JSON 端点并立即刷新主子号归属树）、入组共享存储确认、跨区分区误杀与 HME 原生转发 421 认证态自动换新自愈，手动创建完全豁免预热与 429 冷却限制。

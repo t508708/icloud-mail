@@ -47,6 +47,8 @@ func classifyAdminUpstreamErrorCategory(err error) string {
 		return "timeout"
 	case errors.Is(err, context.Canceled):
 		return "canceled"
+	case errors.Is(err, applenative.ErrAnisetteEnvMismatch):
+		return "anisette_env_mismatch"
 	case errors.Is(err, applefamily.ErrAnisetteNotConfigured), errors.Is(err, applenative.ErrAnisetteFailed), errors.Is(err, applenative.ErrAnisetteUnprovisioned):
 		return "anisette_unavailable"
 	case errors.Is(err, applenative.ErrNativeSetupBridgeRequired), errors.Is(err, applefamily.ErrICloudMailBridgeRequired):

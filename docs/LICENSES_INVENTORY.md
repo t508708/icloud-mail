@@ -1,6 +1,6 @@
 # Third-party sources and release requirements
 
-Project maintainers updated this inventory on 2026-12-14. It records the P0
+Project maintainers updated this inventory on 2026-12-23. It records the P0
 source review and the Apple device sidecar components. Each third party
 retains its own rights.
 
@@ -12,10 +12,10 @@ retains its own rights.
 | Apple native, Family and APS reference | [Laky-64/appleservices](https://github.com/Laky-64/appleservices); `NOTICE.md` pins commit `b8fe43b`; upstream `LICENSE` names Copyright (c) 2026 Lauren | MIT | Retain the original copyright and complete MIT notice in source and distributed copies or substantial portions. Native authentication, APS framing and Family protocol adaptations require a per-file source record during release review. |
 | Apple reachable-email reference | [Laky-64/appleservices](https://github.com/Laky-64/appleservices) (`icloud/account_reachable.go`, pinned `b8fe43b`); adapted in `internal/apple/account_reachable.go`; upstream `LICENSE` names Copyright (c) 2026 Lauren | MIT | Retain the original copyright and complete MIT notice in source and distributed copies or substantial portions. |
 | Noncommercial third-party subscription references | Third-party PolyForm Noncommercial reference implementations (kept strictly external, never bundled) | PolyForm Noncommercial 1.0.0 | Requirements comparison only. This repository copies no code, text, fixtures, or documentation excerpts from noncommercial reference archives and excludes them from source and container build contexts. |
-| OpenBubbles Linux native shared library | External `librust_lib_bluebubbles.so`; Sidecar `f784ed7`, `sidecar/apple-device/bridge.py` | Binary redistribution rights and complete transitive license inventory remain open | Prefer operator-supplied binary (BYOB) or an external provider. Record version, origin, full notices and redistribution permission before bundling. A matching digest establishes artifact identity, not permission to distribute. |
+| OpenBubbles Linux native shared library | `openbubbles-linux/{librust_lib_bluebubbles.so,frb_generated.dart}` (`OpenBubbles/openbubbles-app` tag `v1.15.0+205` / `852c9910f456492f7f840ac4ff2a8bad7a1ee8c8`, Apache-2.0; `OpenBubbles/rustpush` `6b6d6b90136c6a0d6cb9956414c300f46431c315`, SSPL-1.0; `OpenBubbles/apple-private-apis` `60238d7562ecb29d81b01cbd4373690a3a7241fc`, MPL-2.0); `sidecar/apple-device/bridge.py`, `scripts/fetch-sidecar-assets.sh`, `sidecar/apple-device/build-upstream/Dockerfile.openbubbles` | Apache-2.0 / SSPL-1.0 / MPL-2.0 (transitive SSPL-1.0 from `rustpush`) | **Not bundled in Git.** Fetched locally by the deployer with pinned SHA-256 verification via `scripts/stage-and-build-sidecar.sh --fetch --build`, or compiled independently from upstream source via `sidecar/apple-device/build-upstream/build-openbubbles-linux.sh` and `--custom-openbubbles-so`. Downstream service operators must comply with SSPL-1.0. |
 | ipatool SAP source | `sidecar/apple-device/sap-helper/internal/sap/LICENSE` and local import `67affbf` | MIT, Copyright (c) 2021 Majd Alfhaily | Retain the full MIT notice in copies or substantial portions. Record the upstream revision when established. |
-| Unicorn Engine runtime | `sap-helper/internal/sap/unicorn/artifact.go` pins `libunicorn.so.2` from Unicorn 2.1.4 | GPLv2. The exact grant for the packaged build needs the upstream notices. | Include the license, copyright notices and corresponding source as described below. |
-| Apple framework files | `sap-helper/internal/sap/assets/assets.go` and `scripts/stage-and-build-sidecar.sh` list `CommerceKit`, `CommerceCore`, `CoreFP` and `CoreFP.icxs` | Proprietary Apple material. Redistribution permission is undocumented. | Exclude these files from public artifacts unless the applicable rights are documented. |
+| Unicorn Engine runtime | `sap-linux/ipatool/unicorn/2.1.4/.../libunicorn.so.2`; `sap-helper/internal/sap/unicorn/artifact.go`; source build in `sidecar/apple-device/build-upstream/Dockerfile.unicorn` | GPL-2.0 (`unicorn-engine/unicorn@2.1.4`) | **Not bundled in Git.** Fetched locally from PyPI with pinned SHA-256 verification or built from upstream source via `build-unicorn-linux.sh` (which exports `COPYING`). Preserve GPL-2.0 notices and provide corresponding source per section 3 if redistributing a built sidecar image. |
+| Apple framework files | `sap-linux/ipatool/sap/apple-assets-v2/{CommerceKit,CommerceCore,CoreFP,CoreFP.icxs}`; `sap-helper/internal/sap/assets/assets.go`, `sap-helper/cmd/fetch-assets` | Proprietary Apple material (Apple Inc.) | **Not bundled in Git.** Extracted locally by the deployer directly from Apple CDN (`OSXUpd10.9.pkg`) with pinned SHA-256 verification via `sap-helper/cmd/fetch-assets`. All rights remain with Apple Inc. |
 | Other protocol and engineering references | `NOTICE.md`: iCloud-Privacy-Mail, iCloud-Alias-Hub, pyicloud, ImapFlow; pinned details in the referenced project documents | Each source retains its own license | Complete a per-file attribution review for copied or adapted material; a reference citation does not license unrelated project code. |
 | Go, npm and image dependencies | `go.mod` and `go.sum` (including `github.com/jackc/pgx/v5` for PostgreSQL), `web/package-lock.json`, image package metadata | Component-specific | The application Dockerfile runs `scripts/collect-go-notices.sh` and `scripts/collect-npm-notices.mjs`. Preserve their output under `/usr/share/licenses/icloud-mail/go/` and `/usr/share/licenses/icloud-mail/npm/` in the release image. |
 
@@ -40,7 +40,7 @@ operator choose the provider and supply the binary. The Sidecar Dockerfile at
 `f784ed7` still contains a direct binary COPY; BYOB packaging is a release action
 owned by the Sidecar maintainer, not an implemented property of this backend patch.
 
-Pinned artifact record from Sidecar `f784ed7`:
+Pinned artifact record and verified upstream provenance:
 
 ```text
 Artifact: librust_lib_bluebubbles.so
@@ -48,28 +48,31 @@ Platform: Linux x86_64
 SHA-256: ce260415598b78c0810ae6b917145fbca804f6f19385ca9d34d55921d38210cf
 FRB content identifier: -208244658
 Evidence: sidecar/apple-device/bridge.py, EXPECTED_LINUX_SHA256 / EXPECTED_CONTENT_HASH
-Upstream release version and download origin: pending maintainer record
-Distribution permission and transitive notices: pending maintainer record
+Upstream release: OpenBubbles/openbubbles-app tag v1.15.0+205 (commit 852c9910f456492f7f840ac4ff2a8bad7a1ee8c8, Apache-2.0)
+Transitive Rust crates: OpenBubbles/rustpush@6b6d6b90136c6a0d6cb9956414c300f46431c315 (SSPL-1.0), OpenBubbles/apple-private-apis@60238d7562ecb29d81b01cbd4373690a3a7241fc (MPL-2.0)
+Distribution & build paths: NOT bundled in repository; fetched locally by deployer via scripts/stage-and-build-sidecar.sh --fetch --build (scripts/fetch-sidecar-assets.sh), or reproduced from upstream source via sidecar/apple-device/build-upstream/build-openbubbles-linux.sh
 ```
 
 ## Apple device sidecar
 
 Paths beginning with `sap-helper/` are relative to `sidecar/apple-device/`.
 The [sidecar notices](../sidecar/apple-device/THIRD_PARTY_NOTICES.md)
-reproduce the ipatool MIT text. The Go integration in `sidecar/apple-device/sap-helper/internal/sap/unicorn/`
+reproduce the ipatool MIT text and document the local-fetch / local-source-build
+workflow. The Go integration in `sidecar/apple-device/sap-helper/internal/sap/unicorn/`
 and the native Unicorn Engine library have separate license records.
 
 For Linux amd64, `artifact.go` specifies the PyPI wheel member
-`unicorn/lib/libunicorn.so.2`. The expected library SHA-256 in that file and
-`scripts/stage-and-build-sidecar.sh` is
-`ddb196ec82b52e502c18e4a34478bf7b9f61c83c2ebaa95c74d8ded45a95da9c`.
-The repository lacks the 2.1.4 license bundle needed to distinguish
-`GPL-2.0-only` from `GPL-2.0-or-later` for this build. Before redistributing
-the library under GPLv2, preserve all applicable notices and the full GPL
-text, review how the helper and library are distributed together, and
-document the section 3 method for providing complete corresponding source,
-including modifications and build scripts. The wheel URL identifies a
-binary package and leaves the source requirement open.
+`unicorn/lib/libunicorn.so.2` (SHA-256
+`ddb196ec82b52e502c18e4a34478bf7b9f61c83c2ebaa95c74d8ded45a95da9c`) while
+`cache_runtime.go` also supports a deployer-compiled library via
+`SIDECAR_UNICORN_LIBRARY_PATH`. Complete corresponding source for Unicorn 2.1.4
+is available from `unicorn-engine/unicorn` tag `2.1.4`, with reproducible local
+build scripts in `sidecar/apple-device/build-upstream/Dockerfile.unicorn` and
+`sidecar/apple-device/build-upstream/build-unicorn-linux.sh` (which also exports
+upstream `COPYING`). Because this repository does not publish prebuilt sidecar
+images, anyone who chooses to redistribute a built sidecar image containing
+`libunicorn.so.2` remains responsible for preserving GPL-2.0 notices and
+providing corresponding source under section 3.
 
 The helper has a separate module manifest. Collect notices for the Go runtime
 and dependencies selected by `sap-helper/go.mod` and `sap-helper/go.sum`,

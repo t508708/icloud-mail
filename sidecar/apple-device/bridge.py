@@ -13,6 +13,17 @@ import uuid
 
 EXPECTED_LINUX_SHA256 = "ce260415598b78c0810ae6b917145fbca804f6f19385ca9d34d55921d38210cf"
 EXPECTED_CONTENT_HASH = -208244658
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def expected_linux_sha256() -> str:
+    """Return pinned official SHA-256 or an explicit operator-built override via SIDECAR_LIBRARY_SHA256."""
+    override = os.environ.get("SIDECAR_LIBRARY_SHA256", "").strip().lower()
+    if not override:
+        return EXPECTED_LINUX_SHA256
+    if not _SHA256_HEX_RE.match(override):
+        raise RuntimeError("invalid SIDECAR_LIBRARY_SHA256 (must be 64-char lowercase hex)")
+    return override
 
 LEGACY_HARDWARE_PROFILE = {
     "model_identifier": "MacBookPro15,1",
@@ -419,8 +430,9 @@ def device_hardware_uuids(device_id: str, identity_version: int = 0) -> tuple[st
 def verify_library_sha256(library_path: str) -> pathlib.Path:
     path = pathlib.Path(library_path).resolve(strict=True)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    if digest != EXPECTED_LINUX_SHA256:
-        raise RuntimeError("native Linux module SHA-256 mismatch")
+    expected = expected_linux_sha256()
+    if digest != expected:
+        raise RuntimeError(f"native Linux module SHA-256 mismatch (got {digest}, expected {expected})")
     return path
 
 
