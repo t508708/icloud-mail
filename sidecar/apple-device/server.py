@@ -31,6 +31,7 @@ from bridge import (
     EXPECTED_CONTENT_HASH,
     EXPECTED_LINUX_SHA256,
     device_hardware_uuids,
+    expected_linux_sha256,
     hardware_profile_binding_tuple,
     merge_hardware_profile_overrides,
     normalize_hardware_profile,
@@ -362,6 +363,14 @@ def build_worker_env(
         "PYTHONUNBUFFERED": "1",
         "HOME": "/tmp",
     }
+    for passthrough_key in (
+        "SIDECAR_LIBRARY_SHA256",
+        "SIDECAR_UNICORN_LIBRARY_PATH",
+        "SIDECAR_NAC_XNU_LIB_PATH",
+    ):
+        val = os.environ.get(passthrough_key, "").strip()
+        if val:
+            env[passthrough_key] = val
     proxy_url = EGRESS_PROXY if proxy_url is None else proxy_url
     parse_proxy_url(proxy_url)
     if with_fence:
@@ -1059,7 +1068,7 @@ class SidecarManager:
             "status": "ok",
             "node_instance_id": NODE_INSTANCE_ID,
             "content_hash": EXPECTED_CONTENT_HASH,
-            "library_sha256": EXPECTED_LINUX_SHA256,
+            "library_sha256": expected_linux_sha256(),
             "egress_proxy_configured": bool(EGRESS_PROXY),
             "adi_workers_active": len(workers),
             "adi_workers_busy": busy_workers,

@@ -20,6 +20,19 @@ type runtimePaths struct {
 }
 
 func cachedRuntimePaths(ctx context.Context) (runtimePaths, error) {
+	if override := os.Getenv("SIDECAR_UNICORN_LIBRARY_PATH"); override != "" {
+		clean := filepath.Clean(override)
+		info, err := os.Stat(clean)
+		if err != nil || info.IsDir() {
+			return runtimePaths{}, fmt.Errorf("SIDECAR_UNICORN_LIBRARY_PATH invalid (%q): %w", clean, err)
+		}
+		prepared, err := prepareRuntimeLibrary(clean)
+		if err != nil {
+			return runtimePaths{}, err
+		}
+		return runtimePaths{library: prepared}, nil
+	}
+
 	goos := runtime.GOOS
 	if goos == "linux" && linuxUsesMusl() {
 		goos = "linux-musl"

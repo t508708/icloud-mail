@@ -1,0 +1,39 @@
+# Reproducible Linux x86_64 source build for Unicorn Engine 2.1.4 (GPL-2.0)
+# producing libunicorn.so.2 (x86 architecture only, matching sap-signer / nac-signer).
+
+ARG BUILD_BASE_IMAGE=debian:bookworm-slim
+FROM ${BUILD_BASE_IMAGE} AS builder
+
+ARG UNICORN_VERSION=2.1.4
+ARG UNICORN_TARBALL_URL=https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        cmake \
+        curl \
+        pkg-config \
+        python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+RUN curl -fsSL "${UNICORN_TARBALL_URL}" -o unicorn.tar.gz \
+    && tar -xzf unicorn.tar.gz \
+    && cd "unicorn-${UNICORN_VERSION}" \
+    && mkdir build && cd build \
+    && cmake .. \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_SHARED_LIBS=ON \
+        -DUNICORN_ARCH=x86 \
+        -DUNICORN_BUILD_TESTS=OFF \
+        -DUNICORN_INSTALL=OFF \
+    && make -j"$(nproc)" unicorn
+
+RUN mkdir -p /out/licenses \
+    && lib_real=$(readlink -f "/src/unicorn-${UNICORN_VERSION}/build/libunicorn.so.2") \
+    && install -m 0755 "$lib_real" /out/libunicorn.so.2 \
+    && cp -f "/src/unicorn-${UNICORN_VERSION}/COPYING" /out/licenses/COPYING-unicorn-GPL-2.0.txt \
+    && (cd /out && sha256sum libunicorn.so.2 > SHA256SUMS)
+
+FROM scratch AS export
+COPY --from=builder /out/ /

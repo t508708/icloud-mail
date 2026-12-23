@@ -1,5 +1,5 @@
-librust_lib_bluebubbles.so
-libfence.so
-sap-signer
-sap-cache/
+/librust_lib_bluebubbles.so
+/libfence.so
+/sap-signer
+/sap-cache/
 __pycache__/

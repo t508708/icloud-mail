@@ -28,7 +28,7 @@ docker compose -f compose.yaml -f compose.build.yaml up -d --build --no-deps --w
 docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull never --no-deps --wait icloud-api
 ```
 
-若启用 Apple 原生虚拟设备边车与家庭组 iCloud+ 编排，在启动命令中叠加 `-f compose.sidecar.yaml`（并在 `.env` 配置 `ICLOUD_API_DEVICE_SIDECAR_TOKEN`）：
+若启用 Apple 原生虚拟设备边车与家庭组 iCloud+ 编排，先执行 `bash scripts/stage-and-build-sidecar.sh` 构建本地 `apple-device-sidecar:local`（默认使用仓库内置的 `sidecar/apple-device/vendor/` 组件，亦支持 `--fetch` 重新拉取或 `sidecar/apple-device/build-upstream/` 纯源码自编译），再在 `.env` 配置 `ICLOUD_API_DEVICE_SIDECAR_TOKEN` 并叠加 `-f compose.sidecar.yaml` 启动：
 
 ```sh
 docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait

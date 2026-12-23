@@ -26,6 +26,7 @@ import (
 var (
 	ErrAnisetteUnprovisioned = errors.New("ANISETTE_DEVICE_UNPROVISIONED")
 	ErrAnisetteFailed        = errors.New("ANISETTE_UPSTREAM_ERROR")
+	ErrAnisetteEnvMismatch   = errors.New("ANISETTE_ENVIRONMENT_MISMATCH")
 	legacyXcodeClient        = regexp.MustCompile(`com\.apple\.dt\.Xcode(?:/[^\s()<>]+)?`)
 )
 
@@ -214,26 +215,39 @@ func nativeHTTPClient(transport http.RoundTripper, timeout time.Duration, unpool
 }
 
 func anisetteRequest(ctx context.Context, client *http.Client, method, endpoint string, data []byte, headers map[string]string) ([]byte, error) {
+	body, status, err := anisetteRequestRaw(ctx, client, method, endpoint, data, headers)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		clear(body)
+		return nil, fmt.Errorf("%w: HTTP %d", ErrAnisetteFailed, status)
+	}
+	return body, nil
+}
+
+func anisetteRequestRaw(ctx context.Context, client *http.Client, method, endpoint string, data []byte, headers map[string]string) ([]byte, int, error) {
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(data))
 	if err != nil {
-		return nil, ErrAnisetteFailed
+		return nil, 0, ErrAnisetteFailed
 	}
 	for key, value := range headers {
 		req.Header.Set(key, value)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: transport", ErrAnisetteFailed)
+		return nil, 0, fmt.Errorf("%w: transport", ErrAnisetteFailed)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: HTTP %d", ErrAnisetteFailed, resp.StatusCode)
-	}
 	result, err := io.ReadAll(io.LimitReader(resp.Body, (128<<10)+1))
 	if err != nil || len(result) > 128<<10 {
-		return nil, ErrAnisetteFailed
+		clear(result)
+		if resp.StatusCode != http.StatusOK {
+			return nil, resp.StatusCode, fmt.Errorf("%w: HTTP %d", ErrAnisetteFailed, resp.StatusCode)
+		}
+		return nil, resp.StatusCode, ErrAnisetteFailed
 	}
-	return result, nil
+	return result, resp.StatusCode, nil
 }
 
 func (c *AnisetteClient) Init(ctx context.Context) error {
@@ -390,20 +404,33 @@ func (c *AnisetteClient) albert(ctx context.Context, endpoint string, device Ani
 	defer clear(payload)
 	h := c.clientHeaders(device)
 	h["Content-Type"] = "text/x-xml-plist"
-	body, err := anisetteRequest(ctx, c.appleClient, http.MethodPost, endpoint, payload, h)
+	body, status, err := anisetteRequestRaw(ctx, c.appleClient, http.MethodPost, endpoint, payload, h)
 	if err != nil {
 		return nil, fmt.Errorf("%w: albert", err)
 	}
 	defer clear(body)
 	var document map[string]any
-	if _, err := plist.Unmarshal(body, &document); err != nil {
-		return nil, anisetteStageError("albert_response")
+	if _, parseErr := plist.Unmarshal(body, &document); parseErr == nil {
+		if response := familyObject(document["Response"]); response != nil {
+			if statusObj := familyObject(response["Status"]); statusObj != nil {
+				ec, hasEC := familyNumericStatus(statusObj["ec"])
+				em := strings.ToLower(familyString(statusObj["em"]))
+				if (hasEC && ec == -29003) || strings.Contains(em, "environment mismatch") {
+					return nil, fmt.Errorf("%w: %w: albert HTTP %d ec=%d", ErrAnisetteFailed, ErrAnisetteEnvMismatch, status, ec)
+				}
+				if status != http.StatusOK && hasEC && ec != 0 {
+					return nil, fmt.Errorf("%w: albert HTTP %d ec=%d", ErrAnisetteFailed, status, ec)
+				}
+			}
+			if status == http.StatusOK {
+				return response, nil
+			}
+		}
 	}
-	response := familyObject(document["Response"])
-	if response == nil {
-		return nil, anisetteStageError("albert_response")
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("%w: HTTP %d: albert", ErrAnisetteFailed, status)
 	}
-	return response, nil
+	return nil, anisetteStageError("albert_response")
 }
 
 // Provision completes the remote v3 websocket exchange using the same proxy

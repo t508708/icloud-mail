@@ -243,7 +243,7 @@ class SAPSignerWorker:
         self._next_id = 1
 
     def _build_env(self) -> dict[str, str]:
-        return {
+        env = {
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
             "LANG": os.environ.get("LANG", "C.UTF-8"),
             "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
@@ -251,6 +251,10 @@ class SAPSignerWorker:
             "XDG_CACHE_HOME": self.cache_home,
             "SIDECAR_SAP_MAX_SIGNERS_PER_WORKER": str(self.max_signers_per_worker),
         }
+        custom_unicorn = os.environ.get("SIDECAR_UNICORN_LIBRARY_PATH", "").strip()
+        if custom_unicorn:
+            env["SIDECAR_UNICORN_LIBRARY_PATH"] = custom_unicorn
+        return env
 
     def alive(self) -> bool:
         proc = self._proc

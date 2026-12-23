@@ -903,6 +903,9 @@ func (s *Server) writeAppleOperationError(c *gin.Context, scope string, err erro
 		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "请选择可用的验证方式")
 	case errors.Is(err, applenative.ErrVerificationCode):
 		writeAdminAPIError(c, http.StatusUnprocessableEntity, "INVALID_VERIFICATION_CODE", "验证码无效或已过期，请确认后重试")
+	case errors.Is(err, applenative.ErrAnisetteEnvMismatch):
+		s.logAdminUpstreamError(c, scope, http.StatusBadGateway, "ANISETTE_ENV_MISMATCH", err)
+		writeAdminAPIError(c, http.StatusBadGateway, "ANISETTE_ENV_MISMATCH", "Apple 拒绝了当前远端 Anisette v3 服务器的设备初始化请求（错误码 -29003：environment mismatch）。单挂公开 dadoum/anisette-v3-server 无法完成原生登录初始化，请先构建并启用 device-sidecar 虚拟设备边车（bash scripts/stage-and-build-sidecar.sh --fetch --build）")
 	case errors.Is(err, applenative.ErrAnisetteFailed), errors.Is(err, applenative.ErrAnisetteUnprovisioned):
 		s.logAdminUpstreamError(c, scope, http.StatusBadGateway, "ANISETTE_UNAVAILABLE", err)
 		writeAdminAPIError(c, http.StatusBadGateway, "ANISETTE_UNAVAILABLE", "Anisette 服务暂不可用，请稍后重试")

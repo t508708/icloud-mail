@@ -10,7 +10,7 @@
 
 Auto-create aliases · Auto-approve sign-ins · Family iCloud+ · Project mailbox pools · In-panel updater · Bilingual UI
 
-**Current version: v0.3.0-rc.4**
+**Current version: v0.3.0-rc.5**
 
 [Releases](https://github.com/t508708/icloud-mail/releases) · [3-Step Setup](#quick-start) · [API Guide](docs/POOL.md) · [Changelog](CHANGELOG.md)
 
@@ -57,8 +57,13 @@ docker compose pull
 docker compose up -d --wait
 ```
 
-> To enable automatic virtual-device approvals and full alias creation speed, first run `bash scripts/stage-and-build-sidecar.sh`, set `ICLOUD_API_DEVICE_SIDECAR_TOKEN` in `.env`, then start with:
+> To enable automatic virtual-device approvals and full alias creation speed, first run:
+> `bash scripts/stage-and-build-sidecar.sh`
+> (uses the verified prebuilt artifacts bundled in `sidecar/apple-device/vendor/` to build `apple-device-sidecar:local` offline; pass `--fetch` to re-download from official upstreams, or compile the native libraries directly from upstream open-source repositories via [sidecar/apple-device/build-upstream/README.md](sidecar/apple-device/build-upstream/README.md)).
+> Then set `ICLOUD_API_DEVICE_SIDECAR_TOKEN` in `.env` and start with:
 > `docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait`
+>
+> **Note**: Running a standalone public `dadoum/anisette-v3-server:latest` without `device-sidecar` fails Apple `midFinishProvisioning` with `-29003` (`environment mismatch`), causing native virtual-device sign-in to return HTTP 502. Use the locally built `device-sidecar` for native device provisioning.
 
 ### Step 2: Get Your Admin URL and Password
 

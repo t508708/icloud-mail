@@ -499,12 +499,14 @@ func (p *RemoteAnisetteHeaders) ensure(ctx context.Context, identity domain.Nati
 	if i := slices.Index(servers, identity.AnisetteServer); i > 0 {
 		servers[0], servers[i] = servers[i], servers[0]
 	}
+	var lastErr error
 	for _, endpoint := range servers {
 		if err := ctx.Err(); err != nil {
 			return identity, nil, err
 		}
 		client, err := p.open(endpoint, transport)
 		if err != nil {
+			lastErr = err
 			continue
 		}
 		var saveErr error
@@ -527,6 +529,10 @@ func (p *RemoteAnisetteHeaders) ensure(ctx context.Context, identity domain.Nati
 		if fetchErr == nil {
 			return identity, headers, nil
 		}
+		lastErr = fetchErr
+	}
+	if errors.Is(lastErr, applenative.ErrAnisetteEnvMismatch) {
+		return identity, nil, lastErr
 	}
 	return identity, nil, applenative.ErrAnisetteFailed
 }

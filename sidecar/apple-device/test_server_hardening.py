@@ -868,5 +868,47 @@ class FenceNonLoopbackTest(unittest.TestCase):
         self.assertEqual((parsed[4], parsed[5]), ("", ""))
 
 
+class CustomSidecarBuildEnvTest(unittest.TestCase):
+    def test_bridge_expected_linux_sha256_override_and_validation(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SIDECAR_LIBRARY_SHA256", None)
+            self.assertEqual(bridge.expected_linux_sha256(), bridge.EXPECTED_LINUX_SHA256)
+
+        custom_sha = "a" * 64
+        with mock.patch.dict(os.environ, {"SIDECAR_LIBRARY_SHA256": custom_sha.upper()}, clear=False):
+            self.assertEqual(bridge.expected_linux_sha256(), custom_sha)
+
+        with mock.patch.dict(os.environ, {"SIDECAR_LIBRARY_SHA256": "not-a-sha256"}, clear=False):
+            with self.assertRaises(RuntimeError):
+                bridge.expected_linux_sha256()
+
+    def test_worker_and_sap_env_forward_custom_library_overrides(self):
+        custom_sha = "b" * 64
+        custom_unicorn = "/app/sap-cache/custom/libunicorn.so.2"
+        custom_xnu = "/app/nac-cache/libxnu_io_enc.so"
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SIDECAR_LIBRARY_SHA256": custom_sha,
+                "SIDECAR_UNICORN_LIBRARY_PATH": custom_unicorn,
+                "SIDECAR_NAC_XNU_LIB_PATH": custom_xnu,
+            },
+            clear=False,
+        ):
+            worker_env = server.build_worker_env(with_fence=False)
+            self.assertEqual(worker_env.get("SIDECAR_LIBRARY_SHA256"), custom_sha)
+            self.assertEqual(worker_env.get("SIDECAR_UNICORN_LIBRARY_PATH"), custom_unicorn)
+            self.assertEqual(worker_env.get("SIDECAR_NAC_XNU_LIB_PATH"), custom_xnu)
+
+            sap_worker = store_sap.SAPSignerWorker(cache_home="/app/sap-cache")
+            sap_env = sap_worker._build_env()
+            self.assertEqual(sap_env.get("SIDECAR_UNICORN_LIBRARY_PATH"), custom_unicorn)
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SIDECAR_UNICORN_LIBRARY_PATH", None)
+            sap_worker = store_sap.SAPSignerWorker(cache_home="/app/sap-cache")
+            self.assertNotIn("SIDECAR_UNICORN_LIBRARY_PATH", sap_worker._build_env())
+
+
 if __name__ == "__main__":
     unittest.main()

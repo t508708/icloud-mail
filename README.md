@@ -10,7 +10,7 @@
 
 自动创建隐藏邮箱 · 自动通过登录验证 · 家庭共享 iCloud+ · 多项目邮箱池 · 后台在线更新 · 中英双语界面
 
-**当前版本：v0.3.0-rc.4**
+**当前版本：v0.3.0-rc.5**
 
 [下载发布版](https://github.com/t508708/icloud-mail/releases) · [3 步部署](#快速部署) · [API 使用说明](docs/POOL.md) · [更新日志](CHANGELOG.md)
 
@@ -57,8 +57,13 @@ docker compose pull
 docker compose up -d --wait
 ```
 
-> 如需开启虚拟设备自动验证与满速产号，先运行 `bash scripts/stage-and-build-sidecar.sh`，在 `.env` 中填入 `ICLOUD_API_DEVICE_SIDECAR_TOKEN`，再执行：
+> 如需开启虚拟设备自动验证与满速产号，先运行：
+> `bash scripts/stage-and-build-sidecar.sh`
+> （仓库已在 `sidecar/apple-device/vendor/` 内置校验好的全部 7 个运行组件，直接构建本地 `apple-device-sidecar:local`；如需从官方上游重新拉取可加 `--fetch`，如需从上游开源源码完全独立编译动态库详见 [sidecar/apple-device/build-upstream/README.md](sidecar/apple-device/build-upstream/README.md)）。
+> 随后在 `.env` 中填入 `ICLOUD_API_DEVICE_SIDECAR_TOKEN`，执行：
 > `docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait`
+>
+> **注意**：仅单独挂载公开 `dadoum/anisette-v3-server:latest` 时，Apple `midFinishProvisioning` 会返回 `-29003`（`environment mismatch`）导致新设备原生登录初始化报 502，必须配合本机自建的 `device-sidecar` 使用。
 
 ### 第 2 步：查看后台入口和密码
 

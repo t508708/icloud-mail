@@ -2,6 +2,11 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.5 - 2026-12-23
+
+- **Sidecar 预构建运行组件开箱内置与上游源码独立构建套件**：在 `sidecar/apple-device/vendor/` 内置并校验全部 7 个运行组件（`openbubbles-linux` + `sap-linux` + `SHA256SUMS` + `MANIFEST.json` + `THIRD_PARTY_NOTICES.md`），升级 `scripts/stage-and-build-sidecar.sh` 自动探测仓库内置目录且无参数默认执行 `--build`，克隆后一键即可构建 `apple-device-sidecar:local`；同步附带 `sidecar/apple-device/build-upstream/`（OpenBubbles `v1.15.0+205` + `rustpush` + `apple-private-apis` 与 Unicorn `2.1.4` 纯源码独立编译代码）、`scripts/fetch-sidecar-assets.sh` 及 `sap-helper/cmd/fetch-assets` 公开源拉取校验工具，并在运行时（`bridge.py` / `server.py` / `store_sap.py` / `unicorn/cache_runtime.go` / `Dockerfile`）完整打通 `SIDECAR_LIBRARY_SHA256`、`SIDECAR_UNICORN_LIBRARY_PATH` 与 `--custom-openbubbles-so` / `--custom-unicorn-so` 源码自编译替换能力。
+- **单挂公网 Anisette 502 精确诊断与编排修复**：新增 `ErrAnisetteEnvMismatch`（映射接口错误码 `ANISETTE_ENV_MISMATCH`），针对单挂 `dadoum/anisette-v3-server:latest` 被 Apple `midFinishProvisioning` 返回 `-29003`（`environment mismatch`）拒签的场景给出明确中文排障指引；将 `compose.sidecar.yaml` 中 `anisette` 的 `pull_policy` 从 `never` 修复为 `if_not_present`；修复容器内 `/usr/share/licenses/icloud-mail/sidecar` 目录权限与回退构建时缺失 `THIRD_PARTY_NOTICES.md` 的缺陷，并补齐完整第三方溯源与许可清单。
+
 ## v0.3.0-rc.4 - 2026-12-23
 
 - **多层稳定性保护、独立虚拟设备自动生成与家庭组/转发闭环修复**：新增虚拟 Mac 机型与设备码自动生成、两跳链式代理与五维出口体检、Safari/NSURLSession TLS 指纹仿生（支持 `ICLOUD_API_APPLE_TLS_PROFILE=stdlib` 一键回退）、Sidecar 代理围栏与持久化出口级联熔断、一键全局急停与风控自检驾驶舱；修复 Apple 家庭组退出/移出（切换 macOS 原生 JSON 端点并立即刷新主子号归属树）、入组共享存储确认、跨区分区误杀与 HME 原生转发 421 认证态自动换新自愈，手动创建完全豁免预热与 429 冷却限制。

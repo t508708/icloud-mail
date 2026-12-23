@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "generated_by": "scripts/fetch-sidecar-assets.sh",
+  "platform": "linux/amd64",
+  "total_bytes": 106747223,
+  "sources": {
+    "openbubbles": {
+      "repository": "https://github.com/OpenBubbles/openbubbles-app",
+      "tag": "v1.15.0+205",
+      "commit": "852c9910f456492f7f840ac4ff2a8bad7a1ee8c8",
+      "frb_content_hash": -208244658,
+      "archive_url": "https://github.com/OpenBubbles/openbubbles-app/releases/download/v1.15.0%2B205/bluebubbles-linux-x86_64.tar",
+      "dart_url": "https://raw.githubusercontent.com/OpenBubbles/openbubbles-app/v1.15.0%2B205/lib/src/rust/frb_generated.dart"
+    },
+    "unicorn": {
+      "version": "2.1.4",
+      "license": "GPL-2.0",
+      "source_url": "https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz",
+      "wheel_url": "https://files.pythonhosted.org/packages/e7/df/ded5e3684c2d7600b30cc8a7530277b8cb36644a1a9d34cade7ebb45604c/unicorn-2.1.4-cp37-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+    },
+    "apple_sap": {
+      "source": "Apple Software Update CDN (OSXUpd10.9.pkg via sap-helper/internal/sap/assets)",
+      "redistributable": false
+    }
+  },
+  "files": [
+    {"path": "openbubbles-linux/frb_generated.dart", "bytes": 1114023, "sha256": "a5f342f48583dc45e606a25e58813a30fd7ac1d2f7f05df451948d3c8c7da6ad"},
+    {"path": "openbubbles-linux/librust_lib_bluebubbles.so", "bytes": 43342920, "sha256": "ce260415598b78c0810ae6b917145fbca804f6f19385ca9d34d55921d38210cf"},
+    {"path": "sap-linux/ipatool/sap/apple-assets-v2/CommerceCore", "bytes": 207744, "sha256": "c5401e57402230f3c876409d295319ddf1e61287bc882683c5d61277be7bc1f2"},
+    {"path": "sap-linux/ipatool/sap/apple-assets-v2/CommerceKit", "bytes": 3271840, "sha256": "b84ff12c21987856c0a17b78f1ad82b73195a6dec5f3b208a17d245555a2c8a2"},
+    {"path": "sap-linux/ipatool/sap/apple-assets-v2/CoreFP", "bytes": 29014912, "sha256": "f19141336be4198d0f8991bb00017c915efc7aeaece36c345f7faa1237ea6074"},
+    {"path": "sap-linux/ipatool/sap/apple-assets-v2/CoreFP.icxs", "bytes": 5288352, "sha256": "473e78af86979f5bd4f6269561caf770b3d16c098d918846eeac8cdd2fe6566a"},
+    {"path": "sap-linux/ipatool/unicorn/2.1.4/ddb196ec82b52e502c18e4a34478bf7b9f61c83c2ebaa95c74d8ded45a95da9c/libunicorn.so.2", "bytes": 24507432, "sha256": "ddb196ec82b52e502c18e4a34478bf7b9f61c83c2ebaa95c74d8ded45a95da9c"}
+  ]
+}
