@@ -4,11 +4,16 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 
 	"icloud-api/internal/apple"
 	"icloud-api/internal/domain"
 	"icloud-api/internal/store"
 )
+
+type webSessionAccountLoginClient interface {
+	AccountLogin(context.Context, apple.Session) (apple.Session, error)
+}
 
 type accountDirectoryLister interface {
 	ListAccountAliases(context.Context, apple.AccountSession) (apple.ListResult, apple.AccountSession, error)
@@ -18,11 +23,28 @@ type syncDirectory struct {
 	list        apple.ListResult
 	web         apple.Session
 	fromAccount bool
+	fromNative  bool
+}
+
+func (d syncDirectory) filterAliases(accountEmail string) ([]apple.Alias, int, error) {
+	if d.fromNative {
+		return filterNativeAliases(d.list, accountEmail)
+	}
+	return filterAliases(d.list, accountEmail)
 }
 
 // Read directories before acquiring the publication lock. Explicit Web auth
 // failures and an unresolved 421 permit the independent Account read channel.
 func (s *Service) readSyncDirectory(ctx context.Context, account domain.Account) (syncDirectory, error) {
+	if native, err := s.nativeHMEForOperation(ctx, account.ID); err != nil {
+		return syncDirectory{}, err
+	} else if native {
+		list, err := s.nativeHME.NativeHMEList(ctx, account.ID)
+		if !s.rememberNativeHMEUnavailable(ctx, account.ID, err) {
+			return syncDirectory{list: list, fromNative: true}, mapAppleError(err, false)
+		}
+		return syncDirectory{}, errors.Join(errNativeHMEFallback, err)
+	}
 	appleCtx, err := s.accountProxyForAccount(ctx, account)
 	if err != nil {
 		return syncDirectory{}, err
@@ -41,6 +63,30 @@ func (s *Service) readSyncDirectory(ctx context.Context, account domain.Account)
 		return syncDirectory{}, err
 	}
 	validated, err := s.client.Validate(ctx, session)
+	if err != nil {
+		// On HTTP 401/403 from /validate (not only 421) when we still hold a
+		// trusted SessionToken, attempt one same-round accountLogin recovery
+		// before clearing the Web session.
+		var validateUpstream *apple.Error
+		if errors.As(err, &validateUpstream) &&
+			(validateUpstream.StatusCode == http.StatusUnauthorized || validateUpstream.StatusCode == http.StatusForbidden) &&
+			validateUpstream.Op == "validate Apple session" &&
+			strings.TrimSpace(session.SessionToken) != "" &&
+			!apple.IsRateLimited(err) && !errors.Is(err, apple.ErrTermsRequired) &&
+			ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			if loginClient, ok := s.client.(webSessionAccountLoginClient); ok {
+				recovered, recErr := loginClient.AccountLogin(ctx, session)
+				validated, err = recovered, recErr
+			} else if len(session.Cookies) > 0 {
+				// Strip stale WebAuth cookies so Apple /validate returns 421 and
+				// apple.Client.Validate executes its built-in accountLogin exchange.
+				clean := session
+				clean.Cookies = nil
+				recovered, recErr := s.client.Validate(ctx, clean)
+				validated, err = recovered, recErr
+			}
+		}
+	}
 	if err != nil {
 		mapped := mapAppleError(err, false)
 		if explicitWebFailure(err, apple.ErrInvalidSession) {
@@ -157,8 +203,49 @@ func (s *Service) readAccountDirectoryForSync(ctx context.Context, account domai
 func validateAccountDirectorySession(expected, returned apple.AccountSession) error {
 	expectedRegion, expectedErr := normalizeRegion(expected.Region)
 	returnedRegion, returnedErr := normalizeRegion(returned.Region)
-	if !sameEmail(expected.AppleID, returned.AppleID) || expectedErr != nil || returnedErr != nil || expectedRegion != returnedRegion {
+	discovered, known := apple.RegionForCountry(returned.CountryCode)
+	if !sameEmail(expected.AppleID, returned.AppleID) || expectedErr != nil || returnedErr != nil || expectedRegion != returnedRegion && !(known && discovered == returnedRegion) {
 		return wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
 	}
 	return nil
+}
+
+type hmeForwardingSnapshotRepository interface {
+	SaveHMEForwardingSnapshot(context.Context, store.HMEForwardingSnapshot) error
+}
+
+func (s *Service) saveSyncForwardingSnapshot(ctx context.Context, account domain.Account, directory syncDirectory) error {
+	repo, ok := s.repo.(hmeForwardingSnapshotRepository)
+	if !ok {
+		return nil
+	}
+	source, complete := "icloud_web", true
+	if directory.fromNative {
+		source = "apple_native"
+	}
+	if directory.fromAccount {
+		source, complete = "apple_account", false
+	}
+	selected := domain.NormalizeEmail(directory.list.SelectedForwardTo)
+	targets := make([]string, 0, len(directory.list.ForwardToEmails))
+	seen := make(map[string]struct{}, len(directory.list.ForwardToEmails))
+	for _, target := range directory.list.ForwardToEmails {
+		target = domain.NormalizeEmail(target)
+		if target == "" {
+			continue
+		}
+		if _, exists := seen[target]; exists {
+			continue
+		}
+		seen[target] = struct{}{}
+		targets = append(targets, target)
+	}
+	if targets == nil {
+		targets = []string{}
+	}
+	return repo.SaveHMEForwardingSnapshot(ctx, store.HMEForwardingSnapshot{
+		AccountID: account.ID, IdentityDigest: store.HMEForwardingIdentityDigest(account), Known: true,
+		Complete: complete, Source: source, SelectedForwardTo: selected, ForwardToEmails: targets,
+		RefreshedAt: s.now().UTC(),
+	})
 }

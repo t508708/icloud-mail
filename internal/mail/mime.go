@@ -48,6 +48,7 @@ var errMIMEBudgetExhausted = errors.New("MIME complexity budget exhausted")
 
 type parsedMessage struct {
 	messageID     string
+	inReplyTo     string
 	headerDate    *time.Time
 	from          []domain.MailAddress
 	to            []domain.MailAddress
@@ -81,6 +82,7 @@ type mimeBudget struct {
 	textBody             strings.Builder
 	htmlBody             strings.Builder
 	limits               mimeLimits
+	strictDecoding       bool
 }
 
 var headerWordDecoder = &mime.WordDecoder{CharsetReader: charset.NewReaderLabel}
@@ -170,10 +172,12 @@ func parseMIMEMessageWithOptions(raw []byte, limits mimeLimits, allowPartial boo
 	addressesRemaining := limits.maxAddresses
 	addressSourceRemaining := maxAddressHeaderSourceBytes
 	from, fromTruncated := parseMailAddressesLimited(message.Header, "From", &addressesRemaining, &addressSourceRemaining, maxFromAddresses)
+	populateMIMEHMESenderDisplay(from, message.Header)
 	to, toTruncated := parseMailAddressesLimited(message.Header, "To", &addressesRemaining, &addressSourceRemaining, maxToAddresses)
 	cc, ccTruncated := parseMailAddressesLimited(message.Header, "Cc", &addressesRemaining, &addressSourceRemaining, maxCCAddresses)
 	parsed := parsedMessage{
 		messageID:     messageID,
+		inReplyTo:     boundedReplyID(message.Header.Get("In-Reply-To")),
 		from:          from,
 		to:            to,
 		cc:            cc,
@@ -212,9 +216,10 @@ func parseMIMEMessageWithOptions(raw []byte, limits mimeLimits, allowPartial boo
 // complete MIME stream. Attachments are drained incrementally, so a message at
 // the 100 MiB hard limit is never materialized as one in-memory byte slice.
 func parseMIMEMessageReader(reader io.Reader, rawSize int64, limits mimeLimits) (parsedMessage, error) {
-	message, err := stdmail.ReadMessage(reader)
+	bounded := &boundedHeaderReader{reader: reader, limit: maxTopLevelHeaderBytes}
+	message, err := stdmail.ReadMessage(bounded)
 	if err != nil {
-		return parsedMessage{}, fmt.Errorf("read message: %w", err)
+		return parsedMessage{}, bounded.parsingError(err)
 	}
 	rawMessageID := message.Header.Get("Message-ID")
 	messageID := ""
@@ -228,10 +233,12 @@ func parseMIMEMessageReader(reader io.Reader, rawSize int64, limits mimeLimits) 
 	addressesRemaining := limits.maxAddresses
 	addressSourceRemaining := maxAddressHeaderSourceBytes
 	from, fromTruncated := parseMailAddressesLimited(message.Header, "From", &addressesRemaining, &addressSourceRemaining, maxFromAddresses)
+	populateMIMEHMESenderDisplay(from, message.Header)
 	to, toTruncated := parseMailAddressesLimited(message.Header, "To", &addressesRemaining, &addressSourceRemaining, maxToAddresses)
 	cc, ccTruncated := parseMailAddressesLimited(message.Header, "Cc", &addressesRemaining, &addressSourceRemaining, maxCCAddresses)
 	parsed := parsedMessage{
 		messageID:     messageID,
+		inReplyTo:     boundedReplyID(message.Header.Get("In-Reply-To")),
 		from:          from,
 		to:            to,
 		cc:            cc,
@@ -248,20 +255,23 @@ func parseMIMEMessageReader(reader io.Reader, rawSize int64, limits mimeLimits) 
 		partsRemaining:       maxMIMEParts,
 		attachmentsRemaining: max(limits.maxAttachments, 0),
 		limits:               limits,
+		strictDecoding:       true,
 	}
 	if rawSize < 0 {
 		rawSize = 0
 	}
-	if err := walkMIME(textproto.MIMEHeader(message.Header), message.Body, &parsed, budget, rawSize, 0); err != nil {
-		if !errors.Is(err, errMIMEBudgetExhausted) {
-			return parsedMessage{}, fmt.Errorf("parse MIME body: %w", err)
-		}
-		parsed.bodyTruncated = true
-	}
+	parseErr := walkMIME(textproto.MIMEHeader(message.Header), message.Body, &parsed, budget, rawSize, 0)
+	parsed.bodyTruncated = parsed.bodyTruncated || parseErr != nil
 	parsed.textBody = strings.Clone(budget.textBody.String())
 	parsed.htmlBody = strings.Clone(budget.htmlBody.String())
 	parsed.bodyTruncated = parsed.bodyTruncated || budget.body.truncated
 	trimParsedMessageToBytes(&parsed, limits.maxResultBytes)
+	if bounded.readErr != nil {
+		return parsed, &MIMEReadError{bounded.readErr}
+	}
+	if parseErr != nil && !errors.Is(parseErr, errMIMEBudgetExhausted) {
+		return parsed, bounded.parsingError(parseErr)
+	}
 	return parsed, nil
 }
 
@@ -280,15 +290,29 @@ func walkMIME(header textproto.MIMEHeader, body io.Reader, parsed *parsedMessage
 	mediaType, params, invalidContentType := parseContentType(contentTypeHeader)
 	if invalidContentType {
 		parsed.bodyTruncated = true
+		if budget.strictDecoding {
+			return errors.New("invalid MIME Content-Type")
+		}
 	}
 	if contentTypeHeaderTruncated {
 		mediaType = "application/octet-stream"
 		params = nil
 	}
-	decoded := decodeTransferEncoding(body, header.Get("Content-Transfer-Encoding"))
+	encoding := strings.ToLower(strings.TrimSpace(header.Get("Content-Transfer-Encoding")))
+	if budget.strictDecoding {
+		switch encoding {
+		case "", "7bit", "8bit", "binary", "base64", "quoted-printable":
+		default:
+			return errors.New("unsupported MIME transfer encoding")
+		}
+	}
+	decoded := decodeTransferEncoding(body, encoding)
 	disposition, dispositionParams, invalidDisposition := parseDisposition(dispositionHeader)
 	if invalidDisposition {
 		parsed.bodyTruncated = true
+		if budget.strictDecoding {
+			return errors.New("invalid MIME Content-Disposition")
+		}
 	}
 	filename := dispositionParams["filename"]
 	if filename == "" {
@@ -298,7 +322,7 @@ func walkMIME(header textproto.MIMEHeader, body io.Reader, parsed *parsedMessage
 	if filenameTruncated {
 		parsed.bodyTruncated = true
 	}
-	isAttachment := dispositionHeaderTruncated || invalidDisposition || strings.EqualFold(disposition, "attachment") || filename != ""
+	isAttachment := dispositionHeaderTruncated || invalidDisposition || strings.EqualFold(disposition, "attachment") || filename != "" || strings.EqualFold(disposition, "inline") && !strings.HasPrefix(mediaType, "text/")
 	if isAttachment {
 		if budget.attachmentsRemaining == 0 {
 			parsed.bodyTruncated = true
@@ -317,6 +341,7 @@ func walkMIME(header textproto.MIMEHeader, body io.Reader, parsed *parsedMessage
 			Filename:    filename,
 			ContentType: contentType,
 			Size:        size,
+			Inline:      strings.EqualFold(disposition, "inline"),
 		})
 		budget.attachmentsRemaining--
 		return nil
@@ -359,6 +384,8 @@ func walkMIME(header textproto.MIMEHeader, body io.Reader, parsed *parsedMessage
 		converted, err := charset.NewReaderLabel(label, decoded)
 		if err == nil {
 			decoded = converted
+		} else if budget.strictDecoding {
+			return errors.New("unsupported MIME text charset")
 		}
 	}
 	target := &budget.textBody
@@ -537,15 +564,48 @@ func truncateUTF8(value string, limit int) (string, bool) {
 	return strings.Clone(value), changed
 }
 
+func populateMIMEHMESenderDisplay(from []domain.MailAddress, header stdmail.Header) {
+	sender := ""
+	if values := headerValues(header, icloudHMEHeaderField); len(values) == 1 && len(from) == 1 {
+		sender = hmeDisplaySender(values[0])
+	}
+	domain.PopulateHMESenderDisplay(from, sender)
+}
+
+// Sender metadata is useful even when the routing fields are absent.
+func hmeDisplaySender(value string) string {
+	if len(value) > maxICloudHMEBytes || strings.ContainsAny(value, "\r\n") {
+		return ""
+	}
+	parts := strings.Split(value, ";")
+	if len(parts) > maxICloudHMEParams {
+		return ""
+	}
+	seen := make(map[string]bool, len(parts))
+	sender := ""
+	for _, part := range parts {
+		key, val, ok := strings.Cut(strings.TrimSpace(part), "=")
+		key = strings.ToLower(strings.TrimSpace(key))
+		if !ok || !validICloudHMEParameterKey(key) || seen[key] {
+			return ""
+		}
+		seen[key] = true
+		if key == "s" {
+			sender, _ = parseICloudHMEAddressValue(val)
+		}
+	}
+	return sender
+}
+
 func parsedMessageResultBytes(message parsedMessage) int64 {
 	return parsedMessageBaseBytes + parsedMessageDynamicBytes(message)
 }
 
 func parsedMessageDynamicBytes(message parsedMessage) int64 {
-	size := int64(len(message.messageID) + len(message.subject) + len(message.textBody) + len(message.htmlBody))
+	size := int64(len(message.messageID) + len(message.inReplyTo) + len(message.subject) + len(message.textBody) + len(message.htmlBody))
 	for _, list := range [][]domain.MailAddress{message.from, message.to, message.cc} {
 		for _, address := range list {
-			size += mailAddressResultBytes + int64(len(address.Name)+len(address.Email))
+			size += mailAddressResultBytes + int64(len(address.Name)+len(address.Email)+len(address.DisplayEmail))
 		}
 	}
 	for _, attachment := range message.attachments {
@@ -565,6 +625,7 @@ func trimParsedMessageToBytes(message *parsedMessage, limit int64) {
 	remaining := limit - parsedMessageBaseBytes
 	original := *message
 	message.messageID, remaining = takeResultString(original.messageID, remaining)
+	message.inReplyTo, remaining = takeResultString(original.inReplyTo, remaining)
 	message.subject, remaining = takeResultString(original.subject, remaining)
 	message.from = takeResultAddresses(original.from, &remaining)
 	message.to = takeResultAddresses(original.to, &remaining)
@@ -593,7 +654,12 @@ func takeResultAddresses(values []domain.MailAddress, remaining *int64) []domain
 		*remaining -= baseCost
 		name, left := takeResultString(value.Name, *remaining)
 		*remaining = left
-		result = append(result, domain.MailAddress{Name: name, Email: value.Email})
+		display := value.DisplayEmail
+		if int64(len(display)) > *remaining {
+			display = ""
+		}
+		*remaining -= int64(len(display))
+		result = append(result, domain.MailAddress{Name: name, Email: value.Email, DisplayEmail: display})
 	}
 	return result
 }

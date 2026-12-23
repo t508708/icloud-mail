@@ -29,6 +29,13 @@ type SeenTaskRepository interface {
 	DeleteSeenTasks(context.Context, int64, uint32, []uint32) error
 }
 
+type receiverSeenRepository interface {
+	ListReceiverSeenTaskAccountIDs(context.Context) ([]int64, error)
+	ListReceiverSeenSources(context.Context, int64) ([]domain.MailReceiver, error)
+	ListReceiverSeenTasks(context.Context, int64, int64, int64, int) ([]domain.SeenTask, error)
+	DeleteForwardDrainSeenTasks(context.Context, int64, int64, int64, uint32, []uint32) error
+}
+
 // SeenSyncFailureRecorder is optional for lightweight repositories. The store
 // implementation compares UpdatedAt before persisting, so stale credentials
 // cannot have their newer account state overwritten by an old IMAP failure.
@@ -45,18 +52,20 @@ type SeenAccountLocker interface {
 }
 
 type SeenWorker struct {
-	repo             SeenTaskRepository
-	cipher           CredentialCipher
-	marker           SeenMarker
-	locker           SeenAccountLocker
-	logger           *slog.Logger
-	interval         time.Duration
-	batchSize        int
-	accountWorkers   int
-	acquireTimeout   time.Duration
-	operationTimeout time.Duration
-	notifications    chan struct{}
-	retryAfter       map[int64]time.Time
+	repo                    SeenTaskRepository
+	cipher                  CredentialCipher
+	DecryptAccountPassword  func(accountID int64, ct string) (string, error)
+	DecryptReceiverPassword func(receiverID int64, ct string) (string, error)
+	marker                  SeenMarker
+	locker                  SeenAccountLocker
+	logger                  *slog.Logger
+	interval                time.Duration
+	batchSize               int
+	accountWorkers          int
+	acquireTimeout          time.Duration
+	operationTimeout        time.Duration
+	notifications           chan struct{}
+	retryAfter              map[int64]time.Time
 }
 
 func NewSeenWorker(
@@ -89,13 +98,20 @@ func NewSeenWorker(
 	}
 }
 
-// SetAcquireTimeout limits how long one account may wait for its account lock
-// and a global IMAP slot. The operation receives a separate full budget after
-// both resources have been acquired.
-func (w *SeenWorker) SetAcquireTimeout(timeout time.Duration) {
-	if timeout > 0 {
-		w.acquireTimeout = timeout
-	}
+func (w *SeenWorker) SetDecryptAccountPassword(decrypt func(accountID int64, ct string) (string, error)) {
+	w.DecryptAccountPassword = decrypt
+}
+
+func (w *SeenWorker) SetDecryptReceiverPassword(decrypt func(receiverID int64, ct string) (string, error)) {
+	w.DecryptReceiverPassword = decrypt
+}
+
+func (w *SeenWorker) decryptAccountPassword(account domain.Account) (string, error) {
+	return decryptAccountPasswordWith(w.cipher, w.DecryptAccountPassword, account)
+}
+
+func (w *SeenWorker) decryptReceiverPassword(receiver domain.MailReceiver) (string, error) {
+	return decryptReceiverPasswordWith(w.cipher, w.DecryptReceiverPassword, receiver)
 }
 
 // SetOperationTimeout sets the total budget for one account after it has
@@ -169,6 +185,13 @@ func (w *SeenWorker) processPending(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("list accounts with pending IMAP seen tasks: %w", err)
 	}
+	if repo, ok := w.repo.(receiverSeenRepository); ok {
+		ids, err := repo.ListReceiverSeenTaskAccountIDs(ctx)
+		if err != nil {
+			return false, err
+		}
+		accountIDs = append(accountIDs, ids...)
+	}
 	if len(accountIDs) == 0 {
 		clear(w.retryAfter)
 		return false, nil
@@ -209,6 +232,26 @@ func (w *SeenWorker) processPending(ctx context.Context) (bool, error) {
 			continue
 		}
 		delete(w.retryAfter, accountID)
+		if _, ok := w.repo.(receiverSeenRepository); ok {
+			account, err := w.repo.GetAccount(ctx, accountID)
+			if err != nil {
+				processErrors = append(processErrors, err)
+				w.deferAccount(accountID)
+				continue
+			}
+			if account.ReceiverID != nil {
+				// Receiver tasks resolve their own source under the account lock.
+				// The current binding may differ from the queued source.
+				pendingAccounts = append(pendingAccounts, pendingAccount{work: &seenAccountBatch{id: accountID, receiverQueue: true}})
+				continue
+			}
+		}
+		source, err := w.readSeenSource(ctx, accountID)
+		if err != nil {
+			processErrors = append(processErrors, err)
+			w.deferAccount(accountID)
+			continue
+		}
 		tasks, err := w.repo.ListSeenTasks(ctx, accountID, w.batchSize)
 		if err != nil {
 			processErrors = append(processErrors, fmt.Errorf("account %d: list tasks: %w", accountID, err))
@@ -218,12 +261,22 @@ func (w *SeenWorker) processPending(ctx context.Context) (bool, error) {
 		if len(tasks) == 0 {
 			continue
 		}
+		after, err := w.readSeenSource(ctx, accountID)
+		if err != nil || !sameSeenSource(source, after) {
+			if err == nil {
+				err = ErrSyncDeferred
+			}
+			processErrors = append(processErrors, err)
+			w.deferAccount(accountID)
+			continue
+		}
 		account, err := groupSeenTasks(accountID, tasks)
 		if err != nil {
 			processErrors = append(processErrors, err)
 			w.deferAccount(accountID)
 			continue
 		}
+		account.source = &source
 		pendingAccounts = append(pendingAccounts, pendingAccount{
 			work:      account,
 			taskCount: len(tasks),
@@ -246,10 +299,14 @@ func (w *SeenWorker) processPending(ctx context.Context) (bool, error) {
 			defer wg.Done()
 			for index := range jobs {
 				pending := pendingAccounts[index]
+				err := w.processAccount(ctx, pending.work)
+				if pending.work.receiverMore {
+					pending.taskCount = w.batchSize
+				}
 				results[index] = accountResult{
 					accountID: pending.work.id,
 					taskCount: pending.taskCount,
-					err:       w.processAccount(ctx, pending.work),
+					err:       err,
 				}
 			}
 		}()
@@ -294,8 +351,75 @@ type seenUIDBatch struct {
 }
 
 type seenAccountBatch struct {
-	id      int64
-	batches []*seenUIDBatch
+	id            int64
+	batches       []*seenUIDBatch
+	source        *seenSource
+	receiverQueue bool
+	receiverMore  bool
+}
+
+type seenSource struct {
+	account  domain.Account
+	receiver *domain.MailReceiver
+}
+
+func (w *SeenWorker) readSeenSource(ctx context.Context, id int64) (seenSource, error) {
+	a, err := w.repo.GetAccount(ctx, id)
+	if err != nil {
+		return seenSource{}, err
+	}
+	if a.ReceiverID != nil {
+		value := *a.ReceiverID
+		a.ReceiverID = &value
+	}
+	s := seenSource{account: a}
+	if a.ReceiverID != nil {
+		if repo, ok := w.repo.(interface {
+			GetMailReceiver(context.Context, int64) (domain.MailReceiver, error)
+		}); ok {
+			r, err := repo.GetMailReceiver(ctx, *a.ReceiverID)
+			if err != nil {
+				return seenSource{}, err
+			}
+			if r.ID != *a.ReceiverID {
+				return seenSource{}, ErrSyncDeferred
+			}
+			s.receiver = &r
+		}
+	}
+	return s, nil
+}
+
+func sameSeenSource(a, b seenSource) bool {
+	x, y := a.account, b.account
+	if (x.ReceiverID == nil) != (y.ReceiverID == nil) || x.ReceiverID != nil && *x.ReceiverID != *y.ReceiverID {
+		return false
+	}
+	if x.ID != y.ID || x.Enabled != y.Enabled || x.MailboxConfigVersion != y.MailboxConfigVersion || x.MailTransportVersion != y.MailTransportVersion ||
+		x.ReceiveMode != y.ReceiveMode || x.Email != y.Email || x.IMAPHost != y.IMAPHost || x.IMAPPort != y.IMAPPort || x.IMAPUsername != y.IMAPUsername || x.PasswordCiphertext != y.PasswordCiphertext || x.MailboxType != y.MailboxType {
+		return false
+	}
+	if (a.receiver == nil) != (b.receiver == nil) {
+		return false
+	}
+	if a.receiver != nil {
+		r, t := a.receiver, b.receiver
+		if r.ID != t.ID || r.SourceVersion != t.SourceVersion || r.Enabled != t.Enabled || r.ReceiverType != t.ReceiverType || r.IMAPHost != t.IMAPHost || r.IMAPPort != t.IMAPPort || r.IMAPUsername != t.IMAPUsername || r.PasswordCiphertext != t.PasswordCiphertext {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *SeenWorker) checkSeenSource(ctx context.Context, source seenSource) error {
+	current, err := w.readSeenSource(ctx, source.account.ID)
+	if err != nil {
+		return err
+	}
+	if !sameSeenSource(source, current) {
+		return ErrSyncDeferred
+	}
+	return nil
 }
 
 func groupSeenTasks(accountID int64, tasks []domain.SeenTask) (*seenAccountBatch, error) {
@@ -328,6 +452,23 @@ func groupSeenTasks(accountID int64, tasks []domain.SeenTask) (*seenAccountBatch
 }
 
 func (w *SeenWorker) processAccount(ctx context.Context, work *seenAccountBatch) error {
+	if work.receiverQueue {
+		return w.processReceiverSeen(ctx, work)
+	}
+	prepare := func() error {
+		if work.source == nil {
+			source, err := w.readSeenSource(ctx, work.id)
+			if err != nil {
+				return err
+			}
+			work.source = &source
+		}
+		// Source-less receiver tasks stay queued for source-aware migration.
+		if work.source.account.ReceiverID != nil {
+			return ErrSyncDeferred
+		}
+		return w.processAccountIMAP(ctx, work)
+	}
 	// Legacy flag writes are remote mutations. Keep their source pinned by the
 	// management lock, acquired before any IMAP slot; ordinary mail fetches use
 	// the independent IMAP lock and validate their source when publishing.
@@ -337,10 +478,234 @@ func (w *SeenWorker) processAccount(ctx context.Context, work *seenAccountBatch)
 		acquireCtx, cancel := context.WithTimeout(ctx, w.acquireTimeout)
 		defer cancel()
 		return locker.WithAccountLock(acquireCtx, work.id, func() error {
-			return w.processAccountIMAP(ctx, work)
+			return prepare()
 		})
 	}
-	return w.processAccountIMAP(ctx, work)
+	return prepare()
+}
+
+func (w *SeenWorker) processReceiverSeen(ctx context.Context, pending *seenAccountBatch) error {
+	if locker, ok := w.locker.(interface {
+		WithAccountLock(context.Context, int64, func() error) error
+	}); ok {
+		acquireCtx, cancel := context.WithTimeout(ctx, w.acquireTimeout)
+		defer cancel()
+		return locker.WithAccountLock(acquireCtx, pending.id, func() error {
+			return w.processReceiverSeenIMAP(ctx, pending)
+		})
+	}
+	return w.processReceiverSeenIMAP(ctx, pending)
+}
+
+// Receiver edits share the management lock. Read and pin connection settings
+// only after acquiring it and the IMAP slot, then retain both through deletion.
+func (w *SeenWorker) processReceiverSeenIMAP(ctx context.Context, pending *seenAccountBatch) error {
+	accountID := pending.id
+	repo := w.repo.(receiverSeenRepository)
+	acquireCtx, cancel := context.WithTimeout(ctx, w.acquireTimeout)
+	defer cancel()
+	return w.locker.WithAccountIMAPSlot(acquireCtx, accountID, func() error {
+		operationCtx, cancel := context.WithTimeout(ctx, w.operationTimeout)
+		defer cancel()
+		account, err := w.repo.GetAccount(operationCtx, accountID)
+		if err != nil {
+			return err
+		}
+		if !account.Enabled {
+			return ErrSyncDeferred
+		}
+		if account.ReceiverID == nil {
+			// Legacy tasks retain the established source checks and locking.
+			return nil
+		}
+		if account.Proxy != nil {
+			proxy := *account.Proxy
+			if proxy.AccountID == 0 {
+				proxy.AccountID = account.ID
+			}
+			account.Proxy = &proxy
+		}
+		sources, err := repo.ListReceiverSeenSources(operationCtx, accountID)
+		if err != nil {
+			return err
+		}
+		var failures []error
+		for _, receiver := range sources {
+			if !receiverSeenAccountAllowed(receiver, account) {
+				continue
+			}
+			if receiver.Shared {
+				operation := func() error { return w.processSharedReceiverSeen(operationCtx, pending, account, receiver) }
+				var err error
+				if locker, ok := w.locker.(interface {
+					WithReceiverLock(context.Context, int64, func() error) error
+				}); ok {
+					err = locker.WithReceiverLock(operationCtx, receiver.ID, operation)
+				} else {
+					err = ErrSyncDeferred
+				}
+				if err != nil {
+					failures = append(failures, err)
+				}
+				continue
+			}
+			tasks, err := repo.ListReceiverSeenTasks(operationCtx, accountID, receiver.ID, receiver.SourceVersion, w.batchSize)
+			if err != nil {
+				failures = append(failures, err)
+				continue
+			}
+			if len(tasks) >= w.batchSize {
+				pending.receiverMore = true
+			}
+			work, err := groupSeenTasks(accountID, tasks)
+			if err != nil {
+				failures = append(failures, err)
+				continue
+			}
+			if len(work.batches) == 0 {
+				continue
+			}
+			if sources, ok := w.repo.(interface {
+				GetMailReceiver(context.Context, int64) (domain.MailReceiver, error)
+			}); ok {
+				current, err := sources.GetMailReceiver(operationCtx, receiver.ID)
+				if err != nil {
+					failures = append(failures, err)
+					continue
+				}
+				if current.ID != receiver.ID || current.SourceVersion != receiver.SourceVersion || !current.Enabled || !isIMAPReceiveMode(current.ReceiverType) || current.OwnerAccountID != nil && *current.OwnerAccountID != accountID {
+					continue
+				}
+			}
+			pinned := account
+			pinned, err = nativeReceiverOwnerAccount(operationCtx, w.repo, receiver, pinned)
+			if err != nil {
+				failures = append(failures, err)
+				continue
+			}
+			if pinned.Proxy != nil {
+				proxy := *pinned.Proxy
+				pinned.Proxy = &proxy
+			}
+			id := receiver.ID
+			pinned.ReceiverID = &id
+			pinned.ReceiveMode = receiver.ReceiverType
+			pinned.IMAPHost, pinned.IMAPPort = receiver.IMAPHost, receiver.IMAPPort
+			pinned.IMAPUsername, pinned.PasswordCiphertext = receiver.IMAPUsername, receiver.PasswordCiphertext
+			if pinned.IMAPUsername == "" {
+				pinned.IMAPUsername = receiver.Email
+			}
+			password, err := w.decryptReceiverPassword(receiver)
+			if err != nil {
+				failures = append(failures, errors.New("receiver seen credentials unavailable"))
+				continue
+			}
+			for _, batch := range work.batches {
+				err := w.marker.MarkSeen(operationCtx, pinned, password, batch.uidValidity, batch.uids)
+				var mismatch *mail.UIDValidityMismatchError
+				if err != nil && !errors.As(err, &mismatch) {
+					failures = append(failures, errors.New("receiver seen write failed"))
+					break
+				}
+				if err := repo.DeleteForwardDrainSeenTasks(operationCtx, accountID, receiver.ID, receiver.SourceVersion, batch.uidValidity, batch.uids); err != nil {
+					failures = append(failures, err)
+					break
+				}
+			}
+			password = ""
+		}
+		return errors.Join(failures...)
+	})
+}
+
+func receiverSeenAccountAllowed(receiver domain.MailReceiver, account domain.Account) bool {
+	if receiver.ID < 1 || receiver.SourceVersion < 1 || !receiver.Enabled || !isIMAPReceiveMode(receiver.ReceiverType) {
+		return false
+	}
+	if receiver.Shared {
+		return account.Enabled && account.ReceiverID != nil && *account.ReceiverID == receiver.ID
+	}
+	return receiver.OwnerAccountID == nil || *receiver.OwnerAccountID == account.ID
+}
+
+func (w *SeenWorker) processSharedReceiverSeen(ctx context.Context, pending *seenAccountBatch, account domain.Account, receiver domain.MailReceiver) error {
+	repo := w.repo.(receiverSeenRepository)
+	reader, ok := w.repo.(interface {
+		GetMailReceiver(context.Context, int64) (domain.MailReceiver, error)
+	})
+	if !ok {
+		return ErrSyncDeferred
+	}
+	check := func() error {
+		current, err := reader.GetMailReceiver(ctx, receiver.ID)
+		if err != nil {
+			return err
+		}
+		fresh, err := w.repo.GetAccount(ctx, account.ID)
+		if err != nil {
+			return err
+		}
+		if !receiverSeenAccountAllowed(current, fresh) || !current.Shared || current.SourceVersion != receiver.SourceVersion || !current.UpdatedAt.Equal(receiver.UpdatedAt) || current.IMAPHost != receiver.IMAPHost || current.IMAPPort != receiver.IMAPPort || current.IMAPUsername != receiver.IMAPUsername || current.PasswordCiphertext != receiver.PasswordCiphertext {
+			return ErrSyncDeferred
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	tasks, err := repo.ListReceiverSeenTasks(ctx, account.ID, receiver.ID, receiver.SourceVersion, w.batchSize)
+	if err != nil {
+		return err
+	}
+	work, err := groupSeenTasks(account.ID, tasks)
+	if err != nil {
+		return err
+	}
+	if len(tasks) >= w.batchSize {
+		pending.receiverMore = true
+	}
+	if len(work.batches) == 0 {
+		return nil
+	}
+	pinned := account
+	pinned, err = nativeReceiverOwnerAccount(ctx, w.repo, receiver, pinned)
+	if err != nil {
+		return err
+	}
+	pinned.IMAPHost, pinned.IMAPPort = receiver.IMAPHost, receiver.IMAPPort
+	pinned.IMAPUsername, pinned.PasswordCiphertext = receiver.IMAPUsername, receiver.PasswordCiphertext
+	pinned.ReceiveMode = receiver.ReceiverType
+	if receiver.ReceiverType == domain.ReceiveModeNative {
+		if receiver.OwnerAccountID == nil || *receiver.OwnerAccountID < 1 {
+			return errors.New("native shared receiver owner is unavailable")
+		}
+		pinned.ID = *receiver.OwnerAccountID
+	}
+	if pinned.IMAPUsername == "" {
+		pinned.IMAPUsername = receiver.Email
+	}
+	password, err := w.decryptReceiverPassword(receiver)
+	if err != nil {
+		return errors.New("shared receiver seen credentials unavailable")
+	}
+	defer func() { password = "" }()
+	for _, batch := range work.batches {
+		if err := check(); err != nil {
+			return err
+		}
+		err := w.marker.MarkSeen(ctx, pinned, password, batch.uidValidity, batch.uids)
+		var mismatch *mail.UIDValidityMismatchError
+		if err != nil && !errors.As(err, &mismatch) {
+			return errors.New("shared receiver seen write failed")
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		if err := repo.DeleteForwardDrainSeenTasks(ctx, account.ID, receiver.ID, receiver.SourceVersion, batch.uidValidity, batch.uids); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (w *SeenWorker) processAccountIMAP(ctx context.Context, work *seenAccountBatch) error {
@@ -350,9 +715,51 @@ func (w *SeenWorker) processAccountIMAP(ctx context.Context, work *seenAccountBa
 		operationCtx, cancel := context.WithTimeout(ctx, w.operationTimeout)
 		defer cancel()
 
-		account, err := w.repo.GetAccount(operationCtx, work.id)
+		if work.source == nil {
+			source, err := w.readSeenSource(operationCtx, work.id)
+			if err != nil {
+				return err
+			}
+			work.source = &source
+		}
+		if err := w.checkSeenSource(operationCtx, *work.source); err != nil {
+			return err
+		}
+		// Configuration errors take precedence over an empty/replaced queue,
+		// and must be reported before credentials or network work are touched.
+		if _, err := accountMailTransport(operationCtx, w.repo, work.id); err != nil {
+			return err
+		}
+		if work.source.account.ReceiverID != nil {
+			return ErrSyncDeferred
+		}
+		// Re-read under execution locks. Never send a pre-lock UID batch using
+		// a freshly loaded account's replacement connection settings.
+		tasks, err := w.repo.ListSeenTasks(operationCtx, work.id, w.batchSize)
 		if err != nil {
-			return fmt.Errorf("get account: %w", err)
+			return err
+		}
+		if err := w.checkSeenSource(operationCtx, *work.source); err != nil {
+			return err
+		}
+		fresh, err := groupSeenTasks(work.id, tasks)
+		if err != nil {
+			return err
+		}
+		if len(fresh.batches) == 0 {
+			return nil
+		}
+		account := work.source.account
+		if receiver := work.source.receiver; receiver != nil {
+			if !receiver.Enabled || !isIMAPReceiveMode(receiver.ReceiverType) {
+				return ErrSyncDeferred
+			}
+			account.IMAPHost, account.IMAPPort = receiver.IMAPHost, receiver.IMAPPort
+			account.ReceiveMode = receiver.ReceiverType
+			account.IMAPUsername, account.PasswordCiphertext = receiver.IMAPUsername, receiver.PasswordCiphertext
+			if account.IMAPUsername == "" {
+				account.IMAPUsername = receiver.Email
+			}
 		}
 		if !account.Enabled {
 			return errors.New("account is disabled")
@@ -367,13 +774,21 @@ func (w *SeenWorker) processAccountIMAP(ctx context.Context, work *seenAccountBa
 		if domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
 			return domain.ErrIMAPAuthenticationPaused
 		}
-		password, err := w.cipher.Decrypt(account.PasswordCiphertext)
+		var password string
+		if work.source.receiver != nil {
+			password, err = w.decryptReceiverPassword(*work.source.receiver)
+		} else {
+			password, err = w.decryptAccountPassword(account)
+		}
 		if err != nil {
 			return fmt.Errorf("decrypt IMAP credential: %w", err)
 		}
 		defer func() { password = "" }()
 
-		for _, batch := range work.batches {
+		for _, batch := range fresh.batches {
+			if err := w.checkSeenSource(operationCtx, *work.source); err != nil {
+				return err
+			}
 			err := w.marker.MarkSeen(operationCtx, account, password, batch.uidValidity, batch.uids)
 			if err != nil {
 				var mismatch *mail.UIDValidityMismatchError
@@ -394,6 +809,9 @@ func (w *SeenWorker) processAccountIMAP(ctx context.Context, work *seenAccountBa
 					"actual_uid_validity", mismatch.Actual,
 					"count", len(batch.uids),
 				)
+			}
+			if err := w.checkSeenSource(operationCtx, *work.source); err != nil {
+				return err
 			}
 			if err := w.repo.DeleteSeenTasks(operationCtx, work.id, batch.uidValidity, batch.uids); err != nil {
 				return fmt.Errorf("delete completed IMAP seen tasks for UIDVALIDITY %d: %w", batch.uidValidity, err)

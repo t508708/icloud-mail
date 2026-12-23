@@ -27,7 +27,31 @@ export function consumeSessionBootstrap(
       !Number.isFinite(navigationAge) || navigationAge < 0 || navigationAge > 30000
     ) return null;
 
-    return { username, csrfToken, expiresAt };
+    const rawAccountPerms = value?.admin?.account_permissions;
+    let accountPermissions = null;
+    if (rawAccountPerms && typeof rawAccountPerms === "object" && !Array.isArray(rawAccountPerms)) {
+      accountPermissions = {};
+      for (const [k, v] of Object.entries(rawAccountPerms)) {
+        if (Array.isArray(v)) accountPermissions[String(k)] = v.map(String);
+      }
+    }
+    const adminId = Number(value?.admin?.id ?? 0);
+
+    return {
+      ...(Number.isInteger(adminId) && adminId > 0 ? { id: adminId } : {}),
+      username,
+      csrfToken,
+      expiresAt,
+      ...(typeof value?.admin?.role === "string" && value.admin.role ? { role: value.admin.role } : {}),
+      ...(typeof value?.admin?.role_template === "string" && value.admin.role_template
+        ? { roleTemplate: value.admin.role_template }
+        : {}),
+      ...(typeof value?.admin?.pool_client_id === "string" && value.admin.pool_client_id
+        ? { poolClientId: value.admin.pool_client_id }
+        : {}),
+      ...(Array.isArray(value?.admin?.permissions) ? { permissions: value.admin.permissions.map(String) } : {}),
+      ...(accountPermissions ? { accountPermissions } : {}),
+    };
   } catch {
     return null;
   }

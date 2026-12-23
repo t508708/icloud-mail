@@ -1,0 +1,46 @@
+# Unprivileged Egress-Group Sidecar Topology Template (ADR-10)
+# Sidecar containers run non-root with cap_drop: ALL on an internal-only Docker network
+# so direct internet egress is impossible; all outbound traffic must pass through the
+# group's unprivileged application-layer egress proxy.
+services:
+  egress-proxy-group-a:
+    image: alpine:3.22
+    # Replace with your organization's unprivileged HTTP/SOCKS5 forward proxy image
+    # configured to chain to group A's fixed upstream egress.
+    command: ["sh", "-c", "echo 'Replace with unprivileged forward proxy listening on :3128' && sleep infinity"]
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - sidecar_group_a_internal
+      - external_egress
+
+  device-sidecar-group-a:
+    image: apple-device-sidecar:preview
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      SIDECAR_LISTEN_ADDR: 0.0.0.0:7979
+      SIDECAR_TOKEN: ${SIDECAR_TOKEN:?SIDECAR_TOKEN is required}
+      SIDECAR_EGRESS_PROXY: http://egress-proxy-group-a:3128
+      SIDECAR_MAX_ADI_WORKERS: "8"
+      SIDECAR_MAX_PROVISION_CONCURRENCY: "2"
+      SIDECAR_IDLE_TTL_SECONDS: "180"
+    volumes:
+      - sidecar_group_a_profiles:/data/profiles
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - sidecar_group_a_internal
+
+networks:
+  sidecar_group_a_internal:
+    internal: true
+  external_egress:
+    driver: bridge
+
+volumes:
+  sidecar_group_a_profiles:

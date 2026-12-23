@@ -14,6 +14,10 @@ type accountProxyCipher interface {
 	Decrypt(string) (string, error)
 }
 
+type accountBoundProxyCipher interface {
+	DecryptAccountProxyValue(int64, string, string) (string, error)
+}
+
 func cloneAccountProxy(proxy *domain.AccountProxyConfig) *domain.AccountProxyConfig {
 	if proxy == nil {
 		return nil
@@ -35,20 +39,35 @@ func sameAccountProxy(left, right *domain.AccountProxyConfig) bool {
 }
 
 func (s *Service) accountProxyForAccount(ctx context.Context, account domain.Account) (context.Context, error) {
+	ctx, err := s.accountDevicePersona(ctx, account)
+	if err != nil {
+		return nil, err
+	}
 	if account.Proxy == nil || !account.Proxy.Enabled {
 		return ctx, nil
 	}
-	cipher, ok := s.cipher.(accountProxyCipher)
-	if !ok {
+	ownerID := account.Proxy.AccountID
+	if ownerID <= 0 {
+		ownerID = account.ID
+	}
+	boundCipher, hasBound := s.cipher.(accountBoundProxyCipher)
+	legacyCipher, hasLegacy := s.cipher.(accountProxyCipher)
+	if (!hasBound || ownerID <= 0) && !hasLegacy {
 		return nil, errors.New("Apple proxy cipher is unavailable")
 	}
-	endpoint, err := cipher.Decrypt(account.Proxy.EndpointCiphertext)
+	decryptField := func(field, ciphertext string) (string, error) {
+		if hasBound && ownerID > 0 {
+			return boundCipher.DecryptAccountProxyValue(ownerID, field, ciphertext)
+		}
+		return legacyCipher.Decrypt(ciphertext)
+	}
+	endpoint, err := decryptField("endpoint", account.Proxy.EndpointCiphertext)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt Apple proxy endpoint: %w", err)
 	}
 	upstream := ""
 	if account.Proxy.UpstreamCiphertext != "" {
-		upstream, err = cipher.Decrypt(account.Proxy.UpstreamCiphertext)
+		upstream, err = decryptField("upstream", account.Proxy.UpstreamCiphertext)
 		if err != nil {
 			return nil, fmt.Errorf("decrypt Apple upstream proxy: %w", err)
 		}

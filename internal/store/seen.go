@@ -48,8 +48,6 @@ func (s *Store) ConsumeLatestMessage(
 	}
 	consumedAt = consumedAt.UTC()
 
-	// Resolve immutable ownership before opening the write transaction. This
-	// lets SQLite take its write lock as the transaction's first statement.
 	var accountID int64
 	if err := s.queryRowContext(ctx,
 		`SELECT account_id FROM aliases WHERE id = ?`, aliasID,
@@ -69,9 +67,25 @@ func (s *Store) ConsumeLatestMessage(
 	if err := s.lockAccountForUpdate(ctx, tx, accountID); err != nil {
 		return false, fmt.Errorf("lock account for latest message consumption: %w", err)
 	}
+	var receiverID, sourceVersion, currentReceiver, currentVersion int64
+	if err := s.txQueryRowContext(ctx, tx, `SELECT lm.source_receiver_id,lm.source_version,COALESCE(a.receiver_id,0),COALESCE(r.source_version,0)
+		FROM latest_messages lm JOIN aliases al ON al.id=lm.alias_id JOIN accounts a ON a.id=al.account_id
+		LEFT JOIN mail_receivers r ON r.id=a.receiver_id WHERE lm.alias_id=?`, aliasID).Scan(&receiverID, &sourceVersion, &currentReceiver, &currentVersion); err != nil {
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+	var consumed bool
+	if err := s.txQueryRowContext(ctx, tx, `SELECT EXISTS(SELECT 1 FROM receiver_consumed_messages WHERE alias_id=? AND receiver_id=? AND source_version=? AND uid_validity=? AND uid=?)`, aliasID, receiverID, sourceVersion, int64(uidValidity), int64(uid)).Scan(&consumed); err != nil {
+		return false, err
+	}
+	if consumed {
+		return false, nil
+	}
 	result, err := s.txExecContext(ctx, tx, `
-		INSERT INTO consumed_messages(alias_id, uid_validity, uid, consumed_at)
-		SELECT lm.alias_id, lm.uid_validity, lm.uid, ?
+		INSERT INTO receiver_consumed_messages(alias_id,receiver_id,source_version, uid_validity, uid, consumed_at)
+		SELECT lm.alias_id, ?,?,lm.uid_validity, lm.uid, ?
 		FROM latest_messages lm
 		JOIN aliases al ON al.id = lm.alias_id
 		JOIN accounts account ON account.id = al.account_id
@@ -80,8 +94,8 @@ func (s *Store) ConsumeLatestMessage(
 		  AND al.api_key_hash = ?
 		  AND al.last_sync_status = ? AND al.last_synced_at = ?
 		  AND lm.synced_at = ? AND lm.uid_validity = ? AND lm.uid = ?
-		ON CONFLICT(alias_id, uid_validity, uid) DO NOTHING`,
-		timestamp(consumedAt), aliasID, accountID, expectedAPIKeyHash,
+		ON CONFLICT(alias_id,receiver_id,source_version, uid_validity, uid) DO NOTHING`,
+		receiverID, sourceVersion, timestamp(consumedAt), aliasID, accountID, expectedAPIKeyHash,
 		domain.SyncStatusOK, timestamp(expectedLastSyncedAt), timestamp(expectedMessageSyncedAt),
 		int64(uidValidity), int64(uid),
 	)
@@ -94,6 +108,29 @@ func (s *Store) ConsumeLatestMessage(
 	}
 	if changed == 0 {
 		return false, nil
+	}
+	if receiverID == currentReceiver && sourceVersion == currentVersion {
+		if _, err := s.txExecContext(ctx, tx, `INSERT INTO consumed_messages(alias_id,uid_validity,uid,consumed_at) VALUES(?,?,?,?) ON CONFLICT(alias_id,uid_validity,uid) DO NOTHING`, aliasID, int64(uidValidity), int64(uid), timestamp(consumedAt)); err != nil {
+			return false, err
+		}
+	}
+	if receiverID == 0 {
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if _, err := s.txExecContext(ctx, tx, `INSERT INTO receiver_seen_tasks(account_id,receiver_id,source_version,uid_validity,uid,created_at)
+			SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM mail_receivers r WHERE r.id=? AND r.receiver_type='imap' AND r.enabled=TRUE AND r.source_version=?
+			AND ((r.shared=FALSE AND r.owner_account_id=?) OR (r.shared=TRUE AND EXISTS(SELECT 1 FROM accounts a WHERE a.id=? AND a.receiver_id=r.id AND a.enabled=TRUE))))
+			ON CONFLICT(account_id,receiver_id,source_version,uid_validity,uid) DO NOTHING`, accountID, receiverID, sourceVersion, int64(uidValidity), int64(uid), timestamp(consumedAt), receiverID, sourceVersion, accountID, accountID); err != nil {
+		return false, err
+	}
+	if receiverID != currentReceiver || sourceVersion != currentVersion {
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 
 	if _, err := s.txExecContext(ctx, tx, `

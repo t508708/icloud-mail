@@ -1,0 +1,170 @@
+package httpserver
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"icloud-api/internal/store"
+)
+
+func (s *Server) mutatePoolIntent(c *gin.Context, operation func() error) bool {
+	for attempt := 0; attempt < 3; attempt++ {
+		err := operation()
+		if err == nil {
+			return true
+		}
+		var busy *store.PoolAliasPublishBusyError
+		if errors.As(err, &busy) && attempt < 2 {
+			finish, ok := s.drainCredentialPublicationScopes(c, false, "alias:"+strconv.FormatInt(busy.AliasID, 10))
+			if !ok {
+				return false
+			}
+			defer finish()
+			continue
+		}
+		s.poolError(c, err)
+		return false
+	}
+	return false
+}
+
+func (s *Server) poolCreateIntent(c *gin.Context) {
+	input := struct {
+		store.PoolIntentRequest
+		WaitSeconds int `json:"wait_seconds"`
+	}{PoolIntentRequest: store.PoolIntentRequest{FreshOnly: true, TTLSeconds: 300, AutoReleaseOnCode: true}}
+	if !decodeAdminAPIJSON(c, &input) {
+		return
+	}
+	if input.WaitSeconds < 0 || input.WaitSeconds > 15 {
+		s.poolError(c, store.ErrPoolInput)
+		return
+	}
+	var intent store.PoolIntent
+	if !s.mutatePoolIntent(c, func() (err error) {
+		intent, err = s.store.CreatePoolIntent(c.Request.Context(), poolClient(c).ID, input.PoolIntentRequest)
+		return err
+	}) {
+		return
+	}
+	s.waitPoolIntent(c, intent, time.Duration(input.WaitSeconds)*time.Second)
+}
+
+func (s *Server) poolGetIntent(c *gin.Context) {
+	wait, err := poolCodeWait(c)
+	if err != nil {
+		s.poolError(c, err)
+		return
+	}
+	intent, err := s.store.GetPoolIntent(c.Request.Context(), poolClient(c).ID, c.Param("intent_id"))
+	if err != nil {
+		s.poolError(c, err)
+		return
+	}
+	s.waitPoolIntent(c, intent, wait)
+}
+
+func (s *Server) waitPoolIntent(c *gin.Context, intent store.PoolIntent, wait time.Duration) {
+	var aliasID, accountID int64
+	if intent.Status == "waiting" {
+		lease, err := s.store.GetPoolLease(c.Request.Context(), intent.LeaseID, poolClient(c).ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			s.poolError(c, err)
+			return
+		}
+		if err == nil && lease.AliasID > 0 {
+			alias, err := s.store.GetAlias(c.Request.Context(), lease.AliasID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				s.poolError(c, err)
+				return
+			}
+			if err == nil {
+				aliasID, accountID = alias.ID, alias.AccountID
+			}
+		}
+	}
+	if wait > 0 && aliasID > 0 {
+		release, ok := s.beginMailboxPickupMode(c, accountID, aliasID, s.sharedMailboxReceiver)
+		if !ok {
+			return
+		}
+		defer release()
+	}
+	waitCtx := c.Request.Context()
+	if wait > 0 {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(waitCtx, wait)
+		defer cancel()
+	}
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		if c.Request.Context().Err() != nil {
+			return
+		}
+		token, _ := strictBearerToken(c.Request)
+		client, err := s.store.AuthenticatePoolClient(c.Request.Context(), token)
+		if errors.Is(err, store.ErrNotFound) || err == nil && client.ID != poolClient(c).ID {
+			s.writeAPIError(c, http.StatusUnauthorized, "INVALID_POOL_KEY", "项目 Key 已更新或停用")
+			return
+		}
+		if err != nil {
+			s.poolError(c, err)
+			return
+		}
+		// Subscribe before the read so an archive commit cannot be lost between them.
+		changed, _ := s.store.MailboxChanges(accountID)
+		if s.mailboxChanges != nil && accountID > 0 {
+			changed, _ = s.mailboxChanges(accountID)
+		}
+		if !s.mutatePoolIntent(c, func() (err error) {
+			intent, err = s.store.ResolvePoolIntent(c.Request.Context(), client.ID, intent.ID)
+			return err
+		}) {
+			return
+		}
+		if wait == 0 && intent.Status == "waiting" {
+			s.requestMailboxSync(accountID, s.now())
+		}
+		if intent.Status != "waiting" || wait == 0 || waitCtx.Err() != nil {
+			c.JSON(http.StatusOK, intent)
+			return
+		}
+		if s.demandAliasSync != nil && aliasID > 0 {
+			if err := s.demandAliasSync(waitCtx, aliasID); err != nil && waitCtx.Err() == nil {
+				c.Header("Retry-After", "3")
+				s.writeAPIError(c, http.StatusServiceUnavailable, "SYNC_UNAVAILABLE", "取件尚未完成，请稍后读取意图单")
+				return
+			}
+		} else {
+			s.requestMailboxSync(accountID, s.now())
+		}
+		select {
+		case <-waitCtx.Done():
+		case <-changed:
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Server) adminPoolIntentStats(c *gin.Context) {
+	if !s.adminAPIRequireAnyAccountPermission(c, 0, adminPermissionView, adminPermissionManageKeys) {
+		return
+	}
+	overview, err := s.store.PoolIntentOverview(c.Request.Context(), s.now().UTC())
+	if err != nil {
+		s.writeAdminAPIInternalError(c, err)
+		return
+	}
+	writeAdminAPIData(c, http.StatusOK, gin.H{
+		"items":             overview.Items,
+		"observed_services": overview.ObservedServices,
+		"summary":           overview.Summary,
+		"window":            overview.Summary.Window,
+		"updated_at":        overview.Summary.UpdatedAt,
+	})
+}

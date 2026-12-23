@@ -1,0 +1,530 @@
+/* ==========================================================================
+   Wave 17n-19 Producer Adversarial Audit — Complete Liquid Glass Coverage
+   Loaded after ios26-buttons.css & async route styles with (0,3,0)+ specificity
+   ========================================================================== */
+
+:root {
+  --lg-table-fixed-glass-hover-bg: rgba(219, 234, 254, 0.34);
+  --lg-drawer-glass-bg: linear-gradient(
+    145deg,
+    rgba(248, 252, 255, 0.44) 0%,
+    rgba(240, 247, 254, 0.36) 52%,
+    rgba(235, 244, 253, 0.40) 100%
+  );
+  --lg-drawer-inner-card-bg: rgba(244, 249, 255, 0.18);
+  --lg-drawer-inner-card-rim: rgba(138, 178, 232, 0.44);
+  --lg-overlay-scrim: rgba(15, 23, 42, 0.22);
+  --lg-overlay-scrim-blur: blur(0px);
+}
+
+html:is(.dark, [data-theme="dark"]) {
+  --lg-table-fixed-glass-hover-bg: rgba(37, 99, 235, 0.22);
+  --lg-drawer-glass-bg: linear-gradient(
+    145deg,
+    rgba(16, 26, 46, 0.50) 0%,
+    rgba(12, 20, 36, 0.42) 55%,
+    rgba(10, 17, 31, 0.46) 100%
+  );
+  --lg-drawer-inner-card-bg: rgba(18, 30, 54, 0.22);
+  --lg-drawer-inner-card-rim: rgba(148, 197, 255, 0.22);
+  --lg-overlay-scrim: rgba(4, 9, 20, 0.38);
+  --lg-overlay-scrim-blur: blur(0px);
+}
+
+html[data-lg-intensity="clear"] {
+  --lg-drawer-glass-bg: linear-gradient(
+    145deg,
+    rgba(248, 252, 255, 0.34) 0%,
+    rgba(240, 247, 254, 0.26) 52%,
+    rgba(235, 244, 253, 0.30) 100%
+  );
+  --lg-drawer-inner-card-bg: rgba(244, 249, 255, 0.12);
+}
+
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] {
+  --lg-drawer-glass-bg: linear-gradient(
+    145deg,
+    rgba(16, 26, 46, 0.36) 0%,
+    rgba(12, 20, 36, 0.28) 55%,
+    rgba(10, 17, 31, 0.32) 100%
+  );
+  --lg-drawer-inner-card-bg: rgba(18, 30, 54, 0.14);
+}
+
+html[data-lg-intensity="solid"] {
+  --lg-drawer-glass-bg: linear-gradient(
+    145deg,
+    rgba(248, 252, 255, 0.58) 0%,
+    rgba(240, 247, 254, 0.50) 52%,
+    rgba(235, 244, 253, 0.54) 100%
+  );
+  --lg-drawer-inner-card-bg: rgba(240, 247, 255, 0.20);
+}
+
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"] {
+  --lg-drawer-glass-bg: linear-gradient(
+    145deg,
+    rgba(16, 26, 46, 0.60) 0%,
+    rgba(12, 20, 36, 0.52) 55%,
+    rgba(10, 17, 31, 0.56) 100%
+  );
+  --lg-drawer-inner-card-bg: rgba(18, 30, 54, 0.24);
+}
+
+/* 1. Guide §11.5 Pitfall #1: Keep .el-overlay transparent so .el-drawer / .el-dialog
+      backdrop-filter samples the real page canvas rather than an opaque scrim */
+body .el-overlay {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+body .el-overlay::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: var(--lg-overlay-scrim);
+  -webkit-backdrop-filter: var(--lg-overlay-scrim-blur, none);
+  backdrop-filter: var(--lg-overlay-scrim-blur, none);
+}
+
+body .cmdk-backdrop::before {
+  -webkit-backdrop-filter: var(--lg-overlay-scrim-blur, none);
+  backdrop-filter: var(--lg-overlay-scrim-blur, none);
+}
+
+html[data-lg-quality="lite"] {
+  --lg-overlay-scrim-blur: none;
+}
+
+body .el-overlay > :is(.el-drawer, .el-overlay-dialog, .el-overlay-message-box) {
+  z-index: 1;
+}
+
+body :is(.el-drawer, .el-dialog, .el-message-box) {
+  background: var(--lg-drawer-glass-bg) !important;
+  border: 1px solid var(--lg-page-panel-rim) !important;
+  transition-property: transform, opacity;
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.78),
+    inset -1px -1px 0 rgba(148, 163, 184, 0.20),
+    0 24px 56px -14px rgba(15, 23, 42, 0.28) !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body .el-overlay,
+  body .el-overlay > .el-drawer {
+    transition: none !important;
+  }
+}
+
+body :is(.el-drawer, .el-dialog, .el-message-box):not([data-lg-lens-mode="chromium-sdf"]) {
+  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 6px)) saturate(var(--lg-glass-saturate, 168%)) !important;
+  backdrop-filter: blur(var(--lg-frosted-overlay, 6px)) saturate(var(--lg-glass-saturate, 168%)) !important;
+}
+
+html.lg-fx-sdf:not([data-lg-reduced-transparency="1"]) body :is(.el-drawer, .el-dialog, .el-message-box)[data-lg-lens-mode="chromium-sdf"] {
+  background: var(--lg-glass-tint-modal-refract, var(--lg-glass-tint-modal)) !important;
+  -webkit-backdrop-filter: saturate(var(--lg-glass-saturate, 176%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  backdrop-filter: var(--lg-sdf-filter) saturate(var(--lg-glass-saturate, 176%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+}
+
+html:is(.dark, [data-theme="dark"]) body :is(.el-drawer, .el-dialog, .el-message-box) {
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.24),
+    inset -1px -1px 0 rgba(15, 23, 42, 0.45),
+    0 28px 64px -14px rgba(0, 0, 0, 0.62) !important;
+}
+
+body :is(.el-drawer__header, .el-drawer__body, .el-drawer__footer, .el-dialog__header, .el-dialog__body, .el-dialog__footer, .el-message-box__header, .el-message-box__content, .el-message-box__btns) {
+  background: transparent !important;
+}
+
+/* 2. All 5 List Views Table Header Rows — Eliminate Solid White (#fff) */
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table :is(
+  .el-table__header-wrapper,
+  .el-table__header,
+  thead,
+  thead tr,
+  th.el-table__cell
+) {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table .el-table__header-wrapper {
+  background: var(--lg-table-head-bg) !important;
+  border-bottom: 1px solid var(--lg-table-head-rim);
+}
+
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .virtual-data-table :is(
+  .el-table-v2__header,
+  .el-table-v2__header-row,
+  .el-table-v2__header-cell
+) {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+/* 3. Fixed Right/Left Action Columns — Same-Hue Frosted Occlusion Strip (Zero nested filter) */
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .virtual-data-table :is(
+  .el-table-v2__right,
+  .el-table-v2__left
+) {
+  background: var(--lg-table-fixed-glass-bg) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  border-left: 1px solid var(--lg-table-head-rim);
+}
+
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .virtual-data-table :is(
+  .el-table-v2__right .el-table-v2__row,
+  .el-table-v2__left .el-table-v2__row
+) {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .virtual-data-table :is(
+  .el-table-v2__right .el-table-v2__row:hover,
+  .el-table-v2__left .el-table-v2__row:hover
+) {
+  background: var(--lg-table-fixed-glass-hover-bg) !important;
+}
+
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table:not(.is-scrolling-none) :is(
+  td.el-table-fixed-column--right,
+  td.el-table-fixed-column--left,
+  th.el-table-fixed-column--right,
+  th.el-table-fixed-column--left
+) {
+  background: var(--lg-table-fixed-glass-bg) !important;
+}
+
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table.is-scrolling-none :is(
+  td.el-table-fixed-column--right,
+  td.el-table-fixed-column--left,
+  th.el-table-fixed-column--right,
+  th.el-table-fixed-column--left
+) {
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table.is-scrolling-none .el-table__row:hover :is(
+  td.el-table-fixed-column--right,
+  td.el-table-fixed-column--left
+) {
+  background: var(--lg-table-row-hover-bg, rgba(59, 130, 246, 0.08)) !important;
+}
+
+/* 4. Uncovered Panels: yield cleanly to canonical .lg-crystal-* source classes */
+.admin-shell .admin-content :is(.el-alert, .challenges-inbox-view .el-alert):not(.lg-crystal-bar):not(.lg-crystal-card):not([data-lg-lens-mode="chromium-sdf"]) {
+  background: var(--lg-text-carrier-bg) !important;
+  border: 1px solid var(--lg-carrier-border) !important;
+  box-shadow: var(--lg-token-shadow) !important;
+  border-radius: var(--lg-radius-md, 12px) !important;
+  color: var(--lg-text-strong) !important;
+}
+
+.admin-shell .admin-content .apple-family-panel :is(
+  .apple-family-panel__mutations,
+  .apple-family-panel__snapshot,
+  .apple-family-panel__member-row,
+  .apple-family-panel__metrics > div,
+  .apple-family-panel__invitations,
+  .apple-family-panel__invitation-row
+):not(.lg-crystal-card):not(.lg-crystal-panel):not(.lg-crystal-bar):not(.lg-crystal-tray) {
+  background: var(--lg-text-carrier-sub-bg) !important;
+  border: 1px solid var(--lg-crystal-subrow-rim) !important;
+  box-shadow: var(--lg-crystal-subrow-shadow) !important;
+}
+
+/* 5. Pool Sticky Select Dropdown Z-Index (#36), Pagination Bottom Clearance (#41-6) & Global BackTop Safe Padding (#44) */
+body :is(.el-select__popper.el-popper, .pool-lease-filter-popper.el-popper) {
+  z-index: 3500 !important;
+  pointer-events: auto !important;
+}
+
+.admin-shell .admin-content .pool-table-viewport {
+  display: flex;
+  flex-direction: column;
+  gap: 18px !important;
+  padding-bottom: 18px;
+}
+
+.admin-shell .admin-content .pool-table-viewport .el-table__body-wrapper :is(.el-scrollbar__view, tbody) {
+  padding-bottom: 14px;
+}
+
+.admin-shell .admin-content .pool-table-viewport > .list-pagination {
+  position: static !important;
+  margin-top: 2px;
+}
+
+.admin-shell .admin-content {
+  padding-bottom: 88px !important;
+}
+
+/* Duplicate CSS ::before swipe hint removed; Vue PoolMembersTab & VirtualDataTable render bilingual swipe hints directly (#46) */
+
+/* Reduced Transparency, High Contrast, Forced-Colors & Print Fallbacks (Guide §11.7) */
+
+@media (prefers-reduced-transparency: reduce) {
+  body :is(
+    .el-drawer,
+    .el-dialog,
+    .cmdk-panel,
+    .batch-drawer,
+    .list-sticky-toolbar,
+    .family-filter-bar,
+    .challenges-tip-card,
+    .tasks-items-head
+  ) {
+    background: var(--lg-solid-surface) !important;
+    border-color: var(--lg-solid-rim) !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  body :is(
+    .el-drawer,
+    .el-dialog,
+    .cmdk-panel,
+    .batch-drawer,
+    .list-sticky-toolbar,
+    .family-filter-bar,
+    .challenges-tip-card,
+    .tasks-items-head
+  ) {
+    background: var(--lg-solid-surface) !important;
+    border: 1.5px solid var(--border-strong) !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}
+
+@media (forced-colors: active) {
+  :is(.lg-surface, .el-table, .virtual-data-table, .el-drawer, .el-dialog, .list-sticky-toolbar) {
+    border: 1px solid CanvasText !important;
+    background: Canvas !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}
+
+/* ==========================================================================
+   Wave 22 Table UI Polish:
+   6. Aligned Address + Copy Button Cells
+   7. Visible Liquid-Glass Checkboxes (Light/Dark + Checked/Indeterminate)
+   8. Translucent Desktop Fixed Columns (Preserves 390px Mobile Occlusion)
+   ========================================================================== */
+
+:is(.el-table, .el-table-v2, .virtual-data-table) .primary-stack {
+  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+:is(.alias-address-line, .pool-address-cell) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+:is(.alias-address-text, .pool-address-cell__text) {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:is(.alias-address-line, .pool-address-cell) .lg-copy-btn {
+  flex-shrink: 0;
+}
+
+/* 7. Clear & Consistent Liquid-Glass Checkboxes across Tables and Forms */
+:is(.el-table, .el-table-v2, .virtual-data-table) .el-checkbox {
+  margin-right: 0 !important;
+  height: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+}
+
+html body .el-checkbox .el-checkbox__inner,
+html body :is(.el-table, .el-table-v2, .virtual-data-table) .el-checkbox__inner {
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  box-sizing: border-box;
+  border: 1.5px solid rgba(51, 84, 132, 0.46) !important;
+  background: rgba(255, 255, 255, 0.80) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 1px 2px rgba(15, 23, 42, 0.08);
+  transition:
+    border-color 160ms ease,
+    background-color 160ms ease;
+}
+
+html body .el-checkbox.el-checkbox--small .el-checkbox__inner {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+}
+
+html body .el-checkbox:hover:not(.is-disabled) .el-checkbox__input:not(.is-checked):not(.is-indeterminate):not(.is-disabled) .el-checkbox__inner,
+html body .el-checkbox__input:not(.is-checked):not(.is-indeterminate):not(.is-disabled) .el-checkbox__inner:hover {
+  border-color: var(--primary, #2563eb) !important;
+  background: rgba(239, 246, 255, 0.92) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 0 0 2px rgba(37, 99, 235, 0.14);
+}
+
+html body .el-checkbox__input.is-checked .el-checkbox__inner,
+html body .el-checkbox__input.is-indeterminate .el-checkbox__inner {
+  border-color: #2563eb !important;
+  background: linear-gradient(155deg, #3b82f6, #2563eb) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    0 2px 6px rgba(37, 99, 235, 0.28);
+}
+
+html body .el-checkbox__input.is-checked .el-checkbox__inner::after {
+  width: 4px;
+  height: 8px;
+  border: 2px solid #ffffff;
+  border-top: 0;
+  border-left: 0;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -58%) rotate(45deg) scaleY(1);
+}
+
+html body .el-checkbox.el-checkbox--small .el-checkbox__input.is-checked .el-checkbox__inner::after {
+  width: 3px;
+  height: 7px;
+  border-width: 1.75px;
+}
+
+html body .el-checkbox__input.is-indeterminate .el-checkbox__inner::before {
+  content: "";
+  position: absolute;
+  display: block;
+  height: 2px;
+  left: 3px;
+  right: 3px;
+  top: 50%;
+  border-radius: 1px;
+  background-color: #ffffff;
+  transform: translateY(-50%) scale(1);
+}
+
+html body .el-checkbox__input.is-disabled .el-checkbox__inner {
+  border-color: rgba(100, 116, 139, 0.32) !important;
+  background: rgba(226, 232, 240, 0.56) !important;
+  box-shadow: none;
+}
+
+html body .el-checkbox__input.is-disabled.is-checked .el-checkbox__inner,
+html body .el-checkbox__input.is-disabled.is-indeterminate .el-checkbox__inner {
+  border-color: rgba(59, 130, 246, 0.42) !important;
+  background: rgba(59, 130, 246, 0.42) !important;
+}
+
+html:is(.dark, [data-theme="dark"]) body .el-checkbox .el-checkbox__inner,
+html:is(.dark, [data-theme="dark"]) body :is(.el-table, .el-table-v2, .virtual-data-table) .el-checkbox__inner {
+  border-color: rgba(148, 197, 255, 0.48) !important;
+  background: rgba(15, 27, 48, 0.70) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 1px 2px rgba(2, 6, 23, 0.38);
+}
+
+html:is(.dark, [data-theme="dark"]) body .el-checkbox:hover:not(.is-disabled) .el-checkbox__input:not(.is-checked):not(.is-indeterminate):not(.is-disabled) .el-checkbox__inner,
+html:is(.dark, [data-theme="dark"]) body .el-checkbox__input:not(.is-checked):not(.is-indeterminate):not(.is-disabled) .el-checkbox__inner:hover {
+  border-color: #60a5fa !important;
+  background: rgba(30, 58, 102, 0.78) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 0 0 2px rgba(96, 165, 250, 0.20);
+}
+
+html:is(.dark, [data-theme="dark"]) body .el-checkbox__input.is-checked .el-checkbox__inner,
+html:is(.dark, [data-theme="dark"]) body .el-checkbox__input.is-indeterminate .el-checkbox__inner {
+  border-color: #60a5fa !important;
+  background: linear-gradient(155deg, #60a5fa, #3b82f6) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.36),
+    0 2px 8px rgba(59, 130, 246, 0.34);
+}
+
+html:is(.dark, [data-theme="dark"]) body .el-checkbox__input.is-disabled .el-checkbox__inner {
+  border-color: rgba(148, 163, 184, 0.30) !important;
+  background: rgba(30, 41, 59, 0.56) !important;
+  box-shadow: none;
+}
+
+/* Fixed-column glass and separators are defined in liquid-glass-tokens-2026.css. */
+
+/* Action column pill buttons crisp contrast over translucent fixed glass */
+:is(.el-table-v2__right, .el-table-fixed-column--right) :is(.icon-action-row, .list-row-actions) .el-button--small:not(.is-link):not(.is-text) {
+  border-radius: 9px;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html:not(.dark):not([data-theme="dark"]) :is(.el-table-v2__right, .el-table-fixed-column--right) :is(.icon-action-row, .list-row-actions) .el-button--small:not(.el-button--primary):not(.el-button--danger):not(.is-link):not(.is-text) {
+  background: rgba(255, 255, 255, 0.78);
+  border-color: rgba(51, 84, 132, 0.22);
+  color: var(--lg-text-body, #1e3a5f);
+}
+
+html:is(.dark, [data-theme="dark"]) :is(.el-table-v2__right, .el-table-fixed-column--right) :is(.icon-action-row, .list-row-actions) .el-button--small:not(.el-button--primary):not(.el-button--danger):not(.is-link):not(.is-text) {
+  background: rgba(30, 48, 80, 0.68);
+  border-color: rgba(148, 197, 255, 0.26);
+  color: var(--lg-text-body, #e2e8f0);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  html:root:root:root body :is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(
+    .virtual-data-table.virtual-data-table .el-table-v2__right,
+    .virtual-data-table.virtual-data-table .el-table-v2__left,
+    .el-table.el-table:not(.is-scrolling-none) td.el-table-fixed-column--right,
+    .el-table.el-table:not(.is-scrolling-none) td.el-table-fixed-column--left,
+    .el-table.el-table:not(.is-scrolling-none) th.el-table-fixed-column--right,
+    .el-table.el-table:not(.is-scrolling-none) th.el-table-fixed-column--left,
+    .el-table.el-table:not(.is-scrolling-none) .el-table__row--striped td.el-table-fixed-column--right,
+    .el-table.el-table:not(.is-scrolling-none) .el-table__row--striped td.el-table-fixed-column--left,
+    .pool-table.pool-table th.pool-col-actions,
+    .pool-table.pool-table td.pool-col-actions,
+    .pool-table.pool-table th.is-sticky-right,
+    .pool-table.pool-table td.is-sticky-right,
+    .pool-table.pool-table th.is-sticky-left,
+    .pool-table.pool-table td.is-sticky-left
+  ) {
+    background: var(--lg-solid-surface) !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}
+
+@media print {
+  :is(.lg-surface, .el-table, .virtual-data-table, .el-drawer, .el-dialog, .list-sticky-toolbar) {
+    background: #ffffff !important;
+    color: #000000 !important;
+    box-shadow: none !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}

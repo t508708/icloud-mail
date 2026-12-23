@@ -23,13 +23,35 @@ func (s *Server) adminAPIAccountAuth(c *gin.Context) {
 	if !ok || !s.adminAPIAppleAccountExists(c, id) {
 		return
 	}
-	service, ok := s.hmeSync.(appleAccountAuthService)
+	c.Header("Cache-Control", "no-store")
+	admin := mustSession(c)
+	var startInput adminAPIAppleAuthRequest
+	isStartAuth := c.Request.Method == http.MethodPost && !strings.HasSuffix(c.Request.URL.Path, "/verify")
+	if isStartAuth {
+		if !decodeAdminAPIJSON(c, &startInput) {
+			return
+		}
+		startInput.AppleID = strings.TrimSpace(startInput.AppleID)
+		if startInput.Region == "" {
+			startInput.Region = "global"
+		}
+		if startInput.AppleID == "" || len(startInput.AppleID) > 320 || startInput.Password == "" || len(startInput.Password) > 1024 || startInput.Region != "global" && startInput.Region != "cn" {
+			startInput.Password = ""
+			writeAdminAPIError(c, 400, "VALIDATION_FAILED", "请检查 Apple ID、密码与区域")
+			return
+		}
+		if startInput.UseLocalDeviceCode && !s.adminAPIRequireAccountPermission(c, id, adminPermissionApproveSignin) {
+			startInput.Password = ""
+			return
+		}
+	}
+	hme := s.hmeSyncSnapshot()
+	service, ok := hme.(appleAccountAuthService)
 	if !ok {
+		startInput.Password = ""
 		writeAdminAPIError(c, 503, "APPLE_SERVICE_UNAVAILABLE", "Apple Account 服务暂未就绪")
 		return
 	}
-	c.Header("Cache-Control", "no-store")
-	admin := mustSession(c)
 	var result hmesync.AuthResult
 	var err error
 	action := "apple_account_auth"
@@ -60,7 +82,7 @@ func (s *Server) adminAPIAccountAuth(c *gin.Context) {
 				return
 			}
 			if in.Method != "" {
-				selected, ok := s.hmeSync.(interface {
+				selected, ok := hme.(interface {
 					VerifyAccountAuthWithMethod(context.Context, int64, int64, string, string, string, int64) (hmesync.AuthResult, error)
 				})
 				if !ok {
@@ -78,20 +100,18 @@ func (s *Server) adminAPIAccountAuth(c *gin.Context) {
 			in.Code = ""
 			action = "apple_account_verify"
 		} else {
-			var in adminAPIAppleAuthRequest
-			if !decodeAdminAPIJSON(c, &in) {
-				return
+			if startInput.UseLocalDeviceCode {
+				if withOpts, ok := hme.(interface {
+					StartAccountAuthWithOptions(context.Context, int64, int64, string, string, apple.Region, bool) (hmesync.AuthResult, error)
+				}); ok {
+					result, err = withOpts.StartAccountAuthWithOptions(c.Request.Context(), admin.AdminID, id, startInput.AppleID, startInput.Password, apple.Region(startInput.Region), true)
+				} else {
+					result, err = service.StartAccountAuth(c.Request.Context(), admin.AdminID, id, startInput.AppleID, startInput.Password, apple.Region(startInput.Region))
+				}
+			} else {
+				result, err = service.StartAccountAuth(c.Request.Context(), admin.AdminID, id, startInput.AppleID, startInput.Password, apple.Region(startInput.Region))
 			}
-			in.AppleID = strings.TrimSpace(in.AppleID)
-			if in.Region == "" {
-				in.Region = "global"
-			}
-			if in.AppleID == "" || len(in.AppleID) > 320 || in.Password == "" || len(in.Password) > 1024 || in.Region != "global" && in.Region != "cn" {
-				writeAdminAPIError(c, 400, "VALIDATION_FAILED", "请检查 Apple ID、密码与区域")
-				return
-			}
-			result, err = service.StartAccountAuth(c.Request.Context(), admin.AdminID, id, in.AppleID, in.Password, apple.Region(in.Region))
-			in.Password = ""
+			startInput.Password = ""
 		}
 	}
 	if err != nil {

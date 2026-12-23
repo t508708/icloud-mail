@@ -1,3 +1,5 @@
+import { getCurrentLocale } from "../i18n/index.js";
+
 const MAX_FILTER_LENGTH = 500;
 const TOKEN_SPLIT_RE = /[,，;；\r\n]+/;
 
@@ -146,15 +148,22 @@ export function describeProjectRule(client) {
   const subjectRaw = client?.subject_filter || client?.subjectFilter || "";
   const senderTokens = extractUniqueTokens(senderRaw, { lowercase: false });
   const subjectTokens = extractUniqueTokens(subjectRaw, { lowercase: false });
+  const en = getCurrentLocale() === "en-US";
 
   if (senderTokens.length === 0 && subjectTokens.length === 0) {
-    return "不限来源（接收该邮箱全部验证码）";
+    return en ? "All senders & subjects (accepts any OTP)" : "不限来源（接收该邮箱全部验证码）";
   }
   if (senderTokens.length > 0 && subjectTokens.length > 0) {
-    return `发件人包含 ${senderTokens.join("、")}，且主题包含 ${subjectTokens.join("、")}`;
+    return en
+      ? `Sender matches ${senderTokens.join(", ")} & subject matches ${subjectTokens.join(", ")}`
+      : `发件人包含 ${senderTokens.join("、")}，且主题包含 ${subjectTokens.join("、")}`;
   }
   if (senderTokens.length > 0) {
-    return `仅限发件人包含 ${senderTokens.join("、")}`;
+    return en
+      ? `Sender matches ${senderTokens.join(", ")}`
+      : `仅限发件人包含 ${senderTokens.join("、")}`;
   }
-  return `仅限主题包含 ${subjectTokens.join("、")}`;
+  return en
+    ? `Subject matches ${subjectTokens.join(", ")}`
+    : `仅限主题包含 ${subjectTokens.join("、")}`;
 }

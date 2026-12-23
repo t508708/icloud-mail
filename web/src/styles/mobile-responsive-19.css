@@ -1,0 +1,397 @@
+/* Wave 10 U10: 19-page 390px mobile compact contract & zero horizontal overflow.
+ * Strictly uses `overflow-x: clip` so sticky headers (.admin-topbar / toolbars) keep working. */
+
+html,
+body {
+  overflow-x: clip;
+  max-width: 100%;
+}
+
+#app,
+.admin-shell,
+.admin-main,
+.admin-content,
+.page-stack {
+  max-width: 100%;
+  min-width: 0;
+}
+
+@media (max-width: 1100px) {
+  html .detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  html .auto-creation-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  html .inline-alias-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  html .inline-alias-form__submit { justify-self: start; }
+}
+
+@media (max-width: 900px) {
+  :root { --topbar-height: 54px; }
+  html .admin-shell { display: block; padding: 0; }
+  html .admin-sidebar { display: none; }
+  html .admin-main { min-width: 0; width: 100%; }
+  html .admin-menu-button { display: inline-flex; }
+  html .admin-content { padding-top: 16px; }
+  html .mobile-drawer { max-width: 280px; }
+}
+
+/* Tablet & Mobile Compact Baseline (<= 768px, covering 390px x 844px iPhone viewport) */
+@media (max-width: 768px) {
+  html .admin-topbar {
+    position: sticky;
+    top: 6px;
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    min-height: 44px;
+    padding: 6px 10px;
+    margin: 6px 10px 0;
+    gap: 6px;
+    max-width: calc(100% - 20px);
+    border-radius: 14px;
+  }
+
+  html .admin-menu-button.el-button.is-circle {
+    width: 30px;
+    min-height: 30px;
+    flex: 0 0 30px;
+  }
+
+  html .admin-topbar__copy {
+    flex: 1 1 auto;
+    flex-wrap: nowrap;
+    min-width: 0;
+    overflow: hidden;
+    gap: 0;
+  }
+
+  html .admin-topbar h1 {
+    min-width: 0;
+    margin: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 14px;
+    line-height: 1.25;
+  }
+
+  html .admin-topbar__eyebrow,
+  html .admin-topbar__subtitle,
+  html .admin-topbar__username,
+  html .admin-topbar p,
+  html .topbar-cmdk-trigger__text,
+  html .topbar-cmdk-trigger__kbd,
+  html .topbar-batch-label,
+  html .topbar-inbox-label {
+    display: none !important;
+  }
+
+  html .admin-topbar__tools {
+    display: inline-flex;
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    margin-left: auto;
+  }
+
+  html .topbar-cmdk-trigger {
+    height: 30px;
+    min-width: 30px;
+    padding: 0 8px;
+    gap: 0;
+  }
+
+  html .admin-topbar__tools .el-button:not(.is-circle) {
+    min-height: 30px;
+    padding: 0 8px;
+  }
+
+  html .admin-topbar__account { padding: 2px; gap: 0; }
+  html .admin-avatar { width: 26px; height: 26px; font-size: 11.5px; }
+
+  html .admin-content { padding: 12px 12px 28px; gap: 12px; }
+  html .page-stack { gap: 12px; }
+
+  html .section-block,
+  html .lg-surface,
+  html .lg-platter-card,
+  html .form-panel,
+  html .data-panel {
+    padding: 13px 14px;
+    border-radius: 16px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  /* Global Toolbars, Filter Rows, Segmented Controls, Form Rows & Action Groups */
+  html .section-header,
+  html .section-header__actions,
+  html .filter-bar,
+  html .toolbar-row,
+  html .button-row,
+  html .form-actions,
+  html .td-page__toolbar,
+  html .td-page__actions,
+  html .td-stage__bar,
+  html .td-stage__links,
+  html .security-header,
+  html .security-header__controls,
+  html .detail-workspace-bar {
+    flex-wrap: wrap;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  html .section-header,
+  html .danger-zone {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  html .section-header__actions { justify-content: flex-start; gap: 8px; }
+  html .section-header__actions > .el-button:not(.is-circle) { flex: 1 1 auto; min-width: 0; }
+
+  html .lg-segmented {
+    max-width: 100%;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  html .lg-segmented::-webkit-scrollbar { display: none; }
+  html .lg-segmented__btn { padding: 4px 10px; font-size: 11.5px; }
+
+  html .el-segmented,
+  html .el-tabs__header,
+  html .el-tabs__nav-wrap,
+  html .el-form-item,
+  html .el-form-item__content,
+  html .el-input,
+  html .el-select {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  /* Shared mobile single-row scrollable tabs: never wrap into uneven rows or clip left edge of first active tab */
+  html .el-tabs__nav-scroll {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  html .el-tabs__nav-scroll::-webkit-scrollbar { display: none; }
+  html .el-tabs .el-tabs__nav {
+    display: inline-flex;
+    flex-wrap: nowrap;
+    width: max-content;
+    min-width: 100%;
+    max-width: none;
+    padding: 4px;
+    gap: 4px;
+  }
+  html .el-tabs .el-tabs__item,
+  html .el-tabs--top .el-tabs__item.is-top:nth-child(2),
+  html .el-tabs--top .el-tabs__item.is-top:last-child {
+    flex: 0 0 auto;
+    padding: 0 12px !important;
+    white-space: nowrap;
+  }
+
+  /* Shared detail workspace nav: horizontal scroll pill strip on mobile */
+  html .detail-workspace-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  html .detail-workspace-nav {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 4px;
+    padding-bottom: 2px;
+  }
+  html .detail-workspace-nav::-webkit-scrollbar { display: none; }
+  html .detail-workspace-nav__tab {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  /* Shared mobile filter bars: align inputs/selects to uniform 100% width without squeezing sibling action buttons */
+  html :is(.list-sticky-toolbar, [role="search"], .filter-bar, .pool-toolbar) {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  html :is(.list-sticky-toolbar, [role="search"], .filter-bar, .pool-toolbar) > :is(.el-input, .el-select, .el-date-editor) {
+    width: 100% !important;
+    max-width: 100% !important;
+    flex: 1 1 100%;
+  }
+  html :is(.list-sticky-toolbar, [role="search"], .filter-bar, .pool-toolbar) .account-alias-search__actions {
+    flex: 1 1 100%;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    justify-content: flex-start;
+  }
+  html :is(.list-sticky-toolbar, [role="search"], .filter-bar, .pool-toolbar) .el-button {
+    flex: 0 0 auto;
+    min-width: fit-content;
+    white-space: nowrap;
+    margin-left: 0 !important;
+  }
+
+  html .el-segmented__group { flex-wrap: nowrap; align-items: stretch; }
+  html .el-segmented__item {
+    height: auto;
+    min-height: 36px;
+    padding: 6px 8px;
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  html .el-segmented__item-label {
+    white-space: normal;
+    line-height: 1.3;
+    text-align: center;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+  }
+
+  html .el-table,
+  html .table-scroll,
+  html pre,
+  html .code-block {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  html .list-pagination { grid-template-columns: minmax(0, 1fr) 120px; justify-content: stretch; }
+  html .list-pagination .el-pagination { grid-column: 1 / -1; }
+
+  html .apple-session-strip { align-items: flex-start; flex-direction: column; }
+  html .apple-session-strip__summary { justify-content: flex-start; text-align: left; }
+
+  html .auto-creation-panel__header { align-items: stretch; flex-direction: column; gap: 12px; }
+  html .auto-creation-panel__actions { justify-content: flex-start; flex-wrap: wrap; }
+  html .auto-creation-panel__actions .el-switch { flex: 0 0 auto; }
+  html .auto-creation-panel__actions > .el-button { flex: 1 1 auto; min-width: 0; }
+
+  html .auto-creation-metrics,
+  html .sync-summary-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  html .dialog-actions--spread { align-items: stretch; flex-direction: column; gap: 8px; }
+  html .dialog-actions--spread > .dialog-actions__group,
+  html .dialog-actions--spread > .dialog-actions__group > .el-button {
+    width: 100%;
+  }
+
+  html .form-grid,
+  html .inline-alias-form {
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
+  }
+
+  html .imap-service-fields { grid-template-columns: minmax(0, 1fr) minmax(104px, 0.42fr); }
+  html .form-span { grid-column: auto; }
+  html .inline-alias-form__submit { width: 100%; }
+
+  html .desktop-data-table { display: none; }
+  html .desktop-data-table.desktop-data-table--force { display: block; max-width: 100%; overflow-x: auto; }
+  html .mobile-record-list { display: grid; gap: 10px; }
+
+  html .login-page,
+  html .not-found-page {
+    padding: 18px 14px;
+  }
+
+  html .login-panel,
+  html .not-found-panel {
+    padding: 22px 18px;
+    border-radius: 22px;
+  }
+
+  html .empty-state { min-height: 190px; padding: 20px 14px; }
+}
+
+/* Element Plus Modal, Drawer & Pagination Mobile Bounds (<= 640px) */
+@media (max-width: 640px) {
+  html .el-dialog,
+  html .el-message-box {
+    width: calc(100vw - 24px) !important;
+    max-width: calc(100vw - 24px) !important;
+    margin-inline: auto !important;
+  }
+
+  html .el-dialog__header,
+  html .el-dialog__body,
+  html .el-dialog__footer {
+    padding-inline: 14px;
+  }
+
+  html .el-drawer:is(.ltr, .rtl):not(.admin-mobile-nav-drawer) {
+    width: min(92vw, 390px) !important;
+    max-width: min(92vw, 390px) !important;
+  }
+
+  html .el-pagination {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    row-gap: 6px;
+    max-width: 100%;
+  }
+}
+
+/* Narrow Phone Fine-Tuning (<= 480px, focused on 390px x 844px iPhone) */
+@media (max-width: 480px) {
+  html .admin-topbar {
+    padding: 5px 8px;
+    margin: 6px 8px 0;
+    gap: 4px;
+    max-width: calc(100% - 16px);
+  }
+
+  html .admin-topbar h1 { font-size: 13.5px; }
+  html .admin-menu-button.el-button.is-circle { width: 28px; min-height: 28px; flex: 0 0 28px; }
+  html .admin-topbar__tools { gap: 4px; }
+  html .topbar-cmdk-trigger { width: 28px; height: 28px; min-width: 28px; padding: 0; border-radius: 999px; justify-content: center; }
+  html .admin-topbar__tools .el-button:not(.is-circle) { min-height: 28px; padding: 0 6px; font-size: 11.5px; }
+  html .admin-content { padding: 10px 12px 24px; }
+
+  html .section-block,
+  html .lg-surface,
+  html .lg-platter-card,
+  html .form-panel,
+  html .data-panel {
+    padding: 12px;
+    border-radius: 14px;
+  }
+
+  html .detail-grid,
+  html .auto-creation-metrics,
+  html .sync-summary-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  html .switch-field { align-items: flex-start; flex-direction: column; gap: 10px; }
+  html .mobile-record__header { flex-direction: column; align-items: stretch; }
+  html .mobile-record__header > .primary-stack { width: 100%; max-width: 100%; }
+  html .mobile-kv-list > div { grid-template-columns: minmax(82px, 0.44fr) minmax(0, 1fr); }
+  html .mobile-record__actions { flex-wrap: wrap; gap: 8px; }
+  html .mobile-record__actions > .el-button { flex: 1 1 auto; min-width: 0; }
+  html .mobile-record__actions--direct-link { grid-template-columns: minmax(0, 1fr); }
+  html .danger-zone .el-button { width: 100%; }
+
+  html .login-appearance { right: 12px; top: 12px; }
+  html .login-panel,
+  html .not-found-panel {
+    padding: 20px 16px;
+    border-radius: 20px;
+  }
+}

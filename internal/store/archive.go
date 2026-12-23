@@ -5,17 +5,17 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	stdmail "net/mail"
 	"os"
 	"path/filepath"
-	"sort"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"icloud-api/internal/domain"
@@ -39,14 +39,36 @@ type ArchiveStats struct {
 
 const archiveSourceResetPrefix = "source-reset-account-"
 
+type archiveAccountLock struct {
+	mu    sync.Mutex
+	users int
+}
+
 func (s *Store) lockMailArchiveAccount(accountID int64) func() {
 	if s == nil || accountID < 1 {
 		return func() {}
 	}
-	value, _ := s.mailArchiveAccountLocks.LoadOrStore(accountID, &sync.Mutex{})
-	lock := value.(*sync.Mutex)
-	lock.Lock()
-	return lock.Unlock
+	s.mailArchiveLocksMu.Lock()
+	if s.mailArchiveAccountLocks == nil {
+		s.mailArchiveAccountLocks = make(map[int64]*archiveAccountLock)
+	}
+	entry := s.mailArchiveAccountLocks[accountID]
+	if entry == nil {
+		entry = &archiveAccountLock{}
+		s.mailArchiveAccountLocks[accountID] = entry
+	}
+	entry.users++
+	s.mailArchiveLocksMu.Unlock()
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.mailArchiveLocksMu.Lock()
+		entry.users--
+		if entry.users == 0 {
+			delete(s.mailArchiveAccountLocks, accountID)
+		}
+		s.mailArchiveLocksMu.Unlock()
+	}
 }
 
 type mailArchiveQuarantine struct {
@@ -60,6 +82,12 @@ func (s *Store) quarantineMailArchiveAccount(accountID int64) (mailArchiveQuaran
 		return mailArchiveQuarantine{}, nil
 	}
 	original := filepath.Join(s.mailArchiveDir, fmt.Sprintf("account-%d", accountID))
+	s.archiveDirs.Range(func(key, _ any) bool {
+		if strings.HasPrefix(key.(string), original+string(os.PathSeparator)) {
+			s.archiveDirs.Delete(key)
+		}
+		return true
+	})
 	info, err := os.Stat(original)
 	if errors.Is(err, os.ErrNotExist) {
 		return mailArchiveQuarantine{}, nil
@@ -110,8 +138,8 @@ func (q mailArchiveQuarantine) discard() {
 
 func (s *Store) ConfigureMailArchive(directory string, limit int64) error {
 	directory = strings.TrimSpace(directory)
-	if directory == "" || limit < 1 {
-		return errors.New("mail archive directory and positive limit are required")
+	if directory == "" || limit < 0 {
+		return errors.New("mail archive directory and non-negative limit are required")
 	}
 	abs, err := filepath.Abs(directory)
 	if err != nil {
@@ -123,8 +151,17 @@ func (s *Store) ConfigureMailArchive(directory string, limit int64) error {
 	if err := os.Chmod(abs, 0o700); err != nil {
 		return fmt.Errorf("protect mail archive directory: %w", err)
 	}
+	s.archiveDirs.Clear()
 	s.mailArchiveDir = abs
-	s.mailArchiveLimit = limit
+	s.mailArchivePolicyMu.Lock()
+	defaults := s.mailArchiveDefaultSnapshot()
+	defaults.DiskLimitBytes = limit
+	s.setMailArchiveDefaults(defaults)
+	policy := s.mailArchivePolicySnapshot()
+	policy.DiskLimitBytes = limit
+	s.setMailArchivePolicy(policy)
+	s.mailArchivePolicyMu.Unlock()
+	s.InvalidateArchiveGovernance()
 	return nil
 }
 
@@ -138,17 +175,145 @@ func (s *Store) MailArchiveTempDir() string {
 type stagedArchiveContent struct {
 	path       string
 	bytes      int64
+	version    int64
+	reusedID   int64
 	sha256     string
 	created    bool
 	superseded string
 }
 
+type staleReusedArchiveError struct{}
+
+func (staleReusedArchiveError) Error() string { return ErrAliasMailboxSyncStale.Error() }
+func (staleReusedArchiveError) Unwrap() error { return ErrAliasMailboxSyncStale }
+
+var errStaleReusedArchiveContent error = staleReusedArchiveError{}
+
 func archiveMessageKey(message domain.ArchivedMessage) string {
-	return fmt.Sprintf("%d/%d/%d", message.AccountID, message.UIDValidity, message.UID)
+	return fmt.Sprintf("%d/%d/%d/%d/%d", message.AccountID, message.ReceiverID, message.SourceVersion, message.UIDValidity, message.UID)
+}
+
+func (s *Store) ensureArchiveDir(dir string) error {
+	if _, ok := s.archiveDirs.Load(dir); ok {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create archive message directory: %w", err)
+	}
+	s.archiveDirs.Store(dir, struct{}{})
+	return nil
+}
+
+func (s *Store) renameArchiveFile(source, target string) error {
+	err := os.Rename(source, target)
+	if errors.Is(err, os.ErrNotExist) {
+		// A peer may have reset the directory since it was cached.
+		dir := filepath.Dir(target)
+		if _, cached := s.archiveDirs.LoadAndDelete(dir); cached {
+			if err := s.ensureArchiveDir(dir); err != nil {
+				return err
+			}
+			return os.Rename(source, target)
+		}
+	}
+	return err
+}
+
+type existingArchiveRow struct {
+	relative       string
+	state          string
+	size           int64
+	digest         string
+	messageID      string
+	version        int64
+	id             int64
+	pendingCleanup bool
+}
+
+type archiveScopeKey struct {
+	accountID     int64
+	receiverID    int64
+	sourceVersion int64
+	uidValidity   uint32
+}
+
+func (s *Store) prefetchArchiveDestinations(ctx context.Context, messages []domain.ArchivedMessage) (map[string]existingArchiveRow, error) {
+	if len(messages) <= 1 {
+		return nil, nil
+	}
+	var scope archiveScopeKey
+	hasScope := false
+	uids := make([]int64, 0, len(messages))
+	seenUID := make(map[int64]struct{}, len(messages))
+	for _, message := range messages {
+		if message.ContentState == archiveContentOversized ||
+			(len(message.RawMIME) == 0 && strings.TrimSpace(message.RawMIMEPath) == "") {
+			continue
+		}
+		cur := archiveScopeKey{
+			accountID:     message.AccountID,
+			receiverID:    message.ReceiverID,
+			sourceVersion: message.SourceVersion,
+			uidValidity:   message.UIDValidity,
+		}
+		if !hasScope {
+			scope = cur
+			hasScope = true
+		} else if cur != scope {
+			return nil, nil
+		}
+		uid := int64(message.UID)
+		if _, dup := seenUID[uid]; !dup {
+			seenUID[uid] = struct{}{}
+			uids = append(uids, uid)
+		}
+	}
+	if !hasScope || len(uids) <= 1 {
+		return nil, nil
+	}
+	rows, err := s.queryContext(ctx, `
+		SELECT upstream_uid, content_path, content_state, content_bytes, content_sha256, message_id, content_version, id,
+		       (EXISTS(SELECT 1 FROM archive_eviction_intents WHERE message_id = archived_messages.id)
+		        OR EXISTS(SELECT 1 FROM archive_file_gc_intents WHERE content_path = archived_messages.content_path))
+		FROM archived_messages
+		WHERE account_id=$1 AND source_receiver_id=$2 AND source_version=$3 AND uid_validity=$4 AND upstream_uid = ANY($5::bigint[])`,
+		scope.accountID, scope.receiverID, scope.sourceVersion, int64(scope.uidValidity), uids,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("read existing archive destination: %w", err)
+	}
+	defer rows.Close()
+	result := make(map[string]existingArchiveRow, len(uids))
+	for rows.Next() {
+		var uid int64
+		var row existingArchiveRow
+		if err := rows.Scan(
+			&uid, &row.relative, &row.state, &row.size, &row.digest,
+			&row.messageID, &row.version, &row.id, &row.pendingCleanup,
+		); err != nil {
+			return nil, fmt.Errorf("read existing archive destination: %w", err)
+		}
+		key := fmt.Sprintf("%d/%d/%d/%d/%d", scope.accountID, scope.receiverID, scope.sourceVersion, scope.uidValidity, uid)
+		result[key] = row
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read existing archive destination: %w", err)
+	}
+	return result, nil
+}
+
+type archivePublishJob struct {
+	key        string
+	message    domain.ArchivedMessage
+	finalPath  string
+	relative   string
+	version    int64
+	superseded string
 }
 
 func (s *Store) stageArchiveMessages(ctx context.Context, messages []domain.ArchivedMessage, imap bool) (_ map[string]stagedArchiveContent, returnedErr error) {
-	staged := make(map[string]stagedArchiveContent)
+	staged := make(map[string]stagedArchiveContent, len(messages))
+	dirs := make(map[string]struct{})
 	defer func() {
 		if returnedErr != nil {
 			s.cleanupPublishedArchive(staged)
@@ -160,6 +325,34 @@ func (s *Store) stageArchiveMessages(ctx context.Context, messages []domain.Arch
 	if s.mailArchiveDir == "" {
 		return nil, errors.New("mail archive is not configured")
 	}
+
+	hasDuplicateKey := false
+	if len(messages) > 1 {
+		seenKeys := make(map[string]struct{}, len(messages))
+		for _, message := range messages {
+			if message.ContentState == archiveContentOversized ||
+				(len(message.RawMIME) == 0 && strings.TrimSpace(message.RawMIMEPath) == "") {
+				continue
+			}
+			k := archiveMessageKey(message)
+			if _, dup := seenKeys[k]; dup {
+				hasDuplicateKey = true
+				break
+			}
+			seenKeys[k] = struct{}{}
+		}
+	}
+
+	prefetched, err := s.prefetchArchiveDestinations(ctx, messages)
+	if err != nil {
+		return nil, err
+	}
+
+	var jobs []archivePublishJob
+	if !hasDuplicateKey && len(messages) > 1 {
+		jobs = make([]archivePublishJob, 0, len(messages))
+	}
+
 	for _, message := range messages {
 		if message.ContentState == archiveContentOversized ||
 			(len(message.RawMIME) == 0 && strings.TrimSpace(message.RawMIMEPath) == "") {
@@ -167,64 +360,241 @@ func (s *Store) stageArchiveMessages(ctx context.Context, messages []domain.Arch
 		}
 		relative := filepath.Join(
 			fmt.Sprintf("account-%d", message.AccountID),
+			fmt.Sprintf("receiver-%d-source-%d", message.ReceiverID, message.SourceVersion),
 			fmt.Sprintf("uidv-%d", message.UIDValidity),
 			fmt.Sprintf("uid-%d.eml", message.UID),
 		)
-		relative, superseded, err := s.archiveContentDestination(ctx, message, relative, imap)
-		if err != nil {
-			return nil, err
+		key := archiveMessageKey(message)
+		var superseded string
+		var version, reusedID int64
+		var preservedRaw []byte
+		if previous, exists := staged[key]; exists {
+			relative = filepath.FromSlash(previous.path)
+			version = previous.version
+			reusedID = previous.reusedID
+			superseded = previous.superseded
+		} else {
+			var err error
+			relative, superseded, version, reusedID, preservedRaw, err = s.archiveContentDestinationWithPrefetch(ctx, message, relative, imap, prefetched)
+			if err != nil {
+				return nil, err
+			}
 		}
 		finalPath := filepath.Join(s.mailArchiveDir, relative)
-		if err := os.MkdirAll(filepath.Dir(finalPath), 0o700); err != nil {
-			return nil, fmt.Errorf("create archive message directory: %w", err)
-		}
-		var content stagedArchiveContent
-		if message.RawMIMEPath != "" {
-			content, err = s.publishStagedArchiveFile(message, finalPath, relative)
-		} else {
-			content, err = s.publishArchiveBytes(message.RawMIME, finalPath, relative)
-		}
-		if err != nil {
+		if err := s.ensureArchiveDir(filepath.Dir(finalPath)); err != nil {
 			return nil, err
 		}
-		key := archiveMessageKey(message)
+		if !hasDuplicateKey && len(messages) > 1 && reusedID == 0 && len(preservedRaw) == 0 {
+			jobs = append(jobs, archivePublishJob{
+				key:        key,
+				message:    message,
+				finalPath:  finalPath,
+				relative:   relative,
+				version:    version,
+				superseded: superseded,
+			})
+			continue
+		}
+
+		var content stagedArchiveContent
+		var pubErr error
+		if reusedID > 0 {
+			content.path = filepath.ToSlash(relative)
+			pubErr = s.queryRowContext(ctx, `
+				SELECT content_bytes, content_sha256 FROM archived_messages
+				WHERE id=? AND content_version=? AND content_path=? AND content_state='available'
+				  AND NOT EXISTS (SELECT 1 FROM archive_eviction_intents WHERE message_id = archived_messages.id)
+				  AND NOT EXISTS (SELECT 1 FROM archive_file_gc_intents WHERE content_path = archived_messages.content_path)`,
+				reusedID, version, content.path,
+			).Scan(&content.bytes, &content.sha256)
+			if errors.Is(pubErr, sql.ErrNoRows) {
+				reusedID = 0
+				relative, superseded, version, pubErr = s.newArchiveContentDestination(ctx, message, filepath.Join(
+					fmt.Sprintf("account-%d", message.AccountID),
+					fmt.Sprintf("receiver-%d-source-%d", message.ReceiverID, message.SourceVersion),
+					fmt.Sprintf("uidv-%d", message.UIDValidity),
+					fmt.Sprintf("uid-%d.eml", message.UID),
+				), relative, version)
+				if pubErr != nil {
+					return nil, pubErr
+				}
+				finalPath = filepath.Join(s.mailArchiveDir, relative)
+				if mkErr := s.ensureArchiveDir(filepath.Dir(finalPath)); mkErr != nil {
+					return nil, mkErr
+				}
+				if message.RawMIMEPath != "" {
+					content, pubErr = s.publishStagedArchiveFile(message, finalPath, relative)
+				} else {
+					content, pubErr = s.publishArchiveBytes(message.RawMIME, finalPath, relative)
+				}
+			}
+		} else if len(preservedRaw) > 0 {
+			content, pubErr = s.publishArchiveBytes(preservedRaw, finalPath, relative)
+			if pubErr == nil && strings.TrimSpace(message.RawMIMEPath) != "" {
+				s.cleanupArchiveInputs([]domain.ArchivedMessage{message})
+			}
+		} else if message.RawMIMEPath != "" {
+			content, pubErr = s.publishStagedArchiveFile(message, finalPath, relative)
+		} else {
+			content, pubErr = s.publishArchiveBytes(message.RawMIME, finalPath, relative)
+		}
+		if pubErr != nil {
+			return nil, pubErr
+		}
 		if previous, exists := staged[key]; exists && (previous.path != content.path || previous.sha256 != content.sha256) {
 			s.cleanupPublishedArchive(map[string]stagedArchiveContent{key: content})
 			return nil, errors.New("duplicate archived message identity has conflicting content")
 		}
+		if content.created {
+			dirs[filepath.Dir(finalPath)] = struct{}{}
+		}
 		content.created = content.created || staged[key].created
+		content.version = version
+		content.reusedID = reusedID
 		content.superseded = superseded
 		if content.superseded == "" {
 			content.superseded = staged[key].superseded
 		}
 		staged[key] = content
 	}
+
+	if len(jobs) > 0 {
+		results := make([]stagedArchiveContent, len(jobs))
+		errs := make([]error, len(jobs))
+		runJob := func(i int) {
+			job := jobs[i]
+			var c stagedArchiveContent
+			var e error
+			if job.message.RawMIMEPath != "" {
+				c, e = s.publishStagedArchiveFile(job.message, job.finalPath, job.relative)
+			} else {
+				c, e = s.publishArchiveBytes(job.message.RawMIME, job.finalPath, job.relative)
+			}
+			if e == nil {
+				c.version = job.version
+				c.superseded = job.superseded
+			}
+			results[i] = c
+			errs[i] = e
+		}
+		if len(jobs) == 1 {
+			runJob(0)
+		} else {
+			workers := min(16, len(jobs))
+			var nextIdx atomic.Int32
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for range workers {
+				go func() {
+					defer wg.Done()
+					for {
+						i := int(nextIdx.Add(1) - 1)
+						if i >= len(jobs) {
+							return
+						}
+						runJob(i)
+					}
+				}()
+			}
+			wg.Wait()
+		}
+		var firstErr error
+		for i, job := range jobs {
+			if errs[i] != nil {
+				if firstErr == nil {
+					firstErr = errs[i]
+				}
+				continue
+			}
+			c := results[i]
+			if c.created {
+				dirs[filepath.Dir(job.finalPath)] = struct{}{}
+			}
+			staged[job.key] = c
+		}
+		if firstErr != nil {
+			return nil, firstErr
+		}
+	}
+
+	for dir := range dirs {
+		if err := s.syncArchiveDir(dir); err != nil {
+			return nil, err
+		}
+	}
 	return staged, nil
 }
 
-// Web text projections and complete IMAP MIME share a logical UID, but are
-// different files. Publish upgrades immutably so rollback keeps the old body.
-func (s *Store) archiveContentDestination(ctx context.Context, message domain.ArchivedMessage, fallback string, imap bool) (string, string, error) {
+// Web projections and IMAP MIME share a UID but use different files. A pending
+// eviction requires a new version so stale cleanup cannot remove the new file.
+func (s *Store) archiveContentDestinationWithPrefetch(
+	ctx context.Context,
+	message domain.ArchivedMessage,
+	fallback string,
+	imap bool,
+	prefetched map[string]existingArchiveRow,
+) (string, string, int64, int64, []byte, error) {
 	var relative, state, digest, messageID string
-	var size int64
-	err := s.queryRowContext(ctx, `SELECT content_path, content_state, content_bytes, content_sha256, message_id
-		FROM archived_messages WHERE account_id=? AND uid_validity=? AND upstream_uid=?`,
-		message.AccountID, int64(message.UIDValidity), int64(message.UID)).Scan(&relative, &state, &size, &digest, &messageID)
-	if err == sql.ErrNoRows {
-		return fallback, "", nil
+	var size, version, id int64
+	var pendingCleanup bool
+	var err error
+	if prefetched != nil {
+		if row, ok := prefetched[archiveMessageKey(message)]; ok {
+			relative, state, size, digest, messageID, version, id, pendingCleanup =
+				row.relative, row.state, row.size, row.digest, row.messageID, row.version, row.id, row.pendingCleanup
+		} else {
+			err = sql.ErrNoRows
+		}
+	} else {
+		err = s.queryRowContext(ctx, `
+		SELECT content_path, content_state, content_bytes, content_sha256, message_id, content_version, id,
+		       (EXISTS(SELECT 1 FROM archive_eviction_intents WHERE message_id = archived_messages.id)
+		        OR EXISTS(SELECT 1 FROM archive_file_gc_intents WHERE content_path = archived_messages.content_path))
+		FROM archived_messages
+		WHERE account_id=? AND source_receiver_id=? AND source_version=? AND uid_validity=? AND upstream_uid=?`,
+			message.AccountID, message.ReceiverID, message.SourceVersion, int64(message.UIDValidity), int64(message.UID)).Scan(&relative, &state, &size, &digest, &messageID, &version, &id, &pendingCleanup)
 	}
-	if err != nil {
-		return "", "", fmt.Errorf("read existing archive destination: %w", err)
+	if err != nil && err != sql.ErrNoRows {
+		return "", "", 0, 0, nil, fmt.Errorf("read existing archive destination: %w", err)
 	}
 	if state != archiveContentAvailable || relative == "" {
-		return fallback, "", nil
+		path, prev, next, allocErr := s.newArchiveContentDestination(ctx, message, fallback, relative, version)
+		return path, prev, next, 0, nil, allocErr
 	}
 	existingPath, ok := s.safeArchivePath(relative)
 	if !ok {
-		return "", "", errors.New("existing archive destination is unsafe")
+		return "", "", 0, 0, nil, errors.New("existing archive destination is unsafe")
 	}
-	if !imap || messageID == "" || messageID != strings.TrimSpace(message.MessageID) {
-		return relative, "", nil
+	if !imap {
+		if !pendingCleanup {
+			if _, exists, err := matchingArchiveFile(existingPath, size, digest); err != nil {
+				return "", "", 0, 0, nil, err
+			} else if exists {
+				return relative, "", version, id, nil, nil
+			}
+			path, prev, next, allocErr := s.newArchiveContentDestination(ctx, message, fallback, relative, version)
+			return path, prev, next, 0, nil, allocErr
+		}
+		existingRaw, readErr := os.ReadFile(existingPath)
+		if errors.Is(readErr, os.ErrNotExist) {
+			path, prev, next, allocErr := s.newArchiveContentDestination(ctx, message, fallback, relative, version)
+			return path, prev, next, 0, nil, allocErr
+		}
+		if readErr != nil {
+			return "", "", 0, 0, nil, fmt.Errorf("inspect archived message: %w", readErr)
+		}
+		if int64(len(existingRaw)) != size {
+			return "", "", 0, 0, nil, errors.New("archived message identity conflicts with an existing file")
+		}
+		existingSum := sha256.Sum256(existingRaw)
+		if hex.EncodeToString(existingSum[:]) != digest {
+			return "", "", 0, 0, nil, errors.New("archived message checksum conflicts with an existing file")
+		}
+		path, prev, next, allocErr := s.newArchiveContentDestination(ctx, message, fallback, relative, version)
+		if allocErr != nil {
+			return "", "", 0, 0, nil, allocErr
+		}
+		return path, prev, next, 0, existingRaw, nil
 	}
 	incomingDigest := strings.ToLower(strings.TrimSpace(message.RawSHA256))
 	if message.RawMIMEPath == "" {
@@ -234,48 +604,80 @@ func (s *Store) archiveContentDestination(ctx context.Context, message domain.Ar
 		source, pathErr := filepath.Abs(strings.TrimSpace(message.RawMIMEPath))
 		root := filepath.Clean(s.MailArchiveTempDir())
 		if pathErr != nil || source == root || !strings.HasPrefix(source, root+string(os.PathSeparator)) {
-			return "", "", errors.New("staged archive message is outside the archive temporary directory")
+			return "", "", 0, 0, nil, errors.New("staged archive message is outside the archive temporary directory")
 		}
 		incomingDigest, err = hashArchiveFile(message.RawMIMEPath)
 		if err != nil {
-			return "", "", err
+			return "", "", 0, 0, nil, err
 		}
 	}
-	if incomingDigest == digest {
-		return relative, "", nil
-	}
 	if _, exists, err := matchingArchiveFile(existingPath, size, digest); err != nil {
-		return "", "", err
+		if incomingDigest == digest {
+			path, prev, next, allocErr := s.newArchiveContentDestination(ctx, message, fallback, relative, version)
+			return path, prev, next, 0, nil, allocErr
+		}
+		return "", "", 0, 0, nil, err
 	} else if !exists {
-		return relative, "", nil
+		path, prev, next, allocErr := s.newArchiveContentDestination(ctx, message, fallback, relative, version)
+		return path, prev, next, 0, nil, allocErr
+	}
+	if incomingDigest == digest {
+		if !pendingCleanup {
+			return relative, "", version, id, nil, nil
+		}
+		path, prev, next, allocErr := s.newArchiveContentDestination(ctx, message, fallback, relative, version)
+		return path, prev, next, 0, nil, allocErr
+	}
+	if messageID == "" || messageID != strings.TrimSpace(message.MessageID) {
+		return "", "", 0, 0, nil, errors.New("archived message content conflicts with an existing publication")
 	}
 	file, err := os.Open(existingPath)
 	if err != nil {
-		return "", "", fmt.Errorf("open existing archive header: %w", err)
+		if errors.Is(err, os.ErrNotExist) {
+			path, prev, next, allocErr := s.newArchiveContentDestination(ctx, message, fallback, relative, version)
+			return path, prev, next, 0, nil, allocErr
+		}
+		return "", "", 0, 0, nil, fmt.Errorf("open existing archive header: %w", err)
 	}
 	header, readErr := stdmail.ReadMessage(io.LimitReader(file, 256<<10))
 	_ = file.Close()
 	if readErr != nil || header.Header.Get("X-Mail-Archive-Source") != "icloud-web-text-parts" ||
 		strings.TrimSpace(header.Header.Get("Message-Id")) != messageID {
-		return relative, "", nil
+		return "", "", 0, 0, nil, errors.New("archived message content conflicts with an existing publication")
 	}
-	upgraded := filepath.Join(filepath.Dir(fallback), fmt.Sprintf("uid-%d-imap-%s.eml", message.UID, incomingDigest))
-	return upgraded, relative, nil
+	path, prev, next, allocErr := s.newArchiveContentDestination(ctx, message, fallback, relative, version)
+	return path, prev, next, 0, nil, allocErr
+}
+
+// A database sequence also separates publishers in different server processes.
+// Allocated numbers survive failed publications and are never reused.
+func (s *Store) newArchiveContentDestination(ctx context.Context, message domain.ArchivedMessage, fallback, previous string, version int64) (string, string, int64, error) {
+	s.archiveRevMu.Lock()
+	defer s.archiveRevMu.Unlock()
+	// A different connection may have published a newer version from its
+	// own sequence cache. Skip any blocks that predate that publication.
+	for s.archiveRevNext <= version || s.archiveRevNext > s.archiveRevMax {
+		var end int64
+		if err := s.queryRowContext(ctx, `SELECT nextval('archive_content_revision_seq')`).Scan(&end); err != nil {
+			return "", "", 0, fmt.Errorf("allocate archive content version: %w", err)
+		}
+		s.archiveRevNext, s.archiveRevMax = end-255, end
+	}
+	next := s.archiveRevNext
+	s.archiveRevNext++
+	path := filepath.Join(filepath.Dir(fallback), fmt.Sprintf("uid-%d-v%d.eml", message.UID, next))
+	return path, previous, next, nil
 }
 
 func (s *Store) cleanupSupersededArchive(ctx context.Context, staged map[string]stagedArchiveContent) {
+	var paths []string
 	for _, content := range staged {
 		if content.superseded == "" || content.superseded == content.path {
 			continue
 		}
-		var referenced int
-		if err := s.queryRowContext(ctx, `SELECT COUNT(*) FROM archived_messages WHERE content_path=?`, content.superseded).Scan(&referenced); err != nil || referenced != 0 {
-			continue
-		}
-		if path, ok := s.safeArchivePath(content.superseded); ok {
-			_ = os.Remove(path)
-		}
+		paths = append(paths, content.superseded)
 	}
+	_ = s.removeUnreferencedArchiveFiles(ctx, paths)
 }
 
 func (s *Store) publishArchiveBytes(raw []byte, finalPath, relative string) (stagedArchiveContent, error) {
@@ -297,26 +699,123 @@ func (s *Store) publishArchiveBytes(raw []byte, finalPath, relative string) (sta
 			_ = os.Remove(temporaryPath)
 		}
 	}()
-	if err := temporary.Chmod(0o600); err == nil {
-		_, err = temporary.Write(raw)
-	}
-	if err == nil {
-		err = temporary.Sync()
-	}
-	if closeErr := temporary.Close(); err == nil {
-		err = closeErr
-	}
+	err = writeAndSyncTempFile(temporary, raw)
 	if err != nil {
 		return stagedArchiveContent{}, fmt.Errorf("write archive message: %w", err)
 	}
-	if err := os.Rename(temporaryPath, finalPath); err != nil {
+	if err := s.renameArchiveFile(temporaryPath, finalPath); err != nil {
 		return stagedArchiveContent{}, fmt.Errorf("publish archive message: %w", err)
 	}
 	removeTemporary = false
 	return stagedArchiveContent{path: filepath.ToSlash(relative), bytes: int64(len(raw)), sha256: digestText, created: true}, nil
 }
 
-func (s *Store) publishStagedArchiveFile(message domain.ArchivedMessage, finalPath, relative string) (stagedArchiveContent, error) {
+func fdatasyncFile(file *os.File) error {
+	rawConn, err := file.SyscallConn()
+	if err != nil {
+		return file.Sync()
+	}
+	var syncErr error
+	if ctrlErr := rawConn.Control(func(fd uintptr) {
+		for {
+			syncErr = syscall.Fdatasync(int(fd))
+			if !errors.Is(syncErr, syscall.EINTR) {
+				return
+			}
+		}
+	}); ctrlErr != nil {
+		return ctrlErr
+	}
+	return syncErr
+}
+
+func writeAndSyncTempFile(file *os.File, raw []byte) error {
+	n, err := file.Write(raw)
+	if err == nil && n != len(raw) {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		err = fdatasyncFile(file)
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+func syncArchiveDirectory(path string) error {
+	directory, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	return directory.Sync()
+}
+
+type dirSyncWaiter struct {
+	ready chan struct{}
+	done  chan struct{}
+	err   error
+}
+
+type dirSyncGroup struct {
+	mu       sync.Mutex
+	inflight bool
+	pending  *dirSyncWaiter
+}
+
+// syncArchiveDir coalesces concurrent directory fsyncs while preserving strict
+// start-after-arrive durability: every caller waits for a full directory Sync
+// that started strictly after its rename completed.
+func (s *Store) syncArchiveDir(path string) error {
+	clean := filepath.Clean(path)
+	val, _ := s.archiveDirSync.LoadOrStore(clean, &dirSyncGroup{})
+	g := val.(*dirSyncGroup)
+
+	g.mu.Lock()
+	if !g.inflight {
+		g.inflight = true
+		g.mu.Unlock()
+		err := syncArchiveDirectory(clean)
+		g.mu.Lock()
+		if next := g.pending; next != nil {
+			g.pending = nil
+			close(next.ready)
+			g.mu.Unlock()
+			return err
+		}
+		g.inflight = false
+		g.mu.Unlock()
+		return err
+	}
+	if g.pending == nil {
+		batch := &dirSyncWaiter{
+			ready: make(chan struct{}),
+			done:  make(chan struct{}),
+		}
+		g.pending = batch
+		g.mu.Unlock()
+		<-batch.ready
+		batch.err = syncArchiveDirectory(clean)
+		close(batch.done)
+		g.mu.Lock()
+		if next := g.pending; next != nil {
+			g.pending = nil
+			close(next.ready)
+			g.mu.Unlock()
+			return batch.err
+		}
+		g.inflight = false
+		g.mu.Unlock()
+		return batch.err
+	}
+	batch := g.pending
+	g.mu.Unlock()
+	<-batch.done
+	return batch.err
+}
+
+func (s *Store) publishStagedArchiveFile(message domain.ArchivedMessage, finalPath, relative string) (_ stagedArchiveContent, returnedErr error) {
 	source, err := filepath.Abs(strings.TrimSpace(message.RawMIMEPath))
 	if err != nil {
 		return stagedArchiveContent{}, fmt.Errorf("resolve staged archive message: %w", err)
@@ -325,7 +824,12 @@ func (s *Store) publishStagedArchiveFile(message domain.ArchivedMessage, finalPa
 	if source == temporaryRoot || !strings.HasPrefix(filepath.Clean(source), temporaryRoot+string(os.PathSeparator)) {
 		return stagedArchiveContent{}, errors.New("staged archive message is outside the archive temporary directory")
 	}
-	info, err := os.Stat(source)
+	defer func() {
+		if returnedErr != nil {
+			_ = os.Remove(source)
+		}
+	}()
+	info, err := os.Lstat(source)
 	if err != nil {
 		return stagedArchiveContent{}, fmt.Errorf("read staged archive message: %w", err)
 	}
@@ -348,7 +852,26 @@ func (s *Store) publishStagedArchiveFile(message domain.ArchivedMessage, finalPa
 		_ = os.Remove(source)
 		return stagedArchiveContent{path: filepath.ToSlash(relative), bytes: existing, sha256: digestText}, nil
 	}
-	if err := os.Rename(source, finalPath); err != nil {
+	file, err := os.OpenFile(source, os.O_RDWR, 0)
+	if err != nil {
+		return stagedArchiveContent{}, fmt.Errorf("open staged archive message: %w", err)
+	}
+	err = file.Chmod(0o600)
+	if err == nil {
+		now := time.Now()
+		err = os.Chtimes(source, now, now)
+	}
+	if err == nil {
+		err = fdatasyncFile(file)
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(source)
+		return stagedArchiveContent{}, fmt.Errorf("finish staged archive message: %w", err)
+	}
+	if err := s.renameArchiveFile(source, finalPath); err != nil {
 		return stagedArchiveContent{}, fmt.Errorf("publish staged archive message: %w", err)
 	}
 	return stagedArchiveContent{path: filepath.ToSlash(relative), bytes: info.Size(), sha256: digestText, created: true}, nil
@@ -428,6 +951,23 @@ func (s *Store) persistArchivedMessagesTx(
 	staged map[string]stagedArchiveContent,
 	syncedAt time.Time,
 ) error {
+	active, _ := activeArchivePublications.Load(tx)
+	publication, _ := active.(*archivePublicationTx)
+	var ordered []int64
+	for _, message := range messages {
+		if publication != nil {
+			if _, locked := publication.lockedAccounts[message.AccountID]; locked {
+				continue
+			}
+		}
+		ordered = append(ordered, message.AccountID)
+	}
+	slices.Sort(ordered)
+	for _, id := range slices.Compact(ordered) {
+		if err := s.lockAccountForUpdate(ctx, tx, id); err != nil {
+			return err
+		}
+	}
 	for _, message := range messages {
 		if message.AccountID < 1 || message.UIDValidity == 0 || message.UID == 0 || len(message.AliasIDs) == 0 {
 			return errors.New("archive message identity is incomplete")
@@ -446,6 +986,23 @@ func (s *Store) persistArchivedMessagesTx(
 		}
 		contentState := archiveContentMetadata
 		content := staged[archiveMessageKey(message)]
+		if content.reusedID > 0 {
+			var exists int
+			err := s.txQueryRowContext(ctx, tx, `
+				SELECT 1 FROM archived_messages
+				WHERE id=? AND account_id=? AND source_receiver_id=? AND source_version=?
+				  AND uid_validity=? AND upstream_uid=? AND content_version=? AND content_path=?
+				  AND content_sha256=? AND content_state='available'
+				  AND NOT EXISTS (SELECT 1 FROM archive_eviction_intents WHERE message_id = archived_messages.id)
+				  AND NOT EXISTS (SELECT 1 FROM archive_file_gc_intents WHERE content_path = archived_messages.content_path)`,
+				content.reusedID, message.AccountID, message.ReceiverID, message.SourceVersion, int64(message.UIDValidity), int64(message.UID), content.version, content.path, content.sha256).Scan(&exists)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errStaleReusedArchiveContent
+			}
+			if err != nil {
+				return err
+			}
+		}
 		if content.path != "" {
 			contentState = archiveContentAvailable
 		} else if message.ContentState == archiveContentOversized {
@@ -457,13 +1014,19 @@ func (s *Store) persistArchivedMessagesTx(
 			content.sha256 = strings.ToLower(strings.TrimSpace(message.RawSHA256))
 		}
 		var archivedID int64
+		if content.version < 1 {
+			content.version = 1
+		}
+		messageID := sanitizePostgresText(message.MessageID)
+		searchText, searchBody, searchAttachments := s.inboxSearchProjection(message, content.path)
 		err = s.txQueryRowContext(ctx, tx, `
 			INSERT INTO archived_messages(
 				account_id, uid_validity, upstream_uid, message_id, internal_date, header_date,
 				from_json, to_json, cc_json, subject, content_path, content_bytes,
-				content_sha256, content_state, body_truncated, synced_at, created_at
-			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(account_id, uid_validity, upstream_uid) DO UPDATE SET
+				content_sha256, content_state, body_truncated, synced_at, created_at,source_receiver_id,source_version,parse_error,content_version,
+				search_text,search_body,search_has_attachment,search_version
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?,?,?, ?,?,?,?,1)
+			ON CONFLICT(account_id,source_receiver_id,source_version,uid_validity,upstream_uid) DO UPDATE SET
 				message_id = excluded.message_id,
 				internal_date = excluded.internal_date,
 				header_date = excluded.header_date,
@@ -471,486 +1034,149 @@ func (s *Store) persistArchivedMessagesTx(
 				to_json = excluded.to_json,
 				cc_json = excluded.cc_json,
 				subject = excluded.subject,
+				search_text = excluded.search_text,
+				search_body = CASE WHEN excluded.content_state = 'available' OR archived_messages.search_version = 0 THEN excluded.search_body ELSE archived_messages.search_body END,
+				search_has_attachment = CASE WHEN excluded.content_state = 'available' OR archived_messages.search_version = 0 THEN excluded.search_has_attachment ELSE archived_messages.search_has_attachment END,
+				search_version = 1,
 				content_path = CASE WHEN excluded.content_state = 'available' THEN excluded.content_path ELSE archived_messages.content_path END,
 				content_bytes = CASE WHEN excluded.content_state = 'available' OR archived_messages.content_bytes = 0 THEN excluded.content_bytes ELSE archived_messages.content_bytes END,
 				content_sha256 = CASE WHEN excluded.content_state = 'available' OR archived_messages.content_sha256 = '' THEN excluded.content_sha256 ELSE archived_messages.content_sha256 END,
 				content_state = CASE WHEN excluded.content_state = 'available' THEN excluded.content_state ELSE archived_messages.content_state END,
+				content_version = CASE WHEN excluded.content_state = 'available' THEN excluded.content_version ELSE archived_messages.content_version END,
 				body_truncated = excluded.body_truncated,
-				synced_at = excluded.synced_at
+				parse_error = excluded.parse_error,
+				synced_at = CASE WHEN excluded.synced_at > archived_messages.synced_at THEN excluded.synced_at ELSE archived_messages.synced_at + 1 END
+			WHERE excluded.content_state <> 'available' OR excluded.content_version > archived_messages.content_version
+				OR (excluded.content_version = archived_messages.content_version AND archived_messages.content_state = 'available' AND excluded.content_path = archived_messages.content_path)
 			RETURNING id`,
-			message.AccountID, int64(message.UIDValidity), int64(message.UID), sanitizePostgresText(message.MessageID),
+			message.AccountID, int64(message.UIDValidity), int64(message.UID), messageID,
 			timestamp(message.InternalDate), nullableTimestamp(message.HeaderDate), fromJSON, toJSON, ccJSON,
 			sanitizePostgresText(message.Subject), content.path, content.bytes, content.sha256, contentState,
-			message.BodyTruncated, timestamp(syncedAt), timestamp(syncedAt),
+			message.BodyTruncated, timestamp(syncedAt), timestamp(syncedAt), message.ReceiverID, message.SourceVersion, sanitizePostgresText(message.ParseError), content.version,
+			searchText, searchBody, searchAttachments,
 		).Scan(&archivedID)
 		if err != nil {
 			return fmt.Errorf("upsert archived message: %w", err)
 		}
+		if publication != nil && content.path != "" && content.reusedID == 0 {
+			// Count a replacement conservatively until the next database sum.
+			publication.addedBytes += content.bytes
+		}
 		aliasIDs := append([]int64(nil), message.AliasIDs...)
-		sort.Slice(aliasIDs, func(i, j int) bool { return aliasIDs[i] < aliasIDs[j] })
+		slices.Sort(aliasIDs)
 		otp := strings.TrimSpace(message.OTP)
 		if !domain.IsSixDigitOTP(otp) {
 			otp = ""
 		}
-		for index, aliasID := range aliasIDs {
-			if aliasID < 1 || index > 0 && aliasIDs[index-1] == aliasID {
-				return errors.New("archive message contains invalid or duplicate alias ID")
+		if len(slices.Compact(aliasIDs)) != len(aliasIDs) || aliasIDs[0] < 1 {
+			return errors.New("archive message contains invalid or duplicate alias ID")
+		}
+		pending := aliasIDs[:0]
+		for _, aliasID := range aliasIDs {
+			if publication != nil {
+				publication.aliases[aliasID] = struct{}{}
 			}
-			var exists int
-			err := s.txQueryRowContext(ctx, tx, `
-				SELECT 1 FROM alias_messages WHERE alias_id = ? AND message_id = ?`, aliasID, archivedID,
-			).Scan(&exists)
-			if err == nil {
+			// The link statement already checks the exact archived ID.
+			if messageID == "" && otp == "" {
+				pending = append(pending, aliasID)
 				continue
 			}
-			if err != sql.ErrNoRows {
-				return fmt.Errorf("check archived alias message: %w", err)
-			}
-			var nextUID int64
-			if err := s.txQueryRowContext(ctx, tx, `
-				UPDATE aliases SET mailbox_uid_next = mailbox_uid_next + 1
-				WHERE id = ? AND mailbox_uid_next < 4294967295
-				RETURNING mailbox_uid_next - 1`, aliasID,
-			).Scan(&nextUID); err != nil {
-				return fmt.Errorf("allocate alias mailbox UID: %w", err)
-			}
-			if _, err := s.txExecContext(ctx, tx, `
-				INSERT INTO alias_messages(alias_id, message_id, mailbox_uid, otp, created_at)
-				VALUES(?, ?, ?, ?, ?)`,
-				aliasID, archivedID, nextUID, otp, timestamp(message.InternalDate),
-			); err != nil {
-				return fmt.Errorf("link archived message to alias: %w", err)
-			}
-			if otp != "" {
-				if _, err := s.txExecContext(ctx, tx, `
-					UPDATE alias_messages SET otp = ''
-					WHERE alias_id = ? AND otp <> '' AND message_id NOT IN (
-						SELECT kept.message_id FROM alias_messages kept
-						JOIN archived_messages archived ON archived.id = kept.message_id
-						WHERE kept.alias_id = ? AND kept.otp <> ''
-						ORDER BY archived.internal_date DESC, archived.id DESC LIMIT ?
-					)`, aliasID, aliasID, maxOTPHistory,
-				); err != nil {
-					return fmt.Errorf("prune alias OTP history: %w", err)
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func (s *Store) EnforceMailArchiveLimit(ctx context.Context) error {
-	if s.mailArchiveDir == "" || s.mailArchiveLimit < 1 {
-		return nil
-	}
-	var used int64
-	if err := s.queryRowContext(ctx, `
-		SELECT COALESCE(SUM(content_bytes), 0)
-		FROM archived_messages WHERE content_state = 'available'`,
-	).Scan(&used); err != nil {
-		return fmt.Errorf("measure mail archive usage: %w", err)
-	}
-	if used <= s.mailArchiveLimit {
-		return nil
-	}
-	excess := used - s.mailArchiveLimit
-	type evictionCandidate struct {
-		id    int64
-		path  string
-		bytes int64
-	}
-	for excess > 0 {
-		rows, err := s.queryContext(ctx, `
-			SELECT id, content_path, content_bytes
-			FROM archived_messages
-			WHERE content_state = 'available'
-			ORDER BY internal_date, id
-			LIMIT 128`)
-		if err != nil {
-			return fmt.Errorf("select oldest archived content batch: %w", err)
-		}
-		batch := make([]evictionCandidate, 0, 128)
-		for rows.Next() {
-			var c evictionCandidate
-			if scanErr := rows.Scan(&c.id, &c.path, &c.bytes); scanErr != nil {
-				_ = rows.Close()
-				return fmt.Errorf("scan archived content candidate: %w", scanErr)
-			}
-			batch = append(batch, c)
-		}
-		if closeErr := rows.Close(); closeErr != nil {
-			return closeErr
-		}
-		if len(batch) == 0 {
-			return nil
-		}
-		progressed := false
-		for _, item := range batch {
-			if excess <= 0 {
-				break
-			}
-			path, ok := s.safeArchivePath(item.path)
-			if !ok {
-				return fmt.Errorf("evict archived content %d: unsafe content path", item.id)
-			}
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("evict archived content file %d: %w", item.id, err)
-			}
-			result, err := s.execContext(ctx, `
-				UPDATE archived_messages
-				SET content_path = '', content_state = 'evicted'
-				WHERE id = ? AND content_state = 'available'`, item.id,
-			)
+			handled, err := s.deduplicateAliasArchiveTx(ctx, tx, aliasID, archivedID, otp)
 			if err != nil {
-				return fmt.Errorf("evict archived content metadata: %w", err)
+				return fmt.Errorf("deduplicate archived alias message: %w", err)
 			}
-			if changed, _ := result.RowsAffected(); changed > 0 {
-				progressed = true
-				excess -= max(item.bytes, 1)
+			if !handled {
+				pending = append(pending, aliasID)
 			}
 		}
-		if !progressed {
-			return nil
+		added, err := s.linkArchiveAliasesTx(ctx, tx, publication, pending, archivedID, otp, timestamp(message.InternalDate))
+		if err != nil {
+			return fmt.Errorf("link archived message to alias: %w", err)
+		}
+		for _, aliasID := range added {
+			if err := s.enqueueAliasWebhookEventsTx(ctx, tx, aliasID, archivedID, otp != "", fromJSON, toJSON, ccJSON, message.Subject, s.now()); err != nil {
+				return fmt.Errorf("enqueue alias webhook events: %w", err)
+			}
 		}
 	}
 	return nil
 }
 
-// ReconcileMailArchive converts database rows whose published file vanished
-// into metadata-only placeholders without discarding their original size or
-// checksum. It is safe to run on every startup.
-func (s *Store) ReconcileMailArchive(ctx context.Context) error {
-	if err := s.reconcileMailArchiveQuarantines(ctx); err != nil {
-		return err
-	}
-	rows, err := s.queryContext(ctx, `
-		SELECT id, content_path, content_bytes
-		FROM archived_messages WHERE content_state = 'available'
-		ORDER BY id`)
-	if err != nil {
-		return fmt.Errorf("list archived content for reconciliation: %w", err)
-	}
-	type candidate struct {
-		id    int64
-		path  string
-		bytes int64
-	}
-	var missing []candidate
-	for rows.Next() {
-		var item candidate
-		if err := rows.Scan(&item.id, &item.path, &item.bytes); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("scan archived content for reconciliation: %w", err)
-		}
-		path, ok := s.safeArchivePath(item.path)
-		info, statErr := os.Stat(path)
-		if !ok || statErr != nil || !info.Mode().IsRegular() || info.Size() != item.bytes {
-			missing = append(missing, item)
-		}
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("close archived content reconciliation rows: %w", err)
-	}
-	for _, item := range missing {
-		if _, err := s.execContext(ctx, `
-			UPDATE archived_messages SET content_path = '', content_state = 'missing'
-			WHERE id = ? AND content_state = 'available'`, item.id); err != nil {
-			return fmt.Errorf("mark missing archived content: %w", err)
-		}
-	}
-	return nil
-}
-
-func (s *Store) reconcileMailArchiveQuarantines(ctx context.Context) error {
-	if s == nil || s.mailArchiveDir == "" {
-		return nil
-	}
-	entries, err := os.ReadDir(s.MailArchiveTempDir())
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("list account archive quarantines: %w", err)
-	}
-	for _, entry := range entries {
-		accountID, ok := archiveQuarantineAccountID(entry.Name())
-		if !ok || !entry.IsDir() {
-			continue
-		}
-		unlockArchive := s.lockMailArchiveAccount(accountID)
-		root := filepath.Join(s.MailArchiveTempDir(), entry.Name())
-		archived := filepath.Join(root, "archive")
-		original := filepath.Join(s.mailArchiveDir, fmt.Sprintf("account-%d", accountID))
-
-		var archivedRows int
-		queryErr := s.queryRowContext(ctx,
-			`SELECT COUNT(*) FROM archived_messages WHERE account_id = ?`, accountID,
-		).Scan(&archivedRows)
-		if queryErr != nil {
-			unlockArchive()
-			return fmt.Errorf("inspect quarantined account archive metadata: %w", queryErr)
-		}
-		originalInfo, statErr := os.Stat(original)
-		switch {
-		case statErr == nil:
-			if !originalInfo.IsDir() {
-				unlockArchive()
-				return errors.New("account mail archive path is not a directory")
-			}
-			// A live directory means a committed source generation has already
-			// published content. The quarantine is necessarily obsolete.
-			if err := os.RemoveAll(root); err != nil {
-				unlockArchive()
-				return fmt.Errorf("discard obsolete account archive quarantine: %w", err)
-			}
-		case errors.Is(statErr, os.ErrNotExist) && archivedRows == 0:
-			// The database-side reset committed before the process stopped.
-			if err := os.RemoveAll(root); err != nil {
-				unlockArchive()
-				return fmt.Errorf("discard committed account archive quarantine: %w", err)
-			}
-		case errors.Is(statErr, os.ErrNotExist):
-			// Metadata still references the previous source, so the SQL
-			// transaction rolled back and its files must be restored.
-			if err := os.Rename(archived, original); err != nil {
-				unlockArchive()
-				return fmt.Errorf("restore interrupted account archive quarantine: %w", err)
-			}
-			if err := os.Remove(root); err != nil && !errors.Is(err, os.ErrNotExist) {
-				unlockArchive()
-				return fmt.Errorf("remove restored account archive quarantine: %w", err)
-			}
-		default:
-			unlockArchive()
-			return fmt.Errorf("inspect account mail archive during reconciliation: %w", statErr)
-		}
-		unlockArchive()
-	}
-	return nil
-}
-
-func archiveQuarantineAccountID(name string) (int64, bool) {
-	remainder := strings.TrimPrefix(name, archiveSourceResetPrefix)
-	if remainder == name {
-		return 0, false
-	}
-	idText, _, ok := strings.Cut(remainder, "-")
-	if !ok {
-		return 0, false
-	}
-	accountID, err := strconv.ParseInt(idText, 10, 64)
-	return accountID, err == nil && accountID > 0
-}
-
-func (s *Store) safeArchivePath(relative string) (string, bool) {
-	if s.mailArchiveDir == "" || relative == "" || filepath.IsAbs(relative) {
-		return "", false
-	}
-	root := filepath.Clean(s.mailArchiveDir)
-	path := filepath.Clean(filepath.Join(root, filepath.FromSlash(relative)))
-	separator := string(os.PathSeparator)
-	if path != root && !strings.HasPrefix(path, root+separator) {
-		return "", false
-	}
-	return path, true
-}
-
-func (s *Store) ReadArchivedContent(message domain.ArchivedMailboxMessage) ([]byte, error) {
-	file, err := s.OpenArchivedContent(message)
+func (s *Store) linkArchiveAliasesTx(ctx context.Context, tx *sql.Tx, publication *archivePublicationTx, ids []int64, messageID int64, otp string, createdAt int64) ([]int64, error) {
+	// Existing links may belong to other aliases sharing this publication. Their
+	// metadata changed too, but only newly inserted links emit webhook events.
+	rows, err := s.txQueryContext(ctx, tx, `
+		WITH existing AS (
+			SELECT alias_id FROM alias_messages WHERE message_id=$2
+		), candidates AS (
+			SELECT a.id, ($3::text <> '' AND (a.mailbox_uid_next > $5 OR
+			       (SELECT count(*) FROM alias_messages am WHERE am.alias_id=a.id AND am.otp<>'') >= $5)) AS may_exceed
+			FROM aliases a
+			WHERE a.id=ANY($1::bigint[]) AND a.mailbox_uid_next < 4294967295
+			  AND NOT EXISTS (SELECT FROM existing e WHERE e.alias_id=a.id)
+			ORDER BY a.id FOR UPDATE OF a
+		), allocated AS (
+			UPDATE aliases a SET mailbox_uid_next=a.mailbox_uid_next+1
+			FROM candidates c WHERE a.id=c.id
+			RETURNING a.id, a.mailbox_uid_next-1 AS uid, c.may_exceed
+		), inserted AS (
+			INSERT INTO alias_messages(alias_id,message_id,mailbox_uid,otp,created_at)
+			SELECT id,$2,uid,$3,$4 FROM allocated
+			RETURNING alias_id
+		)
+		SELECT i.alias_id,true,a.may_exceed FROM inserted i JOIN allocated a ON a.id=i.alias_id
+		UNION ALL SELECT alias_id,false,false FROM existing
+		ORDER BY alias_id`, ids, messageID, otp, createdAt, maxOTPHistory)
 	if err != nil {
 		return nil, err
-	}
-	defer file.Close()
-	return io.ReadAll(file)
-}
-
-func (s *Store) OpenArchivedContent(message domain.ArchivedMailboxMessage) (*os.File, error) {
-	path, ok := s.safeArchivePath(message.ContentPath)
-	if !ok || message.ContentState != archiveContentAvailable {
-		return nil, ErrNotFound
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			s.markArchivedContentMissing(message.ID)
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() != message.ContentBytes {
-		_ = file.Close()
-		s.markArchivedContentMissing(message.ID)
-		return nil, errors.New("archived message content size mismatch")
-	}
-	digest := sha256.New()
-	if _, err := io.Copy(digest, file); err != nil || hex.EncodeToString(digest.Sum(nil)) != message.ContentSHA256 {
-		_ = file.Close()
-		s.markArchivedContentMissing(message.ID)
-		return nil, errors.New("archived message content checksum mismatch")
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		_ = file.Close()
-		return nil, err
-	}
-	return file, nil
-}
-
-func (s *Store) markArchivedContentMissing(id int64) {
-	if id < 1 {
-		return
-	}
-	_, _ = s.execContext(context.Background(), `
-		UPDATE archived_messages SET content_path = '', content_state = 'missing'
-		WHERE id = ? AND content_state = 'available'`, id)
-}
-
-const archivedMailboxColumns = `
-	m.id, am.alias_id, am.mailbox_uid, al.mailbox_uid_validity,
-	m.message_id, m.internal_date, m.header_date, m.from_json, m.to_json, m.cc_json,
-	m.subject, m.content_path, m.content_bytes, m.content_sha256, m.content_state,
-	am.otp, m.body_truncated, m.created_at`
-
-func (s *Store) ListArchivedMailboxMessages(ctx context.Context, aliasID int64) ([]domain.ArchivedMailboxMessage, error) {
-	rows, err := s.queryContext(ctx, `
-		SELECT `+archivedMailboxColumns+`
-		FROM alias_messages am
-		JOIN aliases al ON al.id = am.alias_id
-		JOIN archived_messages m ON m.id = am.message_id
-		WHERE am.alias_id = ? ORDER BY am.mailbox_uid`, aliasID,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("list archived mailbox messages: %w", err)
 	}
 	defer rows.Close()
-	var result []domain.ArchivedMailboxMessage
+	added := make([]int64, 0, len(ids))
+	var prune []int64
+	missing := len(ids)
 	for rows.Next() {
-		message, err := scanArchivedMailboxMessage(rows)
-		if err != nil {
+		var id int64
+		var inserted, mayExceed bool
+		if err := rows.Scan(&id, &inserted, &mayExceed); err != nil {
 			return nil, err
 		}
-		result = append(result, message)
-	}
-	return result, rows.Err()
-}
-
-func (s *Store) GetArchivedMailboxMessage(ctx context.Context, aliasID int64, mailboxUID uint32) (domain.ArchivedMailboxMessage, error) {
-	return scanArchivedMailboxMessage(s.queryRowContext(ctx, `
-		SELECT `+archivedMailboxColumns+`
-		FROM alias_messages am
-		JOIN aliases al ON al.id = am.alias_id
-		JOIN archived_messages m ON m.id = am.message_id
-		WHERE am.alias_id = ? AND am.mailbox_uid = ?`, aliasID, int64(mailboxUID),
-	))
-}
-
-func scanArchivedMailboxMessage(scanner rowScanner) (domain.ArchivedMailboxMessage, error) {
-	var message domain.ArchivedMailboxMessage
-	var mailboxUID, uidValidity int64
-	var internalDate, createdAt int64
-	var headerDate sql.NullInt64
-	var fromJSON, toJSON, ccJSON string
-	if err := scanner.Scan(
-		&message.ID, &message.AliasID, &mailboxUID, &uidValidity,
-		&message.MessageID, &internalDate, &headerDate, &fromJSON, &toJSON, &ccJSON,
-		&message.Subject, &message.ContentPath, &message.ContentBytes, &message.ContentSHA256,
-		&message.ContentState, &message.OTP, &message.BodyTruncated, &createdAt,
-	); err != nil {
-		if err == sql.ErrNoRows {
-			return domain.ArchivedMailboxMessage{}, ErrNotFound
+		if inserted {
+			added = append(added, id)
+			if otp != "" && mayExceed {
+				prune = append(prune, id)
+			}
+			missing--
+		} else {
+			if publication != nil {
+				publication.aliases[id] = struct{}{}
+			}
+			if _, ok := slices.BinarySearch(ids, id); ok {
+				missing--
+			}
 		}
-		return domain.ArchivedMailboxMessage{}, fmt.Errorf("scan archived mailbox message: %w", err)
-	}
-	if mailboxUID < 1 || mailboxUID > int64(^uint32(0)) || uidValidity < 1 || uidValidity > int64(^uint32(0)) {
-		return domain.ArchivedMailboxMessage{}, errors.New("archived mailbox UID state is invalid")
-	}
-	message.MailboxUID = uint32(mailboxUID)
-	message.UIDValidity = uint32(uidValidity)
-	message.InternalDate = timeFromTimestamp(internalDate)
-	message.HeaderDate = timePtr(headerDate)
-	message.ArchivedAt = timeFromTimestamp(createdAt)
-	if err := json.Unmarshal([]byte(fromJSON), &message.From); err != nil {
-		return domain.ArchivedMailboxMessage{}, err
-	}
-	if err := json.Unmarshal([]byte(toJSON), &message.To); err != nil {
-		return domain.ArchivedMailboxMessage{}, err
-	}
-	if err := json.Unmarshal([]byte(ccJSON), &message.CC); err != nil {
-		return domain.ArchivedMailboxMessage{}, err
-	}
-	return message, nil
-}
-
-func (s *Store) ListAliasOTPs(ctx context.Context, aliasID int64, limit int) ([]domain.OTPRecord, error) {
-	if limit < 1 || limit > maxOTPHistory {
-		limit = maxOTPHistory
-	}
-	rows, err := s.queryContext(ctx, `
-		SELECT am.otp, m.internal_date
-		FROM alias_messages am
-		JOIN archived_messages m ON m.id = am.message_id
-		WHERE am.alias_id = ? AND am.otp <> ''
-		ORDER BY am.created_at DESC, am.message_id DESC LIMIT ?`, aliasID, min(limit+8, maxOTPHistory),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("list alias OTP history: %w", err)
-	}
-	defer rows.Close()
-	result := make([]domain.OTPRecord, 0, limit)
-	for rows.Next() {
-		var record domain.OTPRecord
-		var timestampValue int64
-		if err := rows.Scan(&record.OTP, &timestampValue); err != nil {
-			return nil, fmt.Errorf("scan alias OTP history: %w", err)
-		}
-		if !domain.IsSixDigitOTP(record.OTP) || len(result) >= limit {
-			continue
-		}
-		record.Time = timeFromTimestamp(timestampValue)
-		result = append(result, record)
-	}
-	return result, rows.Err()
-}
-
-// GetLatestAliasOTPAfter returns the newest valid OTP strictly after after.
-func (s *Store) GetLatestAliasOTPAfter(ctx context.Context, aliasID int64, after time.Time) (domain.OTPRecord, error) {
-	validOTP := `length(am.otp) = 6 AND am.otp NOT GLOB '*[^0-9]*'`
-	if s.dialect == dialectPostgres {
-		validOTP = `am.otp ~ '^[0-9]{6}$'`
-	}
-	rows, err := s.queryContext(ctx, `
-		SELECT am.otp, m.internal_date
-		FROM alias_messages am
-		JOIN archived_messages m ON m.id = am.message_id
-		WHERE am.alias_id = ? AND am.otp <> '' AND `+validOTP+` AND m.internal_date > ?
-		ORDER BY m.internal_date DESC, m.id DESC LIMIT 1`, aliasID, timestamp(after))
-	if err != nil {
-		return domain.OTPRecord{}, fmt.Errorf("get latest alias OTP: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var record domain.OTPRecord
-		var timestampValue int64
-		if err := rows.Scan(&record.OTP, &timestampValue); err != nil {
-			return domain.OTPRecord{}, fmt.Errorf("scan latest alias OTP: %w", err)
-		}
-		record.Time = timeFromTimestamp(timestampValue)
-		return record, nil
 	}
 	if err := rows.Err(); err != nil {
-		return domain.OTPRecord{}, fmt.Errorf("read latest alias OTP: %w", err)
+		return nil, err
 	}
-	return domain.OTPRecord{}, ErrNotFound
-}
-
-func (s *Store) MailArchiveStats(ctx context.Context) (ArchiveStats, error) {
-	stats := ArchiveStats{ContentLimit: s.mailArchiveLimit}
-	if err := s.queryRowContext(ctx, `
-		SELECT COALESCE(SUM(CASE WHEN content_state = 'available' THEN content_bytes ELSE 0 END), 0), COUNT(*),
-		       COALESCE(SUM(CASE WHEN content_state = 'evicted' THEN 1 ELSE 0 END), 0)
-		FROM archived_messages`,
-	).Scan(&stats.ContentBytes, &stats.MessageCount, &stats.EvictedCount); err != nil {
-		return ArchiveStats{}, fmt.Errorf("read mail archive stats: %w", err)
+	if missing != 0 {
+		return nil, fmt.Errorf("allocate alias mailbox UID: %w", sql.ErrNoRows)
 	}
-	return stats, nil
+	// A second statement sees the inserts, including a late message that may
+	// itself fall outside the history window.
+	if len(prune) > 0 {
+		if _, err := s.txExecContext(ctx, tx, `
+			WITH ranked AS (
+				SELECT am.alias_id, am.message_id, row_number() OVER (
+					PARTITION BY am.alias_id ORDER BY m.internal_date DESC, m.id DESC
+				) AS pos
+				FROM alias_messages am JOIN archived_messages m ON m.id=am.message_id
+				WHERE am.alias_id=ANY($1::bigint[]) AND am.otp<>''
+			)
+			UPDATE alias_messages am SET otp=''
+			FROM ranked r WHERE r.pos>$2 AND am.alias_id=r.alias_id AND am.message_id=r.message_id`,
+			prune, maxOTPHistory); err != nil {
+			return nil, fmt.Errorf("prune alias OTP history: %w", err)
+		}
+	}
+	return added, nil
 }

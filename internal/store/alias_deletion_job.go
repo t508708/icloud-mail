@@ -12,8 +12,6 @@ import (
 	"icloud-api/internal/domain"
 
 	"github.com/jackc/pgx/v5/pgconn"
-	"modernc.org/sqlite"
-	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // ErrAliasDeletionJobConflict covers duplicate job IDs, an existing active job
@@ -22,7 +20,14 @@ var ErrAliasDeletionJobConflict = errors.New("alias deletion job conflict")
 
 const maxAliasDeletionJobItems = 1000
 
-const aliasDeletionJobColumns = `id, admin_id, request_id, status, items_json, created_at, updated_at`
+const aliasDeletionJobColumns = `id, admin_id, request_id, status, items_json, created_at, started_at, updated_at`
+
+func aliasDeletionStartedTimestamp(job domain.AliasDeletionJob) int64 {
+	if job.StartedAt != nil && !job.StartedAt.IsZero() {
+		return timestamp(*job.StartedAt)
+	}
+	return 0
+}
 
 // CreateAliasDeletionJob records a bounded progress snapshot. Callers normally
 // supply both timestamps; omitted timestamps default to the creation time.
@@ -42,10 +47,10 @@ func (s *Store) CreateAliasDeletionJob(ctx context.Context, job domain.AliasDele
 		job.UpdatedAt = job.CreatedAt
 	}
 	_, err = s.execContext(ctx, `
-		INSERT INTO alias_deletion_jobs(id, admin_id, request_id, status, items_json, created_at, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO alias_deletion_jobs(id, admin_id, request_id, status, items_json, created_at, started_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
 		job.ID, job.AdminID, job.RequestID, job.Status, itemsJSON,
-		timestamp(job.CreatedAt), timestamp(job.UpdatedAt))
+		timestamp(job.CreatedAt), aliasDeletionStartedTimestamp(job), timestamp(job.UpdatedAt))
 	if err != nil {
 		return fmt.Errorf("create alias deletion job: %w", aliasDeletionJobWriteError(err))
 	}
@@ -94,10 +99,12 @@ func (s *Store) SaveAliasDeletionJob(ctx context.Context, job domain.AliasDeleti
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	startedTs := aliasDeletionStartedTimestamp(job)
 	result, err := s.txExecContext(ctx, tx, `
-		UPDATE alias_deletion_jobs SET items_json = ?, status = ?, updated_at = ?
+		UPDATE alias_deletion_jobs
+		SET items_json = ?, status = ?, started_at = CASE WHEN started_at = 0 AND CAST(? AS BIGINT) > 0 THEN CAST(? AS BIGINT) ELSE started_at END, updated_at = ?
 		WHERE id = ? AND admin_id = ? AND status IN ('queued', 'running')`,
-		itemsJSON, job.Status, timestamp(job.UpdatedAt), job.ID, job.AdminID)
+		itemsJSON, job.Status, startedTs, startedTs, timestamp(job.UpdatedAt), job.ID, job.AdminID)
 	if err != nil {
 		return fmt.Errorf("save alias deletion job: %w", aliasDeletionJobWriteError(err))
 	}
@@ -125,6 +132,9 @@ func (s *Store) SaveAliasDeletionJob(ctx context.Context, job domain.AliasDeleti
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit alias deletion job save: %w", aliasDeletionJobWriteError(err))
 	}
+	if audit != nil {
+		s.publishAuditEvent(*audit)
+	}
 	return nil
 }
 
@@ -144,9 +154,9 @@ func (s *Store) InterruptAliasDeletionJobs(ctx context.Context) error {
 func scanAliasDeletionJob(scanner rowScanner) (domain.AliasDeletionJob, error) {
 	var job domain.AliasDeletionJob
 	var itemsJSON string
-	var createdAt, updatedAt int64
+	var createdAt, startedAt, updatedAt int64
 	if err := scanner.Scan(&job.ID, &job.AdminID, &job.RequestID, &job.Status,
-		&itemsJSON, &createdAt, &updatedAt); err != nil {
+		&itemsJSON, &createdAt, &startedAt, &updatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.AliasDeletionJob{}, ErrNotFound
 		}
@@ -159,6 +169,10 @@ func scanAliasDeletionJob(scanner rowScanner) (domain.AliasDeletionJob, error) {
 		job.Items = []domain.AliasDeletionJobItem{}
 	}
 	job.CreatedAt = timeFromTimestamp(createdAt)
+	if startedAt > 0 {
+		started := timeFromTimestamp(startedAt)
+		job.StartedAt = &started
+	}
 	job.UpdatedAt = timeFromTimestamp(updatedAt)
 	return job, nil
 }
@@ -211,19 +225,15 @@ func normalizeAliasDeletionJob(job domain.AliasDeletionJob) (domain.AliasDeletio
 	return job, itemsJSON, nil
 }
 
-// Use driver error codes, never message matching: foreign-key violations,
+// Use driver error codes, never untyped message matching: foreign-key violations,
 // storage failures and unrelated constraints are not retry/idempotency conflicts.
 func aliasDeletionJobWriteError(err error) error {
+	if err == nil {
+		return nil
+	}
 	var postgresErr *pgconn.PgError
 	if errors.As(err, &postgresErr) && postgresErr.Code == "23505" {
 		return ErrAliasDeletionJobConflict
-	}
-	var sqliteErr *sqlite.Error
-	if errors.As(err, &sqliteErr) {
-		switch sqliteErr.Code() {
-		case sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY, sqlite3.SQLITE_CONSTRAINT_UNIQUE:
-			return ErrAliasDeletionJobConflict
-		}
 	}
 	return err
 }

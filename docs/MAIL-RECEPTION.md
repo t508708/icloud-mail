@@ -35,11 +35,11 @@ Apple 管理与 IMAP 读取使用独立的主号执行锁。Apple 操作继续�
 
 邮件发布在本地事务中锁定账户行，核验从同一次账户读取取得的邮箱配置与通道版本，逐项重新核验观察过的 alias 身份。只移除已删除、停用或期间改变的 alias 关联，不丢弃其他地址的整批归档；完全失去有效归属的正文不入库并清理暂存文件。新加入但未观察到的 alias 不标记同步成功。游标仍与保留的归档一起原子提交，不回退。
 
-主号配置版本复用已有 mailbox settings 与 mail transport 的持久化修订，区别于随 alias 增删而变化的账户 updated_at。alias 使用新增的 `alias_receive_revisions` 表及启停触发器；SQLite/PostgreSQL 迁移一致、幂等，旧 alias 默认修订 0，无需回填。最近访问、备注、分组或单邮箱凭据轮换不会误丢新邮件，启停后切回仍会排除旧观察。密码、来源、主号启停与通道变化使旧网络观察失效，纯主号名称变化不使收件失效。失败状态也按同一配置观察核验，避免旧密码失败覆盖新配置。
+主号配置版本复用已有 mailbox settings 与 mail transport 的持久化修订，区别于随 alias 增删而变化的账户 updated_at。alias 使用新增的 `alias_receive_revisions` 表及启停触发器；PostgreSQL 迁移可重复执行，旧 alias 默认修订 0，无需回填。最近访问、备注、分组或单邮箱凭据轮换不会误丢新邮件，启停后切回仍会排除旧观察。密码、来源、主号启停与通道变化使旧网络观察失效，纯主号名称变化不使收件失效。失败状态也按同一配置观察核验，避免旧密码失败覆盖新配置。
 
 Pool 接受退役时仍立即关闭 retiring lease 的取码、续期、释放与再次领取。未知 Apple 删除结果继续 review / interrupted，不自动重放；远端确认和本地退休收口语义不变。旧管理批量删除、严格完整地址优先与同域 root+tag 归属保持原合同。
 
-离线 TLS IMAP 集成用阻塞 BODY.PEEK 的 fixture 验证退役可在真实协议读取未完成时收口，随后 survivor 的 +tag 邮件正常归档；同时覆盖完整 + 地址优先、未知 root / 不同域名跳过，以及 retiring / retired Pool 取码关闭。公开文档由 `internal/httpserver/docs.html` 内置提供，修改 Markdown 本身不会更新 `/docs/`，需重新构建网关。
+退役期间应检查未完成的 BODY.PEEK 读取、其他邮箱的 `+tag` 新信归档、完整地址优先匹配、未知 root 与不同域名跳过，以及 retiring / retired 状态下停止 Pool 取码。公开文档由 `internal/httpserver/docs.html` 内置提供，修改 Markdown 本身不会更新 `/docs/`，需重新构建网关。
 
 ## 控制面板
 
@@ -50,10 +50,6 @@ Pool 接受退役时仍立即关闭 retiring lease 的取码、续期、释放�
 - 服务端依据 Vite manifest，在首屏 HTML 中仅预载目标页面的本地 JS/CSS 依赖，减少入口脚本到页面脚本的串行发现；不预取其他页面或邮箱 API。没有 manifest 的旧前端产物继续兼容。
 
 ## 验证
-
-```sh
-flock .local/project-heavy.lock env GOMAXPROCS=2 GOMEMLIMIT=512MiB go test -p 1 -parallel 2 ./internal/mail ./internal/store ./internal/syncer ./internal/httpserver -run 'TestFetchActive|TestFetchAliasIncremental|TestAliasMailboxSync|TestAliasDemand|TestPoolLeaseCodeDemand|TestActiveReceiver' -count=1
-```
 
 上线后分别记录冷启动、热缓存、不同 root 并发与新信通知后的取件耗时；检查实际 IMAP 登录/正文读取数量，而非只检查 HTTP 200。
 

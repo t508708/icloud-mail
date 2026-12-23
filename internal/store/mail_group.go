@@ -139,29 +139,14 @@ func (s *Store) DeleteMailGroup(ctx context.Context, id int64) error {
 		return fmt.Errorf("begin mail group deletion: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if s.dialect == dialectSQLite {
-		result, lockErr := s.txExecContext(ctx, tx,
-			`UPDATE mail_groups SET name_key = name_key WHERE id = ?`, id)
-		if lockErr != nil {
-			return fmt.Errorf("lock mail group for deletion: %w", lockErr)
-		}
-		affected, rowsErr := result.RowsAffected()
-		if rowsErr != nil {
-			return fmt.Errorf("read mail group deletion lock result: %w", rowsErr)
-		}
-		if affected == 0 {
+	var exists int
+	if lockErr := s.txQueryRowContext(ctx, tx,
+		`SELECT 1 FROM mail_groups WHERE id = ? FOR UPDATE`, id,
+	).Scan(&exists); lockErr != nil {
+		if errors.Is(lockErr, sql.ErrNoRows) {
 			return ErrNotFound
 		}
-	} else {
-		var exists int
-		if lockErr := s.txQueryRowContext(ctx, tx,
-			`SELECT 1 FROM mail_groups WHERE id = ? FOR UPDATE`, id,
-		).Scan(&exists); lockErr != nil {
-			if errors.Is(lockErr, sql.ErrNoRows) {
-				return ErrNotFound
-			}
-			return fmt.Errorf("lock mail group for deletion: %w", lockErr)
-		}
+		return fmt.Errorf("lock mail group for deletion: %w", lockErr)
 	}
 	if err := s.lockMailGroupAliasesForDelete(ctx, tx, id); err != nil {
 		return err
@@ -286,9 +271,6 @@ func (s *Store) SetAliasesGroup(ctx context.Context, aliasIDs []int64, groupID *
 }
 
 func (s *Store) lockMailGroupAliasesForDelete(ctx context.Context, tx *sql.Tx, groupID int64) error {
-	if s.dialect != dialectPostgres {
-		return nil
-	}
 	rows, err := s.txQueryContext(ctx, tx,
 		`SELECT id FROM aliases WHERE group_id = ? ORDER BY id FOR UPDATE`, groupID)
 	if err != nil {
@@ -314,9 +296,6 @@ func (s *Store) lockAliasesForBatchGroupMove(
 	idArgs []any,
 	want int,
 ) error {
-	if s.dialect != dialectPostgres {
-		return nil
-	}
 	query := `SELECT id FROM aliases WHERE id IN (` + strings.Join(placeholders, ",") + `) ORDER BY id FOR UPDATE`
 	rows, err := s.txQueryContext(ctx, tx, query, idArgs...)
 	if err != nil {
@@ -341,25 +320,7 @@ func (s *Store) lockAliasesForBatchGroupMove(
 }
 
 // lockMailGroupForMove keeps the target alive until the alias update commits.
-// PostgreSQL can lock the referenced key directly. SQLite deferred
-// transactions need a harmless write first so a concurrent delete cannot slip
-// between the existence check and the alias update.
 func (s *Store) lockMailGroupForMove(ctx context.Context, tx *sql.Tx, groupID int64) error {
-	if s.dialect == dialectSQLite {
-		result, err := s.txExecContext(ctx, tx,
-			`UPDATE mail_groups SET name_key = name_key WHERE id = ?`, groupID)
-		if err != nil {
-			return fmt.Errorf("lock mail group for move: %w", err)
-		}
-		affected, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("read mail group lock result: %w", err)
-		}
-		if affected == 0 {
-			return ErrMailGroupNotFound
-		}
-		return nil
-	}
 
 	var exists int
 	if err := s.txQueryRowContext(ctx, tx,

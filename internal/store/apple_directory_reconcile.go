@@ -37,7 +37,7 @@ func (s *Store) ReconcileAppleDirectory(ctx context.Context, expected domain.Acc
 	if err != nil {
 		return 0, err
 	}
-	current, err := scanAccount(s.txQueryRowContext(ctx, tx, `SELECT `+accountColumns+` FROM accounts a WHERE a.id=?`, expected.ID))
+	current, err := scanAccount(s.txQueryRowContext(ctx, tx, `SELECT `+accountColumns+accountJoins+` WHERE a.id=?`, expected.ID))
 	if err != nil {
 		return 0, err
 	}
@@ -97,6 +97,9 @@ func (s *Store) ReconcileAppleDirectory(ctx context.Context, expected domain.Acc
 		// Close all live capabilities before cascading the alias and pool member.
 		if _, err := s.txExecContext(ctx, tx, `UPDATE pool_leases SET state='retired',updated_at=?
 			WHERE alias_id=? AND state IN ('leased','used','retiring')`, now, item.id); err != nil {
+			return 0, err
+		}
+		if err := s.recordRetiredPoolAliasAddressTx(ctx, tx, item.id, now); err != nil {
 			return 0, err
 		}
 		if _, err := s.txExecContext(ctx, tx, `UPDATE pool_alias_retirement_job_items SET state='retired',

@@ -64,7 +64,8 @@ func (s *Server) adminAPIDeleteAliases(c *gin.Context) {
 	}
 
 	adminSession := mustSession(c)
-	if s.hmeSync == nil {
+	hme := s.hmeSyncSnapshot()
+	if hme == nil {
 		s.adminAPIFinishBatchAliasDeleteFailure(c, adminSession, adminAPIAppleServiceUnavailable())
 		return
 	}
@@ -73,16 +74,16 @@ func (s *Server) adminAPIDeleteAliases(c *gin.Context) {
 			writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "async 必须为 1")
 			return
 		}
-		s.adminAPIStartAliasDeletionJob(c, adminSession, input)
+		s.adminAPIStartAliasDeletionJob(c, adminSession, input, hme)
 		return
 	}
 
-	aliases, ok := s.adminAPIPreflightAliasBatchDelete(c, adminSession, input.AliasIDs)
+	aliases, ok := s.adminAPIPreflightAliasBatchDelete(c, adminSession, input.AliasIDs, hme)
 	if !ok {
 		return
 	}
 
-	outcomes, runErr := s.adminAPIRunAliasBatchDelete(c.Request.Context(), input.AliasIDs)
+	outcomes, runErr := adminAPIRunAliasBatchDelete(c.Request.Context(), input.AliasIDs, hme)
 	if runErr != nil && len(outcomes) == 0 {
 		outcomes = make([]hmesync.AliasDeletionOutcome, 0, len(input.AliasIDs))
 		for _, aliasID := range input.AliasIDs {
@@ -140,6 +141,7 @@ func (s *Server) adminAPIPreflightAliasBatchDelete(
 	c *gin.Context,
 	adminSession domain.Session,
 	aliasIDs []int64,
+	hme HMESyncService,
 ) (map[int64]domain.Alias, bool) {
 	aliases := make(map[int64]domain.Alias, len(aliasIDs))
 	accounts := make(map[int64]domain.Account)
@@ -200,10 +202,20 @@ func (s *Server) adminAPIPreflightAliasBatchDelete(
 			return nil, false
 		}
 
-		info, err := s.hmeSync.GetSession(c.Request.Context(), accountID)
+		info, err := hme.GetSession(c.Request.Context(), accountID)
 		if err != nil {
 			s.adminAPIFinishBatchAliasDeleteFailure(c, adminSession, classifyAdminAPIAppleError(err))
 			return nil, false
+		}
+		if connection, ok := hme.(hmeConnectionService); ok && info.Status != hmesync.StatusAuthenticated {
+			state, err := connection.GetHMEConnection(c.Request.Context(), accountID)
+			if err != nil {
+				s.adminAPIFinishBatchAliasDeleteFailure(c, adminSession, classifyAdminAPIAppleError(err))
+				return nil, false
+			}
+			if state.AutoConnectCapable {
+				continue
+			}
 		}
 		switch info.Status {
 		case hmesync.StatusAuthenticated:
@@ -220,11 +232,12 @@ func (s *Server) adminAPIPreflightAliasBatchDelete(
 	return aliases, true
 }
 
-func (s *Server) adminAPIRunAliasBatchDelete(
+func adminAPIRunAliasBatchDelete(
 	ctx context.Context,
 	aliasIDs []int64,
+	hme HMESyncService,
 ) ([]hmesync.AliasDeletionOutcome, error) {
-	if batch, ok := s.hmeSync.(HMEBatchDeletionService); ok {
+	if batch, ok := hme.(HMEBatchDeletionService); ok {
 		return batch.DeleteAliases(ctx, aliasIDs)
 	}
 	outcomes := make([]hmesync.AliasDeletionOutcome, 0, len(aliasIDs))
@@ -235,7 +248,7 @@ func (s *Server) adminAPIRunAliasBatchDelete(
 		}
 		outcomes = append(outcomes, hmesync.AliasDeletionOutcome{
 			AliasID: aliasID,
-			Err:     s.hmeSync.DeleteAlias(ctx, aliasID),
+			Err:     hme.DeleteAlias(ctx, aliasID),
 		})
 	}
 	return outcomes, nil

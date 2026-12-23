@@ -10,10 +10,12 @@ import (
 	"net/mail"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"icloud-api/internal/apple"
 	"icloud-api/internal/domain"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/secure"
 	"icloud-api/internal/store"
 )
@@ -48,20 +50,161 @@ const (
 	autoCreateSavingResultPercent           = 95
 )
 
+type AntiBanGuard interface {
+	IsPanicStopActive(context.Context) bool
+	IsAccountRiskFrozen(context.Context, int64) bool
+	CheckAntiBanGuard(context.Context, domain.Account, bool) error
+	RecordAccountRiskOutcome(context.Context, domain.Account, string, error)
+}
+
+func WithAntiBanGuard(guard AntiBanGuard) Option {
+	return func(service *Service) {
+		service.SetAntiBanGuard(guard)
+	}
+}
+
+func (s *Service) SetAntiBanGuard(guard AntiBanGuard) {
+	if s == nil {
+		return
+	}
+	s.antiBanMu.Lock()
+	s.antiBanGuard = guard
+	s.antiBanMu.Unlock()
+}
+
+func (s *Service) antiBan() AntiBanGuard {
+	if s == nil {
+		return nil
+	}
+	s.antiBanMu.RLock()
+	guard := s.antiBanGuard
+	s.antiBanMu.RUnlock()
+	return guard
+}
+
+func (s *Service) isPanicStopActive(ctx context.Context) bool {
+	guard := s.antiBan()
+	return guard != nil && guard.IsPanicStopActive(ctx)
+}
+
+func (s *Service) isAccountRiskFrozen(ctx context.Context, accountID int64) bool {
+	guard := s.antiBan()
+	return guard != nil && guard.IsAccountRiskFrozen(ctx, accountID)
+}
+
+func (s *Service) accountRiskSchedule(ctx context.Context, id int64) (time.Time, bool, error) {
+	guard := s.antiBan()
+	reader, ok := guard.(interface {
+		AccountRiskState(context.Context, int64) (domain.AccountRiskState, error)
+	})
+	if !ok {
+		if guard != nil && guard.IsAccountRiskFrozen(ctx, id) {
+			return time.Time{}, true, nil
+		}
+		return time.Time{}, false, nil
+	}
+	state, err := reader.AccountRiskState(ctx, id)
+	if err != nil || !state.IsFrozen(s.now()) {
+		return time.Time{}, false, err
+	}
+	return store.AccountRiskResumeAt(state), state.FrozenUntil == nil, nil
+}
+
+func (s *Service) BackgroundEgressRoute(ctx context.Context, id int64) (string, error) {
+	account, err := s.repo.GetAccount(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	proxyCtx, err := s.accountProxyForAccount(ctx, account)
+	if err != nil {
+		return "", err
+	}
+	cfg, _ := apple.ProxyConfigFromContext(proxyCtx)
+	return netproxy.EgressRouteKey(cfg)
+}
+
+const CodeSelfHealIsolated = "ACCOUNT_SELF_HEAL_ISOLATED"
+
+var ErrSelfHealIsolated = errors.New("account self-heal isolated")
+
+func isScheduledAutoCreation(ctx context.Context, probe bool) bool {
+	return !probe && !netproxy.ManualEgress(ctx) && domain.ScheduledCreationChannel(ctx) != ""
+}
+
+func (s *Service) checkScheduledSelfHealIsolation(ctx context.Context, accountID int64, probe bool) error {
+	if !isScheduledAutoCreation(ctx, probe) {
+		return nil
+	}
+	reader, ok := s.repo.(interface {
+		GetAccountSelfHealState(context.Context, int64) (string, error)
+	})
+	if !ok {
+		return nil
+	}
+	check := func() error {
+		state, err := reader.GetAccountSelfHealState(ctx, accountID)
+		if err != nil {
+			return err
+		}
+		switch state {
+		case "quarantined", "probing", "manual_required":
+			return wrapError(CodeSelfHealIsolated, ErrSelfHealIsolated, nil)
+		default:
+			return nil
+		}
+	}
+	if s.locker != nil {
+		return s.locker.WithAccountLock(ctx, accountID, check)
+	}
+	return check()
+}
+
+func (s *Service) checkAntiBanGuard(ctx context.Context, account domain.Account, writeOp bool) error {
+	guard := s.antiBan()
+	if guard == nil {
+		return nil
+	}
+	return guard.CheckAntiBanGuard(ctx, account, writeOp)
+}
+
+func (s *Service) recordAntiBanRisk(ctx context.Context, account domain.Account, region string, err error) {
+	if err == nil {
+		return
+	}
+	guard := s.antiBan()
+	if guard == nil {
+		return
+	}
+	guard.RecordAccountRiskOutcome(ctx, account, region, err)
+}
+
+func (s *Service) isDefinitelyUnstartedNativeCreateError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrAccountDisabled) || errors.Is(err, store.ErrAccountDisabled) ||
+		errors.Is(err, store.ErrAliasLimit) || errors.Is(err, ErrAliasCapacity) ||
+		errors.Is(err, ErrForwardingTargetMissing) || errors.Is(err, ErrSessionExpired) ||
+		errors.Is(err, ErrLoginRequired) || errors.Is(err, ErrCredentialsInvalid) ||
+		errors.Is(err, ErrSelfHealIsolated) {
+		return true
+	}
+	switch Code(err) {
+	case CodeAccountDisabled, CodeAccountChanged, CodeMailboxAuthenticationPaused,
+		CodeForwardingTargetMissing, CodeSessionExpired, CodeLoginRequired,
+		CodeCredentialsInvalid, CodeAliasCapacity, CodeSelfHealIsolated:
+		return true
+	default:
+		return false
+	}
+}
+
 type Option func(*Service)
 
 func WithChallengeTTL(ttl time.Duration) Option {
 	return func(service *Service) {
 		if ttl > 0 {
 			service.challengeTTL = ttl
-		}
-	}
-}
-
-func WithClock(now func() time.Time) Option {
-	return func(service *Service) {
-		if now != nil {
-			service.now = now
 		}
 	}
 }
@@ -77,10 +220,12 @@ type challenge struct {
 	session      apple.Session
 	expiresAt    time.Time
 	attempts     int
+	localCode    bool
 }
 
 type accountIdentity struct {
 	email        string
+	loginID      string
 	imapUsername string
 	mailboxType  string
 }
@@ -91,16 +236,19 @@ type operationLock struct {
 }
 
 type Service struct {
-	repo   Repository
-	cipher SessionCipher
-	client AppleClient
-	locker AccountLocker
-	now    func() time.Time
+	repo                 Repository
+	cipher               SessionCipher
+	client               AppleClient
+	nativeHME            NativeHMEBackend
+	nativeHMEUnavailable sync.Map
+	forwardingInFlight   sync.Map
+	locker               AccountLocker
+	now                  func() time.Time
+	bootAt               time.Time
 
 	challengeTTL                 time.Duration
 	maxAttempts                  int
 	autoCreateConfirmationDelays []time.Duration
-	aliasDeletionWaiter          func(context.Context, time.Duration) error
 	challengeMu                  sync.Mutex
 	challenges                   map[string]challenge
 	accountFlows                 map[int64]string
@@ -108,13 +256,39 @@ type Service struct {
 	operationLock                map[int64]*operationLock
 	accountAuthChallenges        map[int64]accountAuthChallenge
 	creationCooldowns            map[int64]map[string]time.Time
+	creationCooldownOverflow     map[string]time.Time
 	retirementReadCooldowns      map[int64]time.Time
+	retirementCooldownOverflow   time.Time
 	autoLoginCodeFetcher         AutomaticLoginCodeFetcher
+	localCodeCoordinator         LocalCodeCoordinator
+	trustedDeviceCodeContext     func(context.Context) context.Context
 	autoLoginWait                func(context.Context, time.Duration) error
 	autoLoginEventMu             sync.Mutex
 	autoLoginEvents              map[int64]struct{}
 	autoLoginWake                chan struct{}
-	authGenerations              map[int64]uint64
+	authGenerations              map[int64]*authGenerationState
+	authGenerationSequence       uint64
+	runtimeFlowMu                sync.Mutex
+	runtimeFlows                 map[int64]*runtimeAccountFlows
+	keepAliveRecoveryMu          sync.Mutex
+	keepAliveRecoveries          map[keepAliveRecoveryKey]chan struct{}
+	keepAliveRecoveryStarted     map[chan struct{}]bool
+	postPre2FASRPRetryWait       time.Duration
+	fgAuthActive                 atomic.Int32
+	bgAutoLoginGateMu            sync.Mutex
+	bgAutoLoginSem               chan struct{}
+	bgAutoLoginLastAt            time.Time
+	bgAutoLoginCooldownUntil     time.Time
+	bgAutoLoginMinSpacing        time.Duration
+	antiBanMu                 sync.RWMutex
+	antiBanGuard              AntiBanGuard
+	explicitManageDemandMu    sync.Mutex
+	explicitManageDemandUntil map[int64]time.Time
+}
+
+type keepAliveRecoveryKey struct {
+	accountID int64
+	channel   string
 }
 
 func New(repo Repository, cipher SessionCipher, client AppleClient, locker AccountLocker, options ...Option) (*Service, error) {
@@ -131,26 +305,30 @@ func New(repo Repository, cipher SessionCipher, client AppleClient, locker Accou
 		return nil, errors.New("account locker is required")
 	}
 	service := &Service{
-		repo:         repo,
-		cipher:       cipher,
-		client:       client,
-		locker:       locker,
-		now:          func() time.Time { return time.Now().UTC() },
-		challengeTTL: defaultChallengeTTL,
-		maxAttempts:  defaultVerificationAttempts,
+		repo:                     repo,
+		cipher:                   cipher,
+		client:                   client,
+		locker:                   locker,
+		now:                      func() time.Time { return time.Now().UTC() },
+		challengeTTL:             defaultChallengeTTL,
+		maxAttempts:              defaultVerificationAttempts,
+		trustedDeviceCodeContext: apple.WithTrustedDeviceVerification,
 		autoCreateConfirmationDelays: append(
 			[]time.Duration(nil),
 			defaultAutoCreateConfirmationDelays[:]...,
 		),
-		challenges:    make(map[string]challenge),
-		accountFlows:  make(map[int64]string),
-		operationLock: make(map[int64]*operationLock),
+		challenges:            make(map[string]challenge),
+		accountFlows:          make(map[int64]string),
+		operationLock:         make(map[int64]*operationLock),
+		bgAutoLoginSem:        make(chan struct{}, 1),
+		bgAutoLoginMinSpacing: 30 * time.Second,
 	}
 	for _, option := range options {
 		if option != nil {
 			option(service)
 		}
 	}
+	service.bootAt = service.now().UTC()
 	return service, nil
 }
 
@@ -160,20 +338,156 @@ func (s *Service) StartAuth(
 	appleID, password string,
 	region apple.Region,
 ) (AuthResult, error) {
+	return s.StartAuthWithOptions(ctx, ownerAdminID, accountID, appleID, password, region, false)
+}
+
+// BeginForegroundAuth marks an interactive or device-onboarding authentication
+// window so background standby auto-login yields until the returned release
+// callback runs.
+func (s *Service) BeginForegroundAuth() func() {
+	if s == nil {
+		return func() {}
+	}
+	return s.beginForegroundAuth()
+}
+
+func (s *Service) beginForegroundAuth() func() {
+	s.fgAuthActive.Add(1)
+	return func() {
+		s.fgAuthActive.Add(-1)
+	}
+}
+
+func (s *Service) deferBackgroundAutoLogin(cooldown time.Duration) {
+	if s == nil || cooldown <= 0 {
+		return
+	}
+	until := s.now().Add(cooldown)
+	s.bgAutoLoginGateMu.Lock()
+	if until.After(s.bgAutoLoginCooldownUntil) {
+		s.bgAutoLoginCooldownUntil = until
+	}
+	s.bgAutoLoginGateMu.Unlock()
+}
+
+func (s *Service) waitBackgroundSleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	if s.autoLoginWait != nil {
+		return s.autoLoginWait(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (s *Service) acquireBackgroundAutoLoginPermit(ctx context.Context) (func(), error) {
+	for s.fgAuthActive.Load() > 0 {
+		if err := s.waitBackgroundSleep(ctx, 1500*time.Millisecond); err != nil {
+			return nil, err
+		}
+	}
+	s.bgAutoLoginGateMu.Lock()
+	if s.bgAutoLoginSem == nil {
+		s.bgAutoLoginSem = make(chan struct{}, 1)
+	}
+	sem := s.bgAutoLoginSem
+	spacing := s.bgAutoLoginMinSpacing
+	s.bgAutoLoginGateMu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	releaseSem := func() {
+		s.bgAutoLoginGateMu.Lock()
+		s.bgAutoLoginLastAt = s.now()
+		s.bgAutoLoginGateMu.Unlock()
+		<-sem
+	}
+
+	for s.fgAuthActive.Load() > 0 {
+		if err := s.waitBackgroundSleep(ctx, 1500*time.Millisecond); err != nil {
+			<-sem
+			return nil, err
+		}
+	}
+
+	if s.autoLoginWait == nil {
+		s.bgAutoLoginGateMu.Lock()
+		last := s.bgAutoLoginLastAt
+		cooldownUntil := s.bgAutoLoginCooldownUntil
+		s.bgAutoLoginGateMu.Unlock()
+		var earliest time.Time
+		if spacing > 0 && !last.IsZero() {
+			earliest = last.Add(spacing)
+		}
+		if cooldownUntil.After(earliest) {
+			earliest = cooldownUntil
+		}
+		if !earliest.IsZero() {
+			if wait := earliest.Sub(s.now()); wait > 0 {
+				if err := s.waitBackgroundSleep(ctx, wait); err != nil {
+					<-sem
+					return nil, err
+				}
+			}
+		}
+	}
+	return releaseSem, nil
+}
+
+func (s *Service) StartAuthWithOptions(ctx context.Context, ownerAdminID, accountID int64, appleID, password string, region apple.Region, useLocalDeviceCode bool) (AuthResult, error) {
+	defer s.beginForegroundAuth()()
+	var result AuthResult
+	err := s.withCodePermit(ctx, accountID, func(ctx context.Context) error {
+		var (
+			binding   LocalCodeBinding
+			localCode bool
+			endWindow func()
+			err       error
+		)
+		result, binding, localCode, endWindow, err = s.startAuth(ctx, ownerAdminID, accountID, appleID, password, region, useLocalDeviceCode)
+		if endWindow != nil {
+			defer endWindow()
+		}
+		if err != nil {
+			return err
+		}
+		if localCode && result.Status == StatusVerificationRequired && binding.ChallengeID != "" {
+			result, err = s.tryCompleteInteractiveLocalCode(ctx, ownerAdminID, accountID, LocalCodePurposeICloudWeb, result, binding)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return result, err
+}
+
+func (s *Service) startAuth(ctx context.Context, ownerAdminID, accountID int64, appleID, password string, region apple.Region, useLocalDeviceCode bool) (AuthResult, LocalCodeBinding, bool, func(), error) {
 	if ownerAdminID < 1 || accountID < 1 {
-		return AuthResult{}, errors.New("owner and account IDs must be positive")
+		return AuthResult{}, LocalCodeBinding{}, false, nil, errors.New("owner and account IDs must be positive")
 	}
 	appleID = strings.TrimSpace(appleID)
 	if appleID == "" || password == "" {
-		return AuthResult{}, errors.New("Apple ID and password are required")
+		return AuthResult{}, LocalCodeBinding{}, false, nil, errors.New("Apple ID and password are required")
 	}
 	region, err := normalizeRegion(region)
 	if err != nil {
-		return AuthResult{}, err
+		return AuthResult{}, LocalCodeBinding{}, false, nil, err
 	}
 	release, err := s.acquireOperation(ctx, accountID)
 	if err != nil {
-		return AuthResult{}, err
+		return AuthResult{}, LocalCodeBinding{}, false, nil, err
 	}
 	defer release()
 	s.invalidateAutomaticLogin(accountID)
@@ -181,14 +495,31 @@ func (s *Service) StartAuth(
 
 	account, err := s.repo.GetAccount(ctx, accountID)
 	if err != nil {
-		return AuthResult{}, err
+		return AuthResult{}, LocalCodeBinding{}, false, nil, err
 	}
-	appleCtx, err := s.accountProxyForAccount(ctx, account)
+	if account.AppleLoginID != "" {
+		if !sameEmail(appleID, account.LoginID()) {
+			return AuthResult{}, LocalCodeBinding{}, false, nil, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
+		}
+		appleID = account.LoginID()
+	}
+	appleCtx, localCode, err := s.interactiveAppleContextWithOptions(ctx, account, useLocalDeviceCode)
 	if err != nil {
-		return AuthResult{}, err
+		return AuthResult{}, LocalCodeBinding{}, false, nil, err
 	}
 	s.deleteAccountChallenge(accountID)
 	previous := s.previousSession(ctx, accountID, appleID, region)
+	endWindow := s.beginLocalSignInWindow(accountID, localCode)
+	keepWindow := false
+	defer func() {
+		if !keepWindow && endWindow != nil {
+			endWindow()
+		}
+	}()
+	configRevision, err := s.interactiveAutoLoginRevision(ctx, accountID)
+	if err != nil {
+		return AuthResult{}, LocalCodeBinding{}, false, nil, err
+	}
 	session, needsVerification, err := s.client.SignIn(appleCtx, appleID, password, region, previous)
 	password = ""
 	if err != nil {
@@ -196,31 +527,53 @@ func (s *Service) StartAuth(
 		if checkpointErr := s.preserveFailedWebTrust(ctx, accountID, identityOf(account), appleID, region, session); checkpointErr != nil {
 			mapped = errors.Join(mapped, fmt.Errorf("save Apple browser trust checkpoint: %w", checkpointErr))
 		}
-		return AuthResult{}, mapped
+		mapped = errors.Join(mapped, s.recordInteractiveAuth(ctx, accountID, configRevision, domain.AutoLoginChannelICloudWeb, mapped))
+		return AuthResult{}, LocalCodeBinding{}, false, nil, mapped
 	}
 	normalizeSession(&session, appleID, region, s.now())
+	if !sameEmail(session.AppleID, appleID) {
+		return AuthResult{}, LocalCodeBinding{}, false, nil, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
+	}
+	if localCode && needsVerification {
+		session.WebVerification = deviceVerification(session.WebVerification)
+	}
 
 	if needsVerification {
 		if err := s.removeSessionForIdentity(ctx, accountID, identityOf(account)); err != nil {
-			return AuthResult{}, err
+			return AuthResult{}, LocalCodeBinding{}, false, nil, err
 		}
 		flow, err := s.newChallenge(ownerAdminID, account, appleID, region, session)
 		if err != nil {
-			return AuthResult{}, fmt.Errorf("create Apple verification challenge: %w", err)
+			return AuthResult{}, LocalCodeBinding{}, false, nil, fmt.Errorf("create Apple verification challenge: %w", err)
 		}
+		flow.localCode = localCode
+		s.challengeMu.Lock()
+		s.challenges[flow.id] = flow
+		s.challengeMu.Unlock()
 		info := sessionInfoFromSession(session, StatusVerificationRequired, nil, &flow.expiresAt)
-		return AuthResult{Status: StatusVerificationRequired, ChallengeID: flow.id, Session: info, Verification: webVerificationInfo(session)}, nil
+		binding, err := s.registerInteractiveChallenge(ctx, account, ownerAdminID, flow.id, LocalCodePurposeICloudWeb, flow.expiresAt)
+		if err != nil {
+			s.deleteChallenge(flow.id)
+			return AuthResult{}, LocalCodeBinding{}, false, nil, err
+		}
+		keepWindow = localCode
+		return AuthResult{Status: StatusVerificationRequired, ChallengeID: flow.id, Session: info, Verification: webVerificationInfo(session)}, binding, localCode, endWindow, nil
 	}
 
+	session.AuthenticatedAt = s.now().UTC()
 	if err := s.attachManagementForWebLogin(ctx, accountID, &session); err != nil {
-		return AuthResult{}, err
+		return AuthResult{}, LocalCodeBinding{}, false, nil, err
 	}
 	record, err := s.persistSession(ctx, accountID, identityOf(account), session)
 	if err != nil {
-		return AuthResult{}, err
+		return AuthResult{}, LocalCodeBinding{}, false, nil, err
 	}
+	if err := s.recordInteractiveAuth(ctx, accountID, configRevision, domain.AutoLoginChannelICloudWeb, nil); err != nil {
+		return AuthResult{}, LocalCodeBinding{}, false, nil, err
+	}
+	s.resetSelfHealOnWebAuth(ctx, account, domain.AutoLoginChannelICloudWeb, "web_session_authenticated")
 	info := sessionInfoFromRecord(record, session, StatusAuthenticated)
-	return AuthResult{Status: StatusAuthenticated, Session: info}, nil
+	return AuthResult{Status: StatusAuthenticated, Session: info}, LocalCodeBinding{}, localCode, nil, nil
 }
 
 func (s *Service) VerifyAuth(
@@ -236,6 +589,18 @@ func (s *Service) VerifyAuthWithMethod(ctx context.Context, ownerAdminID, accoun
 }
 
 func (s *Service) verifyAuth(ctx context.Context, ownerAdminID, accountID int64, challengeID, code, method string, phoneID int64) (AuthResult, error) {
+	defer s.beginForegroundAuth()()
+	var result AuthResult
+	err := s.withCodePermit(ctx, accountID, func(ctx context.Context) error {
+		var err error
+		result, err = s.verifyAuthCode(ctx, ownerAdminID, accountID, challengeID, code, method, phoneID)
+		return err
+	})
+	return result, err
+}
+
+func (s *Service) verifyAuthCode(ctx context.Context, ownerAdminID, accountID int64, challengeID, code, method string, phoneID int64) (AuthResult, error) {
+	method = normalizeWebCodeMethod(method)
 	if ownerAdminID < 1 || accountID < 1 {
 		return AuthResult{}, errors.New("owner and account IDs must be positive")
 	}
@@ -269,6 +634,13 @@ func (s *Service) verifyAuth(ctx context.Context, ownerAdminID, accountID int64,
 	if err != nil {
 		return AuthResult{}, err
 	}
+	appleCtx, method, err = s.webChallengeVerificationContext(appleCtx, flow.localCode, method, flow.session.WebVerification)
+	if err != nil {
+		return AuthResult{}, err
+	}
+	if method == "device" {
+		phoneID = 0
+	}
 
 	verificationSession := flow.session
 	if method != "" {
@@ -276,6 +648,9 @@ func (s *Service) verifyAuth(ctx context.Context, ownerAdminID, accountID int64,
 			return AuthResult{}, wrapError(CodeVerificationMethodUnavailable, ErrUpstream, nil)
 		}
 		v := flow.session.WebVerification
+		if method == "device" && v == nil {
+			v = deviceVerification(nil)
+		}
 		if v == nil {
 			return AuthResult{}, wrapError(CodeVerificationMethodUnavailable, ErrUpstream, nil)
 		}
@@ -292,6 +667,13 @@ func (s *Service) verifyAuth(ctx context.Context, ownerAdminID, accountID int64,
 		copy.Method, copy.PhoneID = method, phoneID
 		verificationSession.WebVerification = &copy
 	}
+	if err := s.recordSubmittedCode(ctx, accountID, code); err != nil {
+		return AuthResult{}, err
+	}
+	configRevision, err := s.interactiveAutoLoginRevision(ctx, accountID)
+	if err != nil {
+		return AuthResult{}, err
+	}
 	session, err := s.client.VerifyCode(appleCtx, verificationSession, code)
 	code = ""
 	if err != nil {
@@ -304,9 +686,11 @@ func (s *Service) verifyAuth(ctx context.Context, ownerAdminID, accountID int64,
 		if checkpointErr := s.preserveFailedWebTrust(ctx, accountID, flow.identity, flow.appleID, flow.region, session); checkpointErr != nil {
 			mapped = errors.Join(mapped, fmt.Errorf("save Apple browser trust checkpoint: %w", checkpointErr))
 		}
+		mapped = errors.Join(mapped, s.recordInteractiveAuth(ctx, accountID, configRevision, domain.AutoLoginChannelICloudWeb, mapped))
 		return AuthResult{}, mapped
 	}
 	normalizeSession(&session, flow.appleID, flow.region, s.now())
+	session.AuthenticatedAt = s.now().UTC()
 	if err := s.attachManagementForWebLogin(ctx, accountID, &session); err != nil {
 		return AuthResult{}, err
 	}
@@ -316,6 +700,11 @@ func (s *Service) verifyAuth(ctx context.Context, ownerAdminID, accountID int64,
 		return AuthResult{}, err
 	}
 	s.deleteChallenge(challengeID)
+	s.resolveLocalChallenge(ctx, accountID, challengeID, "consumed")
+	if err := s.recordInteractiveAuth(ctx, accountID, configRevision, domain.AutoLoginChannelICloudWeb, nil); err != nil {
+		return AuthResult{}, err
+	}
+	s.resetSelfHealOnWebAuth(ctx, account, domain.AutoLoginChannelICloudWeb, "web_session_authenticated")
 	info := sessionInfoFromRecord(record, session, StatusAuthenticated)
 	return AuthResult{Status: StatusAuthenticated, Session: info}, nil
 }
@@ -331,7 +720,7 @@ func (s *Service) GetSession(ctx context.Context, accountID int64) (SessionInfo,
 	if err != nil {
 		return SessionInfo{}, err
 	}
-	session, err := s.decryptSession(record)
+	session, err := s.decryptSessionForChannel(ctx, record, LocalCodePurposeICloudWeb)
 	if err != nil || !record.Authenticated {
 		return SessionInfo{
 			Status:  StatusExpired,
@@ -340,6 +729,12 @@ func (s *Service) GetSession(ctx context.Context, accountID int64) (SessionInfo,
 		}, nil
 	}
 	info := sessionInfoFromRecord(record, session, StatusAuthenticated)
+	if repo, ok := s.repo.(automaticLoginRepository); ok {
+		state, err := repo.GetAccountAutoLoginState(ctx, accountID, domain.AutoLoginChannelICloudWeb)
+		if err == nil && session.AuthenticatedAt.IsZero() && state.LastSuccessAt != nil && state.LastSuccessAt.After(*info.AuthenticatedAt) {
+			info.AuthenticatedAt = cloneTime(state.LastSuccessAt)
+		}
+	}
 	if info.ExpiresAt != nil && !info.ExpiresAt.After(s.now()) {
 		info.Status = StatusExpired
 	}
@@ -367,6 +762,26 @@ func (s *Service) ClearAuth(ctx context.Context, accountID int64) error {
 }
 
 func (s *Service) SyncAliases(ctx context.Context, accountID int64) (SyncResult, error) {
+	result, err := s.syncAliasesOnce(ctx, accountID)
+	fallbackTriggered := errors.Is(err, errNativeHMEFallback)
+	if fallbackTriggered {
+		result, err = s.syncAliasesOnce(ctx, accountID)
+	}
+	if err != nil {
+		err = s.coalesceNativeHMEOmittedError(ctx, accountID, fallbackTriggered, err)
+	}
+	return result, err
+}
+
+func (s *Service) syncAliasesOnce(ctx context.Context, accountID int64) (SyncResult, error) {
+	if err := s.ensureHMEOperation(ctx, accountID, domain.HMEIntentSync, ""); err != nil {
+		return SyncResult{}, err
+	}
+	ctx, finish, flowErr := s.beginRuntimeFlow(ctx, accountID)
+	if flowErr != nil {
+		return SyncResult{}, flowErr
+	}
+	defer finish()
 	if accountID < 1 {
 		return SyncResult{}, errors.New("account ID must be positive")
 	}
@@ -385,13 +800,13 @@ func (s *Service) SyncAliases(ctx context.Context, accountID int64) (SyncResult,
 	if err != nil {
 		return SyncResult{}, err
 	}
-	_, _, err = filterAliases(directory.list, account.Email)
+	_, _, err = directory.filterAliases(account.Email)
 	if err != nil {
 		return SyncResult{}, err
 	}
 	directory, reconcileReady, reconcileErr := s.directoryForReconciliation(ctx, account, startedAt, directory)
 	list, updated := directory.list, directory.web
-	filtered, inactive, err := filterAliases(list, account.Email)
+	filtered, inactive, err := directory.filterAliases(account.Email)
 	if err != nil {
 		return SyncResult{}, err
 	}
@@ -431,7 +846,9 @@ func (s *Service) SyncAliases(ctx context.Context, accountID int64) (SyncResult,
 		if !sameIdentity(identityOf(current), identityOf(account)) {
 			return wrapError(CodeAccountChanged, ErrAccountChanged, nil)
 		}
-		if directory.fromAccount {
+		if directory.fromNative {
+			webInfo, err = s.GetSession(ctx, accountID)
+		} else if directory.fromAccount {
 			webInfo, err = s.GetSession(ctx, accountID)
 		} else {
 			saved, err = s.saveSession(ctx, accountID, updated)
@@ -452,6 +869,9 @@ func (s *Service) SyncAliases(ctx context.Context, accountID int64) (SyncResult,
 			return wrapError(CodeAccountChanged, ErrAccountChanged, err)
 		}
 		if err == nil {
+			if snapshotErr := s.saveSyncForwardingSnapshot(ctx, account, directory); snapshotErr != nil && directoryWarning == "" {
+				directoryWarning = "HME_FORWARDING_SNAPSHOT_PENDING"
+			}
 			var reviewErr error
 			reviewedCount, reviewErr = s.confirmReviewedDirectoryAliases(ctx, accountID, filtered)
 			if reviewErr != nil {
@@ -465,6 +885,20 @@ func (s *Service) SyncAliases(ctx context.Context, accountID int64) (SyncResult,
 				var cleanupErr error
 				removedCount, cleanupErr = repo.ReconcileAppleDirectory(ctx, account, startedAt, addresses)
 				if cleanupErr != nil {
+					directoryWarning = "APPLE_DIRECTORY_RECONCILIATION_PENDING"
+				}
+			}
+			// Clear stale unaddressed orphan creation intents once the authoritative
+			// directory confirms the intent's label never materialized remotely.
+			if intentRepo, ok := s.repo.(creationIntentRepository); ok && reconcileReady {
+				intent, intentErr := intentRepo.GetHMECreationIntent(ctx, accountID)
+				if intentErr == nil && strings.TrimSpace(intent.Address) == "" && !intent.LeaseUntil.After(startedAt) &&
+					(strings.TrimSpace(intent.RemoteID) == "" || !intent.CreatedAt.Add(10*time.Minute).After(startedAt)) {
+					if _, found := findCreationIntentAlias(list.Aliases, &intent); !found {
+						intentErr = s.deleteOrphanCreationIntentLocked(ctx, &intent)
+					}
+				}
+				if intentErr != nil && !errors.Is(intentErr, store.ErrNotFound) {
 					directoryWarning = "APPLE_DIRECTORY_RECONCILIATION_PENDING"
 				}
 			}
@@ -493,7 +927,25 @@ func (s *Service) SyncAliases(ctx context.Context, accountID int64) (SyncResult,
 		})
 	}
 	return SyncResult{
+		DirectorySource: func() string {
+			if directory.fromNative {
+				return "apple_native"
+			}
+			if directory.fromAccount {
+				return "apple_account"
+			}
+			return "icloud_web"
+		}(),
 		Summary: SyncSummary{
+			DirectorySource: func() string {
+				if directory.fromNative {
+					return "apple_native"
+				}
+				if directory.fromAccount {
+					return "apple_account"
+				}
+				return "icloud_web"
+			}(),
 			Total:                 len(filtered),
 			CreatedCount:          len(imported.Created),
 			ExistingCount:         len(imported.Existing),
@@ -521,16 +973,27 @@ func (s *Service) DeleteAlias(ctx context.Context, aliasID int64) error {
 	if !ok {
 		return errors.New("alias deletion persistence is unavailable")
 	}
-	deleteClient, ok := s.client.(AliasDeletionClient)
-	if !ok {
-		return errors.New("Apple alias deletion client is unavailable")
-	}
 	initial, err := deleteRepo.GetAlias(ctx, aliasID)
 	if err != nil {
 		return err
 	}
 	if initial.AccountID < 1 {
 		return errors.New("alias account ID must be positive")
+	}
+	if native, err := s.nativeHMEForOperation(ctx, initial.AccountID); err != nil {
+		return err
+	} else if native {
+		err := s.deleteNativeAlias(ctx, aliasID)
+		if !s.rememberNativeHMEUnavailable(ctx, initial.AccountID, err) {
+			return err
+		}
+		if err := s.ensureHMEOperation(ctx, initial.AccountID, domain.HMEIntentManage, ""); err != nil {
+			return err
+		}
+	}
+	deleteClient, ok := s.client.(AliasDeletionClient)
+	if !ok {
+		return errors.New("Apple alias deletion client is unavailable")
 	}
 
 	return s.withAliasDeletionAccount(ctx, initial.AccountID, nil, func(_ func(context.Context, time.Duration) error) error {
@@ -602,6 +1065,18 @@ func (s *Service) CreateAutoAlias(ctx context.Context, accountID int64) (created
 // CreateAliasWithChannel shares the same publication and reconciliation path
 // for both Apple creation APIs. Only the remote reservation step differs.
 func (s *Service) CreateAliasWithChannel(ctx context.Context, accountID int64, channel string) (createdAlias domain.Alias, resultErr error) {
+	if channel == domain.ReceiveModeNative {
+		channel = "auto"
+	}
+	if channel != "auto" && channel != "apple_account" && channel != "icloud_web" {
+		return domain.Alias{}, errors.New("invalid alias creation channel")
+	}
+	if isoErr := s.checkScheduledSelfHealIsolation(ctx, accountID, false); isoErr != nil {
+		return domain.Alias{}, isoErr
+	}
+	if err := s.ensureHMEOperation(ctx, accountID, domain.HMEIntentCreate, channel); err != nil {
+		return domain.Alias{}, err
+	}
 	return s.createAliasWithChannel(ctx, accountID, channel, false)
 }
 
@@ -609,17 +1084,105 @@ func (s *Service) CreateAliasWithChannel(ctx context.Context, accountID int64, c
 // local creation quota or adding a local delay. Apple responses still control
 // whether that individual request completes.
 func (s *Service) ProbeAliasWithChannel(ctx context.Context, accountID int64, channel string) (domain.Alias, error) {
+	ctx = netproxy.WithManualEgress(ctx)
+	if channel == domain.ReceiveModeNative {
+		channel = "auto"
+	}
+	if channel != "auto" && channel != "apple_account" && channel != "icloud_web" {
+		return domain.Alias{}, errors.New("invalid alias creation channel")
+	}
 	return s.createAliasWithChannel(ctx, accountID, channel, true)
 }
 
 func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, channel string, probe bool) (createdAlias domain.Alias, resultErr error) {
+	afterCreate := s.pendingFirstAliasForwarding(ctx, accountID)
+	createdAlias, resultErr = s.createAliasOnChannel(ctx, accountID, channel, probe)
+	// Creation and forwarding acquire the same operation and account locks.
+	if resultErr == nil && afterCreate != nil {
+		afterCreate(createdAlias)
+	}
+	return createdAlias, resultErr
+}
+
+func (s *Service) createAliasOnChannel(ctx context.Context, accountID int64, channel string, probe bool) (createdAlias domain.Alias, resultErr error) {
+	defer func() {
+		if risk, ok := classifyAutoLoginRiskError(resultErr); ok {
+			recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
+			defer cancel()
+			if account, err := s.repo.GetAccount(recordCtx, accountID); err == nil {
+				s.recordAntiBanRisk(recordCtx, account, "", risk)
+			}
+		}
+	}()
+	if channel == domain.ReceiveModeNative {
+		channel = "auto"
+	}
+	var existingIntent *store.HMECreationIntent
+	if repo, ok := s.repo.(creationIntentRepository); ok {
+		intent, err := repo.GetHMECreationIntent(ctx, accountID)
+		if err == nil {
+			existingIntent = &intent
+			if intent.Channel == domain.ReceiveModeNative {
+				if s.nativeHME == nil {
+					return domain.Alias{}, markPendingConfirmation(wrapError(CodeAliasConfirmationPending, ErrAliasConfirmationPending,
+						errors.New("native creation intent awaits its original directory backend")))
+				}
+				return s.createNativeAlias(ctx, accountID, domain.ReceiveModeNative, probe)
+			}
+			channel = intent.Channel
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return domain.Alias{}, err
+		}
+	}
+	attempt := &nativeCreationAttempt{}
+	ctx = context.WithValue(ctx, nativeCreationAttemptKey{}, attempt)
+	if existingIntent == nil {
+		if native, err := s.nativeHMEForOperation(ctx, accountID); err != nil {
+			return domain.Alias{}, err
+		} else if native {
+			nativeAccount, accErr := s.repo.GetAccount(ctx, accountID)
+			if accErr != nil {
+				return domain.Alias{}, accErr
+			}
+			if !nativeAccount.Enabled {
+				return domain.Alias{}, wrapError(CodeAccountDisabled, ErrAccountDisabled, nil)
+			}
+			if guardErr := s.checkAntiBanGuard(ctx, nativeAccount, true); guardErr != nil {
+				return domain.Alias{}, guardErr
+			}
+			created, err := s.createNativeAlias(ctx, accountID, channel, probe)
+			fallbackToLegacy := s.rememberNativeHMEUnavailable(ctx, accountID, err)
+			if !fallbackToLegacy {
+				return created, err
+			}
+			if !probe {
+				if err := s.ensureHMEOperation(ctx, accountID, domain.HMEIntentCreate, channel); err != nil {
+					return domain.Alias{}, err
+				}
+			}
+		}
+		if created, handled, err := s.reconcileNativeCandidateLegacy(ctx, accountID, probe); handled || err != nil {
+			return created, err
+		}
+	}
+	ctx, finish, flowErr := s.beginRuntimeFlow(ctx, accountID)
+	if flowErr != nil {
+		return domain.Alias{}, flowErr
+	}
+	defer finish()
 	if channel != "auto" && channel != "apple_account" && channel != "icloud_web" {
 		return domain.Alias{}, errors.New("invalid alias creation channel")
 	}
+	requestedChannel := channel
 	currentPercent := autoCreatePreparingPercent
 	pendingConfirmationTracked := false
 	var claimedBackgroundBudget appleCreationBudgetRepository
-	claimedCreationSlot := false
+	claimedCreationSlot := attempt.claimed
+	var claimedAt time.Time
+	var remoteCreationStarted bool
+	if attempt.claimed {
+		claimedBackgroundBudget, _ = s.repo.(appleCreationBudgetRepository)
+	}
 	reportProgress := func(phase domain.AliasCreationPhase, percent, attempt int) {
 		if percent < 0 {
 			percent = 0
@@ -637,10 +1200,23 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 		switch {
 		case resultErr == nil:
 			reportProgress(domain.AliasCreationPhaseCompleted, 100, 0)
+		case Code(resultErr) == CodeAliasConfirmationPending:
+			reportProgress(domain.AliasCreationPhaseReconciling, autoCreateReconcilingPercent, 0)
 		case ctx.Err() != nil && contextOnlyError(resultErr):
 			reportProgress(domain.AliasCreationPhaseCancelled, currentPercent, 0)
 		default:
 			reportProgress(domain.AliasCreationPhaseFailed, currentPercent, 0)
+		}
+	}()
+	defer func() {
+		if resultErr != nil && claimedCreationSlot && !remoteCreationStarted && !claimedAt.IsZero() {
+			if releaser, ok := s.repo.(interface {
+				ReleaseAppleCreationAttempt(context.Context, int64, time.Time) error
+			}); ok {
+				releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
+				_ = releaser.ReleaseAppleCreationAttempt(releaseCtx, accountID, claimedAt)
+				cancel()
+			}
 		}
 	}()
 	defer func() {
@@ -707,8 +1283,7 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 	if !ok {
 		return domain.Alias{}, errors.New("automatic alias creation client is unavailable")
 	}
-	keyCipher, ok := s.cipher.(PendingAPIKeyCipher)
-	if !ok {
+	if !s.hasPendingAPIKeyCipher() {
 		return domain.Alias{}, errors.New("automatic alias key encryption is unavailable")
 	}
 	release, err := s.acquireOperation(ctx, accountID)
@@ -717,35 +1292,32 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 	}
 	defer release()
 
-	// A successful Apple reserve cannot be rolled back. The production sync
-	// manager therefore holds its keyed account lock across the capacity check,
-	// remote request, and local publication so account deletion, disabling, or
-	// another local alias write cannot consume the last slot in the meantime.
-	var releaseAccount func()
-	if acquirer, ok := s.locker.(AccountLockAcquirer); ok {
-		releaseAccount, err = acquirer.AcquireAccountLock(ctx, accountID)
-		if err != nil {
-			return domain.Alias{}, err
-		}
-		defer releaseAccount()
-	}
+	// Durable creation intents hold capacity while remote requests execute.
+	// Account locks are used only around persistence and identity reads.
+	var accountOnly bool
+	var creationIdentity accountIdentity
 	expireAutoSession := func(sessionErr error) error {
 		cleanupContext, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
 		defer cancelCleanup()
-		var deleteErr error
-		if releaseAccount != nil {
-			// The production locker is deliberately non-reentrant. The account
-			// lock already protects this deletion across the remote operation.
-			deleteErr = s.expireWebSessionPreservingTrust(cleanupContext, accountID)
-		} else {
-			deleteErr = s.locker.WithAccountLock(cleanupContext, accountID, func() error {
-				err := s.expireWebSessionPreservingTrust(cleanupContext, accountID)
-				if errors.Is(err, store.ErrNotFound) {
-					return nil
-				}
-				return err
-			})
+		if accountOnly {
+			managed, readErr := s.readAccountManagementSession(cleanupContext, accountID)
+			if readErr == nil {
+				managed.RefreshRejected, managed.UpdatedAt = true, s.now()
+				readErr = s.persistAccountManagementSession(cleanupContext, accountID, creationIdentity, *managed)
+			}
+			s.markAutomaticChannelDemandedOnExpiry(cleanupContext, accountID, domain.AutoLoginChannelAppleAccount)
+			s.NotifyAutomaticLogin(accountID)
+			return wrapError(CodeAccountSessionExpired, ErrSessionExpired, errors.Join(sessionErr, readErr))
 		}
+		deleteErr := s.locker.WithAccountLock(cleanupContext, accountID, func() error {
+			err := s.expireWebSessionPreservingTrust(cleanupContext, accountID)
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
+			}
+			return err
+		})
+		s.markAutomaticChannelDemandedOnExpiry(cleanupContext, accountID, domain.AutoLoginChannelICloudWeb)
+		s.NotifyAutomaticLogin(accountID)
 		if errors.Is(deleteErr, store.ErrNotFound) {
 			deleteErr = nil
 		}
@@ -763,12 +1335,19 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 	if err != nil {
 		return domain.Alias{}, err
 	}
+	creationIdentity = identityOf(account)
 	appleCtx, err := s.accountProxyForAccount(ctx, account)
 	if err != nil {
 		return domain.Alias{}, err
 	}
 	if !account.Enabled {
 		return domain.Alias{}, wrapError(CodeAccountDisabled, ErrAccountDisabled, nil)
+	}
+	if guardErr := s.checkAntiBanGuard(ctx, account, true); guardErr != nil {
+		return domain.Alias{}, guardErr
+	}
+	if isoErr := s.checkScheduledSelfHealIsolation(ctx, accountID, probe); isoErr != nil {
+		return domain.Alias{}, isoErr
 	}
 	if domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
 		return domain.Alias{}, wrapError(CodeMailboxAuthenticationPaused, domain.ErrIMAPAuthenticationPaused, nil)
@@ -780,7 +1359,11 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 	if pendingErr != nil && !errors.Is(pendingErr, store.ErrNotFound) {
 		return domain.Alias{}, pendingErr
 	}
-	if !hasPendingConfirmation {
+	hasIntent, err := s.hasCreationIntent(ctx, accountID)
+	if err != nil {
+		return domain.Alias{}, err
+	}
+	if !hasPendingConfirmation && !hasIntent {
 		count, err := countEnabled(ctx, accountID)
 		if err != nil {
 			return domain.Alias{}, err
@@ -790,32 +1373,49 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 		}
 	}
 	claimCreationSlot := func() error {
-		if claimedCreationSlot {
-			return nil
-		}
-		if probe {
-			// Interactive actions intentionally bypass local ledgers. They are
-			// used for direct operator control, while the scheduler alone owns
-			// the background quota and cadence.
+		if probe || claimedCreationSlot {
 			return nil
 		}
 		budget, ok := s.repo.(appleCreationBudgetRepository)
 		if !ok {
 			return nil
 		}
-		if err := budget.ClaimAppleCreationAttempt(ctx, accountID, s.now()); err != nil {
-			if errors.Is(err, store.ErrAccountDisabled) {
-				return wrapError(CodeAccountDisabled, ErrAccountDisabled, err)
-			}
+		now := s.now()
+		if err := s.claimBackgroundCreationBudget(ctx, budget, accountID, now, probe); err != nil {
 			return err
 		}
 		claimedBackgroundBudget = budget
 		claimedCreationSlot = true
+		claimedAt = now
 		return nil
 	}
 
 	reportProgress(domain.AliasCreationPhaseLoadingSession, autoCreateLoadingSessionPercent, 0)
-	record, session, err := s.loadSession(ctx, accountID)
+	prepared, err := s.prepareAliasCreation(ctx, account, channel)
+	if err != nil {
+		return domain.Alias{}, err
+	}
+	accountOnly = prepared.AccountOnly
+	record, session := prepared.Record, prepared.Session
+	if accountOnly {
+		originalCreateAlias, originalConfirmPending := createAlias, confirmPending
+		channel = "apple_account"
+		repo := s.repo.(channelAutoCreateRepository)
+		createAlias = func(ctx context.Context, record domain.AppleWebSession, alias domain.Alias, key string) (domain.Alias, domain.AppleWebSession, error) {
+			if !accountOnly {
+				return originalCreateAlias(ctx, record, alias, key)
+			}
+			return repo.CreateAliasWithPendingAPIKeyForChannel(ctx, "apple_account", record, alias, key)
+		}
+		confirmPending = func(ctx context.Context, record domain.AppleWebSession, id int64) (domain.Alias, domain.AppleWebSession, error) {
+			if !accountOnly {
+				return originalConfirmPending(ctx, record, id)
+			}
+			return repo.ConfirmPendingAutoAliasForChannel(ctx, "apple_account", record, id)
+		}
+	} else {
+		record, session, err = s.loadSession(ctx, accountID)
+	}
 	if err != nil {
 		if errors.Is(err, ErrSessionExpired) {
 			err = expireAutoSession(err)
@@ -823,7 +1423,7 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 		return domain.Alias{}, err
 	}
 	trustedDSID := strings.TrimSpace(session.DSID)
-	if trustedDSID == "" {
+	if trustedDSID == "" && !accountOnly {
 		return domain.Alias{}, expireAutoSession(wrapError(CodeSessionExpired, ErrSessionExpired,
 			errors.New("stored Apple session omitted the account identifier")))
 	}
@@ -850,7 +1450,7 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 		}
 		hasPendingConfirmation = pendingErr == nil
 		pendingConfirmationTracked = hasPendingConfirmation
-		if !hasPendingConfirmation {
+		if !hasPendingConfirmation && !hasIntent {
 			count, err := countEnabled(ctx, accountID)
 			if err != nil {
 				return domain.Alias{}, err
@@ -863,13 +1463,16 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 	// A fresh address consumes a creation slot before any Apple request. A
 	// pre-existing candidate follows the reconciliation path below without
 	// claiming another slot.
-	if !hasPendingConfirmation {
+	if !hasPendingConfirmation && !hasIntent {
 		if err := claimCreationSlot(); err != nil {
 			return domain.Alias{}, err
 		}
 	}
 	reportProgress(domain.AliasCreationPhaseValidatingSession, autoCreateValidatingSessionPercent, 0)
-	validated, err := s.client.Validate(appleCtx, session)
+	validated := session
+	if !accountOnly {
+		validated, err = s.client.Validate(appleCtx, session)
+	}
 	if err != nil {
 		mapped := mapAppleError(err, false)
 		if errors.Is(mapped, ErrSessionExpired) {
@@ -885,7 +1488,7 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 		!strings.EqualFold(strings.TrimSpace(validated.AppleID), strings.TrimSpace(record.AppleID)) {
 		return domain.Alias{}, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
 	}
-	if identityErr := validateSessionDSID(trustedDSID, validated); identityErr != nil {
+	if identityErr := validateSessionDSID(trustedDSID, validated); !accountOnly && identityErr != nil {
 		if errors.Is(identityErr, ErrSessionExpired) {
 			identityErr = expireAutoSession(identityErr)
 		}
@@ -906,11 +1509,34 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 	} else {
 		reportProgress(domain.AliasCreationPhaseCheckingForwarding, autoCreateCheckingForwardingPercent, 0)
 	}
-	settings, listedSession, err := s.client.ListAliases(appleCtx, validated)
+	listAliases := s.client.ListAliases
+	if accountOnly {
+		listAliases = func(ctx context.Context, session apple.Session) (apple.ListResult, apple.Session, error) {
+			if !accountOnly {
+				return s.client.ListAliases(ctx, session)
+			}
+			list, returned, err := s.listCreationAccountAliases(ctx, session)
+			if !probe {
+				err = s.scopeCreationThrottle(ctx, accountID, "apple_account", err)
+			}
+			return list, returned, err
+		}
+	}
+	listedAt := s.now()
+	settings, listedSession, err := listAliases(appleCtx, validated)
 	if err != nil {
+		if accountOnly && listedSession.Account != nil {
+			if explicitWebFailure(err, apple.ErrInvalidSession) {
+				return domain.Alias{}, expireAutoSession(mapAppleError(err, false))
+			}
+			persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
+			persistErr := s.persistAccountManagementSession(persistCtx, accountID, creationIdentity, *listedSession.Account)
+			cancel()
+			return domain.Alias{}, errors.Join(mapAppleError(err, false), persistErr)
+		}
 		mapped := mapAppleError(err, false)
 		if errors.Is(err, apple.ErrHMEAuthentication) {
-			if checkpointErr := s.preserveValidatedDirectorySession(ctx, account, record, session, validated, releaseAccount != nil); checkpointErr != nil {
+			if checkpointErr := s.preserveValidatedDirectorySession(ctx, account, record, session, validated, false); checkpointErr != nil {
 				return domain.Alias{}, errors.Join(wrapPersistenceError(checkpointErr), mapped)
 			}
 		}
@@ -927,7 +1553,7 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 		!strings.EqualFold(strings.TrimSpace(listedSession.AppleID), strings.TrimSpace(record.AppleID)) {
 		return domain.Alias{}, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
 	}
-	if identityErr := validateSessionDSID(trustedDSID, listedSession); identityErr != nil {
+	if identityErr := validateSessionDSID(trustedDSID, listedSession); !accountOnly && identityErr != nil {
 		if errors.Is(identityErr, ErrSessionExpired) {
 			identityErr = expireAutoSession(identityErr)
 		}
@@ -939,10 +1565,18 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 		return domain.Alias{}, err
 	}
 	listedSession.Region = listedRegion
+	// Keep an explicit Apple selection, including a newly added reachable email.
+	forwardTarget := account.Email
+	if selected := domain.NormalizeEmail(settings.SelectedForwardTo); selected != "" &&
+		containsForwardingCandidate(settings.ForwardToEmails, selected) {
+		forwardTarget = selected
+	}
 	checkpointSession := func(operationContext context.Context, session apple.Session) error {
-		if releaseAccount != nil {
-			_, err := s.saveSession(operationContext, accountID, session)
-			return err
+		if accountOnly {
+			if session.Account == nil || !sameEmail(session.Account.AppleID, account.LoginID()) {
+				return wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
+			}
+			return s.persistAccountManagementSession(operationContext, accountID, identityOf(account), *session.Account)
 		}
 		_, err := s.persistSession(operationContext, accountID, identityOf(account), session)
 		return err
@@ -952,7 +1586,7 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 			!strings.EqualFold(strings.TrimSpace(returned.AppleID), strings.TrimSpace(record.AppleID)) {
 			return wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
 		}
-		if identityErr := validateSessionDSID(trustedDSID, *returned); identityErr != nil {
+		if identityErr := validateSessionDSID(trustedDSID, *returned); !accountOnly && identityErr != nil {
 			return identityErr
 		}
 		normalizeSession(returned, record.AppleID, fallbackRegion, s.now())
@@ -962,6 +1596,12 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 		}
 		returned.Region = region
 		return checkpointSession(operationContext, *returned)
+	}
+	creationSessionRecord := func(operationContext context.Context, returned apple.Session) (domain.AppleWebSession, error) {
+		if accountOnly {
+			return s.accountCreationSessionRecord(operationContext, accountID, record.AppleID, returned)
+		}
+		return s.autoCreateSessionRecord(operationContext, accountID, record.AppleID, trustedDSID, validated.Region, returned)
 	}
 	publishAlias := func(
 		operationContext context.Context,
@@ -987,12 +1627,7 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 			)
 			return saveErr
 		}
-		var publishErr error
-		if releaseAccount != nil {
-			publishErr = publish()
-		} else {
-			publishErr = s.locker.WithAccountLock(operationContext, accountID, publish)
-		}
+		publishErr := s.locker.WithAccountLock(operationContext, accountID, publish)
 		if errors.Is(publishErr, store.ErrAliasOwnershipConflict) {
 			return domain.Alias{}, wrapError(CodeAliasOwnershipConflict, ErrAliasOwnershipConflict, publishErr)
 		}
@@ -1021,10 +1656,10 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 			return domain.Alias{}, wrapError(CodeAliasConfirmationPending, ErrAliasConfirmationPending,
 				errors.New("Apple returned an inactive pending alias"))
 		}
-		if !sameEmail(confirmed.ForwardToEmail, account.Email) {
+		if !sameEmail(confirmed.ForwardToEmail, forwardTarget) {
 			return domain.Alias{}, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
 		}
-		sessionRecord, err := s.autoCreateSessionRecord(accountID, record.AppleID, trustedDSID, validated.Region, returned)
+		sessionRecord, err := creationSessionRecord(operationContext, returned)
 		if err != nil {
 			if Code(err) != "" {
 				return domain.Alias{}, err
@@ -1048,12 +1683,7 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 			saved, _, confirmErr = confirmPending(operationContext, sessionRecord, pending.ID)
 			return confirmErr
 		}
-		var confirmErr error
-		if releaseAccount != nil {
-			confirmErr = confirm()
-		} else {
-			confirmErr = s.locker.WithAccountLock(operationContext, accountID, confirm)
-		}
+		confirmErr := s.locker.WithAccountLock(operationContext, accountID, confirm)
 		if confirmErr != nil {
 			if errors.Is(confirmErr, store.ErrICloudMailboxRequired) {
 				confirmErr = wrapError(CodeAccountChanged, ErrAccountChanged, confirmErr)
@@ -1087,11 +1717,8 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 	if err := checkpointSession(ctx, listedSession); err != nil {
 		return domain.Alias{}, wrapPersistenceError(err)
 	}
-	if hasPendingConfirmation {
+	if hasPendingConfirmation && !accountOnly {
 		persistManaged := func(opCtx context.Context, managed apple.AccountSession) error {
-			if releaseAccount != nil {
-				return s.saveAccountManagementSession(opCtx, accountID, managed)
-			}
 			return s.persistAccountManagementSession(opCtx, accountID, identityOf(account), managed)
 		}
 		reviewed, positive, returned, reviewErr := s.reviewOldAccountCandidate(appleCtx, account, pendingConfirmation, settings, listedSession, persistManaged)
@@ -1117,6 +1744,11 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 		confirmed, found := findAppleAlias(settings.Aliases, pendingConfirmation.Alias.Address)
 		if found {
 			return confirmPendingAlias(ctx, pendingConfirmation.Alias, confirmed, listedSession, 1)
+		}
+		if accountOnly && pendingConfirmation.CreationChannel == "apple_account" && pendingConfirmation.CreationRemoteID == "" {
+			// A single Account directory cannot resolve an uncertain reservation.
+			// Keep its credentials pending until a positive observation arrives.
+			return domain.Alias{}, wrapError(CodeAliasConfirmationPending, ErrAliasConfirmationPending, nil)
 		}
 
 		pendingCreatedAt := pendingConfirmation.CreatedAt
@@ -1158,6 +1790,10 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 						return domain.Alias{}, creationCooldownError(until, s.now())
 					}
 				}
+				if isoErr := s.checkScheduledSelfHealIsolation(ctx, accountID, probe); isoErr != nil {
+					pendingConfirmationTracked = false
+					return domain.Alias{}, isoErr
+				}
 				resumed, managed, resumeErr := completer.CompleteAccountAlias(
 					appleCtx, *listedSession.Account, pendingConfirmation.Alias.Address, pendingConfirmation.Alias.Label, "",
 				)
@@ -1190,7 +1826,7 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 				}
 				resumeCause = resumeErr
 				if strings.TrimSpace(resumed.HME) != "" {
-					resumedSettings, resumedSession, listErr := s.client.ListAliases(appleCtx, listedSession)
+					resumedSettings, resumedSession, listErr := listAliases(appleCtx, listedSession)
 					if hasAppleSessionState(resumedSession) {
 						listedSession = resumedSession
 					}
@@ -1246,19 +1882,29 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 			return domain.Alias{}, store.ErrAliasLimit
 		}
 	}
-	forwardingErr := validateAutoCreateForwardingTarget(settings, account.Email)
+	forwardingErr := validateAutoCreateForwardingTarget(settings, forwardTarget)
 	if errors.Is(forwardingErr, ErrForwardingTargetMissing) {
+		if accountOnly {
+			return domain.Alias{}, forwardingErr
+		}
 		updater, canUpdate := s.client.(ForwardingTargetUpdater)
-		if !canUpdate || len(settings.Aliases) != 0 ||
-			!containsForwardingCandidate(settings.ForwardToEmails, account.Email) {
+		initTarget := ""
+		if canUpdate && len(settings.Aliases) == 0 {
+			initTarget = s.selectInitialForwardingTarget(ctx, account, settings.ForwardToEmails)
+		}
+		if initTarget == "" {
 			return domain.Alias{}, forwardingErr
 		}
 
 		if err := ctx.Err(); err != nil {
 			return domain.Alias{}, err
 		}
+		if isoErr := s.checkScheduledSelfHealIsolation(ctx, accountID, probe); isoErr != nil {
+			return domain.Alias{}, isoErr
+		}
+		forwardTarget = initTarget
 		reportProgress(domain.AliasCreationPhaseInitializingForwarding, autoCreateInitializingForwardingPercent, 0)
-		updatedForwardingSession, updateErr := updater.UpdateForwardTo(appleCtx, listedSession, account.Email)
+		updatedForwardingSession, updateErr := updater.UpdateForwardTo(appleCtx, listedSession, initTarget)
 		if !hasAppleSessionState(updatedForwardingSession) {
 			updatedForwardingSession = listedSession
 		}
@@ -1326,7 +1972,12 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 		}
 		settings = verifiedSettings
 		listedSession = verifiedSession
-		forwardingErr = validateAutoCreateForwardingTarget(settings, account.Email)
+		// Apple's /v2/hme/list can still report empty selectedForwardTo on a
+		// zero-alias account even after UpdateForwardTo returns HTTP 200.
+		if mappedUpdateErr == nil && len(settings.Aliases) == 0 && domain.NormalizeEmail(settings.SelectedForwardTo) == "" {
+			settings.SelectedForwardTo = initTarget
+		}
+		forwardingErr = validateAutoCreateForwardingTarget(settings, forwardTarget)
 		if callerErr := ctx.Err(); callerErr != nil {
 			return domain.Alias{}, callerErr
 		}
@@ -1340,8 +1991,10 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 
 	// A stale candidate was removed after the authoritative directory omitted
 	// it; a new generated address now needs its normal creation slot.
-	if err := claimCreationSlot(); err != nil {
-		return domain.Alias{}, err
+	if !hasIntent {
+		if err := claimCreationSlot(); err != nil {
+			return domain.Alias{}, err
+		}
 	}
 
 	// Prepare the one-time API key before reserve. The store later reuses this
@@ -1352,7 +2005,7 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 	if err != nil {
 		return domain.Alias{}, wrapCryptoError(fmt.Errorf("generate automatic alias API key: %w", err))
 	}
-	apiKeyCiphertext, err := keyCipher.EncryptPendingAliasAPIKey(rawKey)
+	apiKeyCiphertext, err := s.encryptHMEIntentAPIKey(account.ID, rawKey)
 	rawKey = ""
 	if err != nil {
 		return domain.Alias{}, wrapCryptoError(fmt.Errorf("encrypt automatic alias API key: %w", err))
@@ -1360,11 +2013,90 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 	if err := ctx.Err(); err != nil {
 		return domain.Alias{}, err
 	}
-
-	reportProgress(domain.AliasCreationPhaseReserving, autoCreateReservingPercent, 0)
-	created, updated, createErr := s.createRemoteAliasWithModeContext(ctx, appleCtx, accountID, listedSession, autoClient, channel, probe)
+	intentLabel, intentNote, err := newAliasCreationMetadata()
+	if err != nil {
+		return domain.Alias{}, wrapCryptoError(err)
+	}
+	recovery, err := s.reconcileCreationIntent(ctx, account, store.HMECreationIntent{
+		AccountID: accountID, Channel: channel, Label: intentLabel, Note: intentNote,
+		APIKeyHash: hash, APIKeyPrefix: prefix, APIKeyCiphertext: apiKeyCiphertext,
+	}, settings.Aliases, listedAt)
+	if err != nil {
+		return domain.Alias{}, err
+	}
+	intent := recovery.intent
+	if intent != nil {
+		hash, prefix, apiKeyCiphertext = intent.APIKeyHash, intent.APIKeyPrefix, intent.APIKeyCiphertext
+		ctx, appleCtx = creationIntentContext(ctx, intent), creationIntentContext(appleCtx, intent)
+	}
+	created, updated := recovery.alias, listedSession
+	var createErr error
+	if recovery.resumed {
+		pendingConfirmationTracked = true
+		if accountOnly || intent.Channel == "apple_account" {
+			created.Origin = "APPLE_ACCOUNT"
+		}
+	} else {
+		reportProgress(domain.AliasCreationPhaseReserving, autoCreateReservingPercent, 0)
+		if err := claimCreationSlot(); err != nil {
+			_ = s.releaseCreationIntent(ctx, intent)
+			return domain.Alias{}, err
+		}
+		if isoErr := s.checkScheduledSelfHealIsolation(ctx, accountID, probe); isoErr != nil {
+			_ = s.releaseCreationIntent(ctx, intent)
+			return domain.Alias{}, isoErr
+		}
+		if err := s.checkpointCreationIntent(ctx, intent, "", "", true); err != nil {
+			return domain.Alias{}, markPendingConfirmation(wrapPersistenceError(err))
+		}
+		pendingConfirmationTracked = intent != nil
+		remoteCtx, cancelRemote := creationIntentRemoteContext(appleCtx, intent)
+		created, updated, createErr = s.createRemoteAliasWithModeContext(ctx, remoteCtx, accountID, listedSession, autoClient, channel, probe)
+		cancelRemote()
+		var notStarted *remoteCreationNotStartedError
+		if createErr == nil || !errors.As(createErr, &notStarted) {
+			remoteCreationStarted = true
+		}
+	}
+	// A definite Account throttle can use a real Web checkpoint. Web preparation
+	// happens only here, after Account has failed without returning a candidate.
+	var uncertain interface{ RemoteSideEffectPossible() bool }
+	if accountOnly && requestedChannel == "auto" && !probe && created.HME == "" && apple.IsRateLimited(createErr) &&
+		!(errors.As(createErr, &uncertain) && uncertain.RemoteSideEffectPossible()) {
+		if isoErr := s.checkScheduledSelfHealIsolation(ctx, accountID, probe); isoErr != nil {
+			createErr = isoErr
+		} else if fallback, list, fallbackErr := s.prepareWebCreationFallback(appleCtx, account, forwardTarget, false); fallbackErr == nil {
+			if updated.Account != nil {
+				if err := checkpointSession(ctx, updated); err != nil {
+					return domain.Alias{}, errors.Join(wrapPersistenceError(err), createErr)
+				}
+			}
+			accountOnly = false
+			record, listedSession = fallback.Record, fallback.Session
+			validated, trustedDSID = listedSession, listedSession.DSID
+			settings = list
+			if err := checkpointSession(ctx, listedSession); err != nil {
+				return domain.Alias{}, wrapPersistenceError(err)
+			}
+			if isoErr := s.checkScheduledSelfHealIsolation(ctx, accountID, probe); isoErr != nil {
+				updated = apple.Session{}
+				createErr = isoErr
+			} else {
+				remoteCtx, cancelRemote := creationIntentRemoteContext(appleCtx, intent)
+				created, updated, createErr = s.createRemoteAliasWithModeContext(ctx, remoteCtx, accountID, listedSession, autoClient, "icloud_web", false)
+				cancelRemote()
+				var notStarted *remoteCreationNotStartedError
+				if createErr == nil || !errors.As(createErr, &notStarted) {
+					remoteCreationStarted = true
+				}
+			}
+		}
+	}
 	var mappedCreateErr error
 	if createErr != nil {
+		if normalized, matched := classifyAutoLoginRiskError(createErr); matched {
+			s.recordAntiBanRisk(ctx, account, string(listedSession.Region), normalized)
+		}
 		mappedCreateErr = createErr
 		var localBudget *store.AppleCreationBudgetError
 		if Code(createErr) == "" && !errors.As(createErr, &localBudget) {
@@ -1376,6 +2108,12 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 	// idempotency marker. Persist it before any session checkpoint, response
 	// validation, or use of the caller's potentially canceled context.
 	if strings.TrimSpace(created.HME) == "" {
+		if remoteCreationDefinitelyFailed(createErr) {
+			if releaseErr := s.releaseCreationIntent(ctx, intent); releaseErr != nil {
+				return domain.Alias{}, errors.Join(markPendingConfirmation(wrapPersistenceError(releaseErr)), mappedCreateErr)
+			}
+			pendingConfirmationTracked = false
+		}
 		if mappedCreateErr != nil {
 			if !errors.Is(mappedCreateErr, context.Canceled) &&
 				!errors.Is(mappedCreateErr, context.DeadlineExceeded) &&
@@ -1401,6 +2139,9 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 		}
 		return domain.Alias{}, addressErr
 	}
+	if err := s.checkpointCreationIntent(ctx, intent, address, created.AnonymousID, true); err != nil {
+		return domain.Alias{}, markPendingConfirmation(wrapPersistenceError(err))
+	}
 	label := strings.TrimSpace(created.Label)
 	if label == "" {
 		label = strings.TrimSpace(address)
@@ -1412,13 +2153,7 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 	if !hasAppleSessionState(sessionForConfirmation) {
 		sessionForConfirmation = listedSession
 	}
-	sessionRecord, sessionRecordErr := s.autoCreateSessionRecord(
-		accountID,
-		record.AppleID,
-		trustedDSID,
-		listedSession.Region,
-		sessionForConfirmation,
-	)
+	sessionRecord, sessionRecordErr := creationSessionRecord(ctx, sessionForConfirmation)
 	if sessionRecordErr != nil {
 		// Reserve already returned an address, so keep the last valid session and
 		// publish the candidate before returning any account or crypto diagnostic.
@@ -1468,6 +2203,12 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 		}
 		return domain.Alias{}, sessionPersistenceErr
 	}
+	if provisional.Enabled {
+		return provisional, nil
+	}
+	if recovery.missing || provisional.LastSyncError != domain.AppleAliasConfirmationPending {
+		return domain.Alias{}, wrapError(CodeAliasConfirmationPending, ErrAliasConfirmationPending, nil)
+	}
 	if mappedCreateErr != nil && (errors.Is(mappedCreateErr, context.Canceled) ||
 		errors.Is(mappedCreateErr, context.DeadlineExceeded)) {
 		return domain.Alias{}, mappedCreateErr
@@ -1491,7 +2232,7 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 				errors.New("Apple returned an inactive reserved alias"),
 			)
 		}
-		if !sameEmail(created.ForwardToEmail, account.Email) {
+		if !sameEmail(created.ForwardToEmail, forwardTarget) {
 			reportProgress(domain.AliasCreationPhaseConfirming, autoCreateConfirmingPercent, 1)
 			return domain.Alias{}, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
 		}
@@ -1509,7 +2250,7 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 	for attemptIndex := 0; ; attemptIndex++ {
 		attempt := attemptIndex + 1
 		reportProgress(domain.AliasCreationPhaseReconciling, autoCreateReconcilingPercent, attempt)
-		confirmed, returnedSession, listErr := s.client.ListAliases(appleCtx, confirmationSession)
+		confirmed, returnedSession, listErr := listAliases(appleCtx, confirmationSession)
 		var confirmationErr error
 		requiresAccountAction := false
 		if listErr != nil {
@@ -1590,7 +2331,7 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 	}
 }
 
-const stalePendingAliasConfirmationAge = 20 * time.Minute
+const stalePendingAliasConfirmationAge = 30 * time.Minute
 
 func findAppleAlias(aliases []apple.Alias, address string) (apple.Alias, bool) {
 	wanted := domain.NormalizeEmail(address)
@@ -1613,6 +2354,7 @@ func normalizeAutoAliasAddress(value string) (string, error) {
 }
 
 func (s *Service) autoCreateSessionRecord(
+	ctx context.Context,
 	accountID int64,
 	expectedAppleID string,
 	expectedDSID string,
@@ -1636,7 +2378,7 @@ func (s *Service) autoCreateSessionRecord(
 	if err != nil {
 		return domain.AppleWebSession{}, wrapCryptoError(fmt.Errorf("encode rotated Apple session: %w", err))
 	}
-	ciphertext, err := s.cipher.EncryptAppleSession(string(payload))
+	ciphertext, err := s.encryptAppleSessionPayload(ctx, accountID, LocalCodePurposeICloudWeb, string(payload))
 	if err != nil {
 		return domain.AppleWebSession{}, wrapCryptoError(fmt.Errorf("encrypt rotated Apple session: %w", err))
 	}
@@ -1644,14 +2386,14 @@ func (s *Service) autoCreateSessionRecord(
 	if validatedAt.IsZero() {
 		validatedAt = s.now().UTC()
 	}
-	return domain.AppleWebSession{
+	return withSessionRefreshProjection(domain.AppleWebSession{
 		AccountID:       accountID,
 		Ciphertext:      ciphertext,
 		AppleID:         strings.TrimSpace(session.AppleID),
 		Region:          publicRegion(string(session.Region)),
 		Authenticated:   true,
 		LastValidatedAt: &validatedAt,
-	}, nil
+	}, session), nil
 }
 
 func shouldRetryAutoCreateConfirmation(err error) bool {
@@ -1799,7 +2541,7 @@ func (s *Service) saveSession(ctx context.Context, accountID int64, session appl
 	if err != nil {
 		return domain.AppleWebSession{}, fmt.Errorf("encode Apple session: %w", err)
 	}
-	ciphertext, err := s.cipher.EncryptAppleSession(string(payload))
+	ciphertext, err := s.encryptAppleSessionPayload(ctx, accountID, LocalCodePurposeICloudWeb, string(payload))
 	if err != nil {
 		return domain.AppleWebSession{}, fmt.Errorf("encrypt Apple session: %w", err)
 	}
@@ -1807,21 +2549,37 @@ func (s *Service) saveSession(ctx context.Context, accountID int64, session appl
 	if validatedAt.IsZero() {
 		validatedAt = s.now().UTC()
 	}
-	saved, err := s.repo.UpsertAppleWebSession(ctx, domain.AppleWebSession{
+	saved, err := s.repo.UpsertAppleWebSession(ctx, withSessionRefreshProjection(domain.AppleWebSession{
 		AccountID:       accountID,
 		Ciphertext:      ciphertext,
 		AppleID:         strings.TrimSpace(session.AppleID),
 		Region:          publicRegion(string(session.Region)),
 		Authenticated:   true,
 		LastValidatedAt: &validatedAt,
-	})
+	}, session))
 	if errors.Is(err, store.ErrICloudMailboxRequired) {
 		return domain.AppleWebSession{}, wrapError(CodeAccountChanged, ErrAccountChanged, err)
 	}
 	if err == nil {
+		if HMEWebReady(saved, session, s.now()) {
+			s.markWebCapabilityReady(ctx, accountID, LocalCodePurposeICloudWeb, validatedAt)
+		}
+		s.syncAuthoritativeAutoLoginRegion(ctx, accountID, saved.Region)
 		s.NotifyAutomaticLogin(accountID)
 	}
 	return saved, err
+}
+
+func (s *Service) syncAuthoritativeAutoLoginRegion(ctx context.Context, accountID int64, region string) {
+	norm := domain.NormalizeAuthoritativeRegion(region)
+	if accountID <= 0 || norm == "" {
+		return
+	}
+	if syncer, ok := s.repo.(interface {
+		SyncAccountAutoLoginRegion(context.Context, int64, string) error
+	}); ok {
+		_ = syncer.SyncAccountAutoLoginRegion(ctx, accountID, norm)
+	}
 }
 
 func (s *Service) loadSession(ctx context.Context, accountID int64) (domain.AppleWebSession, apple.Session, error) {
@@ -1835,7 +2593,7 @@ func (s *Service) loadSession(ctx context.Context, accountID int64) (domain.Appl
 	if !record.Authenticated {
 		return record, apple.Session{}, wrapError(CodeLoginRequired, ErrLoginRequired, nil)
 	}
-	session, err := s.decryptSession(record)
+	session, err := s.decryptSessionForChannel(ctx, record, LocalCodePurposeICloudWeb)
 	if err != nil {
 		return record, apple.Session{}, wrapError(CodeSessionExpired, ErrSessionExpired, err)
 	}
@@ -1849,21 +2607,35 @@ func (s *Service) loadSession(ctx context.Context, accountID int64) (domain.Appl
 	return record, session, nil
 }
 
-func (s *Service) decryptSession(record domain.AppleWebSession) (apple.Session, error) {
-	payload, err := s.cipher.DecryptAppleSession(record.Ciphertext)
+func (s *Service) decryptSessionForChannel(ctx context.Context, record domain.AppleWebSession, channel string) (apple.Session, error) {
+	if err := ctx.Err(); err != nil {
+		return apple.Session{}, err
+	}
+	account, err := s.repo.GetAccount(ctx, record.AccountID)
 	if err != nil {
-		return apple.Session{}, fmt.Errorf("decrypt Apple session: %w", err)
+		return apple.Session{}, err
+	}
+	payload, err := s.decryptAppleSessionPayloadForAccount(record.AccountID, account, channel, record.Ciphertext)
+	if err != nil {
+		return apple.Session{}, &sessionContentError{fmt.Errorf("decrypt Apple session: %w", err)}
 	}
 	var session apple.Session
 	if err := json.Unmarshal([]byte(payload), &session); err != nil {
-		return apple.Session{}, fmt.Errorf("decode Apple session: %w", err)
+		return apple.Session{}, &sessionContentError{fmt.Errorf("decode Apple session: %w", err)}
+	}
+	if err := ctx.Err(); err != nil {
+		return apple.Session{}, err
+	}
+	if !sameEmail(session.AppleID, account.LoginID()) ||
+		session.Account != nil && !sameEmail(session.Account.AppleID, account.LoginID()) {
+		return apple.Session{}, &sessionContentError{wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)}
 	}
 	region, err := normalizeRegion(session.Region)
 	recordRegion, recordRegionErr := normalizeRegion(apple.Region(record.Region))
 	if err != nil || recordRegionErr != nil ||
 		!strings.EqualFold(strings.TrimSpace(record.AppleID), strings.TrimSpace(session.AppleID)) ||
 		recordRegion != region {
-		return apple.Session{}, errors.New("stored Apple session metadata mismatch")
+		return apple.Session{}, &sessionContentError{errors.New("stored Apple session metadata mismatch")}
 	}
 	session.Region = region
 	return session, nil
@@ -1871,15 +2643,53 @@ func (s *Service) decryptSession(record domain.AppleWebSession) (apple.Session, 
 
 func (s *Service) previousSession(ctx context.Context, accountID int64, appleID string, region apple.Region) *apple.Session {
 	record, err := s.repo.GetAppleWebSession(ctx, accountID)
-	if err != nil || !strings.EqualFold(strings.TrimSpace(record.AppleID), appleID) ||
-		publicRegion(record.Region) != publicRegion(string(region)) {
-		return nil
+	if err == nil && strings.EqualFold(strings.TrimSpace(record.AppleID), appleID) {
+		session, decErr := s.decryptSessionForChannel(ctx, record, LocalCodePurposeICloudWeb)
+		if decErr == nil {
+			if session.Region == "" && strings.TrimSpace(record.Region) != "" {
+				if storedRegion, regionErr := normalizeRegion(apple.Region(record.Region)); regionErr == nil {
+					session.Region = storedRegion
+				}
+			}
+			if strings.TrimSpace(session.TrustToken) == "" {
+				if trust, country, fallbackRegion := s.fallbackSignInTrustToken(ctx, accountID, appleID); trust != "" {
+					session.TrustToken = trust
+					if session.CountryCode == "" {
+						session.CountryCode = country
+					}
+					if session.Region == "" {
+						session.Region = fallbackRegion
+					}
+				}
+			}
+			if setupRegion, ok := apple.SetupServiceRegion(session.SetupServiceURL); ok {
+				session.Region = setupRegion
+			} else if session.Region == "" {
+				if actual, known := apple.RegionForCountry(session.CountryCode); known {
+					session.Region = actual
+				}
+			}
+			return &session
+		}
 	}
-	session, err := s.decryptSession(record)
-	if err != nil {
-		return nil
+	if trust, country, fallbackRegion := s.fallbackSignInTrustToken(ctx, accountID, appleID); trust != "" {
+		effectiveRegion := region
+		if effectiveRegion == "" {
+			effectiveRegion = fallbackRegion
+		}
+		if effectiveRegion == "" {
+			if actual, known := apple.RegionForCountry(country); known {
+				effectiveRegion = actual
+			}
+		}
+		return &apple.Session{
+			AppleID:     appleID,
+			Region:      effectiveRegion,
+			CountryCode: country,
+			TrustToken:  trust,
+		}
 	}
-	return &session
+	return nil
 }
 
 func (s *Service) expireSession(ctx context.Context, accountID int64) {
@@ -1898,33 +2708,15 @@ func filterAliases(result apple.ListResult, accountEmail string) ([]apple.Alias,
 	for _, address := range result.ForwardToEmails {
 		belongs = belongs || sameEmail(address, accountEmail)
 	}
-	seenAddresses := make(map[string]struct{}, len(result.Aliases))
-	seenRemoteIDs := make(map[string]struct{}, len(result.Aliases))
-	filtered := make([]apple.Alias, 0, len(result.Aliases))
+	aliases, err := normalizeDirectoryAliases(result.Aliases)
+	if err != nil {
+		return nil, 0, err
+	}
+	filtered := make([]apple.Alias, 0, len(aliases))
 	inactive := 0
-	for index, remote := range result.Aliases {
-		address := domain.NormalizeEmail(remote.HME)
-		parsed, err := mail.ParseAddress(address)
-		if address == "" || err != nil || domain.NormalizeEmail(parsed.Address) != address {
-			return nil, 0, wrapError(CodeUpstreamError, ErrUpstream,
-				fmt.Errorf("Apple alias %d has invalid address", index))
-		}
-		if _, exists := seenAddresses[address]; exists {
-			return nil, 0, wrapError(CodeUpstreamError, ErrUpstream,
-				fmt.Errorf("Apple directory contains duplicate address"))
-		}
-		seenAddresses[address] = struct{}{}
-		remoteID := strings.TrimSpace(remote.AnonymousID)
-		if remoteID != "" {
-			if _, exists := seenRemoteIDs[remoteID]; exists {
-				return nil, 0, wrapError(CodeUpstreamError, ErrUpstream,
-					fmt.Errorf("Apple directory contains duplicate remote ID"))
-			}
-			seenRemoteIDs[remoteID] = struct{}{}
-		}
+	for _, remote := range aliases {
 		if sameEmail(remote.ForwardToEmail, accountEmail) {
 			belongs = true
-			remote.HME = address
 			filtered = append(filtered, remote)
 			if !remote.IsActive {
 				inactive++
@@ -1935,6 +2727,36 @@ func filterAliases(result apple.ListResult, accountEmail string) ([]apple.Alias,
 		return nil, 0, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
 	}
 	return filtered, inactive, nil
+}
+
+func normalizeDirectoryAliases(aliases []apple.Alias) ([]apple.Alias, error) {
+	seenAddresses := make(map[string]struct{}, len(aliases))
+	seenRemoteIDs := make(map[string]struct{}, len(aliases))
+	normalized := make([]apple.Alias, 0, len(aliases))
+	for index, remote := range aliases {
+		address := domain.NormalizeEmail(remote.HME)
+		parsed, err := mail.ParseAddress(address)
+		if address == "" || err != nil || domain.NormalizeEmail(parsed.Address) != address {
+			return nil, wrapError(CodeUpstreamError, ErrUpstream,
+				fmt.Errorf("Apple alias %d has invalid address", index))
+		}
+		if _, exists := seenAddresses[address]; exists {
+			return nil, wrapError(CodeUpstreamError, ErrUpstream,
+				fmt.Errorf("Apple directory contains duplicate address"))
+		}
+		seenAddresses[address] = struct{}{}
+		remoteID := strings.TrimSpace(remote.AnonymousID)
+		if remoteID != "" {
+			if _, exists := seenRemoteIDs[remoteID]; exists {
+				return nil, wrapError(CodeUpstreamError, ErrUpstream,
+					fmt.Errorf("Apple directory contains duplicate remote ID"))
+			}
+			seenRemoteIDs[remoteID] = struct{}{}
+		}
+		remote.HME = address
+		normalized = append(normalized, remote)
+	}
+	return normalized, nil
 }
 
 // validateAutoCreateForwardingTarget requires Apple's explicit default because
@@ -2012,6 +2834,7 @@ func sameEmail(left, right string) bool {
 func identityOf(account domain.Account) accountIdentity {
 	return accountIdentity{
 		email:        domain.NormalizeEmail(account.Email),
+		loginID:      account.LoginID(),
 		imapUsername: strings.TrimSpace(account.IMAPUsername),
 		mailboxType:  domain.NormalizeMailboxType(account.MailboxType),
 	}
@@ -2020,7 +2843,7 @@ func identityOf(account domain.Account) accountIdentity {
 func sameIdentity(left, right accountIdentity) bool {
 	return left.mailboxType == domain.MailboxTypeICloud &&
 		right.mailboxType == domain.MailboxTypeICloud &&
-		left.email != "" && left.email == right.email && left.imapUsername == right.imapUsername
+		left.email != "" && left.email == right.email && left.loginID == right.loginID && left.imapUsername == right.imapUsername
 }
 
 func sessionInfoFromSession(session apple.Session, status string, authenticatedAt, expiresAt *time.Time) SessionInfo {
@@ -2035,6 +2858,9 @@ func sessionInfoFromSession(session apple.Session, status string, authenticatedA
 
 func sessionInfoFromRecord(record domain.AppleWebSession, session apple.Session, status string) SessionInfo {
 	authenticatedAt := record.CreatedAt
+	if !session.AuthenticatedAt.IsZero() {
+		authenticatedAt = session.AuthenticatedAt
+	}
 	var expiresAt *time.Time
 	for _, cookie := range session.Cookies {
 		if !strings.EqualFold(cookie.Name, "X-APPLE-WEBAUTH-TOKEN") || cookie.Expires.IsZero() {

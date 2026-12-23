@@ -1,0 +1,449 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+const accountJobColumns = `id,account_id,job_type,status,dedupe_key,priority,egress_group,owner_epoch,locked_by,locked_until,attempts,max_attempts,payload_json,result_json,last_error_code,last_error_message,next_run_at,created_at,updated_at`
+
+func scopedAccountJobDedupeKey(accountID int64, jobType, rawKey string) string {
+	if rawKey == "" || strings.HasPrefix(rawKey, "runtime-restore:") || strings.HasPrefix(rawKey, "runtime:") {
+		return rawKey
+	}
+	// Base64 components preserve arbitrary bytes without separator ambiguity.
+	prefix := "account-job:v1:" + strconv.FormatInt(accountID, 10) + ":" +
+		base64.RawURLEncoding.EncodeToString([]byte(jobType)) + ":"
+	if strings.HasPrefix(rawKey, prefix) {
+		return rawKey
+	}
+	return prefix + base64.RawURLEncoding.EncodeToString([]byte(rawKey))
+}
+
+func scanAccountJob(row deviceFirstScanner) (AccountJob, error) {
+	var j AccountJob
+	var next, created, updated int64
+	var lock sql.NullInt64
+	err := row.Scan(&j.ID, &j.AccountID, &j.JobType, &j.Status, &j.DedupeKey, &j.Priority, &j.EgressGroup, &j.OwnerEpoch, &j.LockOwner, &lock, &j.Attempts, &j.MaxAttempts, &j.PayloadJSON, &j.ResultJSON, &j.LastErrorCode, &j.LastErrorMessage, &next, &created, &updated)
+	j.LockUntil, j.NextRunAt, j.CreatedAt, j.UpdatedAt = deviceFirstNullTime(lock), deviceFirstTime(next), deviceFirstTime(created), deviceFirstTime(updated)
+	j.LockedBy, j.LockedUntil = j.LockOwner, j.LockUntil
+	return j, err
+}
+
+func (s *Store) GetAccountJob(ctx context.Context, id string) (AccountJob, error) {
+	return scanAccountJob(s.queryRowContext(ctx, `SELECT `+accountJobColumns+` FROM account_jobs WHERE id=?`, id))
+}
+
+// Claims update updated_at and handover replaces last_error_code. Keep the
+// original failure time and credential revision independent of both events.
+type StoreMaintenanceFailure struct {
+	Code     string    `json:"code"`
+	Revision int64     `json:"revision"`
+	Failures int       `json:"failures"`
+	FailedAt time.Time `json:"failed_at"`
+}
+
+func (s *Store) GetStoreMaintenanceJob(ctx context.Context, accountID int64) (AccountJob, error) {
+	key := "runtime:" + strconv.FormatInt(accountID, 10) + ":commerce_maintenance"
+	return scanAccountJob(s.queryRowContext(ctx, `SELECT `+accountJobColumns+` FROM account_jobs
+		WHERE account_id=? AND job_type='commerce_maintenance' AND dedupe_key=?
+		ORDER BY CASE WHEN status IN ('pending','running') THEN 0 ELSE 1 END,created_at,id LIMIT 1`, accountID, key))
+}
+
+// AdoptStoreMaintenanceFailure runs before normal seeding resets cancelled jobs.
+func (s *Store) AdoptStoreMaintenanceFailure(ctx context.Context, lease AccountRuntimeLease, job AccountJob, code string) error {
+	if job.AccountID != lease.AccountID || job.JobType != "commerce_maintenance" || job.OwnerEpoch >= lease.OwnerEpoch {
+		return ErrDeviceFirstInput
+	}
+	tx, err := s.beginDeviceFirstTx(ctx, lease.AccountID)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.fenceAccountLeaseTx(ctx, tx, lease); err != nil {
+		return err
+	}
+	_, err = s.txExecContext(ctx, tx, `UPDATE account_jobs SET status='pending',owner_epoch=?,last_error_code=?,updated_at=?
+		WHERE account_id=? AND id=? AND owner_epoch=? AND job_type='commerce_maintenance'
+		AND status='cancelled' AND last_error_code='runtime_handover' AND result_json=?`,
+		lease.OwnerEpoch, code, deviceFirstMillis(s.now()), lease.AccountID, job.ID, job.OwnerEpoch, job.ResultJSON)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ConvergeStoreTransportBackoff pulls legacy long STORE_TRANSPORT_FAILED backoffs
+// back into a staggered near-term window during startup job seeding.
+func (s *Store) ConvergeStoreTransportBackoff(ctx context.Context, lease AccountRuntimeLease, job AccountJob, nextRunAt time.Time) error {
+	if job.AccountID != lease.AccountID || job.JobType != "commerce_maintenance" || nextRunAt.IsZero() {
+		return ErrDeviceFirstInput
+	}
+	tx, err := s.beginDeviceFirstTx(ctx, lease.AccountID)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.fenceAccountLeaseTx(ctx, tx, lease); err != nil {
+		return err
+	}
+	now := s.now()
+	_, err = s.txExecContext(ctx, tx, `UPDATE account_jobs SET next_run_at=?,updated_at=?
+		WHERE account_id=? AND id=? AND owner_epoch=? AND job_type='commerce_maintenance'
+		AND status='pending' AND last_error_code='STORE_TRANSPORT_FAILED' AND next_run_at>?`,
+		deviceFirstMillis(nextRunAt), deviceFirstMillis(now), lease.AccountID, job.ID, lease.OwnerEpoch, deviceFirstMillis(now.Add(5*time.Minute)))
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) accountJobClaimQuery() string {
+	query := `SELECT ` + accountJobColumns + ` FROM account_jobs WHERE account_id=? AND next_run_at<=? AND attempts<max_attempts
+		AND EXISTS (SELECT 1 FROM accounts a WHERE a.id=account_jobs.account_id AND a.enabled=TRUE)
+		AND owner_epoch IN (0,?) AND (status='pending' OR (status='running' AND COALESCE(locked_until,0)<=?)) ORDER BY priority DESC,next_run_at,created_at,id LIMIT 1`
+	query += ` FOR UPDATE SKIP LOCKED`
+	return query
+}
+
+func (s *Store) EnqueueAccountJob(ctx context.Context, j AccountJob) (AccountJob, error) {
+	if strings.TrimSpace(j.JobType) == "" {
+		return AccountJob{}, ErrDeviceFirstInput
+	}
+	if j.PayloadJSON == "" {
+		j.PayloadJSON = "{}"
+	}
+	if !json.Valid([]byte(j.PayloadJSON)) {
+		return AccountJob{}, ErrDeviceFirstInput
+	}
+	if j.MaxAttempts == 0 {
+		j.MaxAttempts = 3
+	}
+	if j.MaxAttempts < 1 {
+		return AccountJob{}, ErrDeviceFirstInput
+	}
+	if j.Status != "" && j.Status != "pending" {
+		return AccountJob{}, ErrDeviceFirstInput
+	}
+	tx, err := s.beginDeviceFirstTx(ctx, j.AccountID)
+	if err != nil {
+		return AccountJob{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if j.OwnerEpoch > 0 {
+		lease, e := s.accountLeaseTx(ctx, tx, j.AccountID)
+		if e != nil {
+			return AccountJob{}, e
+		}
+		if lease.OwnerEpoch != j.OwnerEpoch {
+			return AccountJob{}, ErrAccountLeaseLost
+		}
+		if err := s.fenceAccountLeaseTx(ctx, tx, lease); err != nil {
+			return AccountJob{}, err
+		}
+	}
+	rawKey := j.DedupeKey
+	j.DedupeKey = scopedAccountJobDedupeKey(j.AccountID, j.JobType, rawKey)
+	if rawKey != "" {
+		// Legacy text keys cannot contain NUL or malformed UTF-8.
+		if strings.IndexByte(rawKey, 0) >= 0 || !utf8.ValidString(rawKey) {
+			rawKey = j.DedupeKey
+		}
+		existing, err := scanAccountJob(s.txQueryRowContext(ctx, tx, `SELECT `+accountJobColumns+` FROM account_jobs
+			WHERE account_id=? AND job_type=? AND dedupe_key IN (?,?) AND status IN ('pending','running')
+			ORDER BY created_at,id LIMIT 1`, j.AccountID, j.JobType, rawKey, j.DedupeKey))
+		if err == nil {
+			if err := tx.Commit(); err != nil {
+				return AccountJob{}, err
+			}
+			return existing, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return AccountJob{}, err
+		}
+	}
+	if j.ID == "" {
+		j.ID, err = deviceFirstID()
+		if err != nil {
+			return AccountJob{}, err
+		}
+	}
+	now := deviceFirstMillis(s.now())
+	if j.NextRunAt.IsZero() {
+		j.NextRunAt = deviceFirstTime(now)
+	}
+	result, err := s.txExecContext(ctx, tx, `INSERT INTO account_jobs (`+accountJobColumns+`) VALUES(?,?,?,'pending',?,?,?,?,'',NULL,0,?,?,'{}','','',?,?,?) ON CONFLICT DO NOTHING`,
+		j.ID, j.AccountID, j.JobType, j.DedupeKey, j.Priority, j.EgressGroup, j.OwnerEpoch, j.MaxAttempts, j.PayloadJSON, deviceFirstMillis(j.NextRunAt), now, now)
+	if err != nil {
+		return AccountJob{}, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return AccountJob{}, err
+	}
+	if n == 0 {
+		if j.DedupeKey == "" {
+			return AccountJob{}, ErrDeviceFirstConflict
+		}
+		j, err = scanAccountJob(s.txQueryRowContext(ctx, tx, `SELECT `+accountJobColumns+` FROM account_jobs WHERE account_id=? AND job_type=? AND dedupe_key=? AND status IN ('pending','running')`, j.AccountID, j.JobType, j.DedupeKey))
+		if errors.Is(err, ErrNotFound) {
+			return AccountJob{}, ErrDeviceFirstConflict
+		}
+	} else {
+		j, err = scanAccountJob(s.txQueryRowContext(ctx, tx, `SELECT `+accountJobColumns+` FROM account_jobs WHERE id=?`, j.ID))
+	}
+	if err != nil {
+		return AccountJob{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AccountJob{}, err
+	}
+	return j, nil
+}
+
+func (s *Store) ClaimAccountJob(ctx context.Context, lease AccountRuntimeLease, lockOwner string, ttl time.Duration) (AccountJob, error) {
+	if strings.TrimSpace(lockOwner) == "" || ttl < time.Millisecond {
+		return AccountJob{}, ErrDeviceFirstInput
+	}
+	tx, err := s.beginDeviceFirstTx(ctx, lease.AccountID)
+	if err != nil {
+		return AccountJob{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.fenceAccountLeaseTx(ctx, tx, lease); err != nil {
+		return AccountJob{}, err
+	}
+	now := s.now()
+	// A crashed periodic job receives a new retry budget after cooling down.
+	if _, err := s.txExecContext(ctx, tx, `UPDATE account_jobs SET status='pending',attempts=0,locked_by='',locked_until=NULL,
+		last_error_code='attempts_exhausted',next_run_at=?,updated_at=? WHERE account_id=?
+		AND (dedupe_key LIKE 'runtime:%' OR dedupe_key LIKE 'runtime-restore:%')
+		AND attempts>=max_attempts AND (status='failed' OR (status IN ('pending','running') AND COALESCE(locked_until,0)<=?))`,
+		deviceFirstMillis(now.Add(15*time.Minute)), deviceFirstMillis(now), lease.AccountID, deviceFirstMillis(now)); err != nil {
+		return AccountJob{}, err
+	}
+	if _, err := s.txExecContext(ctx, tx, `UPDATE account_jobs SET status='failed',locked_by='',locked_until=NULL,last_error_code='attempts_exhausted',updated_at=?
+		WHERE account_id=? AND status='running' AND COALESCE(locked_until,0)<=? AND attempts>=max_attempts`, deviceFirstMillis(now), lease.AccountID, deviceFirstMillis(now)); err != nil {
+		return AccountJob{}, err
+	}
+	j, err := scanAccountJob(s.txQueryRowContext(ctx, tx, s.accountJobClaimQuery(), lease.AccountID, deviceFirstMillis(now), lease.OwnerEpoch, deviceFirstMillis(now)))
+	if errors.Is(err, ErrNotFound) {
+		if err := tx.Commit(); err != nil {
+			return AccountJob{}, err
+		}
+		return AccountJob{}, ErrNotFound
+	}
+	if err != nil {
+		return AccountJob{}, err
+	}
+	current, err := s.accountLeaseTx(ctx, tx, lease.AccountID)
+	if err != nil {
+		return AccountJob{}, err
+	}
+	until := now.Add(ttl)
+	if until.After(current.LeaseUntil) {
+		until = current.LeaseUntil
+	}
+	result, err := s.txExecContext(ctx, tx, `UPDATE account_jobs SET status='running',owner_epoch=?,locked_by=?,locked_until=?,attempts=attempts+1,updated_at=?
+		WHERE id=? AND account_id=? AND attempts=? AND (status='pending' OR (status='running' AND COALESCE(locked_until,0)<=?))`, lease.OwnerEpoch, lockOwner, deviceFirstMillis(until), deviceFirstMillis(now), j.ID, lease.AccountID, j.Attempts, deviceFirstMillis(now))
+	if err := deviceFirstAffected(result, err, ErrNotFound); err != nil {
+		return AccountJob{}, err
+	}
+	j, err = scanAccountJob(s.txQueryRowContext(ctx, tx, `SELECT `+accountJobColumns+` FROM account_jobs WHERE id=?`, j.ID))
+	if err != nil {
+		return AccountJob{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AccountJob{}, err
+	}
+	return j, nil
+}
+
+func (s *Store) FinishAccountJob(ctx context.Context, lease AccountRuntimeLease, j AccountJob, status, resultJSON string) error {
+	switch status {
+	case "completed", "failed", "cancelled":
+	default:
+		return ErrDeviceFirstInput
+	}
+	if resultJSON == "" {
+		resultJSON = "{}"
+	}
+	if !json.Valid([]byte(resultJSON)) {
+		return ErrDeviceFirstInput
+	}
+	return s.changeAccountJob(ctx, lease, j, status, resultJSON, time.Time{}, j.LastErrorCode, j.LastErrorMessage)
+}
+
+func (s *Store) RetryAccountJob(ctx context.Context, lease AccountRuntimeLease, j AccountJob, nextRunAt time.Time, code, message string) error {
+	if nextRunAt.IsZero() {
+		return ErrDeviceFirstInput
+	}
+	if strings.HasPrefix(j.DedupeKey, "runtime:") || strings.HasPrefix(j.DedupeKey, "runtime-restore:") {
+		return s.RescheduleRuntimeJob(ctx, lease, j, nextRunAt, code, message)
+	}
+	return s.changeAccountJob(ctx, lease, j, "pending", "{}", nextRunAt, code, message)
+}
+
+func (s *Store) changeAccountJob(ctx context.Context, lease AccountRuntimeLease, j AccountJob, status, resultJSON string, nextRunAt time.Time, code, message string) error {
+	if j.LockOwner == "" {
+		j.LockOwner = j.LockedBy
+	}
+	if j.LockUntil.IsZero() {
+		j.LockUntil = j.LockedUntil
+	}
+	if j.AccountID != lease.AccountID || j.OwnerEpoch != lease.OwnerEpoch || j.LockOwner == "" || j.ID == "" {
+		return ErrAccountLeaseLost
+	}
+	tx, err := s.beginDeviceFirstTx(ctx, lease.AccountID)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.fenceAccountLeaseTx(ctx, tx, lease); err != nil {
+		return err
+	}
+	if status == "pending" && j.Attempts >= j.MaxAttempts {
+		status = "failed"
+	}
+	if nextRunAt.IsZero() {
+		nextRunAt = j.NextRunAt
+	}
+	now := deviceFirstMillis(s.now())
+	result, err := s.txExecContext(ctx, tx, `UPDATE account_jobs SET status=?,result_json=?,last_error_code=?,last_error_message=?,next_run_at=?,locked_by='',locked_until=NULL,updated_at=?
+		WHERE id=? AND account_id=? AND status='running' AND owner_epoch=? AND locked_by=? AND attempts=? AND locked_until=? AND locked_until>?`,
+		status, resultJSON, code, message, deviceFirstMillis(nextRunAt), now, j.ID, lease.AccountID, lease.OwnerEpoch, j.LockOwner, j.Attempts, deviceFirstMillis(j.LockUntil), now)
+	if err := deviceFirstAffected(result, err, ErrNotFound); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ClaimAccountJobs(ctx context.Context, ownerID string, limit int, ttl time.Duration) ([]AccountJob, error) {
+	if strings.TrimSpace(ownerID) == "" || ttl < time.Millisecond {
+		return nil, ErrDeviceFirstInput
+	}
+	if limit <= 0 {
+		return []AccountJob{}, nil
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	now := deviceFirstMillis(s.now())
+	rows, err := s.queryContext(ctx, `SELECT l.account_id,l.owner_id,l.owner_epoch,l.lease_until,l.draining,l.closed_ack_at,l.created_at,l.updated_at
+		FROM account_runtime_leases l JOIN accounts a ON a.id=l.account_id AND a.enabled=TRUE
+		WHERE l.owner_id=? AND l.lease_until>? AND l.draining=FALSE AND l.closed_ack_at IS NULL
+		AND EXISTS (SELECT 1 FROM account_jobs j WHERE j.account_id=l.account_id
+		AND j.owner_epoch IN (0,l.owner_epoch) AND j.next_run_at<=? AND j.attempts<j.max_attempts
+		AND (j.status='pending' OR (j.status='running' AND COALESCE(j.locked_until,0)<=?)))
+		ORDER BY l.account_id LIMIT ?`, ownerID, now, now, now, limit)
+	if err != nil {
+		return nil, err
+	}
+	leases := []AccountRuntimeLease{}
+	for rows.Next() {
+		lease, e := scanAccountLease(rows)
+		if e != nil {
+			_ = rows.Close()
+			return nil, e
+		}
+		leases = append(leases, lease)
+	}
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	jobs := []AccountJob{}
+	for _, lease := range leases {
+		job, e := s.ClaimAccountJob(ctx, lease, ownerID, ttl)
+		if errors.Is(e, ErrNotFound) || errors.Is(e, ErrAccountLeaseLost) {
+			continue
+		}
+		if e != nil {
+			return jobs, e
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs, nil
+}
+
+func (s *Store) RescheduleAccountJob(ctx context.Context, j AccountJob) error {
+	lease, err := s.GetAccountLease(ctx, j.AccountID)
+	if err != nil {
+		return err
+	}
+	if j.LockOwner == "" {
+		j.LockOwner = j.LockedBy
+	}
+	if lease.OwnerID != j.LockOwner || lease.OwnerEpoch != j.OwnerEpoch {
+		return ErrAccountLeaseLost
+	}
+	if j.Status == "pending" {
+		// Recurring maintenance jobs retain their row across successful runs.
+		return s.rescheduleRecurringAccountJob(ctx, lease, j)
+	}
+	return s.FinishAccountJob(ctx, lease, j, j.Status, j.ResultJSON)
+}
+
+func (s *Store) rescheduleRecurringAccountJob(ctx context.Context, lease AccountRuntimeLease, j AccountJob) error {
+	return s.RescheduleRuntimeJob(ctx, lease, j, j.NextRunAt, j.LastErrorCode, j.LastErrorMessage)
+}
+
+// RescheduleRuntimeJob retains a recurring job and resets its retry budget after success.
+func (s *Store) RescheduleRuntimeJob(ctx context.Context, lease AccountRuntimeLease, j AccountJob, next time.Time, code, message string) error {
+	return s.rescheduleRuntimeJob(ctx, lease, j, next, code, message, "{}", false)
+}
+
+func (s *Store) RescheduleStoreMaintenance(ctx context.Context, lease AccountRuntimeLease, j AccountJob, next time.Time, failure StoreMaintenanceFailure, message string, skipped bool) error {
+	if j.JobType != "commerce_maintenance" || failure.Code == "" {
+		return ErrDeviceFirstInput
+	}
+	data, err := json.Marshal(failure)
+	if err != nil {
+		return err
+	}
+	return s.rescheduleRuntimeJob(ctx, lease, j, next, failure.Code, message, string(data), skipped)
+}
+
+func (s *Store) rescheduleRuntimeJob(ctx context.Context, lease AccountRuntimeLease, j AccountJob, next time.Time, code, message, resultJSON string, skipped bool) error {
+	if j.LockOwner == "" {
+		j.LockOwner = j.LockedBy
+	}
+	if j.LockUntil.IsZero() {
+		j.LockUntil = j.LockedUntil
+	}
+	if j.AccountID != lease.AccountID || j.OwnerEpoch != lease.OwnerEpoch || j.LockOwner == "" || j.ID == "" {
+		return ErrAccountLeaseLost
+	}
+	if next.IsZero() {
+		return ErrDeviceFirstInput
+	}
+	tx, err := s.beginDeviceFirstTx(ctx, j.AccountID)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.fenceAccountLeaseTx(ctx, tx, lease); err != nil {
+		return err
+	}
+	nowTime := s.now()
+	if !skipped && code != "" && j.Attempts >= j.MaxAttempts && next.Before(nowTime.Add(15*time.Minute)) {
+		next = nowTime.Add(15 * time.Minute)
+	}
+	now := deviceFirstMillis(nowTime)
+	result, err := s.txExecContext(ctx, tx, `UPDATE account_jobs SET status='pending',next_run_at=?,last_error_code=?,last_error_message=?,
+		attempts=CASE WHEN ? AND attempts>0 THEN attempts-1 WHEN ?='' OR attempts>=max_attempts THEN 0 ELSE attempts END,result_json=?,locked_by='',locked_until=NULL,updated_at=?
+		WHERE id=? AND account_id=? AND status='running' AND owner_epoch=? AND locked_by=? AND attempts=? AND locked_until=? AND locked_until>?`,
+		deviceFirstMillis(next), code, message, skipped, code, resultJSON, now, j.ID, j.AccountID, j.OwnerEpoch, j.LockOwner, j.Attempts, deviceFirstMillis(j.LockUntil), now)
+	if err := deviceFirstAffected(result, err, ErrNotFound); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

@@ -14,12 +14,19 @@ compose*.yml
 .cache
 .tmp
 .local
+.worktrees
 
 data
 *.db
 *.db-shm
 *.db-wal
+*.sqlite
+*.sqlite3
 *.key
+*.pem
+*.crt
+*.p12
+*.pfx
 
 icloud-api
 icloud-api.exe
@@ -27,6 +34,27 @@ coverage.out
 images
 *.log
 *.tmp
+*.bak
+*.orig
+*.swp
+*.zip
+*.har
+.DS_Store
+**/.DS_Store
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+docs
+README.md
+README.en.md
+DELIVERY.md
+SECURITY.md
+CONTRIBUTING.md
+.github
+**/__pycache__
+**/*.pyc
+**/node_modules
+sidecar
 
 **/.gocache
 **/*_test.go

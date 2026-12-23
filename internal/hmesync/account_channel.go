@@ -14,6 +14,7 @@ import (
 
 	"icloud-api/internal/apple"
 	"icloud-api/internal/domain"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 )
 
@@ -48,13 +49,14 @@ type accountAliasReader interface {
 }
 
 type accountAuthChallenge struct {
-	id       string
-	owner    int64
-	identity accountIdentity
-	proxy    *domain.AccountProxyConfig
-	session  apple.AccountSession
-	expires  time.Time
-	attempts int
+	id        string
+	owner     int64
+	identity  accountIdentity
+	proxy     *domain.AccountProxyConfig
+	session   apple.AccountSession
+	expires   time.Time
+	attempts  int
+	localCode bool
 }
 
 func newChallengeID() (string, error) {
@@ -103,6 +105,9 @@ func (s *Service) GetAccountSession(ctx context.Context, id int64) (SessionInfo,
 		return SessionInfo{}, err
 	}
 	info := accountSessionInfo(session)
+	if _, directory := s.client.(accountDirectoryLister); directory && session.SCNT == "" {
+		info.Status, info.Health = StatusExpired, "login_required"
+	}
 	if session.RefreshRejected || info.ExpiresAt != nil && !info.ExpiresAt.IsZero() && !info.ExpiresAt.After(s.now()) {
 		info.Status = StatusExpired
 		if info.Health != "retry_wait" {
@@ -117,11 +122,24 @@ func accountCreationSessionUsable(session *apple.AccountSession, now time.Time) 
 		(session.ExpiresAt.IsZero() || session.ExpiresAt.After(now))
 }
 
-// Local-only scheduler preflight. A failed ACC refresh does not invalidate Web.
+// Scheduler availability reads local native or browser session material.
 func (s *Service) CreationChannelAvailability(ctx context.Context, id int64) (domain.CreationChannelAvailability, error) {
+	return s.creationChannelAvailability(ctx, id, false)
+}
+
+// Manual verification ignores the automatic cooldown on the Apple-account
+// channel; only real session usability decides availability.
+func (s *Service) ManualCreationChannelAvailability(ctx context.Context, id int64) (domain.CreationChannelAvailability, error) {
+	return s.creationChannelAvailability(ctx, id, true)
+}
+
+func (s *Service) creationChannelAvailability(ctx context.Context, id int64, manual bool) (domain.CreationChannelAvailability, error) {
 	var result domain.CreationChannelAvailability
 	account, err := s.repo.GetAccount(ctx, id)
 	if err != nil || !account.Enabled {
+		return result, err
+	}
+	if result.AppleNative, err = s.nativeHMEForOperation(ctx, id); err != nil || result.AppleNative {
 		return result, err
 	}
 	web, err := s.GetSession(ctx, id)
@@ -129,6 +147,9 @@ func (s *Service) CreationChannelAvailability(ctx context.Context, id int64) (do
 		return result, err
 	}
 	result.ICloudWeb = web.Status == StatusAuthenticated
+	if !s.supportsAccountHMEOperation(domain.HMEIntentCreate) {
+		return result, nil
+	}
 	managed, err := s.readAccountManagementSession(ctx, id)
 	if errors.Is(err, store.ErrNotFound) || Code(err) == CodeAccountSessionExpired {
 		return result, nil
@@ -136,53 +157,205 @@ func (s *Service) CreationChannelAvailability(ctx context.Context, id int64) (do
 	if err != nil {
 		return result, err
 	}
-	result.AppleAccount = accountCreationSessionUsable(managed, s.now()) && sameEmail(managed.AppleID, web.AppleID)
+	result.AppleAccount = accountCreationSessionUsable(managed, s.now()) && managed.SCNT != "" && sameEmail(managed.AppleID, account.LoginID()) &&
+		(manual || managed.RefreshFailures == 0 || !managed.RefreshAfter.After(s.now()))
+	if result.AppleAccount && !manual {
+		pausedUntil, pauseErr := s.creationChannelPausedUntil(ctx, id, "apple_account")
+		if pauseErr != nil {
+			return result, pauseErr
+		}
+		if s.now().Before(pausedUntil) {
+			result.AppleAccount = false
+		}
+	}
 	return result, nil
 }
 
 // Refresh under the same account lock as creation, so waiting batches retain
 // management cookies without overwriting concurrent Web-session changes.
 func (s *Service) KeepAliveAccountSession(ctx context.Context, id int64) error {
-	return s.keepAliveAccountSession(ctx, id, false, nil)
+	s.MarkExplicitManagementDemand(id)
+	return s.keepAliveAccountSessionWithPolicy(ctx, id, false, false, nil)
+}
+
+func (s *Service) KeepAliveWebSessionManual(ctx context.Context, id int64) error {
+	result := s.KeepAliveWebSessionsManual(ctx, id)
+	return errors.Join(result.AppleAccount, result.ICloudWeb)
+}
+
+type ManualWebKeepAliveResult struct {
+	AppleAccount error
+	ICloudWeb    error
+}
+
+func (s *Service) KeepAliveWebSessionsManual(ctx context.Context, id int64) ManualWebKeepAliveResult {
+	s.MarkExplicitManagementDemand(id)
+	ctx = netproxy.WithManualEgress(ctx)
+	var result ManualWebKeepAliveResult
+	accountCtx, cancel := context.WithTimeout(ctx, keepAliveBackgroundRecoveryTimeout)
+	accountErr, rejected, missing := s.keepAliveAccountSessionAttempt(accountCtx, id, false, nil)
+	if rejected || missing || errors.Is(accountErr, ErrSessionExpired) {
+		accountErr = s.manualKeepAliveRecovery(accountCtx, id, domain.AutoLoginChannelAppleAccount)
+	}
+	result.AppleAccount = accountErr
+	cancel()
+
+	webCtx, cancel := context.WithTimeout(ctx, keepAliveBackgroundRecoveryTimeout)
+	defer cancel()
+	result.ICloudWeb = s.keepAliveICloudWebSession(webCtx, id, nil)
+	if errors.Is(result.ICloudWeb, ErrSessionExpired) || errors.Is(result.ICloudWeb, ErrLoginRequired) {
+		result.ICloudWeb = s.manualKeepAliveRecovery(webCtx, id, domain.AutoLoginChannelICloudWeb)
+	}
+	return result
+}
+
+func (s *Service) wakeNativeAssistedWebChannels(ctx context.Context, id int64) {
+	s.prepareWebChannelsDemand(ctx, id, false, true)
+}
+
+func automaticSessionReady(info SessionInfo, region string) bool {
+	return info.Status == StatusAuthenticated && (info.Region == "" || region == "" || strings.EqualFold(info.Region, region))
+}
+
+func (s *Service) prepareWebChannelsDemand(ctx context.Context, id int64, manualForce, notify bool) (needAccount, needWeb bool) {
+	repo, ok := s.repo.(automaticLoginRepository)
+	if !ok {
+		return
+	}
+	woke := false
+	_ = s.WithAutoLoginSettingsLock(ctx, id, func() error {
+		config, err := repo.GetAccountAutoLoginConfig(ctx, id)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		for _, ch := range []string{domain.AutoLoginChannelAppleAccount, domain.AutoLoginChannelICloudWeb} {
+			info, infoErr := s.automaticChannelSession(ctx, id, ch)
+			if infoErr == nil && automaticSessionReady(info, config.Region) {
+				continue
+			}
+			if ch == domain.AutoLoginChannelAppleAccount {
+				needAccount = true
+			} else {
+				needWeb = true
+			}
+			if config.Enabled && s.saveAutomaticChannelDemand(ctx, config, ch, manualForce) {
+				woke = true
+			}
+		}
+		return nil
+	})
+	if notify && woke {
+		s.NotifyAutomaticLogin(id)
+	}
+	return needAccount, needWeb
 }
 
 func (s *Service) keepAliveAccountSession(ctx context.Context, id int64, onlyDue bool, logger *slog.Logger) error {
+	return s.keepAliveAccountSessionWithPolicy(ctx, id, onlyDue, false, logger)
+}
+
+func (s *Service) keepAliveAccountSessionWithPolicy(ctx context.Context, id int64, onlyDue bool, manualForce bool, logger *slog.Logger) error {
+	if manualForce {
+		return s.KeepAliveWebSessionManual(ctx, id)
+	}
+	if onlyDue && !netproxy.ManualEgress(ctx) && s.isSilentOnDemandWebOnlyAccountByID(ctx, id) {
+		return nil
+	}
+	{
+		if native, err := s.nativeAccountSupersedesWebSession(ctx, id); err != nil {
+			return err
+		} else if native {
+			demanded, err := s.accountChannelDemanded(ctx, id)
+			if err != nil {
+				return err
+			}
+			if !demanded {
+				assisted, assistErr := s.nativeDeviceAssistedWebKeepalive(ctx, id, domain.AutoLoginChannelAppleAccount)
+				if assistErr != nil || !assisted {
+					return assistErr
+				}
+			}
+		}
+	}
+
+	refreshErr, refreshRejected, _ := s.keepAliveAccountSessionAttempt(ctx, id, onlyDue, logger)
+
+	if refreshRejected {
+		superseded, _ := s.nativeAccountSupersedesWebSession(ctx, id)
+		demanded, _ := s.accountChannelDemanded(ctx, id)
+		assisted, _ := s.nativeDeviceAssistedWebKeepalive(ctx, id, domain.AutoLoginChannelAppleAccount)
+		if !superseded || demanded || assisted {
+			persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
+			_ = s.WithAutoLoginSettingsLock(persistCtx, id, func() error {
+				s.markAutomaticChannelDemandedOnExpiry(persistCtx, id, domain.AutoLoginChannelAppleAccount)
+				return nil
+			})
+			cancel()
+			defer s.NotifyAutomaticLogin(id)
+			if _, hasDeadline := ctx.Deadline(); hasDeadline && ctx.Err() == nil {
+				if s.trySyncKeepAliveRecovery(ctx, id, domain.AutoLoginChannelAppleAccount, logger) {
+					return nil
+				}
+			}
+		}
+	}
+	return refreshErr
+}
+
+func (s *Service) keepAliveAccountSessionAttempt(ctx context.Context, id int64, onlyDue bool, logger *slog.Logger) (err error, refreshRejected bool, missingSession bool) {
+	ctx, finish, flowErr := s.beginRuntimeFlow(ctx, id)
+	if flowErr != nil {
+		return flowErr, false, false
+	}
+	defer finish()
 	client, ok := s.client.(interface {
 		RefreshAccountSession(context.Context, apple.AccountSession) (apple.AccountSession, error)
 	})
 	if !ok {
-		return nil
+		if netproxy.ManualEgress(ctx) {
+			return wrapError(CodeUpstreamError, ErrUpstream, nil), false, false
+		}
+		return nil, false, false
 	}
 	release, err := s.acquireOperation(ctx, id)
 	if err != nil {
-		return err
+		return err, false, false
 	}
 	defer release()
 	account, err := s.repo.GetAccount(ctx, id)
-	if err != nil || !account.Enabled {
-		return err
+	if err != nil {
+		return err, false, false
+	}
+	if !account.Enabled {
+		return wrapError(CodeAccountDisabled, ErrAccountDisabled, nil), false, false
+	}
+	if err := s.checkAntiBanGuard(ctx, account, false); err != nil {
+		return err, false, false
 	}
 	appleCtx, err := s.accountProxyForAccount(ctx, account)
 	if err != nil {
-		return err
+		return err, false, false
 	}
 	managedSession, err := s.readAccountManagementSession(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
-		return nil
+		return nil, false, true
 	}
 	if err != nil {
-		return err
+		return err, false, false
 	}
 	if accountSessionInfo(managedSession).Status != StatusAuthenticated {
-		return nil
+		return nil, false, true
 	}
 	if onlyDue && !managedSession.NeedsRefresh(s.now()) {
-		return nil
+		return nil, false, false
 	}
 	managed, err := client.RefreshAccountSession(appleCtx, *managedSession)
 	if err != nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return err
+		if risk, ok := classifyAutoLoginRiskError(err); ok {
+			s.recordAntiBanRisk(ctx, account, string(managedSession.Region), risk)
+		}
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+			return err, false, false
 		}
 		// Retain the last accepted credentials. Persist retry state so a
 		// restart does not turn an upstream outage into a request burst.
@@ -198,27 +371,37 @@ func (s *Service) keepAliveAccountSession(ctx context.Context, id int64, onlyDue
 		failed.RefreshAfter = s.now().Add(max(delay, apple.RetryDelay(err)))
 		failed.RefreshRejected = explicitWebFailure(err, apple.ErrInvalidSession)
 		failed.UpdatedAt = s.now()
+		if netproxy.ManualEgress(ctx) {
+			failed.RefreshAfter, failed.RefreshFailures = managedSession.RefreshAfter, managedSession.RefreshFailures
+		}
+		var mappedErr error
+		if failed.RefreshRejected {
+			mappedErr = wrapError(CodeAccountSessionExpired, ErrSessionExpired, err)
+		} else {
+			mappedErr = mapAppleError(err, false)
+		}
 		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
 		defer cancel()
 		if persistErr := s.persistAccountManagementSession(persistCtx, id, identityOf(account), failed); persistErr != nil {
-			return errors.Join(err, persistErr)
+			// The old checkpoint still looks authenticated, so it cannot prove recovery.
+			return errors.Join(mappedErr, wrapPersistenceError(persistErr)), false, false
 		}
 		if logger != nil {
-			logger.Info("Apple Account 续期状态已保存", "account_id", id, "operation", "apple_account_session_checkpoint",
+			logger.Debug("Apple Account 续期状态已保存", "account_id", id, "operation", "apple_account_session_checkpoint",
 				"authenticated_at", failed.AuthenticatedAt, "last_renewed_at", failed.RefreshedAt,
 				"expires_at", failed.ExpiresAt, "retry_after", failed.RefreshAfter,
 				"refresh_rejected", failed.RefreshRejected,
 				"session_age_seconds", max(int64(s.now().Sub(failed.AuthenticatedAt).Seconds()), 0))
 		}
-		return err
+		return mappedErr, failed.RefreshRejected, false
 	}
 	if !sameEmail(managed.AppleID, managedSession.AppleID) {
-		return wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
+		return wrapError(CodeAccountMismatch, ErrAccountMismatch, nil), false, false
 	}
 	managed.RefreshedAt, managed.UpdatedAt = s.now(), s.now()
 	managed.RefreshAfter, managed.RefreshFailures, managed.RefreshRejected = time.Time{}, 0, false
 	if err := s.persistAccountManagementSession(ctx, id, identityOf(account), managed); err != nil {
-		return err
+		return err, false, false
 	}
 	if logger != nil {
 		logger.Info("Apple Account 会话已续期", "account_id", id, "operation", "apple_account_session_renew",
@@ -226,50 +409,100 @@ func (s *Service) keepAliveAccountSession(ctx context.Context, id int64, onlyDue
 			"next_renew_at", managed.NextRefreshAt(),
 			"session_age_seconds", max(int64(s.now().Sub(managed.AuthenticatedAt).Seconds()), 0))
 	}
-	return nil
+	return nil, false, false
 }
 
 func (s *Service) StartAccountAuth(ctx context.Context, owner, id int64, appleID, password string, region apple.Region) (AuthResult, error) {
+	return s.StartAccountAuthWithOptions(ctx, owner, id, appleID, password, region, false)
+}
+
+func (s *Service) StartAccountAuthWithOptions(ctx context.Context, owner, id int64, appleID, password string, region apple.Region, useLocalDeviceCode bool) (AuthResult, error) {
+	var result AuthResult
+	err := s.withCodePermit(ctx, id, func(ctx context.Context) error {
+		var (
+			binding   LocalCodeBinding
+			localCode bool
+			endWindow func()
+			err       error
+		)
+		result, binding, localCode, endWindow, err = s.startAccountAuth(ctx, owner, id, appleID, password, region, useLocalDeviceCode)
+		if endWindow != nil {
+			defer endWindow()
+		}
+		if err != nil {
+			return err
+		}
+		if localCode && result.Status == StatusVerificationRequired && binding.ChallengeID != "" {
+			result, err = s.tryCompleteInteractiveLocalCode(ctx, owner, id, LocalCodePurposeAccountWeb, result, binding)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return result, err
+}
+
+func (s *Service) startAccountAuth(ctx context.Context, owner, id int64, appleID, password string, region apple.Region, useLocalDeviceCode bool) (AuthResult, LocalCodeBinding, bool, func(), error) {
 	client, ok := s.client.(accountClient)
 	if !ok {
-		return AuthResult{}, wrapError(CodeUpstreamError, ErrUpstream, nil)
+		return AuthResult{}, LocalCodeBinding{}, false, nil, wrapError(CodeUpstreamError, ErrUpstream, nil)
 	}
 	release, err := s.acquireOperation(ctx, id)
 	if err != nil {
-		return AuthResult{}, err
+		return AuthResult{}, LocalCodeBinding{}, false, nil, err
 	}
 	defer release()
 	s.invalidateAutomaticLogin(id)
 	account, err := s.repo.GetAccount(ctx, id)
 	if err != nil {
-		return AuthResult{}, err
+		return AuthResult{}, LocalCodeBinding{}, false, nil, err
 	}
-	appleCtx, err := s.accountProxyForAccount(ctx, account)
+	if account.AppleLoginID != "" {
+		if !sameEmail(appleID, account.LoginID()) {
+			return AuthResult{}, LocalCodeBinding{}, false, nil, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
+		}
+		appleID = account.LoginID()
+	}
+	appleCtx, localCode, err := s.interactiveAppleContextWithOptions(ctx, account, useLocalDeviceCode)
 	if err != nil {
-		return AuthResult{}, err
+		return AuthResult{}, LocalCodeBinding{}, false, nil, err
 	}
 	webRecord, webErr := s.repo.GetAppleWebSession(ctx, id)
 	if webErr != nil && !errors.Is(webErr, store.ErrNotFound) {
-		return AuthResult{}, webErr
+		return AuthResult{}, LocalCodeBinding{}, false, nil, webErr
 	}
-	previous, err := s.readAccountManagementSession(ctx, id)
+	previous, err := s.readAccountManagementSessionForSignIn(ctx, id, appleID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) && Code(err) != CodeAccountSessionExpired {
-		return AuthResult{}, err
+		return AuthResult{}, LocalCodeBinding{}, false, nil, err
 	}
 	if owner < 1 || webErr == nil && !sameEmail(appleID, webRecord.AppleID) {
-		return AuthResult{}, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
+		return AuthResult{}, LocalCodeBinding{}, false, nil, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
 	}
 	region, err = normalizeRegion(region)
 	if err != nil {
-		return AuthResult{}, err
+		return AuthResult{}, LocalCodeBinding{}, false, nil, err
+	}
+	endWindow := s.beginLocalSignInWindow(id, localCode)
+	keepWindow := false
+	defer func() {
+		if !keepWindow && endWindow != nil {
+			endWindow()
+		}
+	}()
+	configRevision, err := s.interactiveAutoLoginRevision(ctx, id)
+	if err != nil {
+		return AuthResult{}, LocalCodeBinding{}, false, nil, err
 	}
 	managed, verify, err := client.SignInAccount(appleCtx, appleID, password, region, previous)
 	password = ""
 	if err != nil {
-		return AuthResult{}, mapAppleError(err, false)
+		mapped := mapAppleError(err, false)
+		mapped = errors.Join(mapped, s.recordInteractiveAuth(ctx, id, configRevision, domain.AutoLoginChannelAppleAccount, mapped))
+		return AuthResult{}, LocalCodeBinding{}, false, nil, mapped
 	}
 	if !sameEmail(managed.AppleID, appleID) {
-		return AuthResult{}, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
+		return AuthResult{}, LocalCodeBinding{}, false, nil, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
 	}
 	s.challengeMu.Lock()
 	if s.accountAuthChallenges == nil {
@@ -284,25 +517,39 @@ func (s *Service) StartAccountAuth(ctx context.Context, owner, id int64, appleID
 	delete(s.accountAuthChallenges, id)
 	s.challengeMu.Unlock()
 	if verify {
+		if localCode {
+			managed.Verification = deviceVerification(managed.Verification)
+		}
 		// Reuse the random challenge generator, but keep this flow separate so
 		// a new management login never removes the working iCloud Web session.
 		flowID, err := newChallengeID()
 		if err != nil {
-			return AuthResult{}, err
+			return AuthResult{}, LocalCodeBinding{}, false, nil, err
 		}
-		flow := accountAuthChallenge{id: flowID, owner: owner, identity: identityOf(account), proxy: cloneAccountProxy(account.Proxy), session: managed, expires: s.now().Add(s.challengeTTL)}
+		flow := accountAuthChallenge{id: flowID, owner: owner, identity: identityOf(account), proxy: cloneAccountProxy(account.Proxy), session: managed, expires: s.now().Add(s.challengeTTL), localCode: localCode}
 		s.challengeMu.Lock()
 		s.accountAuthChallenges[id] = flow
 		s.challengeMu.Unlock()
-		return AuthResult{Status: StatusVerificationRequired, ChallengeID: flowID, Verification: verificationInfo(managed.Verification), Session: SessionInfo{Status: StatusVerificationRequired, AppleID: appleID, Region: string(region), ExpiresAt: &flow.expires}}, nil
+		binding, err := s.registerInteractiveChallenge(ctx, account, owner, flowID, LocalCodePurposeAccountWeb, flow.expires)
+		if err != nil {
+			s.challengeMu.Lock()
+			delete(s.accountAuthChallenges, id)
+			s.challengeMu.Unlock()
+			return AuthResult{}, LocalCodeBinding{}, false, nil, err
+		}
+		keepWindow = localCode
+		return AuthResult{Status: StatusVerificationRequired, ChallengeID: flowID, Verification: verificationInfo(managed.Verification), Session: SessionInfo{Status: StatusVerificationRequired, AppleID: appleID, Region: string(region), ExpiresAt: &flow.expires}}, binding, localCode, endWindow, nil
 	}
 	if managed.APIKey == "" || managed.AuthenticatedAt.IsZero() {
-		return AuthResult{}, wrapError(CodeAccountSessionExpired, ErrSessionExpired, nil)
+		return AuthResult{}, LocalCodeBinding{}, false, nil, wrapError(CodeAccountSessionExpired, ErrSessionExpired, nil)
 	}
 	if err := s.persistAccountManagementSession(ctx, id, identityOf(account), managed); err != nil {
-		return AuthResult{}, err
+		return AuthResult{}, LocalCodeBinding{}, false, nil, err
 	}
-	return AuthResult{Status: StatusAuthenticated, Session: accountSessionInfo(&managed)}, nil
+	if err := s.recordInteractiveAuth(ctx, id, configRevision, domain.AutoLoginChannelAppleAccount, nil); err != nil {
+		return AuthResult{}, LocalCodeBinding{}, false, nil, err
+	}
+	return AuthResult{Status: StatusAuthenticated, Session: accountSessionInfo(&managed)}, LocalCodeBinding{}, localCode, nil, nil
 }
 
 func (s *Service) VerifyAccountAuth(ctx context.Context, owner, id int64, challengeID, code string) (AuthResult, error) {
@@ -314,6 +561,18 @@ func (s *Service) VerifyAccountAuthWithMethod(ctx context.Context, owner, id int
 }
 
 func (s *Service) verifyAccountAuth(ctx context.Context, owner, id int64, challengeID, code, method string, phoneID int64) (AuthResult, error) {
+	var result AuthResult
+	err := s.withCodePermit(ctx, id, func(ctx context.Context) error {
+		var err error
+		result, err = s.verifyAccountAuthCode(ctx, owner, id, challengeID, code, method, phoneID)
+		return err
+	})
+	return result, err
+}
+
+func (s *Service) verifyAccountAuthCode(ctx context.Context, owner, id int64, challengeID, code, method string, phoneID int64) (AuthResult, error) {
+	defer func() { code = "" }()
+	method = normalizeWebCodeMethod(method)
 	client, ok := s.client.(accountClient)
 	if !ok {
 		return AuthResult{}, wrapError(CodeUpstreamError, ErrUpstream, nil)
@@ -342,6 +601,13 @@ func (s *Service) verifyAccountAuth(ctx context.Context, owner, id int64, challe
 	if err != nil {
 		return AuthResult{}, err
 	}
+	appleCtx, method, err = s.webChallengeVerificationContext(appleCtx, flow.localCode, method, flow.session.Verification)
+	if err != nil {
+		return AuthResult{}, err
+	}
+	if method == "device" {
+		phoneID = 0
+	}
 	webRecord, webErr := s.repo.GetAppleWebSession(ctx, id)
 	if webErr != nil && !errors.Is(webErr, store.ErrNotFound) {
 		return AuthResult{}, webErr
@@ -356,17 +622,26 @@ func (s *Service) verifyAccountAuth(ctx context.Context, owner, id int64, challe
 		}
 		flow.session.Verification = updated
 	}
+	if err := s.recordSubmittedCode(ctx, id, code); err != nil {
+		return AuthResult{}, err
+	}
 	flow.attempts++
 	s.challengeMu.Lock()
 	s.accountAuthChallenges[id] = flow
 	s.challengeMu.Unlock()
+	configRevision, err := s.interactiveAutoLoginRevision(ctx, id)
+	if err != nil {
+		return AuthResult{}, err
+	}
 	managed, err := client.VerifyAccountCode(appleCtx, flow.session, code)
 	if err != nil {
 		flow.session = managed
 		s.challengeMu.Lock()
 		s.accountAuthChallenges[id] = flow
 		s.challengeMu.Unlock()
-		return AuthResult{}, mapAppleError(err, true)
+		mapped := mapAppleError(err, true)
+		mapped = errors.Join(mapped, s.recordInteractiveAuth(ctx, id, configRevision, domain.AutoLoginChannelAppleAccount, mapped))
+		return AuthResult{}, mapped
 	}
 	if !sameEmail(managed.AppleID, flow.session.AppleID) || managed.APIKey == "" || managed.AuthenticatedAt.IsZero() {
 		return AuthResult{}, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
@@ -377,6 +652,10 @@ func (s *Service) verifyAccountAuth(ctx context.Context, owner, id int64, challe
 	s.challengeMu.Lock()
 	delete(s.accountAuthChallenges, id)
 	s.challengeMu.Unlock()
+	s.resolveLocalChallenge(ctx, id, challengeID, "consumed")
+	if err := s.recordInteractiveAuth(ctx, id, configRevision, domain.AutoLoginChannelAppleAccount, nil); err != nil {
+		return AuthResult{}, err
+	}
 	return AuthResult{Status: StatusAuthenticated, Session: accountSessionInfo(&managed)}, nil
 }
 
@@ -423,23 +702,24 @@ func (s *Service) createRemoteAliasWithMode(ctx context.Context, id int64, web a
 }
 
 func (s *Service) createRemoteAliasWithModeContext(ctx, appleCtx context.Context, id int64, web apple.Session, legacy AutoAliasClient, channel string, probe bool) (apple.Alias, apple.Session, error) {
+	originCtx := ctx
 	label, note, err := newAliasCreationMetadata()
 	if err != nil {
 		return apple.Alias{}, web, wrapCryptoError(fmt.Errorf("generate alias creation metadata: %w", err))
 	}
-	s.operationMu.Lock()
-	if s.creationCooldowns == nil {
-		s.creationCooldowns = make(map[int64]map[string]time.Time)
+	if metadata, ok := ctx.Value(creationIntentMetadataKey{}).(creationIntentMetadata); ok {
+		label, note = metadata.label, metadata.note
 	}
-	if s.creationCooldowns[id] == nil {
-		s.creationCooldowns[id] = make(map[string]time.Time)
-	}
-	cooldowns := s.creationCooldowns[id]
-	s.operationMu.Unlock()
 	channels := []string{channel}
 	if channel == "auto" {
 		channels = []string{"icloud_web"}
-		if accountCreationSessionUsable(web.Account, s.now()) && !domain.WebOnlyCreation(ctx) {
+		acctReady := accountCreationSessionUsable(web.Account, s.now()) && !domain.WebOnlyCreation(ctx)
+		if acctReady && !probe {
+			if pausedUntil, pauseErr := s.creationChannelPausedUntil(ctx, id, "apple_account"); pauseErr == nil && s.now().Before(pausedUntil) {
+				acctReady = false
+			}
+		}
+		if acctReady {
 			channels = []string{"apple_account", "icloud_web"}
 			if domain.ScheduledCreationChannel(ctx) == "icloud_web" && !probe {
 				channels = []string{"icloud_web", "apple_account"}
@@ -451,13 +731,20 @@ func (s *Service) createRemoteAliasWithModeContext(ctx, appleCtx context.Context
 	}
 	var earliest time.Time
 	var waitErr error
+	remoteStarted := false
 	rememberWait := func(until time.Time, err error) {
 		if earliest.IsZero() || until.Before(earliest) {
 			earliest, waitErr = until, err
 		}
 	}
 	for _, selected := range channels {
-		if repo, ok := s.repo.(channelPendingRepository); ok {
+		if isoErr := s.checkScheduledSelfHealIsolation(originCtx, id, probe); isoErr != nil {
+			if !remoteStarted {
+				return apple.Alias{}, web, &remoteCreationNotStartedError{cause: isoErr}
+			}
+			return apple.Alias{}, web, isoErr
+		}
+		if repo, ok := s.repo.(channelPendingRepository); ok && !probe {
 			if _, err := repo.GetPendingAutoAliasConfirmationForChannel(ctx, id, selected); err == nil {
 				rememberWait(s.now().Add(domain.AppleCreationMinInterval), wrapError(CodeAliasConfirmationPending, ErrAliasConfirmationPending, nil))
 				continue
@@ -465,7 +752,9 @@ func (s *Service) createRemoteAliasWithModeContext(ctx, appleCtx context.Context
 				return apple.Alias{}, web, err
 			}
 		}
-		until := cooldowns[selected]
+		s.operationMu.Lock()
+		until := s.creationChannelCooldownLocked(id, selected)
+		s.operationMu.Unlock()
 		if !probe && s.now().Before(until) {
 			rememberWait(until, &apple.Error{Op: "creation channel cooling down", Kind: apple.ErrService, StatusCode: http.StatusTooManyRequests, RetryAfter: until.Sub(s.now())})
 			continue
@@ -483,16 +772,20 @@ func (s *Service) createRemoteAliasWithModeContext(ctx, appleCtx context.Context
 		}
 		var alias apple.Alias
 		var err error
+		if err := s.selectCreationIntentChannel(ctx, selected); err != nil {
+			return alias, web, &remoteCreationNotStartedError{cause: err}
+		}
 		if selected == "apple_account" {
 			client, ok := s.client.(accountClient)
-			if !ok || web.Account == nil || web.Account.APIKey == "" {
-				return alias, web, wrapError(CodeAccountLoginRequired, ErrLoginRequired, nil)
+			if !ok || !accountCreationSessionUsable(web.Account, s.now()) {
+				return alias, web, &remoteCreationNotStartedError{cause: wrapError(CodeAccountLoginRequired, ErrLoginRequired, nil)}
 			}
 			if !sameEmail(web.Account.AppleID, web.AppleID) {
-				return alias, web, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
+				return alias, web, &remoteCreationNotStartedError{cause: wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)}
 			}
 			previous := *web.Account
 			var managed apple.AccountSession
+			remoteStarted = true
 			alias, managed, err = client.CreateAccountAlias(appleCtx, *web.Account, label, note)
 			web.Account = &managed
 			if explicitWebFailure(err, apple.ErrInvalidSession) {
@@ -515,8 +808,10 @@ func (s *Service) createRemoteAliasWithModeContext(ctx, appleCtx context.Context
 				err = wrapError(CodeAccountSessionExpired, ErrUpstream, err)
 			}
 		} else {
+			remoteStarted = true
 			alias, web, err = legacy.CreateAlias(appleCtx, web, label, note)
 		}
+		err = s.observePacing503(ctx, id, err, probe)
 		if strings.TrimSpace(alias.HME) != "" && strings.TrimSpace(alias.Label) == "" {
 			alias.Label = label
 		}
@@ -541,7 +836,9 @@ func (s *Service) createRemoteAliasWithModeContext(ctx, appleCtx context.Context
 			return alias, web, err
 		}
 		until = s.now().Add(max(domain.AppleCreationRateLimitCooldown, apple.RetryDelay(err)))
-		cooldowns[selected] = until
+		s.operationMu.Lock()
+		s.rememberCreationCooldownLocked(id, selected, until)
+		s.operationMu.Unlock()
 		if hasBudget {
 			persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
 			persistErr := budget.PauseAppleChannelCreation(persistCtx, id, selected, until)
@@ -555,5 +852,9 @@ func (s *Service) createRemoteAliasWithModeContext(ctx, appleCtx context.Context
 			return alias, web, &creationChannelWaitError{cause: waitErr}
 		}
 	}
-	return apple.Alias{}, web, &creationChannelWaitError{cause: waitErr}
+	var resultErr error = &creationChannelWaitError{cause: waitErr}
+	if !remoteStarted {
+		resultErr = &remoteCreationNotStartedError{cause: resultErr}
+	}
+	return apple.Alias{}, web, resultErr
 }

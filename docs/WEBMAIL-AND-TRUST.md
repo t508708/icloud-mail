@@ -14,16 +14,19 @@ The reference implements real Mail APIs in addition to the separate Hide My
 Email address directory. `pyicloud` and the HME-only API are not interchangeable
 Mail implementations.
 
-Select `iCloud 网页收件` in the account's receiver controls after authenticating
+Select `iCloud Web Mail` in the account's receiver controls after authenticating
 the iCloud Web connection. This uses the saved encrypted Web session, not the
 Apple Account creation session or the IMAP App password. Existing accounts keep
 IMAP until the administrator explicitly selects Web Mail. Forwarded/custom
 IMAP accounts keep their configured mail source.
 
 Each authenticated retrieval request shares the existing per-alias in-flight
-operation and ten-second result cache. Account serialization, the configured
-minimum fetch interval, timeout, and global concurrency limit still apply.
-There is no added poller, keepalive, automatic login, or protocol fallback.
+operation and two-second successful-result cache. Each caller can cancel its own
+wait without cancelling the shared job, which has its own timeout. Admission is
+bounded before starting a job; account serialization, the configured minimum
+fetch interval and global concurrency limit still apply. Public inbox access is
+authenticated again after retrieval finishes, so a link revoked during the wait
+does not return content.
 
 Requests use the account's dynamic `mccgateway` service. Older encrypted sessions
 can derive it from the matching Apple `mailws`/`maildomainws` host. The four
@@ -33,21 +36,36 @@ mail requests.
 
 Limits and semantics:
 
-- Only INBOX is read, examining up to 20 recent threads and 128 metadata items.
-  This is a bounded recent-mail scan, not an all-history import or an upstream
-  recipient search. A busy inbox can have older target mail outside this window.
+- Only INBOX is read. Each fetch handles up to 20 threads and 32 messages.
+  Pagination expands the supported `maxResults` window from 20 through 40 and
+  subsequent doubled sizes up to 1024; it does not send an offset parameter.
+  Long threads continue by descending UID using the saved `BeforeUID` position.
+  Exhausting the 1024-thread window is recorded, and the next page returns
+  `ErrWebMailWindowLimit` to identify incomplete history.
 - Full parsed recipient equality is required before downloading text. Before
   publication, the existing trusted HME/delivery-header classifier rechecks the
   target. Display names and substring matches never grant access to another
   alias's content.
-- Only text parts are fetched, with at most eight parts per message and a
-  512 KiB total body bound. Attachments are not downloaded. The local MIME file
+- Only text parts are fetched, with at most eight parts and 64 KiB of retained
+  body per message, and 512 KiB retained across a fetch. Truncation preserves
+  UTF-8 and records `BodyTruncated`. Attachments are not downloaded. The local MIME file
   is a text projection identified by `X-Mail-Archive-Source`; it is not an
   original RFC822 download. Existing complete MIME archives remain intact.
-- INBOX UIDVALIDITY and UID identify the same Apple mailbox objects as IMAP.
-  An observed same-UID Message-ID and UIDVALIDITY match was checked against a
-  working account before integration. Existing archive keys deduplicate these
-  objects. Web reads never advance account or alias IMAP cursors.
+- Existing archive identifiers deduplicate INBOX objects by their UIDVALIDITY
+  and UID. Web reads never advance account or alias IMAP cursors.
+- One `WebMailCursor` is stored per encrypted Web session. Its scope includes
+  DSID, INBOX identifier, recipient and UIDVALIDITY. A different recipient or
+  inbox generation resets the position. Fetching returns `HasMore` and
+  `NextCursor` internally without moving the saved position. Only successful
+  durable archive publication invokes `AfterPublish` to advance it; failed
+  publication leaves the position available for a later retry.
+- Updated cookies and session data are saved separately with a current-session
+  comparison. A replaced login, disabled account, changed identity or changed
+  proxy prevents an older retrieval or publication callback from overwriting
+  current state. An archive timestamp update alone permits cursor advancement.
+- A retained previous forwarding owner is read as one whole INBOX, and archive
+  routing distributes messages to the appropriate aliases, avoiding one owner
+  read for each alias.
 - `dontMarkAsRead` is always true. Legacy consumption remains local in Web Mail
   mode and does not queue an IMAP flag update. Existing queued IMAP work is
   suspended while that account selects Web Mail.
@@ -73,26 +91,3 @@ same-account, same-region login may reuse browser trust. Explicit logout removes
 it. HME directory authorization failures no longer erase an otherwise validated
 Web login. These changes preserve Apple-issued trust; Apple still determines
 whether another verification is required.
-
-## Validation
-
-- Read-only live Web Mail folder and target-message requests returned HTTP 200.
-  The target message also passed the project's existing delivery classifier and
-  MIME projection, without writing to the production database.
-- A working account negotiated IMAP TLS 1.3; both protocols identified the same
-  INBOX generation and the same Message-ID for a selected UID.
-- Offline end-to-end test: authenticated retrieval URL -> Web Mail fixture ->
-  existing delivery classifier -> MIME projection -> archive -> OTP response.
-  This succeeds with deliberately invalid IMAP ciphertext and an existing IMAP
-  authentication error, writes no IMAP cursor, and leaves the other alias alone.
-- Trust tests cover persistence, same-account reuse, cross-account isolation,
-  automatic expiry and explicit logout. No real password login or verification
-  is triggered by those tests.
-- Go package tests, race checks for Apple/session/sync/store packages, and
-  `go vet` pass. All 230 frontend tests pass. The transport API contract covers
-  authentication, CSRF, explicit opt-in, disabled accounts, Web-login readiness
-  and preserving IMAP credentials when switching back.
-- Public browser checks cover transport changes with intercepted writes,
-  rollback on failure, missing-login handoff, collapsed historical IMAP errors,
-  390/1440-pixel layouts and same-origin assets. Production transport settings
-  were unchanged by verification; public TLS and application health passed.

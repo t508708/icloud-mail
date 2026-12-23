@@ -91,13 +91,15 @@ func (s *Server) adminAPIStartAliasCreationJob(c *gin.Context) {
 		writeAdminAPIError(c, 409, "ACCOUNT_DISABLED", "请选择已启用的 iCloud 主号")
 		return
 	}
-	creator, ok := s.hmeSync.(manualChannelAliasCreator)
+	hme := s.hmeSyncSnapshot()
+	creator, ok := hme.(manualChannelAliasCreator)
 	if !ok {
 		writeAdminAPIError(c, 503, "APPLE_SERVICE_UNAVAILABLE", "创建服务暂未就绪")
 		return
 	}
-	if in.Channel == "apple_account" {
-		if auth, ok := s.hmeSync.(appleAccountAuthService); ok {
+	_, unifiedConnection := hme.(hmeConnectionService)
+	if in.Channel == "apple_account" && !unifiedConnection {
+		if auth, ok := hme.(appleAccountAuthService); ok {
 			info, err := auth.GetAccountSession(c.Request.Context(), id)
 			if err != nil {
 				apiErr := classifyAccountAuthError(err)
@@ -262,13 +264,24 @@ func (s *Server) runAliasCreationJob(waitCtx context.Context, creator manualChan
 			if errors.As(err, &upstream) {
 				attributes = append(attributes, "apple_operation", upstream.Op, "apple_http_status", upstream.StatusCode)
 			}
+			var budgetErr *store.AppleCreationBudgetError
+			isBudgetWait := errors.As(err, &budgetErr)
+			if isBudgetWait {
+				attributes = append(attributes, "budget_wait_seconds", int(budgetErr.RetryDelay().Seconds()))
+			}
 			s.logger.Warn("批量创建请求未完成", attributes...)
 			j.LastError = apiErr.Message
 			var pending interface{ PendingConfirmation() bool }
 			var uncertain interface{ RemoteSideEffectPossible() bool }
 			ambiguous := errors.Is(err, hmesync.ErrAliasConfirmationPending) || errors.As(err, &pending) && pending.PendingConfirmation() || errors.As(err, &uncertain) && uncertain.RemoteSideEffectPossible()
-			if !ambiguous && (errors.Is(err, hmesync.ErrRateLimited) || apple.IsRateLimited(err)) {
+			// Manual creation is exempt from local 429/quota/cooldown sleeping: real
+			// upstream throttles are reported as-is. Only a transient HME connection
+			// retry window is waited out.
+			if !ambiguous && !isBudgetWait && errors.Is(err, hmesync.ErrHMEConnectionRetryWait) && !apple.IsRateLimited(err) {
 				delay := max(domain.AppleCreationRateLimitCooldown, apple.RetryDelay(err))
+				if retryAfter := hmesync.ConnectionRetryAfter(err, time.Now()); retryAfter > 0 {
+					delay = max(retryAfter, 5*time.Second)
+				}
 				next := time.Now().UTC().Add(delay)
 				j.Status = "waiting"
 				j.NextRunAt = &next

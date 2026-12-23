@@ -12,7 +12,7 @@ import (
 // The caller already holds the account row lock. Settings revisions also
 // detect disable/re-enable and source switches that return to their old values.
 func (s *Store) checkMailboxObservationTx(ctx context.Context, tx *sql.Tx, observed domain.Account) error {
-	current, err := scanAccount(s.txQueryRowContext(ctx, tx, `SELECT `+accountColumns+` FROM accounts a WHERE a.id = ?`, observed.ID))
+	current, err := scanAccount(s.txQueryRowContext(ctx, tx, `SELECT `+accountColumns+accountJoins+` WHERE a.id = ?`, observed.ID))
 	if err != nil {
 		return err
 	}

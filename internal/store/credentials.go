@@ -225,10 +225,7 @@ func (s *Store) ensureAliasCredentialsTx(ctx context.Context, aliasID, accountID
 		return fmt.Errorf("lock alias account before credential migration: %w", err)
 	}
 
-	lockSuffix := ""
-	if s.dialect == dialectPostgres {
-		lockSuffix = " FOR UPDATE"
-	}
+	lockSuffix := " FOR UPDATE"
 	var currentVersion int64
 	var currentAPIKeyHash []byte
 	var ciphertext, mode string
@@ -294,7 +291,11 @@ func (s *Store) ensureAliasCredentialsTx(ctx context.Context, aliasID, accountID
 	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateAliasCache(aliasID)
+	return nil
 }
 
 func (s *Store) installAliasCredentialMaterialTx(
@@ -349,9 +350,6 @@ func (s *Store) RotateAliasCredentials(ctx context.Context, id int64) (domain.Al
 	if s.credentialFactory == nil {
 		return domain.Alias{}, errors.New("alias credential factory is not configured")
 	}
-	// Read account_id before opening the transaction so SQLite acquires its
-	// write lock via lockAccountVersionForUpdate before taking a read snapshot
-	// (preventing SQLITE_BUSY lock-upgrade failures under concurrency).
 	var accountID int64
 	if err := s.queryRowContext(ctx, `
 		SELECT account_id
@@ -412,6 +410,7 @@ func (s *Store) RotateAliasCredentials(ctx context.Context, id int64) (domain.Al
 	if err := tx.Commit(); err != nil {
 		return domain.Alias{}, fmt.Errorf("commit alias credential rotation: %w", err)
 	}
+	s.invalidateAliasCache(id)
 	return rotated, nil
 }
 
@@ -469,10 +468,7 @@ func (s *Store) rotateAllAliasCredentials(
 	defer func() { _ = tx.Rollback() }()
 
 	if audit != nil {
-		lockSuffix := ""
-		if s.dialect == dialectPostgres {
-			lockSuffix = " FOR UPDATE"
-		}
+		lockSuffix := " FOR UPDATE"
 		var currentPasswordVersion int64
 		err := s.txQueryRowContext(ctx, tx,
 			`SELECT password_version FROM admins WHERE id = ?`+lockSuffix, adminID,
@@ -525,10 +521,7 @@ func (s *Store) rotateAllAliasCredentials(
 		lastSyncError     string
 		hasPendingKey     bool
 	}
-	lockSuffix := ""
-	if s.dialect == dialectPostgres {
-		lockSuffix = " FOR UPDATE OF al"
-	}
+	lockSuffix := " FOR UPDATE OF al"
 	aliasRows, err := s.txQueryContext(ctx, tx, `
 		SELECT al.id, al.credential_version, al.credential_mode, al.enabled, al.last_sync_error
 		FROM aliases al ORDER BY al.account_id, al.id`+lockSuffix)
@@ -555,10 +548,7 @@ func (s *Store) rotateAllAliasCredentials(
 		return summary, fmt.Errorf("close alias list for all credential rotation: %w", err)
 	}
 
-	pendingLockSuffix := ""
-	if s.dialect == dialectPostgres {
-		pendingLockSuffix = " FOR UPDATE"
-	}
+	pendingLockSuffix := " FOR UPDATE"
 	pendingRows, err := s.txQueryContext(ctx, tx,
 		`SELECT alias_id FROM pending_alias_api_keys ORDER BY alias_id`+pendingLockSuffix,
 	)
@@ -649,6 +639,12 @@ func (s *Store) rotateAllAliasCredentials(
 					"rotate pending API key for alias %d: ciphertext is empty", alias.id,
 				)
 			}
+			pendingCiphertext, err = s.rewrapIntentToPendingAliasAPIKey(0, alias.id, pendingCiphertext)
+			if err != nil {
+				return RotateAllAliasCredentialsResult{}, fmt.Errorf(
+					"upgrade rotated pending API key for alias %d: %w", alias.id, err,
+				)
+			}
 			result, err := s.txExecContext(ctx, tx, `
 				UPDATE pending_alias_api_keys SET api_key_ciphertext = ?
 				WHERE alias_id = ?`, pendingCiphertext, alias.id,
@@ -712,6 +708,10 @@ func (s *Store) rotateAllAliasCredentials(
 	}
 	if err := tx.Commit(); err != nil {
 		return RotateAllAliasCredentialsResult{}, fmt.Errorf("commit all alias credential rotation: %w", err)
+	}
+	s.invalidateAllMailboxCache()
+	if audit != nil {
+		s.publishAuditEvent(*audit)
 	}
 	return summary, nil
 }
@@ -860,6 +860,7 @@ func (s *Store) rotateAliasAPIKey(
 	if err := tx.Commit(); err != nil {
 		return domain.Alias{}, fmt.Errorf("commit alias API key rotation: %w", err)
 	}
+	s.invalidateAliasCache(id)
 	return rotated, nil
 }
 

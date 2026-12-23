@@ -1,0 +1,524 @@
+package applefamily
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"strings"
+	"sync"
+	"time"
+
+	"icloud-api/internal/apple"
+	"icloud-api/internal/applenative"
+	"icloud-api/internal/domain"
+	"icloud-api/internal/netproxy"
+)
+
+// checkAccountEgressAvailable performs a side-effect-free read-only preflight
+// check against the egress breaker before expensive local preparation starts.
+func (s *Service) checkAccountEgressAvailable(ctx context.Context, accountID int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s == nil || s.breaker == nil || s.repo == nil || accountID <= 0 {
+		return nil
+	}
+	account, err := s.repo.GetAccount(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	if domain.NormalizeMailboxType(account.MailboxType) != domain.MailboxTypeICloud {
+		return ErrAccountUnavailable
+	}
+	identity, err := s.egressIdentityForAccount(account)
+	if err != nil {
+		return err
+	}
+	identity.AccountID = account.ID
+	if s.breaker.IsOpen(identity) {
+		return ErrEgressOpen
+	}
+	return nil
+}
+
+// guardAccountEgress is intended for entry points that have not loaded an account.
+// Call finish for every granted permit, passing the actual upstream error.
+func (s *Service) guardAccountEgress(ctx context.Context, accountID int64) (func(error), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	account, err := s.repo.GetAccount(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	return s.guardEgress(ctx, account)
+}
+
+// guardEgress uses the same account revision as the caller's transport.
+func (s *Service) guardEgress(ctx context.Context, account domain.Account) (func(error), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if domain.NormalizeMailboxType(account.MailboxType) != domain.MailboxTypeICloud {
+		return nil, ErrAccountUnavailable
+	}
+	if err := s.CheckAntiBanGuard(ctx, account, true); err != nil {
+		return nil, err
+	}
+	region, _ := ctx.Value(nativeRegionContextKey{}).(string)
+	if s.breaker == nil {
+		return func(err error) {
+			if err != nil && ctx.Err() == nil {
+				s.recordAccountRiskState(ctx, account, region, err, false)
+			}
+		}, nil
+	}
+	identity, err := s.egressIdentityForAccount(account)
+	if err != nil {
+		return nil, err
+	}
+	identity.AccountID = account.ID
+	permit, err := s.breaker.begin(identity, netproxy.ManualEgress(ctx))
+	if err != nil {
+		return nil, err
+	}
+	return func(err error) {
+		if err != nil && ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		observation, hasObservation := ctx.Value(egressObservationKey{}).(*egressObservation)
+		if hasObservation && observation != nil {
+			observation.mu.Lock()
+			obsErr := observation.err
+			observation.mu.Unlock()
+			if obsErr != nil && !isExplicitAuthOrSessionError(err) {
+				obsCat := egressErrorCategory(obsErr)
+				replaceOnNil := obsCat != 3
+				if (err == nil && replaceOnNil) ||
+					errors.Is(err, applenative.ErrUpstreamService) ||
+					errors.Is(err, applenative.ErrStoreRejected) ||
+					errors.Is(err, applenative.ErrPurchaseUnconfirmed) {
+					err = obsErr
+				}
+			}
+		}
+		if err != nil && !errors.Is(err, apple.ErrRateLimited) && !errors.Is(err, applenative.ErrRateLimited) {
+			var upstreamErr *apple.Error
+			isRateStatus := errors.As(err, &upstreamErr) && upstreamErr != nil && (upstreamErr.StatusCode == 429 || upstreamErr.StatusCode == 423)
+			var ne net.Error
+			if !isRateStatus && errors.As(err, &ne) && ne.Timeout() {
+				if ctx.Value(storeAutoContextKey{}) != nil ||
+					(identity.Fingerprint() == "direct" && observation != nil && observation.isWroteOK()) {
+					err = context.DeadlineExceeded
+				}
+			}
+		}
+		s.breaker.ObserveWithAccount(permit, account.ID, err)
+		if err != nil {
+			s.recordAccountRiskState(ctx, account, region, err, false)
+		}
+	}, nil
+}
+
+// egressIdentityForAccount is shared by admission, runtime grouping and sidecars.
+func (s *Service) egressIdentityForAccount(account domain.Account) (EgressIdentity, error) {
+	config, err := s.accountProxy(account)
+	if err != nil {
+		return EgressIdentity{}, err
+	}
+	return accountEgressIdentity(config)
+}
+
+type egressObservationKey struct{}
+type egressObservation struct {
+	mu      sync.Mutex
+	err     error
+	wroteOK bool
+}
+
+func withEgressObservation(ctx context.Context) context.Context {
+	observation := &egressObservation{}
+	ctx = context.WithValue(ctx, egressObservationKey{}, observation)
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		ConnectDone:      func(_, _ string, err error) { observation.record(err) },
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) { observation.record(err) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				observation.markWroteOK()
+			}
+			observation.record(info.Err)
+		},
+	})
+}
+
+func (o *egressObservation) markWroteOK() {
+	o.mu.Lock()
+	o.wroteOK = true
+	o.mu.Unlock()
+}
+
+func (o *egressObservation) isWroteOK() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.wroteOK
+}
+
+func (o *egressObservation) record(err error) {
+	if egressErrorCategory(err) == 0 {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.err == nil {
+		o.err = err
+	}
+}
+
+type pooledRoundTripper struct {
+	transport *http.Transport
+}
+
+func (p pooledRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return p.transport.RoundTrip(req)
+}
+
+func (p pooledRoundTripper) CloseIdleConnections() {
+	// No-op: idle connection lifecycle is managed by Service's LRU pool.
+}
+
+func unwrapPooledTransport(rt http.RoundTripper) (pooledRoundTripper, bool) {
+	for rt != nil {
+		if p, ok := rt.(pooledRoundTripper); ok {
+			return p, true
+		}
+		wrapper, ok := rt.(applenative.TransportWrapper)
+		if !ok {
+			return pooledRoundTripper{}, false
+		}
+		rt = wrapper.UnwrapTransport()
+	}
+	return pooledRoundTripper{}, false
+}
+
+type egressObservedTransport struct {
+	base   http.RoundTripper
+	pooled bool
+}
+
+func (t egressObservedTransport) UnwrapTransport() http.RoundTripper { return t.base }
+
+func (t egressObservedTransport) WithBaseTransport(base http.RoundTripper) http.RoundTripper {
+	return egressObservedTransport{base: base, pooled: false}
+}
+
+type readCloserWrapper struct {
+	io.Reader
+	io.Closer
+}
+
+func isExplicitAuthOrSessionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, sentinel := range []error{
+		applenative.ErrNativeSessionExpired,
+		applenative.ErrStoreExpired,
+		applenative.ErrInvalidCredentials,
+		applenative.ErrVerificationCode,
+		applenative.ErrStoreTwoFactor,
+		apple.ErrInvalidSession,
+		apple.ErrAuthentication,
+		apple.ErrHMEAuthentication,
+		apple.ErrTwoFactorCode,
+	} {
+		if errors.Is(err, sentinel) {
+			return true
+		}
+	}
+	return false
+}
+
+// classifyHTTPTransportRisk only emits Category 3 errors when an HTTP 403/421
+// carries explicit risk/lock/restriction signals in its response body. Routine
+// 421 and non-risk 403 responses pass through so upper layers can renew sessions.
+func classifyHTTPTransportRisk(resp *http.Response) error {
+	if resp == nil || (resp.StatusCode != http.StatusForbidden && resp.StatusCode != 421) {
+		return nil
+	}
+	if resp.Body == nil || strings.TrimSpace(resp.Header.Get("Content-Encoding")) != "" {
+		return nil
+	}
+	peek, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	resp.Body = readCloserWrapper{
+		Reader: io.MultiReader(bytes.NewReader(peek), resp.Body),
+		Closer: resp.Body,
+	}
+	if err != nil || len(peek) == 0 {
+		return nil
+	}
+	lower := strings.ToLower(string(peek))
+	matchCode := func(codes ...string) string {
+		for _, code := range codes {
+			if strings.Contains(lower, code) {
+				return code
+			}
+		}
+		return ""
+	}
+	switch {
+	case strings.Contains(lower, "-20209"),
+		strings.Contains(lower, "-20210"),
+		strings.Contains(lower, "-20755"),
+		strings.Contains(lower, "apple_account_locked"),
+		strings.Contains(lower, "account is locked"),
+		strings.Contains(lower, "account locked"),
+		strings.Contains(lower, "account has been disabled"),
+		strings.Contains(lower, "account disabled"):
+		return &applenative.GSAAuthError{Stage: "http_transport", HTTPStatus: resp.StatusCode, AppleErrorCode: matchCode("-20209", "-20210", "-20755"), Summary: "account_locked", Err: applenative.ErrAccountLocked}
+	case strings.Contains(lower, "-20283"),
+		strings.Contains(lower, "sign_in_restricted"),
+		strings.Contains(lower, "signin_restricted"),
+		strings.Contains(lower, "sign-in restricted"):
+		return &applenative.GSAAuthError{Stage: "http_transport", HTTPStatus: resp.StatusCode, AppleErrorCode: matchCode("-20283"), Summary: "signin_restricted", Err: applenative.ErrSignInRestricted}
+	case strings.Contains(lower, "-22421"),
+		strings.Contains(lower, "-22410"),
+		strings.Contains(lower, "apple_risk_blocked"),
+		strings.Contains(lower, "risk_blocked"),
+		strings.Contains(lower, "cannot complete action at this time"),
+		strings.Contains(lower, "security reasons"):
+		return &applenative.GSAAuthError{Stage: "http_transport", HTTPStatus: resp.StatusCode, AppleErrorCode: matchCode("-22421", "-22410"), Summary: "risk_blocked", Err: applenative.ErrRiskBlocked}
+	default:
+		return nil
+	}
+}
+
+// Native clients sometimes replace transport errors with ErrUpstreamService.
+// Keep the typed cause in request context without logging or changing errors.
+func (t egressObservedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	response, err := t.base.RoundTrip(req)
+	if observation, ok := req.Context().Value(egressObservationKey{}).(*egressObservation); ok {
+		cause := err
+		if err == nil && response != nil {
+			switch response.StatusCode {
+			case 423, 429:
+				cause = &apple.Error{Kind: apple.ErrRateLimited, StatusCode: response.StatusCode}
+			case http.StatusForbidden, 421:
+				cause = classifyHTTPTransportRisk(response)
+			}
+		}
+		observation.record(cause)
+	}
+	return response, err
+}
+
+func (t egressObservedTransport) CloseIdleConnections() {
+	if t.pooled {
+		return
+	}
+	if closer, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+func (t egressObservedTransport) NewSingleUseTransport() http.RoundTripper {
+	return observeEgressTransport(t.base, true)
+}
+
+func observeEgressTransport(base http.RoundTripper, unpooled ...bool) http.RoundTripper {
+	if len(unpooled) > 0 && unpooled[0] {
+		if p, ok := unwrapPooledTransport(base); ok {
+			single := applenative.ForceHTTP1Transport(p.transport, true)
+			if tr, ok := single.(*http.Transport); ok && tr.DialTLSContext == nil {
+				single = netproxy.WrapAppleTransportHTTP1Only(tr, tr.DialContext)
+			}
+			return egressObservedTransport{base: single}
+		}
+		single := applenative.ForceHTTP1Transport(base, true)
+		if tr, ok := single.(*http.Transport); ok && tr.DialTLSContext == nil {
+			single = netproxy.WrapAppleTransportHTTP1Only(tr, tr.DialContext)
+		}
+		return egressObservedTransport{base: single}
+	}
+	if existing, ok := base.(egressObservedTransport); ok && existing.pooled {
+		return existing
+	}
+	// Preserve nativeHTTPClient's TLS setup when introducing a custom wrapper.
+	if transport, ok := base.(*http.Transport); ok {
+		clone := transport.Clone()
+		if clone.TLSClientConfig == nil {
+			clone.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		} else {
+			clone.TLSClientConfig = clone.TLSClientConfig.Clone()
+		}
+		if clone.TLSClientConfig.RootCAs == nil {
+			clone.TLSClientConfig.RootCAs = applenative.AppleRootCertPool()
+		}
+		base = clone
+	}
+	return egressObservedTransport{base: base}
+}
+
+func storeClientLimits(ctx context.Context, accountID int64, timeout time.Duration) (time.Duration, int) {
+	if ctx.Value(storeMaintenanceKey{}) != accountID {
+		return timeout, 3
+	}
+	const requestLimit = 30 * time.Second
+	if timeout <= 0 || timeout > requestLimit {
+		timeout = requestLimit
+	}
+	return timeout, 2
+}
+
+func (s *Service) newObservedStoreClient(ctx context.Context, account domain.Account) (*applenative.StoreClient, error) {
+	if err := s.CheckAntiBanGuard(ctx, account, true); err != nil {
+		return nil, err
+	}
+	var identity domain.NativeDeviceSecrets
+	device, deviceErr := s.repo.GetNativeDevice(ctx, account.ID)
+	if deviceErr == nil && device.DeviceCiphertext != "" {
+		if s.cipher == nil {
+			return nil, ErrAuthRequired
+		}
+		var err error
+		identity, err = s.cipher.DecryptNativeDevice(account.ID, device.DeviceCiphertext, accountAppleLoginID(account))
+		if err != nil {
+			return nil, ErrAuthRequired
+		}
+	} else if deviceErr != nil && !readinessMissing(deviceErr) {
+		return nil, deviceErr
+	}
+	persona := applenative.ResolveDevicePersona(identity, s.accountDeviceHeaders(ctx, account.ID, identity, nil))
+	transport, err := s.familyTransport(account)
+	if err != nil {
+		return nil, err
+	}
+	configured := applenative.NewStoreHTTPTransport(transport)
+	var base http.RoundTripper = configured
+	name := "go_http1"
+	proxy, err := s.accountProxy(account)
+	if err != nil {
+		return nil, err
+	}
+	if configured != nil && configured.DialTLSContext == nil {
+		dialFn := configured.DialContext
+		if dialFn == nil && proxy.Endpoint != "" {
+			if err := proxy.Validate(); err != nil {
+				return nil, ErrAccountUnavailable
+			}
+			dialFn = proxy.DialContext
+		}
+		base = netproxy.WrapAppleTransportHTTP1Only(configured, dialFn)
+	}
+	// Default Store HTTP traffic to Go Safari uTLS HTTP/1.1; keep sidecar as explicit opt-in fallback.
+	canSign := s.cfg.DeviceSidecarToken != "" && s.sidecar != nil
+	useSidecar := s.cfg.StoreHTTPTransport == "sidecar"
+	if useSidecar && !canSign {
+		return nil, applenative.ErrSidecarNotConfigured
+	}
+	var signer *applenative.DeviceSidecarClient
+	proxyURL := ""
+	upstreamProxyURL := ""
+	if canSign {
+		signer, err = s.selectedSidecar(ctx, account)
+		if err != nil {
+			return nil, err
+		}
+		if proxy.Endpoint != "" {
+			endpoint, err := netproxy.Parse(proxy.Endpoint)
+			if err != nil {
+				return nil, ErrAccountUnavailable
+			}
+			proxyAddress := endpoint.URL()
+			if proxyAddress.Scheme == "socks5" {
+				proxyAddress.Scheme = "socks5h"
+			}
+			proxyURL = proxyAddress.String()
+		}
+		if strings.TrimSpace(proxy.Upstream) != "" {
+			upstream, err := netproxy.Parse(proxy.Upstream)
+			if err != nil {
+				return nil, ErrAccountUnavailable
+			}
+			upAddr := upstream.URL()
+			if upAddr.Scheme == "socks5" {
+				upAddr.Scheme = "socks5h"
+			}
+			upstreamProxyURL = upAddr.String()
+		}
+		signer = signer.WithDeviceOptions(applenative.SidecarDeviceOptions{
+			ProxyURL:         proxyURL,
+			UpstreamProxyURL: upstreamProxyURL,
+			UserAgent:        persona.HardwareProfile.AKDUserAgent,
+			OSVersion:        persona.HardwareProfile.OSVersion,
+			RequireProxy:     account.Proxy != nil && account.Proxy.Enabled,
+			IdentityVersion:  identity.IdentityVersion,
+		})
+	}
+	timeout, attempts := storeClientLimits(ctx, account.ID, s.cfg.NativeTimeout)
+	if useSidecar {
+		base = signer.StoreHTTPTransport(proxyURL, timeout)
+		name = "sidecar_openssl"
+	}
+	client := applenative.NewStoreClient(observeEgressTransport(base), timeout)
+	client.Persona = persona
+	client.MaxRetryAttempts = attempts
+	client.TransportName = name
+	client.PurchaseWriteTracing = name == "go_http1"
+	if signer != nil {
+		client.SAPSigner = func(ctx context.Context, guid string, bag applenative.StoreSAPBag, body []byte) (string, error) {
+			return signer.SignStoreSAP(ctx, applenative.StoreSAPSignInput{
+				HardwareHex:      guid,
+				SetupURL:         bag.SetupURL,
+				CertURL:          bag.CertificateURL,
+				Version:          bag.Version,
+				Body:             body,
+				ProxyURL:         proxyURL,
+				UpstreamProxyURL: upstreamProxyURL,
+				DirectEgress:     proxyURL == "" && upstreamProxyURL == "",
+				Timeout:          timeout,
+			})
+		}
+	}
+	client.AnisetteHeaders = func(ctx context.Context) (map[string]string, error) {
+		observed := s.familyHTTPTransport(transport)
+		defer observed.(egressObservedTransport).CloseIdleConnections()
+		return s.storeAnisetteHeaders(ctx, account, observed)
+	}
+	return client, nil
+}
+
+func accountEgressIdentity(config netproxy.Config) (EgressIdentity, error) {
+	if strings.TrimSpace(config.Endpoint) == "" {
+		return EgressIdentity{}, nil
+	}
+	endpoint, err := netproxy.Parse(config.Endpoint)
+	if err != nil {
+		return EgressIdentity{}, ErrAccountUnavailable
+	}
+	// Endpoint.String includes protocol and address but excludes credentials.
+	identity := EgressIdentity{Endpoint: endpoint.String()}
+	if strings.TrimSpace(config.Upstream) != "" {
+		upstream, err := netproxy.Parse(config.Upstream)
+		if err != nil {
+			return EgressIdentity{}, ErrAccountUnavailable
+		}
+		identity.Chain = []string{upstream.String()}
+	}
+	return identity, nil
+}
+
+// callAccountEgress observes raw errors before callers convert them to DTOs.
+func callAccountEgress[T any](ctx context.Context, s *Service, account domain.Account, operation func(context.Context) (T, error)) (result T, err error) {
+	ctx = withEgressObservation(ctx)
+	finish, err := s.guardEgress(ctx, account)
+	if err != nil {
+		return result, err
+	}
+	defer func() { finish(err) }()
+	return operation(ctx)
+}

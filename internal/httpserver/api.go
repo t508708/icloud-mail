@@ -54,6 +54,10 @@ func (s *Server) otpHistory(c *gin.Context) {
 		return
 	}
 	defer release()
+	if publicSilentRateLimited(c) {
+		s.writeOTPHistoryIfReady(c, reqCtx, true)
+		return
+	}
 
 	waitCtx := c.Request.Context()
 	if reqCtx.WaitDuration > 0 {
@@ -63,7 +67,7 @@ func (s *Server) otpHistory(c *gin.Context) {
 	}
 
 	if reqCtx.WaitDuration > 0 && s.demandAliasSync != nil && s.mailboxChanges != nil {
-		if err := s.demandAliasSync(waitCtx, binding.Alias.ID); err != nil {
+		if err := s.syncDemandMailbox(waitCtx, binding.Alias.ID, binding.Account.ID); err != nil {
 			if c.Request.Context().Err() != nil {
 				return
 			}
@@ -100,7 +104,7 @@ func (s *Server) otpHistory(c *gin.Context) {
 			if waitCtx.Err() != nil {
 				continue
 			}
-			if err := s.demandAliasSync(waitCtx, binding.Alias.ID); err != nil {
+			if err := s.syncDemandMailbox(waitCtx, binding.Alias.ID, binding.Account.ID); err != nil {
 				if waitCtx.Err() != nil && c.Request.Context().Err() == nil {
 					s.writeOTPHistoryIfReady(c, reqCtx, true)
 				} else if c.Request.Context().Err() == nil {
@@ -132,8 +136,17 @@ func (s *Server) writeOTPHistoryIfReady(c *gin.Context, reqCtx otpRequestContext
 			return true
 		}
 	}
-	current, err := s.store.GetMailboxBindingByAPIKeyHash(c.Request.Context(), reqCtx.Binding.Alias.APIKeyHash)
-	if err != nil || !current.Alias.Enabled || !current.Account.Enabled ||
+	current, err := s.store.GetMailboxIdentityByAPIKeyHash(c.Request.Context(), reqCtx.Binding.Alias.APIKeyHash)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.writeAPIError(c, http.StatusUnauthorized, "INVALID_API_KEY", "邮箱凭据已更新或邮箱已停用")
+		} else {
+			s.logger.Error("复核验证码邮箱身份失败", "alias_id", reqCtx.Binding.Alias.ID, "error", err, "request_id", requestID(c))
+			s.writeAPIError(c, http.StatusServiceUnavailable, "DATABASE_UNAVAILABLE", "数据库暂不可用")
+		}
+		return true
+	}
+	if !current.Alias.Enabled || !current.Account.Enabled ||
 		current.Alias.ID != reqCtx.Binding.Alias.ID ||
 		!secure.HashEqual(current.Alias.APIKeyHash, reqCtx.Binding.Alias.APIKeyHash) {
 		s.writeAPIError(c, http.StatusUnauthorized, "INVALID_API_KEY", "邮箱凭据已更新或邮箱已停用")
@@ -154,9 +167,28 @@ func (s *Server) writeOTPHistoryIfReady(c *gin.Context, reqCtx otpRequestContext
 	if s.now != nil {
 		now = s.now().UTC()
 	}
+	// Freshness guard (Muse wave13 item 0-1): in latest-only mode the
+	// single record is presented as the current code. Never present a
+	// stale code as current: if the newest record exceeds OTPMaxAge,
+	// answer OTP_STALE with the newest record timestamp instead.
+	if (s.cfg.OTPReturnLatestOnly || reqCtx.ReturnLatest) && s.cfg.OTPMaxAge > 0 && len(records) > 0 {
+		newest := records[0]
+		if age := now.Sub(newest.Time.UTC()); age > s.cfg.OTPMaxAge {
+			if !final {
+				return false
+			}
+			s.writeAPIError(c, http.StatusNotFound, "OTP_STALE", "暂无新鲜验证码：最新一条验证码收到于 "+newest.Time.UTC().Format(time.RFC3339)+"，已超过有效时限，请触发新的验证码后再取")
+			return true
+		}
+	}
 	if touchErr := s.store.TouchAliasAccess(c.Request.Context(), current.Alias.ID, now); touchErr != nil {
 		s.logger.Warn("更新 API 最近访问时间失败", "alias_id", current.Alias.ID, "error", touchErr, "request_id", requestID(c))
 	}
+	picked := records
+	if (s.cfg.OTPReturnLatestOnly || reqCtx.ReturnLatest) && len(picked) > 1 {
+		picked = picked[:1]
+	}
+	s.store.RecordMailJourneyOTPPicked(current.Alias.ID, picked, now)
 
 	location := s.cfg.Timezone
 	if location == nil {
@@ -197,7 +229,7 @@ func (s *Server) authenticateOTPRequest(c *gin.Context) (otpRequestContext, bool
 			s.writeAPIError(c, http.StatusUnauthorized, "INVALID_API_KEY", "API Key 无效")
 			return otpRequestContext{}, false
 		}
-		binding, err = s.store.GetMailboxBindingByAPIKeyHash(c.Request.Context(), secure.HashToken(token))
+		binding, err = s.store.GetMailboxIdentityByAPIKeyHash(c.Request.Context(), secure.HashToken(token))
 	} else if len(queryTokens) == 1 {
 		token := queryTokens[0]
 		if aliasID, clientID, isProjectToken := secure.ProjectOTPTokenIdentity(token); isProjectToken {
@@ -212,7 +244,7 @@ func (s *Server) authenticateOTPRequest(c *gin.Context) (otpRequestContext, bool
 				if err == nil {
 					projectID = project.ID
 					pickupScope = "proj:" + project.ID
-					binding, err = s.store.GetMailboxBindingByAPIKeyHash(c.Request.Context(), alias.APIKeyHash)
+					binding, err = s.store.GetMailboxIdentityByAPIKeyHash(c.Request.Context(), alias.APIKeyHash)
 				}
 			}
 		} else if validAPIKey(token) {
@@ -227,7 +259,7 @@ func (s *Server) authenticateOTPRequest(c *gin.Context) (otpRequestContext, bool
 				case !s.cipher.VerifyOTPToken(token, aliasID, alias.APIKeyHash):
 					err = store.ErrNotFound
 				default:
-					binding, err = s.store.GetMailboxBindingByAPIKeyHash(c.Request.Context(), alias.APIKeyHash)
+					binding, err = s.store.GetMailboxIdentityByAPIKeyHash(c.Request.Context(), alias.APIKeyHash)
 				}
 			}
 		} else {
@@ -260,6 +292,12 @@ func (s *Server) authenticateOTPRequest(c *gin.Context) (otpRequestContext, bool
 		return otpRequestContext{}, false
 	}
 	c.Set(bindingKey, binding)
+	if projectID != "" {
+		if err := s.rememberPublicationProject(c, projectID, binding.Alias.ID); err != nil {
+			s.writeAPIError(c, http.StatusUnauthorized, "INVALID_API_KEY", "项目取码凭据已更新")
+			return otpRequestContext{}, false
+		}
+	}
 	return reqCtx, true
 }
 
@@ -369,6 +407,7 @@ func (s *Server) issueIMAPAccessToken(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	c.Header("Pragma", "no-cache")
 	if !s.externalAPILimiter.Allow(c.ClientIP()) {
+		c.Header("Retry-After", "60")
 		writeOAuthError(c, http.StatusTooManyRequests, "temporarily_unavailable", "请求过于频繁")
 		return
 	}
@@ -415,6 +454,7 @@ func (s *Server) issueIMAPAccessToken(c *gin.Context) {
 		now = s.now().UTC()
 	}
 	const lifetime = time.Hour
+	c.Set(bindingKey, binding)
 	accessToken, err := s.cipher.IssueAliasAccessToken(
 		binding.Alias.ID,
 		binding.Alias.CredentialVersion,

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"time"
 
 	"icloud-api/internal/domain"
 )
@@ -68,6 +69,21 @@ func (s *Store) poolAliasRetirementReconcileBindingTx(ctx context.Context, tx *s
 // AcquirePoolAliasRetirementReconcile reserves the original job without
 // changing unresolved items or reopening their leases. Apple reads run later.
 func (s *Store) AcquirePoolAliasRetirementReconcile(ctx context.Context, clientID, operationID string, items []PoolAliasRetirementItemInput) (PoolAliasRetirementJob, bool, error) {
+	return s.acquirePoolAliasRetirementReconcile(ctx, clientID, operationID, items, false, nil)
+}
+
+// AcquirePoolAliasRetirementObservation also accepts a stranded executor. The
+// caller holds its runtime reservation lock and has established no live worker
+// owns this operation. Observation never prepares another Apple deletion.
+func (s *Store) AcquirePoolAliasRetirementObservation(ctx context.Context, clientID, operationID string, items []PoolAliasRetirementItemInput) (PoolAliasRetirementJob, bool, error) {
+	return s.acquirePoolAliasRetirementReconcile(ctx, clientID, operationID, items, true, nil)
+}
+
+func (s *Store) AcquirePoolAliasRetirementBackgroundObservation(ctx context.Context, job PoolAliasRetirementJob, items []PoolAliasRetirementItemInput) (PoolAliasRetirementJob, bool, error) {
+	return s.acquirePoolAliasRetirementReconcile(ctx, job.ClientID, job.OperationID, items, true, &job.UpdatedAt)
+}
+
+func (s *Store) acquirePoolAliasRetirementReconcile(ctx context.Context, clientID, operationID string, items []PoolAliasRetirementItemInput, observation bool, expectedUpdatedAt *time.Time) (PoolAliasRetirementJob, bool, error) {
 	tx, err := s.poolTx(ctx)
 	if err != nil {
 		return PoolAliasRetirementJob{}, false, err
@@ -80,6 +96,14 @@ func (s *Store) AcquirePoolAliasRetirementReconcile(ctx context.Context, clientI
 	if err := s.poolAliasRetirementReconcileOwnerTx(ctx, tx, job, clientID); err != nil {
 		return PoolAliasRetirementJob{}, false, err
 	}
+	if expectedUpdatedAt != nil && !job.UpdatedAt.Equal(*expectedUpdatedAt) {
+		return job, false, tx.Commit()
+	}
+	if expectedUpdatedAt != nil && job.Status != PoolAliasRetirementJobInterrupted &&
+		!(job.Status == PoolAliasRetirementJobReview && s.now().Sub(job.UpdatedAt) >= PoolAliasRetirementObservationInterval) &&
+		!((job.Status == PoolAliasRetirementJobQueued || job.Status == PoolAliasRetirementJobRunning) && s.now().Sub(job.UpdatedAt) >= PoolAliasRetirementExecutorStaleAfter) {
+		return job, false, tx.Commit()
+	}
 	if len(items) != len(job.Items) {
 		return PoolAliasRetirementJob{}, false, ErrPoolRequestConflict
 	}
@@ -90,15 +114,23 @@ func (s *Store) AcquirePoolAliasRetirementReconcile(ctx context.Context, clientI
 		}
 		allRetired = allRetired && item.State == "retired"
 	}
-	if job.Status == PoolAliasRetirementJobQueued || job.Status == PoolAliasRetirementJobRunning || job.Status == PoolAliasRetirementJobCompleted && allRetired {
+	if !observation && (job.Status == PoolAliasRetirementJobQueued || job.Status == PoolAliasRetirementJobRunning) || job.Status == PoolAliasRetirementJobCompleted && allRetired {
 		return job, false, tx.Commit()
 	}
-	if job.Status != PoolAliasRetirementJobReview && job.Status != PoolAliasRetirementJobInterrupted && job.Status != PoolAliasRetirementJobCompleted {
+	if observation && (job.Status == PoolAliasRetirementJobQueued || job.Status == PoolAliasRetirementJobRunning) &&
+		s.now().Sub(job.UpdatedAt) < PoolAliasRetirementExecutorStaleAfter {
+		return job, false, tx.Commit()
+	}
+	if job.Status != PoolAliasRetirementJobReview && job.Status != PoolAliasRetirementJobInterrupted && job.Status != PoolAliasRetirementJobCompleted &&
+		!(observation && (job.Status == PoolAliasRetirementJobQueued || job.Status == PoolAliasRetirementJobRunning)) {
 		return PoolAliasRetirementJob{}, false, ErrPoolRetirementConflict
 	}
 	for _, item := range job.Items {
 		if item.State != "review" && item.State != "retiring" && item.State != "used" && item.State != "retired" {
 			return PoolAliasRetirementJob{}, false, ErrPoolRetirementConflict
+		}
+		if observation {
+			continue
 		}
 		if item.State != "retired" {
 			if err := s.poolAliasRetirementOtherOwnerTx(ctx, tx, operationID, item.LeaseID); err != nil {
@@ -191,6 +223,9 @@ func (s *Store) PreparePoolAliasRetirementResume(ctx context.Context, clientID, 
 	if err := requireAffected(result, "resumed retirement lease"); err != nil {
 		return ErrPoolRetirementConflict
 	}
+	if err := s.recordPoolConsumedAddressTx(ctx, tx, lease.Address, lease.ID, now); err != nil {
+		return err
+	}
 	memberTable := "pool_members"
 	if !accountEnabled {
 		memberTable = "pool_suspended_members"
@@ -236,7 +271,7 @@ func (s *Store) FinalizeReconciledPoolAliasRetirement(ctx context.Context, clien
 	if item.State == "retired" {
 		return tx.Commit()
 	}
-	if item.State == "used" && lease.State != "used" || item.State != "used" && lease.State != "retiring" {
+	if item.State == "used" && lease.State != "used" || item.State == "retiring" && lease.State != "retiring" {
 		return ErrPoolRetirementConflict
 	}
 	if exists {
@@ -275,6 +310,9 @@ func (s *Store) FinalizeReconciledPoolAliasRetirement(ctx context.Context, clien
 	}
 	if err := requireAffected(result, "reconciled retirement lease"); err != nil {
 		return ErrPoolRetirementConflict
+	}
+	if err := s.recordPoolConsumedAddressTx(ctx, tx, lease.Address, lease.ID, now); err != nil {
+		return err
 	}
 	if _, err := s.txExecContext(ctx, tx, `UPDATE pool_alias_retirement_job_items SET state='retired',result_code='',result_message='',updated_at=? WHERE operation_id=? AND ordinal=?`, now, operationID, ordinal); err != nil {
 		return err
@@ -327,6 +365,50 @@ func (s *Store) RecordPoolAliasRetirementReconcileReview(ctx context.Context, cl
 		return err
 	}
 	if err := requireAffected(result, "reconciled review item"); err != nil {
+		return ErrPoolRetirementConflict
+	}
+	return tx.Commit()
+}
+
+// RecordPoolAliasRetirementObservationReview preserves an observation even
+// when the original local binding changed. Only the original job item changes;
+// the current alias and lease retain their state and credentials.
+func (s *Store) RecordPoolAliasRetirementObservationReview(ctx context.Context, clientID, operationID string, ordinal int, code, message string) error {
+	tx, err := s.poolTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	job, item, err := s.poolAliasRetirementItemTx(ctx, tx, operationID, ordinal)
+	if err != nil {
+		return err
+	}
+	if err := s.poolAliasRetirementReconcileOwnerTx(ctx, tx, job, clientID); err != nil {
+		return err
+	}
+	if job.Status != PoolAliasRetirementJobRunning {
+		return ErrPoolRetirementConflict
+	}
+	if item.State == "retired" {
+		return tx.Commit()
+	}
+	if item.State != "retiring" && item.State != "review" && item.State != "used" {
+		return ErrPoolRetirementConflict
+	}
+	code, message = strings.TrimSpace(code), strings.TrimSpace(message)
+	if code == "" {
+		code = "APPLE_DELETE_UNCERTAIN"
+	}
+	if message == "" {
+		message = "Apple 目录结果待确认"
+	}
+	result, err := s.txExecContext(ctx, tx, `UPDATE pool_alias_retirement_job_items
+		SET state='review',result_code=?,result_message=?,updated_at=?
+		WHERE operation_id=? AND ordinal=? AND state=?`, code, message, timestamp(s.now()), operationID, ordinal, item.State)
+	if err != nil {
+		return err
+	}
+	if err := requireAffected(result, "observed retirement review item"); err != nil {
 		return ErrPoolRetirementConflict
 	}
 	return tx.Commit()

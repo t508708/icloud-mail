@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"time"
 
 	"icloud-api/internal/apple"
+	"icloud-api/internal/applenative"
 	"icloud-api/internal/autologincode"
 	"icloud-api/internal/domain"
 	"icloud-api/internal/secure"
@@ -26,35 +28,167 @@ const (
 )
 
 type automaticLoginAttempt struct {
-	config      domain.AccountAutoLoginConfig
-	account     domain.Account
-	channel     string
-	appleID     string
-	stamp       string
-	started     time.Time
-	credentials secure.AccountAutoLoginCredentials
-	web         apple.Session
-	managed     apple.AccountSession
-	verify      bool
-	state       domain.AccountAutoLoginState
-	generation  uint64
-	appleCtx    context.Context
+	config             domain.AccountAutoLoginConfig
+	account            domain.Account
+	channel            string
+	appleID            string
+	stamp              string
+	started            time.Time
+	credentials        secure.AccountAutoLoginCredentials
+	web                apple.Session
+	managed            apple.AccountSession
+	verify             bool
+	state              domain.AccountAutoLoginState
+	generation         uint64
+	appleCtx           context.Context
+	localCode          bool
+	fallbackCode       bool
+	previousState      domain.AccountAutoLoginState
+	remoteStarted      bool
+	proactive          bool
+	manual             bool
+	signInWindowActive bool
 }
 
 func (s *Service) runAutomaticLoginChannel(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, logger *slog.Logger) {
-	if !s.automaticChannelDue(ctx, config, channel) {
+	key := keepAliveRecoveryKey{accountID: config.AccountID, channel: channel}
+	done, owner := s.automaticLoginFlight(key, true)
+	if !owner {
 		return
+	}
+	defer s.finishAutomaticLoginFlight(key, done)
+	s.executeAutomaticLoginFlight(ctx, config, channel, logger, func() bool {
+		return s.markLoginFlightStarted(key, done)
+	})
+}
+
+func classifyAutoLoginRiskError(err error) (error, bool) {
+	if err == nil {
+		return nil, false
+	}
+	switch {
+	case errors.Is(err, applenative.ErrAccountLocked),
+		errors.Is(err, apple.ErrAccountLocked),
+		Code(err) == CodeAccountLocked:
+		if errors.Is(err, applenative.ErrAccountLocked) {
+			return err, true
+		}
+		return errors.Join(applenative.ErrAccountLocked, err), true
+	case isSignInRestricted(err),
+		Code(err) == CodeSignInRestricted:
+		if errors.Is(err, applenative.ErrSignInRestricted) {
+			return err, true
+		}
+		return errors.Join(applenative.ErrSignInRestricted, err), true
+	case applenative.AccountRiskEvidence(err) != nil:
+		return errors.Join(applenative.AccountRiskEvidence(err), err), true
+	}
+	var upstream *apple.Error
+	if errors.As(err, &upstream) && upstream != nil {
+		code := strings.TrimSpace(upstream.ServiceCode)
+		switch {
+		case code == "-20283":
+			return errors.Join(applenative.ErrSignInRestricted, err), true
+		case code == "-22421", code == "-22410":
+			return errors.Join(applenative.ErrRiskBlocked, err), true
+		case code == "-20209", code == "-20210", code == "-20755":
+			return errors.Join(applenative.ErrAccountLocked, err), true
+		}
+	}
+	return nil, false
+}
+
+func (s *Service) strictAutoLoginProxy(ctx context.Context, account domain.Account) (context.Context, error) {
+	appleCtx, err := s.accountProxyForAccount(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	if account.Proxy != nil && account.Proxy.Enabled {
+		proxy, ok := apple.ProxyConfigFromContext(appleCtx)
+		if !ok || strings.TrimSpace(proxy.Endpoint) == "" {
+			return nil, errors.New("DEDICATED_PROXY_REQUIRED")
+		}
+	}
+	return appleCtx, nil
+}
+
+func (s *Service) executeAutomaticLoginChannel(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, logger *slog.Logger) {
+	s.executeAutomaticLoginFlight(ctx, config, channel, logger, nil)
+}
+
+func (s *Service) executeAutomaticLoginFlight(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, logger *slog.Logger, ready func() bool) {
+	_ = s.executeLoginChannel(ctx, config, channel, logger, false, ready)
+}
+
+func (s *Service) executeLoginChannel(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, logger *slog.Logger, manual bool, ready func() bool) error {
+	ctx, finish, flowErr := s.beginRuntimeFlow(ctx, config.AccountID)
+	if flowErr != nil {
+		return flowErr
+	}
+	defer finish()
+	if !manual {
+		if s.isPanicStopActive(ctx) || s.isAccountRiskFrozen(ctx, config.AccountID) || !s.automaticChannelDue(ctx, config, channel) {
+			return nil
+		}
+		releaseBgPermit, permitErr := s.acquireBackgroundAutoLoginPermit(ctx)
+		if permitErr != nil {
+			return permitErr
+		}
+		defer releaseBgPermit()
+		if s.isPanicStopActive(ctx) || s.isAccountRiskFrozen(ctx, config.AccountID) || !s.automaticChannelDue(ctx, config, channel) {
+			return nil
+		}
+		if ready != nil && !ready() {
+			return nil
+		}
 	}
 	var attempt *automaticLoginAttempt
 	err := s.WithAutoLoginSettingsLock(ctx, config.AccountID, func() error {
 		var err error
-		attempt, err = s.prepareAutomaticLogin(ctx, config, channel)
+		attempt, err = s.prepareLogin(ctx, config, channel, manual)
 		return err
 	})
-	if err != nil || attempt == nil {
-		return
+	if err != nil {
+		return err
+	}
+	if attempt == nil {
+		if manual {
+			return wrapError(CodeLoginRequired, ErrLoginRequired, nil)
+		}
+		return nil
 	}
 	defer func() { attempt.credentials = secure.AccountAutoLoginCredentials{} }()
+	err = s.withCodePermit(ctx, attempt.account.ID, func(permitCtx context.Context) error {
+		if err := s.WithAutoLoginSettingsLock(permitCtx, attempt.account.ID, func() error {
+			if err := s.automaticAttemptCurrent(permitCtx, attempt); err != nil {
+				return err
+			}
+			return s.refreshAutomaticCodeProvider(permitCtx, attempt)
+		}); err != nil {
+			return err
+		}
+		if attempt.localCode {
+			return s.runPermittedLocalAutomaticLogin(permitCtx, attempt)
+		}
+		var err error
+		attempt.appleCtx, err = s.strictAutoLoginProxy(permitCtx, attempt.account)
+		if err != nil {
+			return err
+		}
+		if err := s.prepareFallbackContext(attempt); err != nil {
+			return err
+		}
+		return s.runExternalAutomaticLogin(permitCtx, attempt)
+	})
+	if !manual {
+		s.finishAutomaticLogin(ctx, attempt, err, logger)
+	} else if risk, ok := classifyAutoLoginRiskError(err); ok {
+		s.recordAntiBanRisk(ctx, attempt.account, attempt.config.Region, risk)
+	}
+	return err
+}
+
+func (s *Service) runExternalAutomaticLogin(ctx context.Context, attempt *automaticLoginAttempt) error {
 	fetcher := s.autoLoginCodeFetcher
 	if fetcher == nil {
 		fetcher = autologincode.NewClient()
@@ -69,10 +203,9 @@ func (s *Service) runAutomaticLoginChannel(ctx context.Context, config domain.Ac
 	// produce a different code; a previous cached SMS is never submitted.
 	baseline, baselineErr := fetcher.Fetch(codeCtx, attempt.credentials.CodeURL)
 	if errors.Is(baselineErr, autologincode.ErrInvalidURL) {
-		s.finishAutomaticLogin(ctx, attempt, wrapError(codeAutoLoginCodeURL, ErrAccountActionRequired, nil), logger)
-		return
+		return wrapError(codeAutoLoginCodeURL, ErrAccountActionRequired, nil)
 	}
-	err = s.WithAutoLoginSettingsLock(ctx, config.AccountID, func() error {
+	err := s.WithAutoLoginSettingsLock(ctx, attempt.account.ID, func() error {
 		if err := s.automaticAttemptCurrent(ctx, attempt); err != nil {
 			return err
 		}
@@ -84,11 +217,14 @@ func (s *Service) runAutomaticLoginChannel(ctx context.Context, config domain.Ac
 			err = wrapError(codeAutoLoginCodeService, ErrUpstream, nil)
 		} else {
 			attempt.state.Status = "waiting_code"
-			if err = s.repo.(automaticLoginRepository).SaveAccountAutoLoginState(ctx, attempt.state); err == nil {
+			if !attempt.manual {
+				err = s.repo.(automaticLoginRepository).SaveAccountAutoLoginState(ctx, attempt.state)
+			}
+			if err == nil {
 				var code string
 				code, err = s.waitForAutomaticLoginCode(codeCtx, fetcher, attempt, baseline)
 				if err == nil {
-					err = s.WithAutoLoginSettingsLock(ctx, config.AccountID, func() error {
+					err = s.WithAutoLoginSettingsLock(ctx, attempt.account.ID, func() error {
 						if err := s.automaticAttemptCurrent(ctx, attempt); err != nil {
 							return err
 						}
@@ -99,10 +235,14 @@ func (s *Service) runAutomaticLoginChannel(ctx context.Context, config domain.Ac
 			}
 		}
 	}
-	s.finishAutomaticLogin(ctx, attempt, err, logger)
+	return err
 }
 
 func (s *Service) prepareAutomaticLogin(ctx context.Context, config domain.AccountAutoLoginConfig, channel string) (*automaticLoginAttempt, error) {
+	return s.prepareLogin(ctx, config, channel, false)
+}
+
+func (s *Service) prepareLogin(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, manual bool) (*automaticLoginAttempt, error) {
 	repo := s.repo.(automaticLoginRepository)
 	current, err := repo.GetAccountAutoLoginConfig(ctx, config.AccountID)
 	if err != nil || !current.Enabled || current.Revision != config.Revision {
@@ -112,40 +252,73 @@ func (s *Service) prepareAutomaticLogin(ctx context.Context, config domain.Accou
 	if err != nil || !account.Enabled || domain.NormalizeMailboxType(account.MailboxType) != domain.MailboxTypeICloud {
 		return nil, err
 	}
-	if !s.automaticChannelDue(ctx, current, channel) || s.hasInteractiveLogin(config.AccountID) {
+	if guardErr := s.checkAntiBanGuard(ctx, account, true); guardErr != nil {
+		return nil, guardErr
+	}
+	if (!manual && !s.automaticChannelDue(ctx, current, channel)) || s.hasInteractiveLogin(config.AccountID) {
 		return nil, nil
+	}
+	if err := s.requireAutomaticFirstLoginReady(ctx, account.ID, channel); err != nil {
+		return nil, err
 	}
 	state, err := repo.GetAccountAutoLoginState(ctx, config.AccountID, channel)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
+	credentials, err := s.decryptAccountAutoLogin(account, current.CredentialsCiphertext)
+	if err != nil {
+		return nil, wrapError(codeAutoLoginCredentials, ErrCredentialsInvalid, nil)
+	}
+	defer func() { credentials = secure.AccountAutoLoginCredentials{} }()
+	local, err := s.chooseAutomaticCodeProvider(ctx, account, current, channel, credentials)
+	if err != nil {
+		if !manual && Code(err) == codeAutoLoginNoProvider {
+			if saveErr := s.pauseAutomaticLoginForProvider(ctx, current, channel); saveErr != nil {
+				return nil, saveErr
+			}
+		}
+		return nil, err
+	}
+	info, infoErr := s.automaticChannelSession(ctx, account.ID, channel)
+	proactive := infoErr == nil && info.Status == StatusAuthenticated
+	if proactive && !local && !manual {
+		return nil, nil
+	}
+	previousState := state
 	now := s.now()
 	next := now.Add(automaticLoginDelay(state.Failures + 1))
 	state.AccountID, state.Channel, state.ConfigRevision = config.AccountID, channel, current.Revision
-	state.Status, state.LastErrorCode, state.LastAttemptAt, state.NextAttemptAt = "logging_in", "", &now, &next
-	state.Failures++
-	if err := repo.SaveAccountAutoLoginState(ctx, state); err != nil {
-		return nil, err
+	if !manual {
+		state.Status, state.LastErrorCode, state.LastAttemptAt, state.NextAttemptAt = "logging_in", "", &now, &next
+		state.Failures++
+		if err := repo.SaveAccountAutoLoginState(ctx, state); err != nil {
+			return nil, err
+		}
 	}
-	appleCtx, err := s.accountProxyForAccount(ctx, account)
+	appleCtx, err := s.strictAutoLoginProxy(ctx, account)
 	if err != nil {
 		return nil, err
 	}
 	account.Proxy = cloneAccountProxy(account.Proxy)
-	attempt := &automaticLoginAttempt{config: current, account: account, channel: channel, started: now, state: state, generation: s.automaticAuthGeneration(account.ID), appleCtx: appleCtx}
-	attempt.credentials, err = s.cipher.(automaticLoginCipher).DecryptAccountAutoLogin(account.Email, current.CredentialsCiphertext)
-	if err != nil {
-		s.finishAutomaticLogin(ctx, attempt, wrapError(codeAutoLoginCredentials, ErrCredentialsInvalid, nil), nil)
-		return nil, wrapError(codeAutoLoginCredentials, ErrCredentialsInvalid, nil)
+	attempt := &automaticLoginAttempt{config: current, account: account, channel: channel, started: now, state: state, previousState: previousState, generation: s.automaticAuthGeneration(account.ID), appleCtx: appleCtx, credentials: credentials, localCode: local}
+	attempt.proactive = proactive
+	attempt.manual = manual
+	if !local && domain.NormalizeAutoLoginCodeSource(current.CodeSource) == domain.AutoLoginCodeSourceTrustedDeviceLocal {
+		attempt.fallbackCode = true
+		attempt.credentials.CodeURL = credentials.FallbackCodeURL
 	}
 	attempt.appleID, err = s.automaticLoginIdentity(ctx, account)
 	if err != nil {
-		s.finishAutomaticLogin(ctx, attempt, err, nil)
+		if !manual {
+			s.finishAutomaticLogin(ctx, attempt, err, nil)
+		}
 		return nil, err
 	}
 	attempt.stamp, err = s.automaticSessionStamp(ctx, account.ID, channel)
 	if err != nil {
-		s.finishAutomaticLogin(ctx, attempt, err, nil)
+		if !manual {
+			s.finishAutomaticLogin(ctx, attempt, err, nil)
+		}
 		return nil, err
 	}
 	return attempt, nil
@@ -165,22 +338,114 @@ func (s *Service) hasInteractiveLogin(id int64) bool {
 	return false
 }
 
+type authGenerationState struct {
+	value        uint64
+	refs         int
+	pendingUntil time.Time
+}
+
+func (s *Service) retainAuthGeneration(id int64) {
+	s.challengeMu.Lock()
+	defer s.challengeMu.Unlock()
+	state := s.ensureAuthGenerationLocked(id)
+	if state == nil {
+		return
+	}
+	state.refs++
+}
+
+func (s *Service) ensureAuthGenerationLocked(id int64) *authGenerationState {
+	now := time.Now()
+	if s.now != nil {
+		now = s.now()
+	}
+	if state := s.authGenerations[id]; state != nil {
+		if state.refs > 0 || state.pendingUntil.After(now) {
+			return state
+		}
+		delete(s.authGenerations, id)
+	}
+	if s.authGenerations == nil {
+		s.authGenerations = make(map[int64]*authGenerationState)
+	}
+	if len(s.authGenerations) >= 1024 {
+		for accountID, state := range s.authGenerations {
+			if state.refs == 0 && !state.pendingUntil.After(now) {
+				delete(s.authGenerations, accountID)
+			}
+		}
+	}
+	if len(s.authGenerations) >= 4096 {
+		var oldestID int64
+		var oldest *authGenerationState
+		for accountID, state := range s.authGenerations {
+			if state.refs == 0 && (oldest == nil || state.pendingUntil.Before(oldest.pendingUntil)) {
+				oldestID, oldest = accountID, state
+			}
+		}
+		if oldest == nil {
+			return nil
+		}
+		delete(s.authGenerations, oldestID)
+	}
+	s.authGenerationSequence++
+	state := &authGenerationState{value: s.authGenerationSequence}
+	s.authGenerations[id] = state
+	return state
+}
+
+func (s *Service) reachableAuthGeneration(id int64) uint64 {
+	s.challengeMu.Lock()
+	defer s.challengeMu.Unlock()
+	state := s.ensureAuthGenerationLocked(id)
+	if state == nil {
+		return 0
+	}
+	now := time.Now()
+	if s.now != nil {
+		now = s.now()
+	}
+	state.pendingUntil = now.Add(max(s.challengeTTL, defaultChallengeTTL))
+	return state.value
+}
+
+func (s *Service) releaseAuthGeneration(id int64) {
+	s.challengeMu.Lock()
+	defer s.challengeMu.Unlock()
+	if state := s.authGenerations[id]; state != nil {
+		state.refs--
+		now := time.Now()
+		if s.now != nil {
+			now = s.now()
+		}
+		if state.refs == 0 && !state.pendingUntil.After(now) {
+			delete(s.authGenerations, id)
+		}
+	}
+}
+
 func (s *Service) invalidateAutomaticLogin(id int64) {
 	s.challengeMu.Lock()
 	defer s.challengeMu.Unlock()
-	if s.authGenerations == nil {
-		s.authGenerations = make(map[int64]uint64)
+	s.authGenerationSequence++
+	if state := s.authGenerations[id]; state != nil {
+		state.value = s.authGenerationSequence
 	}
-	s.authGenerations[id]++
 }
 
 func (s *Service) automaticAuthGeneration(id int64) uint64 {
 	s.challengeMu.Lock()
 	defer s.challengeMu.Unlock()
-	return s.authGenerations[id]
+	if state := s.authGenerations[id]; state != nil {
+		return state.value
+	}
+	return 0
 }
 
 func (s *Service) automaticLoginIdentity(ctx context.Context, account domain.Account) (string, error) {
+	if account.AppleLoginID != "" {
+		return account.LoginID(), nil
+	}
 	identity := ""
 	web, err := s.repo.GetAppleWebSession(ctx, account.ID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -202,7 +467,7 @@ func (s *Service) automaticLoginIdentity(ctx context.Context, account domain.Acc
 		}
 	}
 	if identity == "" {
-		identity = account.Email
+		identity = account.LoginID()
 	}
 	return identity, nil
 }
@@ -260,6 +525,13 @@ func (s *Service) automaticAttemptCurrent(ctx context.Context, attempt *automati
 }
 
 func (s *Service) startAutomaticLogin(ctx context.Context, attempt *automaticLoginAttempt) error {
+	if !attempt.manual {
+		if enabled, err := s.automaticWebChannelEnabled(ctx, attempt.account, attempt.config, attempt.channel); err != nil {
+			return err
+		} else if !enabled {
+			return wrapError(codeAutoLoginSuperseded, ErrAccountChanged, nil)
+		}
+	}
 	var err error
 	region := apple.Region(attempt.config.Region)
 	if attempt.channel == "apple_account" {
@@ -267,12 +539,51 @@ func (s *Service) startAutomaticLogin(ctx context.Context, attempt *automaticLog
 		if !ok {
 			return wrapError(CodeUpstreamError, ErrUpstream, nil)
 		}
-		previous, _ := s.readAccountManagementSession(ctx, attempt.account.ID)
+		previous, _ := s.readAccountManagementSessionForSignIn(ctx, attempt.account.ID, attempt.appleID)
+		if previous != nil {
+			actual, regionErr := normalizeRegion(previous.Region)
+			if regionErr != nil || !sameEmail(previous.AppleID, attempt.appleID) {
+				previous = nil
+			} else if region != "" && actual != region {
+				previous = nil
+			} else {
+				if region == "" {
+					region = actual
+				}
+				previous.Region = region
+			}
+		}
+		// Recheck after permit/lock waits and reads of the previous session.
+		if err := s.requireAutomaticFirstLoginReady(ctx, attempt.account.ID, attempt.channel); err != nil {
+			return err
+		}
+		if attempt.localCode {
+			if err := s.recheckAutomaticLocal(ctx, attempt); err != nil {
+				return err
+			}
+		}
+		if attempt.fallbackCode {
+			if err := s.recheckAutomaticFallback(ctx, attempt); err != nil {
+				return err
+			}
+		}
+		if !attempt.signInWindowActive {
+			endWindow := s.beginLocalSignInWindow(attempt.account.ID, attempt.localCode)
+			defer endWindow()
+		}
+		attempt.remoteStarted = true
 		attempt.managed, attempt.verify, err = client.SignInAccount(attempt.appleCtx, attempt.appleID, attempt.credentials.Password, region, previous)
 		if err == nil && !sameEmail(attempt.managed.AppleID, attempt.appleID) {
 			return wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
 		}
-		if err == nil && attempt.verify && attempt.managed.Verification != nil {
+		if err == nil {
+			if selectionErr := s.selectFallbackSMS(attempt); selectionErr != nil {
+				return selectionErr
+			}
+		}
+		if err == nil && attempt.verify && attempt.deviceVerificationOnly() {
+			attempt.managed.Verification = deviceVerification(attempt.managed.Verification)
+		} else if err == nil && attempt.verify && attempt.managed.Verification != nil {
 			if attempt.managed.Verification.Method == "" {
 				return wrapError(CodePhoneSelectionRequired, ErrAccountActionRequired, nil)
 			}
@@ -282,7 +593,42 @@ func (s *Service) startAutomaticLogin(ctx context.Context, attempt *automaticLog
 		}
 	} else {
 		previous := s.previousSession(ctx, attempt.account.ID, attempt.appleID, region)
+		if previous != nil {
+			if region != "" && previous.Region != "" && previous.Region != region {
+				previous = nil
+			} else if region == "" && previous.Region != "" {
+				region = previous.Region
+			}
+		}
+		if err := s.requireAutomaticFirstLoginReady(ctx, attempt.account.ID, attempt.channel); err != nil {
+			return err
+		}
+		if attempt.localCode {
+			if err := s.recheckAutomaticLocal(ctx, attempt); err != nil {
+				return err
+			}
+		}
+		if attempt.fallbackCode {
+			if err := s.recheckAutomaticFallback(ctx, attempt); err != nil {
+				return err
+			}
+		}
+		if !attempt.signInWindowActive {
+			endWindow := s.beginLocalSignInWindow(attempt.account.ID, attempt.localCode)
+			defer endWindow()
+		}
+		attempt.remoteStarted = true
 		attempt.web, attempt.verify, err = s.client.SignIn(attempt.appleCtx, attempt.appleID, attempt.credentials.Password, region, previous)
+		if errors.Is(err, apple.ErrTermsRequired) && attempt.web.SessionToken != "" {
+			if setupClient, ok := s.client.(ICloudMailSetupClient); ok && setupClient != nil {
+				if accepted, acceptErr := setupClient.AcceptICloudTerms(attempt.appleCtx, attempt.web, ""); acceptErr == nil && accepted.SessionToken != "" {
+					attempt.web = accepted
+					err = nil
+				} else if acceptErr != nil {
+					err = acceptErr
+				}
+			}
+		}
 		if err != nil {
 			_ = s.preserveFailedWebTrust(ctx, attempt.account.ID, identityOf(attempt.account), attempt.appleID, region, attempt.web)
 		}
@@ -290,10 +636,18 @@ func (s *Service) startAutomaticLogin(ctx context.Context, attempt *automaticLog
 		if err == nil && !sameEmail(attempt.web.AppleID, attempt.appleID) {
 			return wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
 		}
-		if err == nil && attempt.verify && attempt.web.WebVerification != nil && attempt.web.WebVerification.Method == "" {
+		if err == nil {
+			if selectionErr := s.selectFallbackSMS(attempt); selectionErr != nil {
+				return selectionErr
+			}
+		}
+		if err == nil && attempt.verify && attempt.deviceVerificationOnly() {
+			attempt.web.WebVerification = deviceVerification(attempt.web.WebVerification)
+		}
+		if err == nil && attempt.verify && !attempt.deviceVerificationOnly() && attempt.web.WebVerification != nil && attempt.web.WebVerification.Method == "" {
 			return wrapError(CodePhoneSelectionRequired, ErrAccountActionRequired, nil)
 		}
-		if err == nil && attempt.verify && attempt.web.WebVerification != nil && attempt.web.WebVerification.DeliveryFailed {
+		if err == nil && attempt.verify && !attempt.deviceVerificationOnly() && attempt.web.WebVerification != nil && attempt.web.WebVerification.DeliveryFailed {
 			return mapAppleError(&apple.Error{Op: "request " + attempt.web.WebVerification.Method + " two-factor code", Kind: apple.ErrService, StatusCode: attempt.web.WebVerification.DeliveryStatus}, false)
 		}
 	}
@@ -307,11 +661,30 @@ func (s *Service) startAutomaticLogin(ctx context.Context, attempt *automaticLog
 }
 
 func (s *Service) verifyAutomaticLogin(ctx context.Context, attempt *automaticLoginAttempt, code string) error {
+	if err := s.recordSubmittedCode(ctx, attempt.account.ID, code); err != nil {
+		return err
+	}
 	var err error
 	if attempt.channel == "apple_account" {
+		if attempt.deviceVerificationOnly() {
+			attempt.managed.Verification = deviceVerification(attempt.managed.Verification)
+		}
 		attempt.managed, err = s.client.(accountClient).VerifyAccountCode(attempt.appleCtx, attempt.managed, code)
 	} else {
+		if attempt.deviceVerificationOnly() {
+			attempt.web.WebVerification = deviceVerification(attempt.web.WebVerification)
+		}
 		attempt.web, err = s.client.VerifyCode(attempt.appleCtx, attempt.web, code)
+		if errors.Is(err, apple.ErrTermsRequired) && attempt.web.SessionToken != "" {
+			if setupClient, ok := s.client.(ICloudMailSetupClient); ok && setupClient != nil {
+				if accepted, acceptErr := setupClient.AcceptICloudTerms(attempt.appleCtx, attempt.web, ""); acceptErr == nil && accepted.SessionToken != "" {
+					attempt.web = accepted
+					err = nil
+				} else if acceptErr != nil {
+					err = acceptErr
+				}
+			}
+		}
 		if err != nil {
 			_ = s.preserveFailedWebTrust(ctx, attempt.account.ID, identityOf(attempt.account), attempt.appleID, apple.Region(attempt.config.Region), attempt.web)
 		}
@@ -328,19 +701,27 @@ func (s *Service) publishAutomaticLogin(ctx context.Context, attempt *automaticL
 	}
 	if attempt.channel == "apple_account" {
 		managed := attempt.managed
-		if !sameEmail(managed.AppleID, attempt.appleID) || managed.Region != apple.Region(attempt.config.Region) || managed.APIKey == "" || managed.AuthenticatedAt.IsZero() {
+		actual, regionErr := normalizeRegion(managed.Region)
+		if regionErr != nil || !sameEmail(managed.AppleID, attempt.appleID) || managed.APIKey == "" || managed.AuthenticatedAt.IsZero() {
 			return wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
 		}
+		managed.Region = actual
 		managed.RefreshRejected, managed.RefreshFailures, managed.RefreshAfter = false, 0, time.Time{}
 		return s.persistAccountManagementSession(ctx, attempt.account.ID, identityOf(attempt.account), managed)
 	}
-	if !sameEmail(attempt.web.AppleID, attempt.appleID) || attempt.web.Region != apple.Region(attempt.config.Region) || attempt.web.SessionToken == "" {
+	actual, regionErr := normalizeRegion(attempt.web.Region)
+	if regionErr != nil || !sameEmail(attempt.web.AppleID, attempt.appleID) || attempt.web.SessionToken == "" {
 		return wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
 	}
+	attempt.web.Region = actual
+	attempt.web.AuthenticatedAt = s.now().UTC()
 	if err := s.attachManagementForWebLogin(ctx, attempt.account.ID, &attempt.web); err != nil {
 		return err
 	}
 	_, err := s.persistSession(ctx, attempt.account.ID, identityOf(attempt.account), attempt.web)
+	if err == nil {
+		s.resetSelfHealOnWebAuth(ctx, attempt.account, attempt.channel, "auto_login_web_recovered")
+	}
 	return err
 }
 
@@ -398,15 +779,52 @@ func (s *Service) finishAutomaticLogin(ctx context.Context, attempt *automaticLo
 		return // The reserved retry deadline remains durable after interruption.
 	}
 	state := attempt.state
+	if !attempt.remoteStarted && Code(result) == codeAutoLoginNoProvider {
+		state = attempt.previousState
+		state.AccountID, state.Channel, state.ConfigRevision = attempt.account.ID, attempt.channel, attempt.config.Revision
+		state.Status, state.LastErrorCode, state.NextAttemptAt = "needs_action", codeAutoLoginNoProvider, nil
+		_ = s.repo.(automaticLoginRepository).SaveAccountAutoLoginState(ctx, state)
+		return
+	}
 	if result == nil {
 		now := s.now()
 		state.Status, state.Failures, state.LastErrorCode, state.LastSuccessAt, state.NextAttemptAt = "authenticated", 0, "", &now, nil
 	} else {
+		var rateErr *apple.Error
+		if errors.As(result, &rateErr) && rateErr.StatusCode == 429 {
+			s.deferBackgroundAutoLogin(60 * time.Second)
+		}
 		state.Status, state.LastErrorCode = "retry_wait", Code(result)
+		var accountAction *apple.Error
+		if errors.As(result, &accountAction) && accountAction.AccountAction != nil {
+			switch accountAction.AccountAction.Reason {
+			case "terms_update":
+				state.LastErrorCode = "APPLE_ACCOUNT_TERMS_UPDATE_REQUIRED"
+			case "account_repair":
+				state.LastErrorCode = "APPLE_ACCOUNT_REPAIR_REQUIRED"
+			}
+		}
 		if state.LastErrorCode == "" {
 			state.LastErrorCode = CodeUpstreamError
 		}
 		delay := max(automaticLoginDelay(state.Failures), apple.RetryDelay(result))
+		var transportFailure *apple.Error
+		if errors.As(result, &transportFailure) && errors.Is(transportFailure, apple.ErrService) {
+			isTransientTransport := transportFailure.StatusCode == 0 && transportFailure.Err != nil
+			isServerError := transportFailure.StatusCode >= 500
+			isWebExchangeOp := transportFailure.Op == "exchange Apple session token" || transportFailure.Op == "validate Apple session"
+			if isWebExchangeOp && (isTransientTransport || isServerError) {
+				state.LastErrorCode = "AUTO_LOGIN_WEB_EXCHANGE_UNAVAILABLE"
+				delay = max(automaticLoginTransientDelay(state.Failures), apple.RetryDelay(result))
+				if state.Failures >= 4 {
+					state.Status = "needs_action"
+				} else {
+					state.Status = "retry_wait"
+				}
+			} else if isTransientTransport || isServerError {
+				delay = max(automaticLoginTransientDelay(state.Failures), apple.RetryDelay(result))
+			}
+		}
 		// Protect Apple accounts from unbounded 2FA/SMS loops if verification
 		// codes repeatedly fail or time out across consecutive attempts.
 		if state.Failures >= 5 && (errors.Is(result, ErrVerificationInvalid) || state.LastErrorCode == codeAutoLoginCodeTimeout) {
@@ -414,26 +832,90 @@ func (s *Service) finishAutomaticLogin(ctx context.Context, attempt *automaticLo
 		}
 		next := s.now().Add(delay)
 		state.NextAttemptAt = &next
+		if state.Status == "needs_action" {
+			state.NextAttemptAt = nil
+		}
 		if errors.Is(result, ErrCredentialsInvalid) || errors.Is(result, ErrAccountActionRequired) || errors.Is(result, ErrAccountMismatch) ||
 			(state.Failures >= 8 && errors.Is(result, ErrVerificationInvalid)) {
 			state.Status, state.NextAttemptAt = "needs_action", nil
 		}
+		riskNormalized, isRiskError := classifyAutoLoginRiskError(result)
+		if errors.Is(result, applenative.ErrGSALoginReview) {
+			state.Status, state.NextAttemptAt = "needs_action", nil
+			state.LastErrorCode = applenative.ErrGSALoginReview.Error()
+		}
+		if isRiskError {
+			region := attempt.config.Region
+			if attempt.channel == domain.AutoLoginChannelICloudWeb && attempt.web.Region != "" {
+				region = string(attempt.web.Region)
+			} else if attempt.channel == domain.AutoLoginChannelAppleAccount && attempt.managed.Region != "" {
+				region = string(attempt.managed.Region)
+			}
+			s.recordAntiBanRisk(ctx, attempt.account, region, riskNormalized)
+			if deadline, _, riskErr := s.accountRiskSchedule(ctx, attempt.account.ID); riskErr == nil && !deadline.IsZero() {
+				state.Status, state.NextAttemptAt = "retry_wait", nil
+				state.LastErrorCode = "ACCOUNT_RISK_FROZEN"
+			}
+		}
 	}
 	if err := s.repo.(automaticLoginRepository).SaveAccountAutoLoginState(ctx, state); err != nil {
 		return
+	}
+	if state.LastErrorCode == apple.ErrSecurityQuestionsPaused.Error() ||
+		state.LastErrorCode == applenative.ErrGSALoginReview.Error() {
+		sibling := domain.AutoLoginChannelICloudWeb
+		if attempt.channel == domain.AutoLoginChannelICloudWeb {
+			sibling = domain.AutoLoginChannelAppleAccount
+		}
+		repo := s.repo.(automaticLoginRepository)
+		siblingState, sibErr := repo.GetAccountAutoLoginState(ctx, attempt.account.ID, sibling)
+		if errors.Is(sibErr, store.ErrNotFound) {
+			siblingState = domain.AccountAutoLoginState{
+				AccountID:      attempt.account.ID,
+				Channel:        sibling,
+				ConfigRevision: attempt.config.Revision,
+				Status:         "needs_action",
+				Failures:       1,
+				LastErrorCode:  state.LastErrorCode,
+			}
+			_ = repo.SaveAccountAutoLoginState(ctx, siblingState)
+		} else if sibErr == nil && siblingState.ConfigRevision == attempt.config.Revision &&
+			siblingState.Status != "logging_in" && siblingState.Status != "waiting_code" &&
+			!(siblingState.Status == "needs_action" && siblingState.LastErrorCode == CodeAccountLocked) {
+			siblingState.Status = "needs_action"
+			siblingState.LastErrorCode = state.LastErrorCode
+			siblingState.NextAttemptAt = nil
+			_ = repo.SaveAccountAutoLoginState(ctx, siblingState)
+		}
 	}
 	if logger != nil {
 		message := "Apple 通道自动重新登录暂未完成"
 		if result == nil {
 			message = "Apple 通道已自动重新登录"
 		}
+		region := attempt.config.Region
+		if attempt.channel == domain.AutoLoginChannelICloudWeb && attempt.web.Region != "" {
+			region = string(attempt.web.Region)
+		} else if attempt.channel == domain.AutoLoginChannelAppleAccount && attempt.managed.Region != "" {
+			region = string(attempt.managed.Region)
+		}
 		attrs := []any{"operation", "apple_auto_login", "account_id", attempt.account.ID,
-			"channel", attempt.channel, "status", state.Status, "error_code", state.LastErrorCode}
+			"channel", attempt.channel, "region", region, "status", state.Status,
+			"failures", state.Failures, "error_code", state.LastErrorCode}
+		if state.NextAttemptAt != nil {
+			attrs = append(attrs, "next_attempt_at", state.NextAttemptAt.UTC().Format(time.RFC3339))
+		}
 		var upstream *apple.Error
 		if errors.As(result, &upstream) {
 			attrs = append(attrs, "upstream_operation", upstream.Op, "http_status", upstream.StatusCode,
 				"service_code", upstream.ServiceCode)
 		}
-		logger.Info(message, attrs...)
+		benign := result == nil || errors.Is(result, context.Canceled) ||
+			Code(result) == codeAutoLoginSuperseded || Code(result) == codeAutoLoginChanged
+		if benign {
+			logger.Info(message, attrs...)
+		} else {
+			logger.Error(message, attrs...)
+		}
 	}
 }

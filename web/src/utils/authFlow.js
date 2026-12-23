@@ -1,3 +1,5 @@
+import { tt } from "../i18n/index.js";
+
 export const AUTH_REQUIRED = "AUTH_REQUIRED";
 export const SESSION_EXPIRED = "SESSION_EXPIRED";
 
@@ -29,25 +31,25 @@ export function loginNoticeMessage({
 } = {}) {
   if (dismissed) return "";
   if (notice === "session_expired") {
-    return "登录会话已过期，请重新登录。";
+    return tt("登录会话已过期，请重新登录。", "Session expired. Please sign in again.");
   }
   if (notice === "password_changed") {
-    return "管理员密码已更新，请使用新密码重新登录。";
+    return tt("管理员密码已更新，请使用新密码重新登录。", "Password updated. Please sign in with your new password.");
   }
   if (notice === "credentials_rotated") {
-    return "全部取码令牌与凭据已轮换，请重新登录。";
+    return tt("全部取码令牌与凭据已轮换，请重新登录。", "All tokens and credentials were rotated. Please sign in again.");
   }
   if (notice === "credentials_changed") {
-    return "登录凭据已在其他请求中变化，请重新登录并确认轮换结果。";
+    return tt("登录凭据已变更，请重新登录确认。", "Credentials changed in another session. Please sign in again.");
   }
   if (notice === "rotation_result_invalid") {
-    return "令牌轮换已提交，但汇总校验失败；请重新登录后检查操作记录。";
+    return tt("密钥轮换已提交，但汇总校验异常；请登录后检查操作记录。", "Key rotation submitted with a verification warning. Sign in to review logs.");
   }
   if (notice === "rotation_status_unknown") {
-    return "令牌轮换结果暂时无法确认；请重新登录后检查操作记录。";
+    return tt("密钥轮换结果暂未确认；请登录后检查操作记录。", "Key rotation status is pending confirmation. Sign in to review logs.");
   }
   if (notice === "session_error" || sessionCheckFailed) {
-    return "未能确认现有会话，请重新登录。";
+    return tt("未能确认现有会话，请重新登录。", "Could not verify your current session. Please sign in.");
   }
   return "";
 }

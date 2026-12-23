@@ -50,6 +50,9 @@ func (m *Manager) logSyncFlow(
 	if m == nil || m.logger == nil || flow.runID == "" {
 		return
 	}
+	if level == slog.LevelDebug && trigger != domain.MailboxSyncTriggerManual {
+		return
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}

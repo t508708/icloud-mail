@@ -1,6 +1,7 @@
 package publicimap
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -23,12 +24,16 @@ type Service struct {
 	server  *imapserver.Server
 	tls     *tls.Config
 
-	mu       sync.Mutex
-	listener net.Listener
-	started  bool
-	closeErr error
-	close    sync.Once
-	ready    atomic.Bool
+	mu             sync.Mutex
+	listener       net.Listener
+	started        bool
+	closeErr       error
+	close          sync.Once
+	cancel         context.CancelFunc
+	ready          atomic.Bool
+	mailboxChanges func(int64) (<-chan struct{}, time.Duration)
+	connections    *connectionBudget
+	demand         demandLimiter
 }
 
 func NewService(repo Repository, cipher *secure.Cipher, tlsConfig *tls.Config, logger imapserver.Logger) (*Service, error) {
@@ -38,57 +43,43 @@ func NewService(repo Repository, cipher *secure.Cipher, tlsConfig *tls.Config, l
 	if cipher == nil {
 		return nil, errors.New("IMAPS credential cipher is required")
 	}
-	if tlsConfig == nil || len(tlsConfig.Certificates) == 0 {
+	if tlsConfig == nil || (len(tlsConfig.Certificates) == 0 && tlsConfig.GetCertificate == nil) {
 		return nil, errors.New("IMAPS TLS configuration is required")
 	}
-	service := &Service{tls: tlsConfig.Clone()}
-	var authMu sync.Mutex
-	type authWindow struct {
-		failures int
-		resetAt  time.Time
-	}
-	authFailures := make(map[string]authWindow)
+	ctx, cancel := context.WithCancel(context.Background())
+	service := &Service{tls: tlsConfig.Clone(), connections: newConnectionBudget(512, 32), cancel: cancel}
+	authFailures := newAuthFailures(4096)
 	service.server = imapserver.New(&imapserver.Options{
 		NewSession: func(conn *imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
-			session := NewSession(repo, cipher)
-			var host string
-			if conn != nil && conn.NetConn() != nil && conn.NetConn().RemoteAddr() != nil {
-				h, _, err := net.SplitHostPort(conn.NetConn().RemoteAddr().String())
-				if err == nil {
-					host = h
-				} else {
-					host = conn.NetConn().RemoteAddr().String()
-				}
+			// Serve runs this callback per connection, off the accept loop. Keep
+			// *tls.Conn visible to go-imap so it permits LOGIN and SASL.
+			transport := conn.NetConn().(*tls.Conn)
+			if err := transport.HandshakeContext(ctx); err != nil {
+				return nil, nil, err
 			}
-			if host != "" {
-				session.authCheck = func() bool {
-					now := time.Now()
-					authMu.Lock()
-					defer authMu.Unlock()
-					entry, ok := authFailures[host]
-					if !ok || !now.Before(entry.resetAt) {
-						return true
-					}
-					return entry.failures < 20
+			if err := transport.SetDeadline(time.Time{}); err != nil {
+				return nil, nil, err
+			}
+			session := newSession(ctx, repo, cipher)
+			session.transport = transport.NetConn().(*budgetConn)
+			session.bye = conn.Bye
+			session.wake = func(id int64) { service.demand.wake(ctx, id) }
+			session.mailboxChanges = func(accountID int64) (<-chan struct{}, time.Duration) {
+				service.mu.Lock()
+				changes := service.mailboxChanges
+				service.mu.Unlock()
+				if changes == nil {
+					return nil, 0
 				}
-				session.authFailure = func() {
-					now := time.Now()
-					authMu.Lock()
-					defer authMu.Unlock()
-					if len(authFailures) >= 4096 {
-						for k, v := range authFailures {
-							if !now.Before(v.resetAt) {
-								delete(authFailures, k)
-							}
-						}
-					}
-					entry, ok := authFailures[host]
-					if !ok || !now.Before(entry.resetAt) {
-						authFailures[host] = authWindow{failures: 1, resetAt: now.Add(5 * time.Minute)}
-						return
-					}
-					entry.failures++
-					authFailures[host] = entry
+				return changes(accountID)
+			}
+			host := session.transport.host
+			if host != "" {
+				session.authCheck = func(address string) bool {
+					return authFailures.allowed(host, address, time.Now())
+				}
+				session.authFailure = func(address string) {
+					authFailures.record(host, address, time.Now())
 				}
 			}
 			return session, nil, nil
@@ -109,10 +100,22 @@ func (s *Service) Listen(address string) error {
 	if err != nil {
 		return fmt.Errorf("listen for IMAPS: %w", err)
 	}
-	s.listener = tls.NewListener(listener, s.tls)
+	s.listener = tls.NewListener(&budgetListener{Listener: listener, budget: s.connections}, s.tls)
 	s.address = listener.Addr().String()
 	s.ready.Store(true)
 	return nil
+}
+
+func (s *Service) SetMailboxChanges(changes func(int64) (<-chan struct{}, time.Duration)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mailboxChanges = changes
+}
+
+func (s *Service) SetAliasDemandSync(syncAlias func(context.Context, int64) error) {
+	s.demand.mu.Lock()
+	defer s.demand.mu.Unlock()
+	s.demand.syncAlias = syncAlias
 }
 
 func (s *Service) Serve() error {
@@ -147,6 +150,7 @@ func (s *Service) Close() error {
 		return nil
 	}
 	s.close.Do(func() {
+		s.cancel()
 		s.ready.Store(false)
 		s.mu.Lock()
 		listener := s.listener

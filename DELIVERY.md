@@ -1,112 +1,100 @@
 # 安装与交付
 
-公开仓库：<https://github.com/t508708/icloud-mail>。当前发布为 **v0.2.13**，提供 GHCR 多架构镜像、源码和 Linux amd64 离线镜像包，变化见 [更新日志](CHANGELOG.md)。源码包含 Web 控制面板、Go 服务、自动化用例和 Docker 构建配置，不含账号、邮件、密码、证书或现有服务器的数据。来源与许可见 [NOTICE.md](NOTICE.md)。
+官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.4**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车与 Docker 编排定义，不含任何真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
-## GHCR latest 安装
+## 1. 标准镜像安装（GHCR / 私有镜像仓库）
 
-默认部署从 GHCR 拉取当前镜像，支持 linux/amd64 和 linux/arm64。要求 Docker Engine、Docker Compose v2 和 Git，建议至少 2 核、4 GB 内存；磁盘空间按邮件归档量预留。
+要求 **Docker Engine、Docker Compose v2 和 Git**，建议至少 **2 核 CPU / 4 GB 内存**，PostgreSQL 17/18 为唯一数据库引擎，保持单应用实例运行。
 
 ```sh
 git clone --depth 1 https://github.com/t508708/icloud-mail.git
 cd icloud-mail
 cp -n .env.example .env
+chmod 600 .env
+
 docker compose pull
 docker compose up -d --wait
 docker compose ps
 curl -fsS http://127.0.0.1:8788/healthz
 ```
 
-基础编排默认使用 `ghcr.io/t508708/icloud-mail:latest` 与 `ghcr.io/t508708/icloud-mail-postgres:latest`。可在 `.env` 中用 `ICLOUD_API_IMAGE` 和 `ICLOUD_API_POSTGRES_IMAGE` 覆盖镜像或固定 digest；应用运行仍需访问 Apple/上游 IMAP。
-
-## 源码构建安装
-
-源码构建使用独立覆盖文件，不改变默认的 GHCR 拉取方式：
+基础编排默认拉取 `ghcr.io/t508708/icloud-mail:latest` 与 `ghcr.io/t508708/icloud-mail-postgres:latest`。
+- **私人预发布镜像接入**：若使用私有 GitHub/GHCR 仓库做内部预发布，先在宿主机使用具备 `read:packages` 权限的 PAT 执行 `docker login ghcr.io`，再在 `.env` 中通过 `ICLOUD_API_IMAGE` 与 `ICLOUD_API_POSTGRES_IMAGE` 指定私有仓库镜像标签即可拉取启动。
+- **启用原生虚拟设备硬件证明边车（推荐）**：执行 `bash scripts/stage-and-build-sidecar.sh` 构建本地 `apple-device-sidecar:local`，在 `.env` 中配置 `ICLOUD_API_DEVICE_SIDECAR_TOKEN` 后使用叠加编排启动：
 
 ```sh
-git clone https://github.com/t508708/icloud-mail.git
-cd icloud-mail
+docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait
+```
+
+## 2. 源码构建安装
+
+源码构建使用独立覆盖编排 `compose.build.yaml`，不改动默认镜像配置：
+
+```sh
 cp -n .env.example .env
+chmod 600 .env
 docker compose -f compose.yaml -f compose.build.yaml up -d --build --wait
-docker compose -f compose.yaml -f compose.build.yaml ps
 curl -fsS http://127.0.0.1:8788/healthz
 ```
 
-构建阶段需要访问 Docker 基础镜像、Go 模块和 npm 依赖源。复制示例配置后，HTTP 发布到 `127.0.0.1:8788`，IMAPS 发布到 `127.0.0.1:1993`。前端 JS/CSS 随镜像本地提供；运行时仍需访问 Apple/iCloud 或配置的上游 IMAP 服务。
+HTTP 默认监听 `127.0.0.1:8788`，只读 IMAPS 监听 `127.0.0.1:1993`。默认使用官方全球软件源（`docker.io` / `dl-cdn.alpinelinux.org` / `registry.npmjs.org` / `proxy.golang.org`）；中国大陆网络环境可在 `.env` 中按需设置 `DOCKER_HUB_MIRROR`、`ALPINE_MIRROR`、`NPM_REGISTRY`、`GOPROXY` 四个镜像加速参数后再执行构建。宝塔等单文件编排环境可运行 `bash scripts/render-baota-compose.sh` 生成合并后的 `compose.baota.yaml`（已被 `.gitignore` 忽略，不入版本控制）。
 
-## 首次登录
+## 3. 首次登录与接入
 
-首次空安装自动生成管理员密码、OAuth Token、主密钥、管理路径和 IMAPS 自签证书，保存在 `icloud_api_keys` 卷。获取管理员密码和路径：
+首次空库启动自动生成管理员密码、随机管理路径、OAuth Token、HKDF v2 主密钥环与 IMAPS 自签证书并保存在 `icloud_api_keys` 卷：
 
 ```sh
-docker compose exec -T icloud-api cat /app/keys/admin-password
 docker compose exec -T icloud-api cat /app/keys/admin-path
+docker compose exec -T icloud-api cat /app/keys/admin-password
 ```
 
-用户名为 `admin`。使用 `.env.example` 时管理入口为 `http://127.0.0.1:8788/admin/`。首次接入在主号管理中添加 Apple 账号并完成连接；直连 iCloud IMAP 使用 Apple App 专用密码，第三方 IMAP 使用该服务自己的凭据。
+默认管理员账号为 `admin`。云服务器建议通过 `ssh -N -L 127.0.0.1:8788:127.0.0.1:8788 USER@SERVER` 隧道访问，或按 [公网与 HTTPS 部署指南](docs/PUBLIC.md) 配置反向代理。
 
-云服务器可在自己的电脑建立 SSH 隧道：
+## 4. 数据备份与在线/命令行更新
 
-```sh
-ssh -N -L 127.0.0.1:8788:127.0.0.1:8788 USER@SERVER
-```
-
-然后用本地浏览器访问管理入口。公网 HTTPS、域名与证书见 [公网部署](docs/PUBLIC.md)；宝塔多文件编排的兼容方式也在该文档中。
-
-默认按需共享同步并返回最新 OTP；共享取件容量为 2，每 2 秒恢复 1 次，等待读取与普通读取分开，被拦截请求不延长冷却。v0.2.11 的邮箱池长等待取码按时间直接查询最新有效验证码，减少并发读取的历史记录开销。自动创建功能需主动开启；Apple 的限流、条款和会话状态以实际响应为准，长时会话恢复仍需持续验证。保持单个应用实例。
-
-新建或编辑主号时，可单独开启 HTTP、HTTPS、SOCKS5 代理，并设置前置代理建立两级连接链路；填写后可在表单中检查连接。主号的 Apple 登录、保活、验证码提供方、IMAP 收件和 IDLE 连接将使用该配置。代理认证信息加密保存，编辑时留空沿用已有值；原有主号升级后默认保持直连。具体格式和管理方式见 [README](README.md#主号代理)。
-
-## 数据备份与更新
-
-数据库、keys、installation state 与 mail archive 应形成同一个备份点，完整备份流程见 [配置与兼容参考](docs/REFERENCE.md#v1--v2-兼容升级) 和 `scripts/backup-local.sh`。更新时保留 `.env` 和已有 Docker volumes，不执行带 `-v` 的清理：
+数据库、`icloud_api_keys`、`installation_state`、`device_sidecar_data` 与 `icloud_api_mail_archive` 共同构成运行状态。升级前请先执行成组备份（保留 `.env` 与全部 Docker 数据卷，切勿执行 `down -v`）：
 
 ```sh
-sh scripts/backup-local.sh
+bash scripts/backup-local.sh
 git pull --ff-only
 docker compose pull
 docker compose up -d --wait
 ```
 
-使用宝塔单文件入口的安装，在更新后、部署前运行 `bash scripts/render-baota-compose.sh`，将更新后的基础编排重新合并。不要将正在使用的数据库、密钥、证书或备份提交到 GitHub。
+### 后台在线版本更新中心
 
-## 离线与固定版本
+管理后台内置系统版本更新面板（接口 `GET/PUT /{admin_path}/api/v1/system/version`）：
+- **可配置远端源**：支持在后台设置并持久化自定义公网 HTTPS 更新地址（支持 GitHub / Gitea / Forgejo 仓库地址或私有预发布 JSON 清单 URL），未设置时自动使用默认官方仓库地址。
+- **安全校验与热升级**：内置公网 IP 解析钉死防 SSRF、`SHA256SUMS` 摘要强校验；二进制部署支持在线原子替换与一键回滚，Docker 部署自动生成带目标镜像标签的 `docker compose up -d --pull always --no-deps icloud-api` 升级命令。
 
-无 GHCR 网络或需要固定版本时，从 [v0.2.13 Release](https://github.com/t508708/icloud-mail/releases/tag/v0.2.13) 下载 `icloud-mail-v0.2.13-linux-amd64.zip` 和 `SHA256SUMS`。该镜像包仅适用于 Linux x86_64 / amd64：
+## 5. 离线打包与固定版本交付
+
+无外网或需离线交付时，维护者可在干净标签上构建 `icloud-api:TAG` 与 `icloud-api-postgres:TAG` 后运行 `bash scripts/package-release.sh TAG`，生成源码归档、Linux amd64 离线镜像包与外部 `SHA256SUMS`：
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-unzip icloud-mail-v0.2.13-linux-amd64.zip
-cd icloud-mail-v0.2.13
+unzip icloud-mail-v0.3.0-rc.4-linux-amd64.zip
+cd icloud-mail-v0.3.0-rc.4
 cp -n .env.example .env
+chmod 600 .env
 docker load -i images/linux-amd64.tar.gz
 docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull never --wait
 ```
-
-包内包含 `icloud-api:v0.2.13` 与 `icloud-api-postgres:v0.2.13`，`RELEASE.json` 记录源码提交、架构和镜像 ID，包内 `SHA256SUMS` 可再次确认文件完整。后续命令继续带上 `-f compose.yaml -f compose.offline.yaml`。历史 `handoff-2026.09.14` 包继续使用其自带的编排和镜像，不混用不同版本的离线文件。
-
-已有镜像包升级时，先备份，再下载并校验新包、导入新镜像、更新项目中的发布文件。保留原 `.env`、`COMPOSE_PROJECT_NAME` 和数据卷；沿用原项目目录，避免更换项目名后被识别为新安装：
-
-```sh
-docker load -i images/linux-amd64.tar.gz
-docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull never --wait
-```
-
-## 维护者打包
-
-从发布标签的干净源码构建 `runtime` 和 `postgres-runtime` 两个 Docker target，分别标记为 `icloud-api:TAG`、`icloud-api-postgres:TAG`，设置 OCI `version` 为标签、`revision` 为完整源码提交。运行 `bash scripts/package-release.sh TAG` 生成源码 ZIP、含镜像 ZIP 和外部 `SHA256SUMS`。脚本核对版本/提交/架构，只归档标签中的文件；不使用运行容器制作镜像。
 
 ## 发布记录
 
+### v0.3.0-rc.4（2026-12-23 · 预发布候选版）
+
+- 落地多层稳定性与独立虚拟设备自动生成、两跳链式代理与五维出口体检、Safari TLS 仿生与一键 `stdlib` 回退、Sidecar 网络围栏与持久化级联熔断、一键全局急停；修复家庭组退出/移出、入组共享存储确认、跨区分区误杀及 HME 原生转发 421 自动换新自愈，手动创建完全豁免预热与本地 429 冷却限制。
+- 打通启用主号自动入池与全站邮箱池/意图/计费/运维统计口径统一，完成液态玻璃 60fps 渲染优化与密钥轮换向导第 4 步弹窗溢出修复。
+- 接入中英双语官方 QQ 群与 Telegram 交流群入口并彻底移除第三方推广；统一全版本 `MIT-style + No Anthropic / No Claude` v1.1 限制许可声明，补齐 `SECURITY.md`、`CONTRIBUTING.md`、GitHub Issue/PR 模板、CI 自动检查与全球默认镜像源配置。
+
+### v0.3.0-rc.1（2026-12-19 · 预发布候选版）
+
+- 架构升级为**纯 PostgreSQL 32 分片高性能引擎**（统一迁移账本第 35 步、`LISTEN/NOTIFY` 热缓存、归档 Group-Commit）与 **Device-First 原生虚拟设备优先运行时**（`apple-device-sidecar` ADI/FairPlay SAP/NAC 硬件证明集群、一号一虚拟 Mac 自动引导、APS 秒批二次验证与停用号按原生登录态智能保持在线分流）。
+- 打通 **Apple 家庭组 iCloud+ 全链路闭环**（78 国 Persona 路由、礼品卡充值、iCloud+ 开通与存储共享、主子号折叠树状列表与前置角色/地区徽标、账号池拉入子号、HME 原生转发目标切换、Store/Web 冷备按需待命与自动自愈）。
+- 新增**后台可配置远端源的在线系统版本更新中心**，全面升级 **Liquid Glass v2.0 斯涅尔物理折射双缓冲零闪烁双语管理台**，全仓清理测试套件、基准脚本与开发编译残留。详见 [更新日志](CHANGELOG.md)。
+
 ### v0.2.13（2026-11-22）
 
-- [正式 Release](https://github.com/t508708/icloud-mail/releases/tag/v0.2.13) 已发布。
-- GHCR 应用镜像 `ghcr.io/t508708/icloud-mail:v0.2.13`、数据库镜像 `ghcr.io/t508708/icloud-mail-postgres:v0.2.13` 均包含 `linux/amd64` 和 `linux/arm64`；`latest` 同步包含本版功能。
-- 新增隐藏邮箱最近 5 封邮件查看页（`/inbox`）、全表快捷抽屉、免登录只读分享页（`/inbox/view`）与运行概览看板（`/dashboard`）；升级多项目共用邮箱的发件域/主题过滤规则、`icp_` 独立项目取码令牌与独立限流桶；修复目录导入历史邮箱误自动入池与批量手动入池冲突，优化高并发锁、查询与代理防 DNS 泄露。详见 [邮箱池说明](docs/POOL.md#项目共用邮箱) 与 [更新日志](CHANGELOG.md)。
-- Go 全部 16 个包测试、`go vet ./...`、Web 279 项用例以及前端生产构建通过。使用标准 Compose 更新的应用容器运行正常，`/healthz` 返回 HTTP 200。
-
-### v0.2.12（2026-11-15）
-
-- [正式 Release](https://github.com/t508708/icloud-mail/releases/tag/v0.2.12) 已发布，提供源码 ZIP、Linux amd64 离线镜像包与 `SHA256SUMS`。
-- GHCR 应用镜像 `ghcr.io/t508708/icloud-mail:v0.2.12`、数据库镜像 `ghcr.io/t508708/icloud-mail-postgres:v0.2.12` 均包含 `linux/amd64` 和 `linux/arm64`；`latest` 同步包含本版功能。
-- 邮箱池新增多项目共享关联、管理与 TXT 导出；现有项目已领取的邮箱及取件凭据保持有效，共享邮箱从后续独占领取库存中排除，并受到退休删除保护。具体操作和接口见 [邮箱池说明](docs/POOL.md#项目共用邮箱)。
-- Go 全部包检查、`go vet ./...`、Web 274 项用例以及前端生产构建通过。使用标准 Compose 更新的应用容器运行正常，`/healthz` 返回 HTTP 200。
+- [正式 Release](https://github.com/t508708/icloud-mail/releases/tag/v0.2.13)：新增隐藏邮箱最近 5 封邮件查看页（`/inbox`）、全表快捷抽屉、免登录只读分享页（`/inbox/view`）与运行概览看板（`/dashboard`）；升级多项目共用邮箱过滤规则、`icp_` 独立项目取码令牌与独立限流桶；修复目录导入历史邮箱误入池与代理防 DNS 泄露。

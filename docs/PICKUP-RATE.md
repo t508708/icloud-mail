@@ -52,11 +52,7 @@
 
 ## 验证
 
-离线测试覆盖：跨凭据共享突发额度、连续拦截不推迟恢复、精确边界与 Retry-After、同 root 并发引用计数、长等待取消/超时、重复释放、普通读取预留容量、排队超时与取消。真实 TLS IMAP fixture 覆盖 40 与 200 roots 并发、Pool 长等待和错峰 `+tag` 新信，分别仅 2 次上游登录、82 与 402 封目标正文各读一次；冷恢复分页另覆盖历史邮件、ESEARCH/旧服务器、跨时间窗口与事务恢复。
-
-```sh
-flock .local/project-heavy.lock env GOMAXPROCS=2 GOMEMLIMIT=512MiB GIN_MODE=release go test -p 1 -parallel 2 ./internal/httpserver -run 'TestSharedPickup|TestPickup|TestActiveReceiverHTTP|TestPoolLeaseCodeWait' -count=1
-```
+检查跨凭据共享突发额度、连续拦截后的恢复时间与 `Retry-After`。在同一 root 上并发取件，确认取消或超时后释放等待名额，普通读取仍保留容量。
 
 ### 公网只读取件验证（2026-09-20）
 
@@ -74,6 +70,4 @@ flock .local/project-heavy.lock env GOMAXPROCS=2 GOMEMLIMIT=512MiB GIN_MODE=rele
 | 再约 300 ms 后刷新 | 429 | 15 ms | 1327 ms |
 | 按剩余时间等待后重试 | 200 | 415 ms | - |
 
-三次 429 原因均为 `mailbox_rate`，连续刷新没有推迟恢复。运行日志确认共享收件启用、周期拉取关闭，限流记录包含原因和剩余毫秒。上述 200 仅证明真实取件接口与限流恢复正常，不代表本轮验证了新邮件投递；新 `+tag` 邮件唤醒由离线 TLS IMAP fixture 覆盖。
-
-同一干净代码版本的 5 个受影响 Go 包测试通过；工作树聚焦 race、`go vet`、发布文档测试和 `git diff --check` 通过。原有未提交的 Pool 接口改动未纳入镜像。
+三次 429 原因均为 `mailbox_rate`，连续刷新没有推迟恢复。运行日志确认共享收件启用、周期拉取关闭，限流记录包含原因和剩余毫秒。上述 200 仅证明真实取件接口与限流恢复正常，不代表本轮验证了新邮件投递。

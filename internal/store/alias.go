@@ -12,6 +12,12 @@ import (
 	"icloud-api/internal/domain"
 )
 
+// Apple sends a receipt for creating an address before it receives business mail.
+const aliasBusinessMailRows = ` FROM alias_messages am JOIN archived_messages m ON m.id=am.message_id
+	WHERE am.alias_id=al.id AND LOWER(TRIM(m.subject)) NOT IN ('hide my email address created','已创建“隐藏邮件地址”','已创建隐藏邮件地址')`
+
+const aliasLatestBusinessMail = `(SELECT MAX(m.internal_date)` + aliasBusinessMailRows + `)`
+
 const aliasColumns = `
 	al.id, al.account_id, ac.email, al.address, al.label,
 	al.group_id, COALESCE(mg.name, ''), al.api_key_hash,
@@ -20,11 +26,9 @@ const aliasColumns = `
 	al.mailbox_uid_validity, al.mailbox_uid_next,
 	al.enabled, al.last_sync_status, al.last_sync_error,
 	al.last_synced_at, al.last_accessed_at, al.created_at, al.updated_at,
-	(SELECT MAX(m.internal_date)
-	 FROM alias_messages am
-	 JOIN archived_messages m ON m.id = am.message_id
-	 WHERE am.alias_id = al.id), NOT ac.enabled,
-	COALESCE((SELECT revision FROM alias_receive_revisions WHERE alias_id = al.id), 0)`
+	` + aliasLatestBusinessMail + `, NOT ac.enabled,
+	COALESCE((SELECT revision FROM alias_receive_revisions WHERE alias_id = al.id), 0),
+	ac.receive_mode, ac.receiver_id`
 
 const aliasJoins = `
 	FROM aliases al
@@ -33,6 +37,7 @@ const aliasJoins = `
 
 type AliasListFilter struct {
 	AccountID           *int64
+	AccountIDs          []int64
 	OnlyEnabledAccounts bool
 	Enabled             *bool
 	GroupID             *int64
@@ -45,9 +50,16 @@ type AliasListFilter struct {
 	Offset              int
 }
 
+type AliasCountSummary struct {
+	ActiveTotal   int `json:"active_total"`
+	DisabledTotal int `json:"disabled_total"`
+	AllTotal      int `json:"all_total"`
+}
+
 type AliasPage struct {
-	Items []domain.Alias
-	Total int
+	Items   []domain.Alias
+	Total   int
+	Summary AliasCountSummary `json:"summary"`
 }
 
 // AliasAdminStateUpdate describes the optional administrator-facing alias
@@ -55,6 +67,7 @@ type AliasPage struct {
 // omitted group from an explicit nil value, which removes the alias from its
 // current group.
 type AliasAdminStateUpdate struct {
+	Label          *string
 	Enabled        *bool
 	GroupID        *int64
 	GroupIDPresent bool
@@ -143,6 +156,8 @@ func (s *Store) CreateAlias(ctx context.Context, alias domain.Alias) (domain.Ali
 	if err := tx.Commit(); err != nil {
 		return domain.Alias{}, fmt.Errorf("commit alias creation: %w", err)
 	}
+	s.invalidateAliasCache(id)
+	s.PublishOperationalEvent("alias_create", "info", alias.AccountID, now)
 	return s.getAliasAfterWrite(id)
 }
 
@@ -223,7 +238,7 @@ func (s *Store) ListAliasesPage(ctx context.Context, filter AliasListFilter) (Al
 		return AliasPage{}, errors.New("list aliases page: latest-mail filters are mutually exclusive")
 	}
 
-	var predicates []string
+	predicates := []string{`COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'`}
 	var filterArgs []any
 	if filter.OnlyEnabledAccounts {
 		predicates = append(predicates, `EXISTS (SELECT 1 FROM accounts ac WHERE ac.id = al.account_id AND ac.enabled = TRUE)`)
@@ -234,10 +249,6 @@ func (s *Store) ListAliasesPage(ctx context.Context, filter AliasListFilter) (Al
 		}
 		predicates = append(predicates, `al.account_id = ?`)
 		filterArgs = append(filterArgs, *filter.AccountID)
-	}
-	if filter.Enabled != nil {
-		predicates = append(predicates, `(al.enabled AND EXISTS (SELECT 1 FROM accounts ac WHERE ac.id = al.account_id AND ac.enabled = TRUE)) = ?`)
-		filterArgs = append(filterArgs, *filter.Enabled)
 	}
 	if filter.GroupID != nil {
 		if *filter.GroupID < 1 {
@@ -253,14 +264,10 @@ func (s *Store) ListAliasesPage(ctx context.Context, filter AliasListFilter) (Al
 		predicates = append(predicates, `al.group_id IS NULL`)
 	}
 	if filter.WithLatestMail {
-		predicates = append(predicates, `EXISTS (
-			SELECT 1 FROM alias_messages am WHERE am.alias_id = al.id
-		)`)
+		predicates = append(predicates, `EXISTS (SELECT 1`+aliasBusinessMailRows+`)`)
 	}
 	if filter.WithoutLatestMail {
-		predicates = append(predicates, `NOT EXISTS (
-			SELECT 1 FROM alias_messages am WHERE am.alias_id = al.id
-		)`)
+		predicates = append(predicates, `NOT EXISTS (SELECT 1`+aliasBusinessMailRows+`)`)
 	}
 	if filter.PoolEnrollable {
 		predicates = append(predicates,
@@ -287,6 +294,28 @@ func (s *Store) ListAliasesPage(ctx context.Context, filter AliasListFilter) (Al
 		predicate = ` WHERE ` + strings.Join(predicates, ` AND `)
 	}
 
+	if filter.AccountIDs != nil {
+		if len(filter.AccountIDs) == 0 {
+			predicates = append(predicates, "1=0")
+		} else {
+			marks := make([]string, len(filter.AccountIDs))
+			for i, id := range filter.AccountIDs {
+				marks[i] = "?"
+				filterArgs = append(filterArgs, id)
+			}
+			predicates = append(predicates, "al.account_id IN ("+strings.Join(marks, ",")+")")
+		}
+	}
+	predicate = " WHERE " + strings.Join(predicates, " AND ")
+	var summary AliasCountSummary
+	if err := s.queryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(CASE WHEN al.enabled = TRUE AND ac.enabled = TRUE THEN 1 ELSE 0 END), 0)`+aliasJoins+predicate, filterArgs...).Scan(&summary.AllTotal, &summary.ActiveTotal); err != nil {
+		return AliasPage{}, fmt.Errorf("summarize aliases page: %w", err)
+	}
+	summary.DisabledTotal = summary.AllTotal - summary.ActiveTotal
+	if filter.Enabled != nil {
+		predicate += ` AND (al.enabled AND EXISTS (SELECT 1 FROM accounts ac WHERE ac.id = al.account_id AND ac.enabled = TRUE)) = ?`
+		filterArgs = append(filterArgs, *filter.Enabled)
+	}
 	var total int
 	if err := s.queryRowContext(ctx,
 		`SELECT COUNT(*) FROM aliases al`+predicate,
@@ -296,7 +325,7 @@ func (s *Store) ListAliasesPage(ctx context.Context, filter AliasListFilter) (Al
 	}
 
 	query := `SELECT ` + aliasColumns + aliasJoins + predicate +
-		` ORDER BY al.address, al.id LIMIT ? OFFSET ?`
+		` ORDER BY ` + listOrderBy(ctx, "aliases", "al.address, al.id") + ` LIMIT ? OFFSET ?`
 	args := append(append([]any{}, filterArgs...), filter.Limit, filter.Offset)
 	rows, err := s.queryContext(ctx, query, args...)
 	if err != nil {
@@ -315,7 +344,7 @@ func (s *Store) ListAliasesPage(ctx context.Context, filter AliasListFilter) (Al
 	if err := rows.Err(); err != nil {
 		return AliasPage{}, fmt.Errorf("iterate aliases page: %w", err)
 	}
-	return AliasPage{Items: aliases, Total: total}, nil
+	return AliasPage{Items: aliases, Total: total, Summary: summary}, nil
 }
 
 func (s *Store) ListAliasesByAccount(ctx context.Context, accountID int64) ([]domain.Alias, error) {
@@ -384,7 +413,7 @@ func (s *Store) DeleteAlias(ctx context.Context, id int64) error {
 		return fmt.Errorf("delete alias: %w", ErrAliasConfirmationPending)
 	}
 
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{})
+	tx, err := s.poolTx(ctx)
 	if err != nil {
 		return fmt.Errorf("begin alias deletion: %w", err)
 	}
@@ -406,6 +435,9 @@ func (s *Store) DeleteAlias(ctx context.Context, id int64) error {
 	if !currentEnabled && currentLastSyncError == domain.AppleAliasConfirmationPending {
 		return fmt.Errorf("delete alias: %w", ErrAliasConfirmationPending)
 	}
+	if err := s.closeDeletedAliasPoolLeasesTx(ctx, tx, id); err != nil {
+		return fmt.Errorf("close deleted alias leases: %w", err)
+	}
 	result, err := s.txExecContext(ctx, tx,
 		`DELETE FROM aliases WHERE id = ? AND account_id = ?`, id, accountID,
 	)
@@ -423,6 +455,7 @@ func (s *Store) DeleteAlias(ctx context.Context, id int64) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit alias deletion: %w", err)
 	}
+	s.invalidateAliasCache(id)
 	return nil
 }
 
@@ -433,14 +466,20 @@ func (s *Store) getAliasAfterWrite(id int64) (domain.Alias, error) {
 }
 
 func (s *Store) TouchAliasAccess(ctx context.Context, id int64, accessedAt time.Time) error {
-	result, err := s.execContext(ctx, `
-		UPDATE aliases SET last_accessed_at = ?, updated_at = ? WHERE id = ?`,
-		timestamp(accessedAt), timestamp(s.now()), id,
-	)
+	var exists bool
+	err := s.queryRowContext(ctx, `WITH touched AS (
+		UPDATE aliases SET last_accessed_at = $1 WHERE id = $2
+		AND (last_accessed_at IS NULL OR last_accessed_at < $3) RETURNING id
+	) SELECT EXISTS(SELECT 1 FROM touched) OR EXISTS(SELECT 1 FROM aliases WHERE id=$2)`,
+		timestamp(accessedAt), id, timestamp(accessedAt.Add(-30*time.Second)),
+	).Scan(&exists)
 	if err != nil {
 		return fmt.Errorf("touch alias access: %w", err)
 	}
-	return requireAffected(result, "alias")
+	if !exists {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) TouchAliasLastAccessed(ctx context.Context, id int64, accessedAt time.Time) error {
@@ -488,21 +527,19 @@ func (s *Store) SetAliasEnabled(ctx context.Context, id int64, enabled bool) err
 	return nil
 }
 
-// UpdateAliasAdminState atomically applies an optional enabled state and an
-// optional group assignment. In particular, a failed group assignment cannot
-// leave the enabled state partially committed.
+// UpdateAliasAdminState applies label, enabled state and group in one transaction.
 func (s *Store) UpdateAliasAdminState(
 	ctx context.Context,
 	id int64,
 	update AliasAdminStateUpdate,
 ) (domain.Alias, error) {
-	if update.Enabled == nil && !update.GroupIDPresent {
+	if update.Label == nil && update.Enabled == nil && !update.GroupIDPresent {
 		return domain.Alias{}, errors.New("update alias admin state: no changes requested")
 	}
 	if err := s.updateAliasState(
 		ctx,
 		id,
-		nil,
+		update.Label,
 		update.Enabled,
 		update.GroupID,
 		update.GroupIDPresent,
@@ -573,7 +610,7 @@ func (s *Store) updateAliasState(
 			return err
 		}
 	}
-	if targetEnabled != currentEnabled {
+	if targetEnabled != currentEnabled || label != nil {
 		if _, err := s.bumpAccountVersionTx(ctx, tx, accountID, accountVersion); err != nil {
 			return fmt.Errorf("advance account version after alias state change: %w", err)
 		}
@@ -582,9 +619,8 @@ func (s *Store) updateAliasState(
 	updates := make([]string, 0, 6)
 	args := make([]any, 0, 8)
 	if label != nil {
-		*label = strings.TrimSpace(sanitizePostgresText(*label))
 		updates = append(updates, "label = ?")
-		args = append(args, *label)
+		args = append(args, strings.TrimSpace(sanitizePostgresText(*label)))
 	}
 	if enabled != nil {
 		updates = append(updates, "enabled = ?")
@@ -623,6 +659,7 @@ func (s *Store) updateAliasState(
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit transaction: %w", err)
 	}
+	s.invalidateAliasCache(id)
 	return nil
 }
 
@@ -635,13 +672,8 @@ func (s *Store) requireEnabledAliasCapacity(ctx context.Context, tx *sql.Tx, acc
 		return nil
 	}
 
-	var count int
-	if err := s.txQueryRowContext(ctx, tx, `
-		SELECT COUNT(*) FROM aliases
-		WHERE account_id = ?
-		  AND (enabled = TRUE OR (enabled = FALSE AND last_sync_error = ?))`,
-		accountID, domain.AppleAliasConfirmationPending,
-	).Scan(&count); err != nil {
+	count, err := s.countAliasCreationOccupancyTx(ctx, tx, accountID)
+	if err != nil {
 		return fmt.Errorf("count enabled and confirmation-pending aliases: %w", err)
 	}
 	if count >= domain.MaxEnabledAliasesPerAccount {
@@ -654,48 +686,61 @@ func mailboxHasEnabledAliasLimit(mailboxType string) bool {
 	return domain.NormalizeMailboxType(mailboxType) != domain.MailboxTypeCustom
 }
 
+type aliasRowFields struct {
+	alias                                          domain.Alias
+	enabled                                        bool
+	groupID                                        sql.NullInt64
+	mailboxUIDValidity, mailboxUIDNext             int64
+	lastSyncedAt, lastAccessedAt, latestReceivedAt sql.NullInt64
+	createdAt, updatedAt                           int64
+}
+
+func (r *aliasRowFields) destinations() []any {
+	return []any{
+		&r.alias.ID, &r.alias.AccountID, &r.alias.AccountEmail, &r.alias.Address, &r.alias.Label,
+		&r.groupID, &r.alias.GroupName,
+		&r.alias.APIKeyHash, &r.alias.APIKeyPrefix, &r.alias.CredentialMode, &r.alias.CredentialCiphertext,
+		&r.alias.IMAPPasswordHash, &r.alias.OAuthClientID, &r.alias.RefreshTokenHash,
+		&r.alias.CredentialVersion, &r.mailboxUIDValidity, &r.mailboxUIDNext,
+		&r.enabled, &r.alias.LastSyncStatus,
+		&r.alias.LastSyncError, &r.lastSyncedAt, &r.lastAccessedAt,
+		&r.createdAt, &r.updatedAt, &r.latestReceivedAt, &r.alias.AccountDisabled,
+		&r.alias.ReceiveRevision,
+		&r.alias.AccountReceiveMode, &r.alias.AccountReceiverID,
+	}
+}
+
 func scanAlias(scanner rowScanner) (domain.Alias, error) {
-	var alias domain.Alias
-	var enabled bool
-	var groupID sql.NullInt64
-	var mailboxUIDValidity, mailboxUIDNext int64
-	var lastSyncedAt, lastAccessedAt, latestReceivedAt sql.NullInt64
-	var createdAt, updatedAt int64
-	err := scanner.Scan(
-		&alias.ID, &alias.AccountID, &alias.AccountEmail, &alias.Address, &alias.Label,
-		&groupID, &alias.GroupName,
-		&alias.APIKeyHash, &alias.APIKeyPrefix, &alias.CredentialMode, &alias.CredentialCiphertext,
-		&alias.IMAPPasswordHash, &alias.OAuthClientID, &alias.RefreshTokenHash,
-		&alias.CredentialVersion, &mailboxUIDValidity, &mailboxUIDNext,
-		&enabled, &alias.LastSyncStatus,
-		&alias.LastSyncError, &lastSyncedAt, &lastAccessedAt,
-		&createdAt, &updatedAt, &latestReceivedAt, &alias.AccountDisabled,
-		&alias.ReceiveRevision,
-	)
+	var row aliasRowFields
+	return row.finish(scanner.Scan(row.destinations()...))
+}
+
+func (r *aliasRowFields) finish(err error) (domain.Alias, error) {
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return domain.Alias{}, ErrNotFound
 		}
 		return domain.Alias{}, fmt.Errorf("scan alias: %w", err)
 	}
-	alias.Enabled = enabled
-	if groupID.Valid {
-		value := groupID.Int64
+	r.alias.Enabled = r.enabled
+	r.alias.AccountReceiveMode = domain.NormalizeReceiveMode(r.alias.AccountReceiveMode)
+	if r.groupID.Valid {
+		value := r.groupID.Int64
 		if value < 1 {
 			return domain.Alias{}, fmt.Errorf("scan alias: invalid group ID")
 		}
-		alias.GroupID = &value
+		r.alias.GroupID = &value
 	}
-	if mailboxUIDValidity < 1 || mailboxUIDValidity > int64(^uint32(0)) ||
-		mailboxUIDNext < 1 || mailboxUIDNext > int64(^uint32(0)) {
+	if r.mailboxUIDValidity < 1 || r.mailboxUIDValidity > int64(^uint32(0)) ||
+		r.mailboxUIDNext < 1 || r.mailboxUIDNext > int64(^uint32(0)) {
 		return domain.Alias{}, fmt.Errorf("scan alias: invalid mailbox UID state")
 	}
-	alias.MailboxUIDValidity = uint32(mailboxUIDValidity)
-	alias.MailboxUIDNext = uint32(mailboxUIDNext)
-	alias.LastSyncedAt = timePtr(lastSyncedAt)
-	alias.LastAccessedAt = timePtr(lastAccessedAt)
-	alias.CreatedAt = timeFromTimestamp(createdAt)
-	alias.UpdatedAt = timeFromTimestamp(updatedAt)
-	alias.LatestReceivedAt = timePtr(latestReceivedAt)
-	return alias, nil
+	r.alias.MailboxUIDValidity = uint32(r.mailboxUIDValidity)
+	r.alias.MailboxUIDNext = uint32(r.mailboxUIDNext)
+	r.alias.LastSyncedAt = timePtr(r.lastSyncedAt)
+	r.alias.LastAccessedAt = timePtr(r.lastAccessedAt)
+	r.alias.CreatedAt = timeFromTimestamp(r.createdAt)
+	r.alias.UpdatedAt = timeFromTimestamp(r.updatedAt)
+	r.alias.LatestReceivedAt = timePtr(r.latestReceivedAt)
+	return r.alias, nil
 }

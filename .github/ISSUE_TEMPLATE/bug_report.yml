@@ -1,0 +1,49 @@
+name: Bug Report / 缺陷反馈
+description: 反馈程序缺陷、接口异常或部署问题 / Report a bug or deployment issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **安全与隐私提醒 / Privacy Notice**: 提交前请务必隐去所有密码、主密钥、API Key、OAuth Token、Apple Cookie、管理员路径、真实邮箱和私人域名。如涉及安全漏洞，请移步 [SECURITY.md](../../SECURITY.md) 私密上报。
+  - type: input
+    id: version
+    attributes:
+      label: 版本与部署方式 / Version & Deployment
+      description: 例如 v0.3.0 / Docker Compose (GHCR 镜像 / 源码构建 / 是否启用 device-sidecar)
+      placeholder: "v0.3.0, Docker Compose + device-sidecar"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / Problem Description
+      description: 清晰描述实际行为与预期行为的差异。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to Reproduce
+      placeholder: |
+        1. 打开页面 / 调用接口 ...
+        2. 执行操作 ...
+        3. 观察到错误 ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或错误响应 / Redacted Logs or Error Payload
+      description: 可附上请求编号（request_id）、HTTP 状态码或脱敏后的 docker compose logs 片段。
+      render: text
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前自检 / Pre-submission Checklist
+      options:
+        - label: 我已确认日志和截图中不包含密码、Cookie、密钥、真实邮箱或私人域名 / I have removed all secrets, cookies, keys, real emails, and private domains
+          required: true
+        - label: 我已检查现有文档与已有 Issues / I have checked existing documentation and Issues
+          required: true

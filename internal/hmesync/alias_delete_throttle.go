@@ -52,17 +52,6 @@ func WithAliasDeletionRecovery(ctx context.Context, report func(AliasDeletionWai
 	return context.WithValue(ctx, aliasDeletionRecoveryKey{}, report)
 }
 
-// WithAliasDeletionWaiter replaces the context-aware timer for opt-in batch
-// pacing and recovery. It is intended for tests, usually together with WithClock.
-// A nil waiter keeps the production timer. The waiter must respect cancellation;
-// returning nil means the requested delay has elapsed (virtual time is allowed).
-// It may be called concurrently for different accounts.
-func WithAliasDeletionWaiter(wait func(context.Context, time.Duration) error) Option {
-	return func(service *Service) {
-		service.aliasDeletionWaiter = wait
-	}
-}
-
 // Each instance belongs to one locked account group. Neither successful reads
 // nor advancing to a new alias resets attempts: a persistent mutation throttle
 // must not get another three retries for every input item.
@@ -91,12 +80,6 @@ func (s *Service) waitAliasDeletion(ctx context.Context, delay time.Duration) er
 	}
 	if delay <= 0 {
 		return nil
-	}
-	if s.aliasDeletionWaiter != nil {
-		if err := s.aliasDeletionWaiter(ctx, delay); err != nil {
-			return err
-		}
-		return ctx.Err()
 	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()

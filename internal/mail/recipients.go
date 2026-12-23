@@ -2,6 +2,7 @@ package mail
 
 import (
 	stdmail "net/mail"
+	"slices"
 	"sort"
 	"strings"
 
@@ -52,6 +53,7 @@ type icloudHMERoute struct {
 	privateAddress string
 	forwardAddress string
 	recipientRole  string
+	senderAddress  string
 }
 
 // iCloudReceiveMode describes the two delivery routes that can exist while an
@@ -72,17 +74,13 @@ const (
 // the forwarding route. The username check also keeps the classifier useful
 // for legacy/in-memory accounts that do not have an endpoint populated.
 func iCloudReceiveModeForAccount(account domain.Account) iCloudReceiveMode {
+	if domain.NormalizeReceiveMode(account.ReceiveMode) == domain.ReceiveModeNative {
+		return iCloudReceiveDirect
+	}
 	if domain.UsesForwardedICloudIMAP(account) {
 		return iCloudReceiveForwarded
 	}
 	return iCloudReceiveDirect
-}
-
-// RecipientAddresses returns normalized, unique recipients from trusted
-// delivery headers. Weak headers such as To and Cc are intentionally excluded.
-func RecipientAddresses(header stdmail.Header) []string {
-	addresses, _ := recipientAddresses(header, false)
-	return addresses
 }
 
 func recipientAddresses(header stdmail.Header, allowWeak bool) ([]string, bool) {
@@ -107,10 +105,17 @@ func recipientHeaderFieldsForFetch() []string {
 }
 
 func addressesFromHeaders(header stdmail.Header, fields []string) ([]string, bool) {
+	return parseRecipientAddresses(header, fields, false)
+}
+
+func parseRecipientAddresses(header stdmail.Header, fields []string, allowBlank bool) ([]string, bool) {
 	seen := make(map[string]struct{})
 
 	for _, field := range fields {
 		for _, value := range headerValues(header, field) {
+			if allowBlank && strings.TrimSpace(value) == "" {
+				continue
+			}
 			if isRFC822RecipientHeader(field) {
 				var ok bool
 				value, ok = normalizeRFC822RecipientValue(field, value)
@@ -278,17 +283,15 @@ func classifyICloudRecipientAliases(
 ) ([]int64, bool) {
 	route, present, valid := parseICloudHMERoute(header)
 	if present {
-		accountEmail := domain.NormalizeEmail(account.Email)
-		if !valid || accountEmail == "" ||
-			!hmeRouteMatchesForwardTarget(header, route, account) ||
-			!hmeRouteMatchesVisibleRecipient(header, route) ||
-			!hmeRouteMatchesOriginalRecipient(header, route, account) ||
-			hmeRouteHasUnexpectedStrongRecipient(header, route, account) ||
-			hmeRouteHasConflictingAlias(header, route, aliases) {
+		if !valid {
 			return nil, false
 		}
 		aliasID, determinate := aliasIDForAddress(route.privateAddress, aliases)
-		if !determinate {
+		if !determinate ||
+			!hmeRouteMatchesForwardTarget(header, route, account, aliasID > 0) ||
+			!hmeRouteMatchesVisibleRecipient(header, route, aliases) ||
+			hmeRouteHasUnexpectedStrongRecipient(header, route, iCloudRouteAddresses(account), aliases) ||
+			hmeRouteHasConflictingAlias(header, route, aliases) {
 			return nil, false
 		}
 		if aliasID == 0 {
@@ -378,84 +381,45 @@ func matchesDirectICloudTargetFallback(
 }
 
 // hmeRouteMatchesForwardTarget accepts Apple's account-level forwarding
-// address. In a direct iCloud mailbox it is normally Account.Email; after an
-// iCloud forwarding chain it can instead be the forwarding address recorded in
-// X-Original-To/Original-Recipient, while Delivered-To is the final local
-// mailbox. The HME header is Apple-signed, and the additional header match
-// prevents an unrelated account's route from being accepted accidentally.
+// address. A forwarded message without envelope headers must name a known
+// local alias and a configured target. An unconfigured intermediate address
+// still requires evidence of both that address and the final delivery target.
 func hmeRouteMatchesForwardTarget(
 	header stdmail.Header,
 	route icloudHMERoute,
 	account domain.Account,
+	knownAlias bool,
 ) bool {
-	accountEmail := domain.NormalizeEmail(account.Email)
-	mode := iCloudReceiveModeForAccount(account)
-	if route.forwardAddress == accountEmail {
-		// Direct iCloud delivery has historically allowed the signed HME route
-		// with only the visible To/Cc field. A forwarded source must still show
-		// a configured physical target in a strong delivery header.
-		return mode == iCloudReceiveDirect || hasConfiguredICloudTargetHeader(header, account)
-	}
-	// A direct iCloud mailbox has no intermediate forwarding address. Do not
-	// let an arbitrary strong header turn a mismatching `f=` value into a
-	// valid route. A different configured email username is the explicit signal
-	// that this iCloud account is reading a forwarded third-party mailbox.
-	if mode != iCloudReceiveForwarded {
-		return false
+	directTargets := iCloudDirectDeliveryTargets(account)
+	_, directTarget := directTargets[route.forwardAddress]
+	if iCloudReceiveModeForAccount(account) == iCloudReceiveDirect {
+		return directTarget
 	}
 	targets := iCloudFinalDeliveryTargets(account)
-	if route.forwardAddress == domain.NormalizeEmail(account.IMAPUsername) {
-		return hasConfiguredICloudTargetHeader(header, account)
+	_, finalTarget := targets[route.forwardAddress]
+	if !hasAnyHeader(header, strongRecipientHeaderFields) {
+		return knownAlias && (directTarget || finalTarget)
 	}
 
 	// In a forwarding chain `f=` can name an intermediate address (the
 	// reported sample has `f=ling@...` and `Delivered-To: mango@...`). Accept
 	// that address only when the same message also carries a configured final
-	// delivery target in a strong envelope header. This preserves the chain
-	// evidence without treating a bare, forged X-Original-To as sufficient.
-	foundRouteAddress := false
+	// delivery target in a strong envelope header.
+	foundRouteAddress := directTarget || finalTarget
 	foundConfiguredTarget := false
-	for _, field := range strongRecipientHeaderFields {
-		if !hasAnyHeader(header, []string{field}) {
-			continue
+	addresses, valid := addressesFromHeaders(header, strongRecipientHeaderFields)
+	if !valid {
+		return false
+	}
+	for _, address := range addresses {
+		if address == route.forwardAddress {
+			foundRouteAddress = true
 		}
-		addresses, valid := addressesFromHeaders(header, []string{field})
-		if !valid {
-			return false
-		}
-		for _, address := range addresses {
-			if address == route.forwardAddress {
-				foundRouteAddress = true
-			}
-			if _, isTarget := targets[address]; isTarget {
-				foundConfiguredTarget = true
-			}
+		if _, isTarget := targets[address]; isTarget {
+			foundConfiguredTarget = true
 		}
 	}
 	return foundRouteAddress && foundConfiguredTarget
-}
-
-func hasConfiguredICloudTargetHeader(header stdmail.Header, account domain.Account) bool {
-	targets := iCloudFinalDeliveryTargets(account)
-	if len(targets) == 0 {
-		return false
-	}
-	found := false
-	for _, field := range strongRecipientHeaderFields {
-		if !hasAnyHeader(header, []string{field}) {
-			continue
-		}
-		addresses, valid := addressesFromHeaders(header, []string{field})
-		if !valid {
-			return false
-		}
-		for _, address := range addresses {
-			if _, ok := targets[address]; ok {
-				found = true
-			}
-		}
-	}
-	return found
 }
 
 // visibleAliasIDs extracts aliases from the user-visible recipient fields. It
@@ -554,26 +518,24 @@ func iCloudDeliveryTargetsOnly(addresses []string, account domain.Account) bool 
 	return iCloudReceiveModeForAccount(account) == iCloudReceiveDirect || foundFinalTarget
 }
 
+// iCloudDirectDeliveryTargets contains every Apple-confirmed mailbox address
+// belonging directly to this iCloud account: its account email, login identity,
+// and any verified native @icloud.com/@me.com/@mac.com delivery addresses.
+func iCloudDirectDeliveryTargets(account domain.Account) map[string]struct{} {
+	values := make([]string, 0, len(account.DirectDeliveryEmails)+2)
+	values = append(values, account.Email, account.AppleLoginID)
+	values = append(values, account.DirectDeliveryEmails...)
+	return normalizedICloudAddresses(values)
+}
+
 // iCloudRouteAddresses contains every address that may legitimately appear in
-// the delivery chain: the Apple account address and, for a forwarded source,
+// the delivery chain: the Apple account addresses and, for a forwarded source,
 // the configured physical IMAP username.
 func iCloudRouteAddresses(account domain.Account) map[string]struct{} {
-	values := []string{account.Email}
+	targets := iCloudDirectDeliveryTargets(account)
 	if iCloudReceiveModeForAccount(account) == iCloudReceiveForwarded {
-		values = append(values, account.IMAPUsername)
-	}
-	targets := make(map[string]struct{}, len(values))
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value == "" {
-			continue
-		}
-		parsed, err := headerAddressParser.Parse(value)
-		if err != nil || parsed.Name != "" {
-			continue
-		}
-		if normalized := domain.NormalizeEmail(parsed.Address); normalized != "" {
-			targets[normalized] = struct{}{}
+		for address := range normalizedICloudAddresses([]string{account.IMAPUsername}) {
+			targets[address] = struct{}{}
 		}
 	}
 	return targets
@@ -586,7 +548,7 @@ func iCloudFinalDeliveryTargets(account domain.Account) map[string]struct{} {
 	if iCloudReceiveModeForAccount(account) == iCloudReceiveForwarded {
 		return normalizedICloudAddresses([]string{account.IMAPUsername})
 	}
-	return normalizedICloudAddresses([]string{account.Email})
+	return iCloudDirectDeliveryTargets(account)
 }
 
 func normalizedICloudAddresses(values []string) map[string]struct{} {
@@ -663,7 +625,7 @@ func aliasIDForAddress(address string, aliases map[string][]int64) (int64, bool)
 	if !matched {
 		return 0, true
 	}
-	if len(aliasIDs) != 1 {
+	if len(aliasIDs) != 1 || aliasIDs[0] <= 0 {
 		return 0, false
 	}
 	return aliasIDs[0], true
@@ -739,13 +701,11 @@ func parseICloudHMEValue(value string) (icloudHMERoute, bool) {
 	if !ok || privateAddress == forwardAddress {
 		return icloudHMERoute{}, false
 	}
-	// Apple currently emits both `r=to` and an older direct-delivery form
-	// without r. The latter is constrained to the visible To field below;
-	// an explicitly supplied role remains validated strictly.
+	// Older HME messages omit the role and use To.
 	recipientRole := "to"
 	if value, exists := params["r"]; exists {
 		recipientRole = strings.ToLower(strings.TrimSpace(value))
-		if recipientRole != "to" && recipientRole != "cc" {
+		if recipientRole != "to" && recipientRole != "cc" && recipientRole != "bcc" {
 			return icloudHMERoute{}, false
 		}
 	}
@@ -758,6 +718,7 @@ func parseICloudHMEValue(value string) (icloudHMERoute, bool) {
 		privateAddress: privateAddress,
 		forwardAddress: forwardAddress,
 		recipientRole:  recipientRole,
+		senderAddress:  domain.NormalizeEmail(params["s"]),
 	}, true
 }
 
@@ -794,61 +755,33 @@ func validICloudHMEParameterKey(key string) bool {
 	return true
 }
 
-func hmeRouteMatchesVisibleRecipient(header stdmail.Header, route icloudHMERoute) bool {
+func hmeRouteMatchesVisibleRecipient(header stdmail.Header, route icloudHMERoute, aliases map[string][]int64) bool {
+	if route.recipientRole == "bcc" {
+		return true
+	}
 	field := "To"
 	if route.recipientRole == "cc" {
 		field = "Cc"
 	}
-	addresses, valid := addressesFromHeaders(header, []string{field})
+	addresses, valid := parseRecipientAddresses(header, []string{field}, true)
 	if !valid {
 		return false
 	}
 	for _, address := range addresses {
-		if address == route.privateAddress {
+		if hmeRouteMatchesPrivateAddress(address, route, aliases) {
 			return true
 		}
 	}
-	return false
+	return len(addresses) == 0
 }
 
-func hmeRouteMatchesOriginalRecipient(header stdmail.Header, route icloudHMERoute, account domain.Account) bool {
-	var fields = []string{
-		"Original-Recipient",
-		"X-Original-Recipient",
-		"X-Apple-Original-Recipient",
-		"Final-Recipient",
-	}
-	present := false
-	seen := make(map[string]struct{})
-	for _, field := range fields {
-		if !hasAnyHeader(header, []string{field}) {
-			continue
-		}
-		present = true
-		addresses, valid := addressesFromHeaders(header, []string{field})
-		if !valid || len(addresses) == 0 {
-			return false
-		}
-		for _, address := range addresses {
-			seen[address] = struct{}{}
-		}
-	}
-	if !present {
+func hmeRouteMatchesPrivateAddress(address string, route icloudHMERoute, aliases map[string][]int64) bool {
+	if address == route.privateAddress {
 		return true
 	}
-	targets := iCloudRouteAddresses(account)
-	for address := range seen {
-		if address == route.forwardAddress {
-			continue
-		}
-		if _, isConfiguredTarget := targets[address]; !isConfiguredTarget {
-			return false
-		}
-	}
-	// A forwarding MTA may preserve the original forwarding address, rewrite it
-	// to the physical target, or retain both values in equivalent RFC822
-	// headers. All observed values must belong to that same route.
-	return len(seen) > 0
+	privateID, ok := aliasIDForAddress(route.privateAddress, aliases)
+	addressID, valid := aliasIDForAddress(address, aliases)
+	return ok && valid && privateID > 0 && addressID == privateID
 }
 
 // hmeRouteHasUnexpectedStrongRecipient keeps an HME route bound to the same
@@ -858,19 +791,19 @@ func hmeRouteMatchesOriginalRecipient(header stdmail.Header, route icloudHMERout
 func hmeRouteHasUnexpectedStrongRecipient(
 	header stdmail.Header,
 	route icloudHMERoute,
-	account domain.Account,
+	targets map[string]struct{},
+	aliases map[string][]int64,
 ) bool {
-	targets := iCloudRouteAddresses(account)
 	for _, field := range strongRecipientHeaderFields {
 		if !hasAnyHeader(header, []string{field}) {
 			continue
 		}
 		addresses, valid := addressesFromHeaders(header, []string{field})
-		if !valid {
+		if !valid || len(addresses) == 0 {
 			return true
 		}
 		for _, address := range addresses {
-			if address == route.privateAddress || address == route.forwardAddress {
+			if address == route.forwardAddress || hmeRouteMatchesPrivateAddress(address, route, aliases) {
 				continue
 			}
 			if _, isTarget := targets[address]; isTarget {
@@ -887,36 +820,18 @@ func hmeRouteHasConflictingAlias(
 	route icloudHMERoute,
 	aliases map[string][]int64,
 ) bool {
-	routeAliasIDs, routeMatched := aliasIDsForAddress(route.privateAddress, aliases)
-	routeAliasID := int64(0)
-	if routeMatched && len(routeAliasIDs) == 1 && routeAliasIDs[0] > 0 {
-		routeAliasID = routeAliasIDs[0]
+	routeAliasID, _ := aliasIDForAddress(route.privateAddress, aliases)
+	conflicts := func(address string) bool {
+		if address == route.privateAddress {
+			return false
+		}
+		id, determinate := aliasIDForAddress(address, aliases)
+		return !determinate || (id > 0 && id != routeAliasID)
 	}
-	fields := append([]string(nil), strongRecipientHeaderFields...)
-	fields = append(fields, weakRecipientHeaderFields...)
-	for _, field := range fields {
-		if isRFC822RecipientHeader(field) {
-			continue
-		}
-		if !hasAnyHeader(header, []string{field}) {
-			continue
-		}
-		addresses, valid := addressesFromHeaders(header, []string{field})
-		if !valid {
-			return true
-		}
-		for _, address := range addresses {
-			if address == route.privateAddress || address == route.forwardAddress {
-				continue
-			}
-			aliasIDs, matched := aliasIDsForAddress(address, aliases)
-			if !matched {
-				continue
-			}
-			if routeAliasID == 0 || len(aliasIDs) != 1 || aliasIDs[0] != routeAliasID {
-				return true
-			}
-		}
+	if conflicts(route.forwardAddress) {
+		return true
 	}
-	return false
+	strong, validStrong := addressesFromHeaders(header, strongRecipientHeaderFields)
+	visible, validVisible := parseRecipientAddresses(header, weakRecipientHeaderFields, true)
+	return !validStrong || !validVisible || slices.ContainsFunc(strong, conflicts) || slices.ContainsFunc(visible, conflicts)
 }

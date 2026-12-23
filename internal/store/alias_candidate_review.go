@@ -75,9 +75,10 @@ func (s *Store) CountAliasCreationOccupancy(ctx context.Context, accountID int64
 		return 0, fmt.Errorf("count alias creation occupancy: account ID must be positive")
 	}
 	var count int
-	err := s.queryRowContext(ctx, `SELECT COUNT(*) FROM aliases WHERE account_id = ?
-		AND (enabled = TRUE OR (enabled = FALSE AND last_sync_error = ?))`,
-		accountID, domain.AppleAliasConfirmationPending).Scan(&count)
+	err := s.queryRowContext(ctx, `SELECT
+		(SELECT COUNT(*) FROM aliases WHERE account_id=? AND (enabled=TRUE OR (enabled=FALSE AND last_sync_error=?))) +
+		(SELECT COUNT(*) FROM hme_creation_intents WHERE account_id=?)`,
+		accountID, domain.AppleAliasConfirmationPending, accountID).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("count alias creation occupancy: %w", err)
 	}
@@ -115,7 +116,6 @@ func (s *Store) ListReviewPendingAliases(ctx context.Context, accountID int64) (
 	if closeErr != nil {
 		return nil, closeErr
 	}
-	// Close rows before provenance reads, including on single-connection SQLite.
 	for i := range result {
 		err := s.queryRowContext(ctx, `SELECT channel, remote_id FROM apple_alias_creation_candidates WHERE alias_id = ?`, result[i].ID).
 			Scan(&result[i].CreationChannel, &result[i].CreationRemoteID)
@@ -197,5 +197,6 @@ func (s *Store) ConfirmReviewedAliasFromDirectory(ctx context.Context, accountID
 	if err := tx.Commit(); err != nil {
 		return domain.Alias{}, err
 	}
+	s.PublishOperationalEvent("alias_create", "info", accountID, s.now())
 	return alias, nil
 }

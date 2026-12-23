@@ -27,12 +27,26 @@ type recentMailData struct {
 }
 
 // availableMailboxSnapshot preserves the v1 freshness contract while using
-// the durable legacy latest_messages row loaded by authentication.
+// the durable legacy latest_messages row loaded after the demand refresh.
 func (s *Server) availableMailboxSnapshot(c *gin.Context) (domain.MailboxBinding, time.Time, bool) {
 	binding := mustBinding(c)
-	var ok bool
-	binding, ok = s.refreshDemandMailbox(c, binding)
-	if !ok {
+	if !publicSilentRateLimited(c) {
+		var ok bool
+		binding, ok = s.refreshDemandMailbox(c, binding)
+		if !ok {
+			return domain.MailboxBinding{}, time.Time{}, false
+		}
+	} else if binding.Account.ReceiveMode == domain.ReceiveModeNone {
+		s.writeAPIError(c, http.StatusConflict, "RECEIVE_MODE_UNCONFIGURED", "该主号尚未配置收件方式")
+		return domain.MailboxBinding{}, time.Time{}, false
+	}
+	binding.Message = nil
+	message, err := s.store.GetLatestMessage(c.Request.Context(), binding.Alias.ID)
+	if err == nil {
+		binding.Message = &message
+	} else if !errors.Is(err, store.ErrNotFound) {
+		s.logger.Error("读取最新邮件失败", "alias_id", binding.Alias.ID, "error", err, "request_id", requestID(c))
+		s.writeAPIError(c, http.StatusServiceUnavailable, "DATABASE_UNAVAILABLE", "数据库暂不可用")
 		return domain.MailboxBinding{}, time.Time{}, false
 	}
 	now := time.Now().UTC()
@@ -49,7 +63,7 @@ func (s *Server) availableMailboxSnapshot(c *gin.Context) (domain.MailboxBinding
 	}
 	watchHealthy := s.mailboxWatchHealthy != nil && s.mailboxWatchHealthy(binding.Account.ID)
 	if binding.Alias.LastSyncStatus != domain.SyncStatusOK || binding.Alias.LastSyncedAt == nil ||
-		binding.Alias.LastSyncedAt.After(now) || (!watchHealthy && now.Sub(*binding.Alias.LastSyncedAt) > staleAfter) {
+		binding.Alias.LastSyncedAt.After(now) || (!publicSilentRateLimited(c) && !watchHealthy && now.Sub(*binding.Alias.LastSyncedAt) > staleAfter) {
 		s.writeAPIError(c, http.StatusServiceUnavailable, "SYNC_UNAVAILABLE", "邮箱同步暂不可用")
 		return domain.MailboxBinding{}, time.Time{}, false
 	}
@@ -63,7 +77,7 @@ func (s *Server) latestMail(c *gin.Context) {
 		return
 	}
 	defer release()
-	binding, _, ok := s.availableMailboxSnapshot(c)
+	binding, now, ok := s.availableMailboxSnapshot(c)
 	if !ok {
 		return
 	}
@@ -72,6 +86,7 @@ func (s *Server) latestMail(c *gin.Context) {
 		return
 	}
 	message := binding.Message
+	s.store.RecordMailJourneyLatestPicked(binding.Alias.ID, *message, now)
 	c.JSON(http.StatusOK, gin.H{
 		"data": gin.H{
 			"alias": binding.Alias.Address,
@@ -131,6 +146,9 @@ func (s *Server) recentMail(c *gin.Context) {
 	if binding.Alias.LastSyncedAt != nil {
 		lastSyncedAt = *binding.Alias.LastSyncedAt
 	}
+	if _, ok := s.acquireCredentialPublication(c, false); !ok {
+		return
+	}
 	consumed, err := s.store.ConsumeLatestMessage(c.Request.Context(), binding.Alias.ID,
 		binding.Alias.APIKeyHash, lastSyncedAt, message.SyncedAt,
 		message.UIDValidity, message.UID, now)
@@ -150,6 +168,7 @@ func (s *Server) recentMail(c *gin.Context) {
 	if s.seenNotify != nil {
 		s.seenNotify()
 	}
+	s.store.RecordMailJourneyLatestPicked(binding.Alias.ID, *message, now)
 	c.JSON(http.StatusOK, recentMailResponse{Data: recentMailData{
 		Address: binding.Alias.Address,
 		Subject: message.Subject,

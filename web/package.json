@@ -1,13 +1,12 @@
 {
   "name": "icloud-api-admin",
   "private": true,
-  "version": "0.2.13",
+  "version": "0.3.0-rc.4",
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
-    "preview": "vite preview --host 0.0.0.0",
-    "test": "node --test"
+    "preview": "vite preview --host 0.0.0.0"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",

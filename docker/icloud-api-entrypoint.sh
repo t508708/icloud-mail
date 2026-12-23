@@ -85,29 +85,6 @@ install_secret_if_absent() {
 	die "原子发布凭据文件失败：$path"
 }
 
-install_file_if_absent() {
-	source="$1"
-	path="$2"
-	directory="${path%/*}"
-	[ "$directory" != "$path" ] || directory="."
-	mkdir -p "$directory" || die "创建凭据目录失败：$directory"
-	chmod 700 "$directory" || die "设置凭据目录权限失败：$directory"
-	temporary="$(mktemp "${path}.tmp.XXXXXX")" || die "创建凭据临时文件失败：$path"
-	umask 077
-	cp "$source" "$temporary" || { rm -f "$temporary"; die "复制旧主密钥失败"; }
-	chmod 600 "$temporary" || { rm -f "$temporary"; die "设置主密钥文件权限失败"; }
-	if ln "$temporary" "$path" 2>/dev/null; then
-		rm -f "$temporary" || die "清理主密钥临时文件失败"
-		return 0
-	fi
-	if [ -e "$path" ]; then
-		rm -f "$temporary" || die "清理主密钥临时文件失败"
-		return 1
-	fi
-	rm -f "$temporary" || true
-	die "原子发布主密钥失败：$path"
-}
-
 read_hex_secret() {
 	path="$1"
 	expected_length="$2"
@@ -209,32 +186,45 @@ acquire_admin_reset_locks() {
 	unset ICLOUD_API_ADMIN_RESET_LOCK_CONTEXT
 }
 
+has_retired_primary_key_ring() {
+	has_text "${ICLOUD_API_ACTIVE_KEY_ID:-}" || return 1
+	[ "${ICLOUD_API_ACTIVE_KEY_ID}" != "primary" ] || return 1
+	if has_text "${ICLOUD_API_MASTER_KEY_RING:-}"; then
+		return 0
+	fi
+	if has_text "${ICLOUD_API_MASTER_KEY_RING_FILE:-}" && \
+		[ -s "${ICLOUD_API_MASTER_KEY_RING_FILE}" ]; then
+		return 0
+	fi
+	return 1
+}
+
+check_unreferenced_default_key_ring_file() {
+	default_ring_file="${ICLOUD_API_KEYS_DIR:-/app/keys}/master-key-ring.conf"
+	if [ -e "$default_ring_file" ] && \
+		! has_text "${ICLOUD_API_MASTER_KEY_RING:-}" && \
+		! has_text "${ICLOUD_API_MASTER_KEY_RING_FILE:-}"; then
+		master_key_candidate="${ICLOUD_API_MASTER_KEY_FILE:-/app/keys/master.key}"
+		if ! has_text "${ICLOUD_API_MASTER_KEY:-}" && [ ! -s "$master_key_candidate" ]; then
+			die "数据库已绑定主密钥，但 keys 卷中的 ${master_key_candidate} 丢失，且检测到 ${default_ring_file} 但未显式设置 ICLOUD_API_MASTER_KEY_RING_FILE；请设置 ICLOUD_API_MASTER_KEY_RING_FILE 或恢复 ${master_key_candidate}"
+		fi
+		die "检测到 ${default_ring_file}，但未显式设置 ICLOUD_API_MASTER_KEY_RING_FILE；请设置 ICLOUD_API_MASTER_KEY_RING_FILE=${default_ring_file} 或移除未使用的密钥环文件"
+	fi
+}
+
 bootstrap_master_key() {
 	ICLOUD_API_FRESH_BOOTSTRAP=false
 	ICLOUD_API_KEY_BOOTSTRAP_PENDING=false
 	master_key_file="${ICLOUD_API_MASTER_KEY_FILE:-/app/keys/master.key}"
+	check_unreferenced_default_key_ring_file
 	if ! has_text "${ICLOUD_API_MASTER_KEY:-}" && \
 		[ -e "$master_key_file" ] && [ ! -s "$master_key_file" ]; then
 		die "主密钥文件为空：$master_key_file"
 	fi
 
-	legacy_database="${ICLOUD_API_LEGACY_SQLITE:-}"
-	legacy_key="${legacy_database}.key"
-
 	# Native image users may provide their own database URL without the Compose
 	# installation state volume. Preserve the normal application key fallback.
 	if [ -z "${ICLOUD_API_INSTALLATION_ID:-}" ]; then
-		has_text "${ICLOUD_API_MASTER_KEY:-}" && return 0
-		[ ! -s "$master_key_file" ] || return 0
-		if [ -n "$legacy_database" ] && [ -e "$legacy_database" ] && [ -s "$legacy_key" ]; then
-			if install_file_if_absent "$legacy_key" "$master_key_file"; then
-				printf '%s\n' "icloud-api：已从旧 SQLite 数据卷迁移主密钥。" >&2
-			fi
-			return 0
-		fi
-		if [ -n "$legacy_database" ] && [ -e "$legacy_database" ]; then
-			die "检测到旧 SQLite 数据库，但未找到 ${legacy_key}；请继续提供原 ICLOUD_API_MASTER_KEY"
-		fi
 		return 0
 	fi
 
@@ -249,7 +239,7 @@ bootstrap_master_key() {
 	done
 
 	if [ -e "$initialized_marker" ]; then
-		if ! has_text "${ICLOUD_API_MASTER_KEY:-}" && [ ! -s "$master_key_file" ]; then
+		if ! has_text "${ICLOUD_API_MASTER_KEY:-}" && [ ! -s "$master_key_file" ] && ! has_retired_primary_key_ring; then
 			die "数据库已绑定主密钥，但 keys 卷中的 ${master_key_file} 丢失；请恢复 keys 卷或提供原 ICLOUD_API_MASTER_KEY"
 		fi
 		rm -f "$bootstrap_marker"
@@ -258,19 +248,9 @@ bootstrap_master_key() {
 
 	[ -e "$bootstrap_marker" ] || die "数据库缺少主密钥引导状态；为防止生成错误密钥，启动已停止"
 	ICLOUD_API_FRESH_BOOTSTRAP=true
-	if has_text "${ICLOUD_API_MASTER_KEY:-}" || [ -s "$master_key_file" ]; then
-		:
-	elif [ -n "$legacy_database" ] && [ -e "$legacy_database" ] && [ -s "$legacy_key" ]; then
-		if install_file_if_absent "$legacy_key" "$master_key_file"; then
-			printf '%s\n' "icloud-api：已从旧 SQLite 数据卷迁移主密钥。" >&2
-		fi
-	else
-		if [ -n "$legacy_database" ] && [ -e "$legacy_database" ]; then
-			die "检测到旧 SQLite 数据库，但未找到 ${legacy_key}；请继续提供原 ICLOUD_API_MASTER_KEY"
-		else
-			generated_master_key="$(random_hex 32)"
-			install_secret_if_absent "$master_key_file" "$generated_master_key" || true
-		fi
+	if ! has_text "${ICLOUD_API_MASTER_KEY:-}" && [ ! -s "$master_key_file" ] && ! has_retired_primary_key_ring; then
+		generated_master_key="$(random_hex 32)"
+		install_secret_if_absent "$master_key_file" "$generated_master_key" || true
 	fi
 
 	ICLOUD_API_KEY_BOOTSTRAP_PENDING=true
@@ -427,10 +407,8 @@ load_or_generate_application_secrets() {
 	if ! has_text "${ICLOUD_API_ADMIN_PASSWORD:-}"; then
 		if [ -e "$admin_password_file" ]; then
 			ICLOUD_API_ADMIN_PASSWORD="$(read_hex_secret "$admin_password_file" 48)"
-		elif [ "$admin_source" = "legacy" ] || \
-			{ [ -n "${ICLOUD_API_LEGACY_SQLITE:-}" ] && [ -e "$ICLOUD_API_LEGACY_SQLITE" ]; }; then
-			# The startup verifier decides after the read-only SQLite import whether
-			# this candidate is needed. It is persisted only for an empty admin table.
+		elif [ "$admin_source" = "legacy" ]; then
+			# Persist this candidate only if PostgreSQL has no admin.
 			ICLOUD_API_ADMIN_PASSWORD="$(random_hex 24)"
 			ICLOUD_API_ADMIN_PASSWORD_PENDING=true
 		elif [ "${ICLOUD_API_FRESH_BOOTSTRAP:-false}" = "true" ] || \
@@ -492,6 +470,15 @@ fi
 
 if ! has_text "${ICLOUD_API_DATABASE_URL:-}"; then
 	load_database_url
+fi
+if [ "${1:-}" = "maintenance" ]; then
+	exec "${ICLOUD_API_BINARY:-/app/icloud-api}" "$@"
+fi
+# The device-runtime worker only needs the database credentials loaded above.
+# It must not bootstrap keys, admin or OAuth secrets: it shares the keys volume
+# read-only and has no installation-state volume.
+if [ "${ICLOUD_API_DEVICE_RUNTIME_MODE:-}" = "worker" ] && [ "$#" -eq 0 ]; then
+	exec "${ICLOUD_API_BINARY:-/app/icloud-api}"
 fi
 if [ "${1:-}" = "admin" ] && [ "${2:-}" = "reset" ]; then
 	acquire_admin_reset_locks

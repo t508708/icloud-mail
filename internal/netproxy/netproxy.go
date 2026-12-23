@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -31,6 +32,15 @@ type Config struct {
 	Endpoint  string
 	Upstream  string
 	TLSConfig *tls.Config
+	// Policy overrides the process-wide address policy (see DefaultPolicy).
+	Policy *Policy
+}
+
+func (c Config) policy() Policy {
+	if c.Policy != nil {
+		return *c.Policy
+	}
+	return DefaultPolicy()
 }
 
 var ErrAuthentication = errors.New("proxy authentication rejected")
@@ -41,6 +51,9 @@ type ConnectError struct {
 	Hop   string
 	Stage string
 	Err   error
+	// Internal is set when the failing hop is a non-public address. Callers
+	// should then avoid reporting stage detail to untrusted observers.
+	Internal bool
 }
 
 func (e *ConnectError) Error() string {
@@ -50,6 +63,16 @@ func (e *ConnectError) Error() string {
 func (e *ConnectError) Unwrap() error { return e.Err }
 
 func (e Endpoint) String() string { return e.scheme + "://" + e.address }
+
+// URL is for forwarding an explicitly configured proxy to a trusted transport.
+// Unlike String, it includes authentication and must never be logged.
+func (e Endpoint) URL() *url.URL {
+	u := &url.URL{Scheme: e.scheme, Host: e.address}
+	if e.username != "" {
+		u.User = url.UserPassword(e.username, e.password)
+	}
+	return u
+}
 
 // Parse accepts URL form and common host/credential forms. Bare host:port uses
 // HTTP; ambiguous colon-delimited credentials use host:port:username:password.
@@ -189,19 +212,27 @@ func (c Config) DialContext(ctx context.Context, network, address string) (net.C
 		}
 		upstream = &u
 	}
-	dialer := net.Dialer{}
-	var conn net.Conn
-	if upstream == nil {
-		conn, err = dialer.DialContext(ctx, "tcp", endpoint.address)
-	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", upstream.address)
+	policy := c.policy()
+	var internal atomic.Bool
+	dialer := net.Dialer{Control: guardControl(policy, &internal)}
+	firstHop := endpoint.address
+	if upstream != nil {
+		firstHop = upstream.address
+		// The upstream proxy resolves the final hop, so only a literal IP can
+		// be checked here.
+		if host, _, splitErr := net.SplitHostPort(endpoint.address); splitErr == nil {
+			if checkErr := policy.CheckHost(host); checkErr != nil {
+				return nil, &ConnectError{Hop: "endpoint", Stage: "connect", Err: checkErr, Internal: true}
+			}
+		}
 	}
+	conn, err := dialer.DialContext(ctx, "tcp", firstHop)
 	if err != nil {
 		hop := "endpoint"
 		if upstream != nil {
 			hop = "upstream"
 		}
-		return nil, &ConnectError{Hop: hop, Stage: "connect", Err: err}
+		return nil, &ConnectError{Hop: hop, Stage: "connect", Err: err, Internal: internal.Load()}
 	}
 	baseConn := conn
 	stop := context.AfterFunc(ctx, func() { _ = baseConn.Close() })
@@ -215,40 +246,40 @@ func (c Config) DialContext(ctx context.Context, network, address string) (net.C
 	if upstream == nil {
 		conn, err = wrapProxyTLS(ctx, conn, endpoint, c.TLSConfig)
 		if err != nil {
-			return nil, &ConnectError{Hop: "endpoint", Stage: "tls", Err: err}
+			return nil, &ConnectError{Hop: "endpoint", Stage: "tls", Err: err, Internal: internal.Load()}
 		}
 		conn, err = handshake(ctx, conn, endpoint, address)
 		if err != nil {
-			return nil, proxyHandshakeError("endpoint", err)
+			return nil, proxyHandshakeError("endpoint", err, internal.Load())
 		}
 	} else {
 		conn, err = wrapProxyTLS(ctx, conn, *upstream, c.TLSConfig)
 		if err != nil {
-			return nil, &ConnectError{Hop: "upstream", Stage: "tls", Err: err}
+			return nil, &ConnectError{Hop: "upstream", Stage: "tls", Err: err, Internal: internal.Load()}
 		}
 		conn, err = handshake(ctx, conn, *upstream, endpoint.address)
 		if err != nil {
-			return nil, proxyHandshakeError("upstream", err)
+			return nil, proxyHandshakeError("upstream", err, internal.Load())
 		}
 		conn, err = wrapProxyTLS(ctx, conn, endpoint, c.TLSConfig)
 		if err != nil {
-			return nil, &ConnectError{Hop: "endpoint", Stage: "tls", Err: err}
+			return nil, &ConnectError{Hop: "endpoint", Stage: "tls", Err: err, Internal: internal.Load()}
 		}
 		conn, err = handshake(ctx, conn, endpoint, address)
 		if err != nil {
-			return nil, proxyHandshakeError("endpoint", err)
+			return nil, proxyHandshakeError("endpoint", err, internal.Load())
 		}
 	}
 	failed = false
 	return conn, nil
 }
 
-func proxyHandshakeError(hop string, err error) error {
+func proxyHandshakeError(hop string, err error, internal bool) error {
 	stage := "tunnel"
 	if errors.Is(err, ErrAuthentication) {
 		stage = "authentication"
 	}
-	return &ConnectError{Hop: hop, Stage: stage, Err: err}
+	return &ConnectError{Hop: hop, Stage: stage, Err: err, Internal: internal}
 }
 
 func wrapProxyTLS(ctx context.Context, conn net.Conn, endpoint Endpoint, custom *tls.Config) (net.Conn, error) {
@@ -296,12 +327,24 @@ func handshake(ctx context.Context, conn net.Conn, proxy Endpoint, target string
 	return conn, err
 }
 
+const maxConnectHeaderBytes = 32 << 10
+
 type bufferedConn struct {
 	net.Conn
-	reader *bufio.Reader
+	preRead []byte
 }
 
-func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	if len(c.preRead) > 0 {
+		n := copy(p, c.preRead)
+		c.preRead = c.preRead[n:]
+		if len(c.preRead) == 0 {
+			c.preRead = nil
+		}
+		return n, nil
+	}
+	return c.Conn.Read(p)
+}
 
 func httpConnect(conn net.Conn, proxy Endpoint, target string) (net.Conn, error) {
 	if _, _, err := net.SplitHostPort(target); err != nil {
@@ -315,10 +358,17 @@ func httpConnect(conn net.Conn, proxy Endpoint, target string) (net.Conn, error)
 	if _, err := io.WriteString(conn, req+"\r\n"); err != nil {
 		return nil, errors.New("proxy CONNECT write failed")
 	}
-	reader := bufio.NewReader(conn)
+	const readLimit = maxConnectHeaderBytes + 1
+	limited := &io.LimitedReader{R: conn, N: readLimit}
+	reader := bufio.NewReaderSize(limited, 4096)
 	resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
 	if err != nil {
 		return nil, errors.New("proxy CONNECT response invalid")
+	}
+	consumed := readLimit - limited.N - int64(reader.Buffered())
+	if consumed > maxConnectHeaderBytes {
+		_ = resp.Body.Close()
+		return nil, errors.New("proxy CONNECT response headers too large")
 	}
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
@@ -327,8 +377,11 @@ func httpConnect(conn net.Conn, proxy Endpoint, target string) (net.Conn, error)
 		}
 		return nil, fmt.Errorf("proxy CONNECT rejected with status %d", resp.StatusCode)
 	}
-	if reader.Buffered() > 0 {
-		return &bufferedConn{Conn: conn, reader: reader}, nil
+	if n := reader.Buffered(); n > 0 {
+		peek, _ := reader.Peek(n)
+		preRead := make([]byte, len(peek))
+		copy(preRead, peek)
+		return &bufferedConn{Conn: conn, preRead: preRead}, nil
 	}
 	return conn, nil
 }
@@ -416,12 +469,18 @@ func (c Config) HTTPTransport() (*http.Transport, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	tlsConfig := &tls.Config{
+		MinVersion:             tls.VersionTLS12,
+		SessionTicketsDisabled: true,
+		ClientSessionCache:     nil,
+	}
 	if c.TLSConfig != nil {
 		tlsConfig = c.TLSConfig.Clone()
 		if tlsConfig.MinVersion < tls.VersionTLS12 {
 			tlsConfig.MinVersion = tls.VersionTLS12
 		}
+		tlsConfig.SessionTicketsDisabled = true
+		tlsConfig.ClientSessionCache = nil
 	}
 	return &http.Transport{
 		Proxy:                 nil,
@@ -431,8 +490,12 @@ func (c Config) HTTPTransport() (*http.Transport, error) {
 		MaxConnsPerHost:       4,
 		MaxIdleConns:          4,
 		MaxIdleConnsPerHost:   2,
-		IdleConnTimeout:       60 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
+		IdleConnTimeout:       45 * time.Second,
+		TLSHandshakeTimeout:   20 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout: 30 * time.Second,
+			PingTimeout:     10 * time.Second,
+		},
 	}, nil
 }

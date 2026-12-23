@@ -6,10 +6,10 @@ project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$project_dir"
 release_tag=${1:?Usage: bash scripts/package-release.sh TAG}
 is_semver=false
-if [[ "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+if [[ "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
     is_semver=true
 elif [[ ! "$release_tag" =~ ^handoff-[0-9]{4}\.[0-9]{2}\.[0-9]{2}([.-][a-zA-Z0-9]+)*$ ]]; then
-    printf '%s\n' 'Expected a vX.Y.Z or handoff-YYYY.MM.DD tag.' >&2
+    printf '%s\n' 'Expected a vX.Y.Z(-prerelease) or handoff-YYYY.MM.DD tag.' >&2
     exit 1
 fi
 for tool in git docker tar zip gzip sha256sum flock node; do

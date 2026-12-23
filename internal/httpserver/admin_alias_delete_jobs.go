@@ -47,6 +47,7 @@ type adminAPIAliasDeletionJobDTO struct {
 	Processed int                            `json:"processed"`
 	RequestID string                         `json:"request_id"`
 	CreatedAt string                         `json:"created_at"`
+	StartedAt string                         `json:"started_at,omitempty"`
 	UpdatedAt string                         `json:"updated_at"`
 	Deferred  int                            `json:"deferred,omitempty"`
 	Waits     []adminAPIAliasDeletionWaitDTO `json:"waits,omitempty"`
@@ -130,7 +131,7 @@ func validAliasDeletionJobID(id string) bool {
 	return true
 }
 
-func (s *Server) adminAPIStartAliasDeletionJob(c *gin.Context, admin domain.Session, input adminAPIDeleteAliasesRequest) {
+func (s *Server) adminAPIStartAliasDeletionJob(c *gin.Context, admin domain.Session, input adminAPIDeleteAliasesRequest, hme HMESyncService) {
 	c.Header("Cache-Control", "no-store")
 	if !validAliasDeletionJobID(input.OperationID) {
 		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "请提供 16–128 位字母、数字、连字符或下划线组成的 operation_id")
@@ -174,7 +175,7 @@ func (s *Server) adminAPIStartAliasDeletionJob(c *gin.Context, admin domain.Sess
 		writeAdminAPIError(c, http.StatusConflict, "BATCH_DELETE_IN_PROGRESS", "已有后台删除任务，请先查看该任务的进度")
 		return
 	}
-	aliases, ok := s.adminAPIPreflightAliasBatchDelete(c, admin, input.AliasIDs)
+	aliases, ok := s.adminAPIPreflightAliasBatchDelete(c, admin, input.AliasIDs, hme)
 	if !ok {
 		return
 	}
@@ -246,6 +247,7 @@ func (s *Server) adminAPIStartAliasDeletionJob(c *gin.Context, admin domain.Sess
 		}()
 		s.runAliasDeletionJob(workerContext, job, admin, sessionHash, ip)
 	}()
+	c.Set(publicationDetachedAdmissionKey, true)
 	writeAdminAPIData(c, http.StatusAccepted, dto)
 }
 
@@ -303,9 +305,13 @@ func (s *Server) adminAPIGetLatestAliasDeletionJob(c *gin.Context) {
 }
 
 func adminAPIAliasDeletionJobFromRecord(job domain.AliasDeletionJob) adminAPIAliasDeletionJobDTO {
+	startedAt := ""
+	if job.StartedAt != nil && !job.StartedAt.IsZero() {
+		startedAt = job.StartedAt.UTC().Format(time.RFC3339Nano)
+	}
 	dto := adminAPIAliasDeletionJobDTO{
 		JobID: job.ID, Status: job.Status, RequestID: job.RequestID,
-		CreatedAt: job.CreatedAt.UTC().Format(time.RFC3339Nano), UpdatedAt: job.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		CreatedAt: job.CreatedAt.UTC().Format(time.RFC3339Nano), StartedAt: startedAt, UpdatedAt: job.UpdatedAt.UTC().Format(time.RFC3339Nano),
 		adminAPIAliasBatchDeleteDTO: adminAPIAliasBatchDeleteDTO{
 			Requested: len(job.Items), Results: make([]adminAPIAliasBatchDeleteItemDTO, 0, len(job.Items)),
 		},
@@ -455,18 +461,9 @@ func (s *Server) runAliasDeletionJob(parent context.Context, job domain.AliasDel
 		}
 	}()
 
-	// The task was authorized by the accepted request. Recheck after acquiring
-	// the same rotation guard; never retain a gin.Context or raw session cookie.
-	for !s.credentialRotationMu.TryRLock() {
-		timer := time.NewTimer(10 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
-	}
-	defer s.credentialRotationMu.RUnlock()
+	// Admission records this task in runtime.active before starting it. The
+	// rotation admission guard keeps its keys available until the task finishes.
+	// Never retain a gin.Context or raw session cookie.
 	if ctx.Err() != nil {
 		return
 	}
@@ -475,7 +472,9 @@ func (s *Server) runAliasDeletionJob(parent context.Context, job domain.AliasDel
 		return
 	}
 	job.Status = domain.AliasDeletionJobRunning
-	job.UpdatedAt = s.now().UTC()
+	startedAt := s.now().UTC()
+	job.StartedAt = &startedAt
+	job.UpdatedAt = startedAt
 	if err := s.saveAliasDeletionJob(job, nil); err != nil {
 		return
 	}
@@ -554,14 +553,17 @@ func (s *Server) runAliasDeletionJob(parent context.Context, job domain.AliasDel
 	})
 	var outcomes []hmesync.AliasDeletionOutcome
 	var runErr error
-	if batch, ok := s.hmeSync.(HMEBatchDeletionService); ok {
+	hme := s.hmeSyncSnapshot()
+	if hme == nil {
+		runErr = errors.New("HME service unavailable")
+	} else if batch, ok := hme.(HMEBatchDeletionService); ok {
 		outcomes, runErr = batch.DeleteAliases(ctx, ids)
 	} else {
 		for _, id := range ids {
 			if ctx.Err() != nil {
 				break
 			}
-			err := s.hmeSync.DeleteAlias(ctx, id)
+			err := hme.DeleteAlias(ctx, id)
 			report(hmesync.AliasDeletionOutcome{AliasID: id, Err: err})
 		}
 	}

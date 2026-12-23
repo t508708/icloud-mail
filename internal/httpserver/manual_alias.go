@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -13,6 +14,7 @@ import (
 	"icloud-api/internal/apple"
 	"icloud-api/internal/domain"
 	"icloud-api/internal/hmesync"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 )
 
@@ -27,10 +29,31 @@ func (s *Server) adminAPICreateAppleAlias(c *gin.Context) {
 		return
 	}
 	var input struct {
-		Channel string `json:"channel"`
+		Channel string                `json:"channel"`
+		Label   string                `json:"label"`
+		Note    string                `json:"note"`
+		GroupID adminAPIOptionalInt64 `json:"group_id"`
 	}
 	if !decodeAdminAPIJSON(c, &input) {
 		return
+	}
+	label := strings.TrimSpace(input.Label)
+	if label == "" {
+		label = strings.TrimSpace(input.Note)
+	}
+	if !adminAPIValidateAliasNotes(c, &label, nil) {
+		return
+	}
+	groupID, validGroup := parseAdminAPIMailGroupID(input.GroupID)
+	if input.GroupID.Present && !validGroup {
+		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "group_id 必须是正整数或 null")
+		return
+	}
+	if groupID != nil {
+		if _, err := s.store.GetMailGroup(c.Request.Context(), *groupID); err != nil {
+			s.writeAdminAPIStoreReadError(c, err)
+			return
+		}
 	}
 	if input.Channel == "" {
 		input.Channel = "auto"
@@ -52,7 +75,8 @@ func (s *Server) adminAPICreateAppleAlias(c *gin.Context) {
 		writeAdminAPIError(c, http.StatusConflict, "ACCOUNT_DISABLED", "请先启用主号")
 		return
 	}
-	creator, ok := s.hmeSync.(manualAliasCreator)
+	hme := s.hmeSyncSnapshot()
+	creator, ok := hme.(manualAliasCreator)
 	if !ok {
 		s.adminAPIFinishAppleFailure(c, mustSession(c), accountID, "alias_create_manual", adminAPIAppleServiceUnavailable())
 		return
@@ -79,7 +103,7 @@ func (s *Server) adminAPICreateAppleAlias(c *gin.Context) {
 	// locks and persists uncertain reserve results for later confirmation.
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 90*time.Second)
 	defer cancel()
-	alias, err := creator.ProbeAliasWithChannel(ctx, accountID, input.Channel)
+	alias, err := creator.ProbeAliasWithChannel(netproxy.WithManualEgress(ctx), accountID, input.Channel)
 	if err != nil {
 		apiErr := classifyManualAliasError(err)
 		if delay := apple.RetryDelay(err); delay > 0 {
@@ -95,7 +119,30 @@ func (s *Server) adminAPICreateAppleAlias(c *gin.Context) {
 		})
 		return
 	}
-	dto, err := s.adminAPIAliasFromDomain(alias)
+	if label != "" || input.GroupID.Present {
+		update := store.AliasAdminStateUpdate{GroupID: groupID, GroupIDPresent: input.GroupID.Present}
+		if label != "" {
+			update.Label = &label
+		}
+		alias, err = s.store.UpdateAliasAdminState(ctx, alias.ID, update)
+		if err != nil {
+			s.adminAPIFinishAppleFailure(c, mustSession(c), accountID, "alias_create_manual", adminAPIAppleError{
+				Status: http.StatusInternalServerError, Code: "ALIAS_CREATED_DETAILS_PENDING",
+				Message: "邮箱已创建，备注或分组保存失败，请刷新邮箱列表后补充",
+			})
+			return
+		}
+		if manager, ok := hme.(aliasMetadataPatcher); ok && label != "" {
+			// Local metadata is committed before the optional remote operation.
+			_ = manager.PatchAliasMetadata(ctx, alias.ID, &label, nil)
+		}
+		alias, err = s.store.GetAlias(c.Request.Context(), alias.ID)
+		if err != nil {
+			s.writeAdminAPIStoreReadError(c, err)
+			return
+		}
+	}
+	dto, err := s.adminAPIAliasFromDomain(alias, c)
 	if err != nil {
 		// A created mailbox remains available in the list even if serializing its
 		// credentials fails. Do not encourage repeating this side effect.

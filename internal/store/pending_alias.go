@@ -24,7 +24,7 @@ func (s *Store) ListPendingAliasAPIKeysByAccount(
 		SELECT `+aliasColumns+`, p.api_key_ciphertext, p.created_at`+aliasJoins+`
 		JOIN pending_alias_api_keys p ON p.alias_id = al.id
 		WHERE al.account_id = ?
-		  AND NOT (al.enabled = FALSE AND al.last_sync_error = ?)
+		  AND NOT (al.enabled = FALSE AND al.last_sync_error IN (?, 'APPLE_ALIAS_CONFIRMATION_TIMEOUT'))
 		ORDER BY p.created_at, al.id`, accountID, domain.AppleAliasConfirmationPending)
 	if err != nil {
 		return nil, fmt.Errorf("list pending automatic alias keys: %w", err)
@@ -62,7 +62,7 @@ func (s *Store) CountPendingAliasAPIKeysByAccount(ctx context.Context, accountID
 		FROM pending_alias_api_keys p
 		JOIN aliases al ON al.id = p.alias_id
 		WHERE al.account_id = ?
-		  AND NOT (al.enabled = FALSE AND al.last_sync_error = ?)`,
+		  AND NOT (al.enabled = FALSE AND al.last_sync_error IN (?, 'APPLE_ALIAS_CONFIRMATION_TIMEOUT'))`,
 		accountID, domain.AppleAliasConfirmationPending).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count pending automatic alias keys: %w", err)
 	}
@@ -94,7 +94,7 @@ func (s *Store) DeletePendingAliasAPIKeys(ctx context.Context, accountID int64, 
 		  AND alias_id IN (
 			SELECT id FROM aliases
 			WHERE account_id = ?
-			  AND NOT (enabled = FALSE AND last_sync_error = ?)
+			  AND NOT (enabled = FALSE AND last_sync_error IN (?, 'APPLE_ALIAS_CONFIRMATION_TIMEOUT'))
 		  )`, args...)
 	if err != nil {
 		return fmt.Errorf("delete pending automatic alias keys: %w", err)
@@ -123,6 +123,7 @@ func scanPendingAliasAPIKey(scanner rowScanner) (domain.PendingAliasAPIKey, erro
 		&enabled, &alias.LastSyncStatus, &alias.LastSyncError,
 		&lastSyncedAt, &lastAccessedAt, &createdAt, &updatedAt, &latestReceivedAt, &alias.AccountDisabled,
 		&alias.ReceiveRevision,
+		&alias.AccountReceiveMode, &alias.AccountReceiverID,
 		&pending.APIKeyCiphertext, &pendingCreatedAt,
 	); err != nil {
 		if err == sql.ErrNoRows {
@@ -135,6 +136,7 @@ func scanPendingAliasAPIKey(scanner rowScanner) (domain.PendingAliasAPIKey, erro
 		return domain.PendingAliasAPIKey{}, fmt.Errorf("scan pending automatic alias key: invalid mailbox UID state")
 	}
 	alias.Enabled = enabled
+	alias.AccountReceiveMode = domain.NormalizeReceiveMode(alias.AccountReceiveMode)
 	if groupID.Valid {
 		value := groupID.Int64
 		if value < 1 {

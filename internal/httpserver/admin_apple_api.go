@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"icloud-api/internal/apple"
+	"icloud-api/internal/applenative"
 	"icloud-api/internal/domain"
 	"icloud-api/internal/hmesync"
 	"icloud-api/internal/store"
@@ -26,6 +28,10 @@ type HMESyncService interface {
 	DeleteAlias(context.Context, int64) error
 }
 
+type HMESyncKeepAliveService interface {
+	KeepAliveAccountSession(context.Context, int64) error
+}
+
 // HMEBatchDeletionService is optional so existing embedders that implement
 // HMESyncService remain source-compatible. The production HME service
 // implements it and reports each item's result independently.
@@ -33,10 +39,18 @@ type HMEBatchDeletionService interface {
 	DeleteAliases(context.Context, []int64) ([]hmesync.AliasDeletionOutcome, error)
 }
 
+type HMENativeAliasManagementService interface {
+	HasNativeHME(context.Context, int64) (bool, error)
+	PatchAliasMetadata(context.Context, int64, *string, *string) error
+	DeactivateAlias(context.Context, int64) error
+	ReactivateAlias(context.Context, int64) error
+}
+
 type adminAPIAppleAuthRequest struct {
-	AppleID  string `json:"apple_id"`
-	Password string `json:"password"`
-	Region   string `json:"region"`
+	AppleID            string `json:"apple_id"`
+	Password           string `json:"password"`
+	Region             string `json:"region"`
+	UseLocalDeviceCode bool   `json:"use_local_device_code,omitempty"`
 }
 
 type adminAPIAppleVerifyRequest struct {
@@ -67,6 +81,7 @@ type adminAPIAppleAuthResultDTO struct {
 }
 
 type adminAPIAppleSyncSummaryDTO struct {
+	DirectorySource       string `json:"directory_source"`
 	Total                 int    `json:"total"`
 	CreatedCount          int    `json:"created_count"`
 	ExistingCount         int    `json:"existing_count"`
@@ -87,9 +102,10 @@ type adminAPIAppleCreatedAliasDTO struct {
 
 type adminAPIAppleSyncResultDTO struct {
 	adminAPIAccountDetailDTO
-	Summary     adminAPIAppleSyncSummaryDTO    `json:"summary"`
-	Created     []adminAPIAppleCreatedAliasDTO `json:"created"`
-	DetailStale bool                           `json:"detail_stale,omitempty"`
+	DirectorySource string                         `json:"directory_source"`
+	Summary         adminAPIAppleSyncSummaryDTO    `json:"summary"`
+	Created         []adminAPIAppleCreatedAliasDTO `json:"created"`
+	DetailStale     bool                           `json:"detail_stale,omitempty"`
 }
 
 func (s *Server) adminAPIStartAppleAuth(c *gin.Context) {
@@ -117,14 +133,39 @@ func (s *Server) adminAPIStartAppleAuth(c *gin.Context) {
 	}
 
 	adminSession := mustSession(c)
-	if s.hmeSync == nil {
+	if input.UseLocalDeviceCode && !s.adminAPIRequireAccountPermission(c, accountID, adminPermissionApproveSignin) {
+		input.Password = ""
+		return
+	}
+	hme := s.hmeSyncSnapshot()
+	if hme == nil {
 		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "apple_auth_start", adminAPIAppleServiceUnavailable())
 		return
 	}
-	result, err := s.hmeSync.StartAuth(
-		c.Request.Context(), adminSession.AdminID, accountID,
-		input.AppleID, input.Password, apple.Region(input.Region),
+	var (
+		result hmesync.AuthResult
+		err    error
 	)
+	if input.UseLocalDeviceCode {
+		if withOpts, ok := hme.(interface {
+			StartAuthWithOptions(context.Context, int64, int64, string, string, apple.Region, bool) (hmesync.AuthResult, error)
+		}); ok {
+			result, err = withOpts.StartAuthWithOptions(
+				c.Request.Context(), adminSession.AdminID, accountID,
+				input.AppleID, input.Password, apple.Region(input.Region), true,
+			)
+		} else {
+			result, err = hme.StartAuth(
+				c.Request.Context(), adminSession.AdminID, accountID,
+				input.AppleID, input.Password, apple.Region(input.Region),
+			)
+		}
+	} else {
+		result, err = hme.StartAuth(
+			c.Request.Context(), adminSession.AdminID, accountID,
+			input.AppleID, input.Password, apple.Region(input.Region),
+		)
+	}
 	input.Password = ""
 	if err != nil {
 		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "apple_auth_start", classifyAdminAPIAppleError(err))
@@ -162,14 +203,15 @@ func (s *Server) adminAPIVerifyAppleAuth(c *gin.Context) {
 	}
 
 	adminSession := mustSession(c)
-	if s.hmeSync == nil {
+	hme := s.hmeSyncSnapshot()
+	if hme == nil {
 		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "apple_auth_verify", adminAPIAppleServiceUnavailable())
 		return
 	}
 	var result hmesync.AuthResult
 	var err error
 	if input.Method != "" {
-		service, ok := s.hmeSync.(interface {
+		service, ok := hme.(interface {
 			VerifyAuthWithMethod(context.Context, int64, int64, string, string, string, int64) (hmesync.AuthResult, error)
 		})
 		if !ok {
@@ -182,7 +224,7 @@ func (s *Server) adminAPIVerifyAppleAuth(c *gin.Context) {
 		}
 		result, err = service.VerifyAuthWithMethod(c.Request.Context(), adminSession.AdminID, accountID, input.ChallengeID, input.Code, input.Method, phoneID)
 	} else {
-		result, err = s.hmeSync.VerifyAuth(c.Request.Context(), adminSession.AdminID, accountID, input.ChallengeID, input.Code)
+		result, err = hme.VerifyAuth(c.Request.Context(), adminSession.AdminID, accountID, input.ChallengeID, input.Code)
 	}
 	input.Code = ""
 	if err != nil {
@@ -204,11 +246,12 @@ func (s *Server) adminAPIClearAppleAuth(c *gin.Context) {
 		return
 	}
 	adminSession := mustSession(c)
-	if s.hmeSync == nil {
+	hme := s.hmeSyncSnapshot()
+	if hme == nil {
 		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "apple_session_clear", adminAPIAppleServiceUnavailable())
 		return
 	}
-	if err := s.hmeSync.ClearAuth(c.Request.Context(), accountID); err != nil {
+	if err := hme.ClearAuth(c.Request.Context(), accountID); err != nil {
 		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "apple_session_clear", classifyAdminAPIAppleError(err))
 		return
 	}
@@ -222,33 +265,44 @@ func (s *Server) adminAPISyncAppleAliases(c *gin.Context) {
 		return
 	}
 	adminSession := mustSession(c)
-	if s.hmeSync == nil {
+	hme := s.hmeSyncSnapshot()
+	if hme == nil {
 		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "sync_hme_aliases", adminAPIAppleServiceUnavailable())
 		return
 	}
-	detail, err := s.adminAPIAccountDetail(c.Request.Context(), accountID)
+	// Keep the fallback's credential snapshot separate from the final response
+	// while preserving request and administrator grant context.
+	fallbackPublication := cloneAdminContextForIsolatedPublication(c)
+	detail, err := s.adminAPIAccountDetail(c.Request.Context(), accountID, fallbackPublication)
 	if err != nil {
 		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "sync_hme_aliases", classifyAdminAPIAppleError(err))
 		return
 	}
-	result, err := s.hmeSync.SyncAliases(c.Request.Context(), accountID)
+	result, err := hme.SyncAliases(c.Request.Context(), accountID)
 	if err != nil {
 		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "sync_hme_aliases", classifyAdminAPIAppleError(err))
 		return
 	}
-	created, err := s.adminAPIAppleCreatedAliases(result.Created)
+	created, err := s.adminAPIAppleCreatedAliases(result.Created, c)
 	if err != nil {
 		s.writeAdminAPIInternalError(c, err)
 		return
 	}
 	detailStale := false
-	if refreshed, refreshErr := s.adminAPIAccountDetail(c.Request.Context(), accountID); refreshErr == nil {
+	finalPublication := cloneAdminContextForIsolatedPublication(c)
+	if refreshed, refreshErr := s.adminAPIAccountDetail(c.Request.Context(), accountID, finalPublication); refreshErr == nil {
 		detail = refreshed
 	} else {
 		detailStale = true
+		finalPublication = fallbackPublication
 		s.logger.Warn("Apple 隐私邮箱同步成功后刷新账户详情失败，使用同步前快照",
 			"request_id", requestID(c),
 		)
+	}
+	if v, ok := finalPublication.Get(publicationAliasesKey); ok {
+		for _, alias := range v.(map[int64]domain.Alias) {
+			s.rememberPublicationAlias(c, alias)
+		}
 	}
 	detail.AppleSession = adminAPIAppleSessionFromInfo(result.Session)
 	summary := adminAPIAppleSyncSummary(result.Summary)
@@ -261,10 +315,29 @@ func (s *Server) adminAPISyncAppleAliases(c *gin.Context) {
 	s.audit(c, &adminSession.AdminID, adminSession.Username, "sync_hme_aliases", "account", strconv.FormatInt(accountID, 10), "success", auditDetail)
 	writeAdminAPIData(c, http.StatusOK, adminAPIAppleSyncResultDTO{
 		adminAPIAccountDetailDTO: detail,
+		DirectorySource:          result.DirectorySource,
 		Summary:                  summary,
 		Created:                  created,
 		DetailStale:              detailStale,
 	})
+}
+
+// cloneAdminContextForIsolatedPublication builds a detached gin.Context that
+// carries the caller's request and administrator session/grant keys so account
+// detail authorization works without leaking credential publication keys back
+// onto the outer request.
+func cloneAdminContextForIsolatedPublication(c *gin.Context) *gin.Context {
+	isolated := &gin.Context{}
+	if c == nil {
+		return isolated
+	}
+	isolated.Request = c.Request
+	for _, key := range []string{sessionKey, adminGrantSnapshotKey, "admin_grant_repository", requestIDKey} {
+		if value, exists := c.Get(key); exists {
+			isolated.Set(key, value)
+		}
+	}
+	return isolated
 }
 
 func (s *Server) adminAPIAppleAccountExists(c *gin.Context, accountID int64) bool {
@@ -281,12 +354,13 @@ func (s *Server) adminAPIAppleAccountExists(c *gin.Context, accountID int64) boo
 }
 
 func (s *Server) adminAPIAppleSession(ctx context.Context, accountID int64) (*adminAPIAppleSessionDTO, error) {
-	if s.hmeSync == nil {
+	hme := s.hmeSyncSnapshot()
+	if hme == nil {
 		return nil, nil
 	}
-	info, err := s.hmeSync.GetSession(ctx, accountID)
+	info, err := hme.GetSession(ctx, accountID)
 	if err == nil {
-		return adminAPIAppleSessionFromInfo(info), nil
+		return adminAPIAppleSessionFromInfoAt(info, s.now()), nil
 	}
 	if errors.Is(err, hmesync.ErrLoginRequired) {
 		return &adminAPIAppleSessionDTO{Status: hmesync.StatusLoginRequired}, nil
@@ -298,6 +372,17 @@ func (s *Server) adminAPIAppleSession(ctx context.Context, accountID int64) (*ad
 }
 
 func adminAPIAppleSessionFromInfo(info hmesync.SessionInfo) *adminAPIAppleSessionDTO {
+	return adminAPIAppleSessionFromInfoAt(info, time.Now())
+}
+
+func adminAPIFutureTime(value *time.Time, now time.Time) *string {
+	if value == nil || !value.After(now) {
+		return nil
+	}
+	return adminAPIOptionalTime(value)
+}
+
+func adminAPIAppleSessionFromInfoAt(info hmesync.SessionInfo, now time.Time) *adminAPIAppleSessionDTO {
 	status := info.Status
 	if status == "" {
 		status = hmesync.StatusLoginRequired
@@ -310,7 +395,7 @@ func adminAPIAppleSessionFromInfo(info hmesync.SessionInfo) *adminAPIAppleSessio
 		ExpiresAt:       adminAPIOptionalTime(info.ExpiresAt),
 		Health:          info.Health,
 		LastRefreshedAt: adminAPIOptionalTime(info.LastRefreshedAt),
-		NextRefreshAt:   adminAPIOptionalTime(info.NextRefreshAt),
+		NextRefreshAt:   adminAPIFutureTime(info.NextRefreshAt, now),
 		NextRetryAt:     adminAPIOptionalTime(info.NextRetryAt),
 		RefreshFailures: info.RefreshFailures,
 	}
@@ -351,6 +436,7 @@ func adminAPISixDigitCode(code string) bool {
 
 func adminAPIAppleSyncSummary(summary hmesync.SyncSummary) adminAPIAppleSyncSummaryDTO {
 	return adminAPIAppleSyncSummaryDTO{
+		DirectorySource:       summary.DirectorySource,
 		Total:                 summary.Total,
 		CreatedCount:          summary.CreatedCount,
 		ExistingCount:         summary.ExistingCount,
@@ -364,10 +450,10 @@ func adminAPIAppleSyncSummary(summary hmesync.SyncSummary) adminAPIAppleSyncSumm
 	}
 }
 
-func (s *Server) adminAPIAppleCreatedAliases(created []hmesync.CreatedAlias) ([]adminAPIAppleCreatedAliasDTO, error) {
+func (s *Server) adminAPIAppleCreatedAliases(created []hmesync.CreatedAlias, contexts ...*gin.Context) ([]adminAPIAppleCreatedAliasDTO, error) {
 	result := make([]adminAPIAppleCreatedAliasDTO, 0, len(created))
 	for _, item := range created {
-		alias, err := s.adminAPIAliasFromDomain(item.Alias)
+		alias, err := s.adminAPIAliasFromDomain(item.Alias, contexts...)
 		if err != nil {
 			return nil, err
 		}
@@ -393,6 +479,7 @@ type adminAPIAppleError struct {
 	UpstreamServiceCode       string
 	AccountFailureDiagnostics *apple.AccountFailureDiagnostics
 	WebSessionDiagnostics     *apple.WebSessionDiagnostics
+	AccountActionDiagnostics  *apple.AccountActionDiagnostics
 }
 
 func adminAPIAppleServiceUnavailable() adminAPIAppleError {
@@ -412,17 +499,50 @@ func classifyAdminAPIAppleError(err error) (result adminAPIAppleError) {
 			result.UpstreamServiceCode = upstream.ServiceCode
 			result.AccountFailureDiagnostics = upstream.AccountFailure
 			result.WebSessionDiagnostics = upstream.WebSession
+			result.AccountActionDiagnostics = upstream.AccountAction
+			if result.Code == hmesync.CodeAccountActionRequired && upstream.AccountAction != nil {
+				switch upstream.AccountAction.Reason {
+				case "terms_update":
+					result.Message = "Apple 账户需要确认更新后的 iCloud 条款，完成后可继续连接"
+				case "account_repair":
+					result.Message = "Apple 账户需要完成账户修复，处理后可继续连接"
+				}
+			}
 		}
 	}()
 	if errors.Is(err, context.DeadlineExceeded) {
 		return adminAPIAppleError{Status: http.StatusGatewayTimeout, Code: hmesync.CodeUpstreamError, Message: "Apple 服务响应超时，请稍后再试"}
+	}
+	if apiErr, ok := classifyAppleAntiBanError(err); ok {
+		return apiErr
+	}
+	var budgetErr *store.AppleCreationBudgetError
+	if errors.As(err, &budgetErr) {
+		secs := int64((budgetErr.RetryDelay() + time.Second - 1) / time.Second)
+		if secs < 1 {
+			secs = 1
+		}
+		return adminAPIAppleError{
+			Status:  http.StatusTooManyRequests,
+			Code:    "APPLE_CREATION_BUDGET_WAIT",
+			Message: "创建间隔冷却中，请约 " + strconv.FormatInt(secs, 10) + " 秒后再试",
+		}
+	}
+	if errors.Is(err, applenative.ErrRateLimited) {
+		return adminAPIAppleError{Status: http.StatusTooManyRequests, Code: hmesync.CodeRateLimited, Message: "Apple 请求过于频繁，请稍后再试"}
+	}
+	if errors.Is(err, applenative.ErrNativeSessionExpired) {
+		return adminAPIAppleError{Status: http.StatusConflict, Code: hmesync.CodeSessionExpired, Message: "Apple 原生会话已过期，请刷新或重新登录"}
+	}
+	if errors.Is(err, applenative.ErrRiskBlocked) {
+		return adminAPIAppleError{Status: http.StatusUnprocessableEntity, Code: hmesync.CodeSignInRestricted, Message: appleSignInRestrictedMessage}
 	}
 	code := hmesync.Code(err)
 	if code == "" {
 		switch {
 		case errors.Is(err, hmesync.ErrLoginRequired):
 			code = hmesync.CodeLoginRequired
-		case errors.Is(err, hmesync.ErrSessionExpired):
+		case errors.Is(err, hmesync.ErrSessionExpired), errors.Is(err, apple.ErrInvalidSession):
 			code = hmesync.CodeSessionExpired
 		case errors.Is(err, hmesync.ErrCredentialsInvalid):
 			code = hmesync.CodeCredentialsInvalid
@@ -430,10 +550,18 @@ func classifyAdminAPIAppleError(err error) (result adminAPIAppleError) {
 			code = hmesync.CodeVerificationInvalid
 		case errors.Is(err, hmesync.ErrFlowExpired):
 			code = hmesync.CodeFlowExpired
+		case errors.Is(err, apple.ErrSignInRestricted), errors.Is(err, applenative.ErrSignInRestricted):
+			code = hmesync.CodeSignInRestricted
+		case errors.Is(err, apple.ErrAccountLocked), errors.Is(err, applenative.ErrAccountLocked):
+			code = hmesync.CodeAccountLocked
+		case errors.Is(err, applenative.ErrAccountRepairRequired):
+			code = hmesync.CodeAccountActionRequired
 		case errors.Is(err, apple.ErrHMEAuthentication):
 			code = hmesync.CodeHMEAuthentication
 		case errors.Is(err, hmesync.ErrAccountActionRequired):
 			code = hmesync.CodeAccountActionRequired
+		case errors.Is(err, hmesync.ErrHMEConnectionRetryWait):
+			code = hmesync.CodeConnectionRetryWait
 		case errors.Is(err, hmesync.ErrRateLimited):
 			code = hmesync.CodeRateLimited
 		case errors.Is(err, hmesync.ErrAliasCapacity):
@@ -463,13 +591,21 @@ func classifyAdminAPIAppleError(err error) (result adminAPIAppleError) {
 		}
 		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "Apple 账户验证已通过，但隐藏邮箱目录服务未接受此会话" + status + "。登录状态已保留，请先在对应区域的 iCloud 网页确认隐藏邮箱可以打开，再同步目录；区域与认证信息的诊断见该请求编号的操作日志"}
 	case hmesync.CodeHMEUnavailable:
-		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "Apple 登录已完成，但该会话未返回隐藏邮箱服务入口；请检查此账户的 iCloud+ 与网页版隐藏邮箱是否已开通。登录状态已保留"}
+		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "Apple 登录已完成，但该账户当前未返回隐藏邮箱服务入口；请检查此账户是否已开通 iCloud+（或已加入共享 iCloud+ 家庭组）并启用隐藏邮箱。登录状态已保留"}
 	case hmesync.CodeLoginRequired:
 		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "请先连接 Apple 账户"}
+	case hmesync.CodeAccountLoginRequired:
+		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "请先登录 Apple Account 新通道"}
+	case hmesync.CodeAccountSessionExpired:
+		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "Apple Account 管理会话已过期，请重新登录新通道"}
 	case hmesync.CodeSessionExpired:
 		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "Apple 会话已过期，请重新登录"}
 	case hmesync.CodeCredentialsInvalid:
 		return adminAPIAppleError{Status: http.StatusUnprocessableEntity, Code: code, Message: "Apple ID 或密码不正确"}
+	case hmesync.CodeSignInRestricted:
+		return adminAPIAppleError{Status: http.StatusUnprocessableEntity, Code: code, Message: appleSignInRestrictedMessage}
+	case hmesync.CodeAccountLocked:
+		return adminAPIAppleError{Status: http.StatusUnprocessableEntity, Code: code, Message: "该 Apple ID 因安全保护已被 Apple 临时锁定（错误码 -20209/-20210），系统已自动暂停重试；请先前往 iforgot.apple.com 或 appleid.apple.com 解锁后再试"}
 	case hmesync.CodeVerificationInvalid:
 		return adminAPIAppleError{Status: http.StatusUnprocessableEntity, Code: code, Message: "验证码不正确，请重新输入"}
 	case hmesync.CodePhoneSelectionRequired:
@@ -480,6 +616,8 @@ func classifyAdminAPIAppleError(err error) (result adminAPIAppleError) {
 		return adminAPIAppleError{Status: http.StatusGone, Code: code, Message: "验证流程已过期，请重新登录"}
 	case hmesync.CodeAccountActionRequired:
 		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "Apple 账户需要完成条款确认或其他账户操作，请前往 Apple 官网处理后重试"}
+	case hmesync.CodeConnectionRetryWait:
+		return adminAPIAppleError{Status: http.StatusTooManyRequests, Code: code, Message: "Apple 通道自动重登冷却中，请稍后重试"}
 	case hmesync.CodeRateLimited:
 		return adminAPIAppleError{Status: http.StatusTooManyRequests, Code: code, Message: "Apple 请求过于频繁，请稍后再试"}
 	case hmesync.CodeAliasCapacity:
@@ -494,11 +632,35 @@ func classifyAdminAPIAppleError(err error) (result adminAPIAppleError) {
 		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "隐私邮箱已属于其他主号"}
 	default:
 		var upstream *apple.Error
+		if errors.As(err, &upstream) && (upstream.StatusCode == http.StatusServiceUnavailable || upstream.StatusCode == http.StatusTooManyRequests) {
+			return adminAPIAppleError{
+				Status:  http.StatusTooManyRequests,
+				Code:    hmesync.CodeRateLimited,
+				Message: "Apple 登录认证服务暂时繁忙或触发临时频率保护（HTTP " + strconv.Itoa(upstream.StatusCode) + "），请间隔几分钟后再试",
+			}
+		}
 		if errors.As(err, &upstream) && strings.HasPrefix(upstream.Op, "request sms two-factor code") {
 			return adminAPIAppleError{Status: http.StatusBadGateway, Code: hmesync.CodeUpstreamError, Message: "Apple 未确认短信验证码发送成功，请稍后重试；本次不会自动重复发送"}
 		}
 		if errors.As(err, &upstream) && strings.HasPrefix(upstream.Op, "request device two-factor code") {
 			return adminAPIAppleError{Status: http.StatusBadGateway, Code: hmesync.CodeUpstreamError, Message: "Apple 未确认设备验证码发送成功，请检查受信任设备或使用手机号短信验证"}
+		}
+		if errors.As(err, &upstream) && upstream != nil {
+			if upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError &&
+				upstream.StatusCode != http.StatusRequestTimeout && upstream.StatusCode != http.StatusTooManyRequests {
+				return adminAPIAppleError{
+					Status:  http.StatusUnprocessableEntity,
+					Code:    hmesync.CodeUpstreamError,
+					Message: "Apple 拒绝了本次请求（HTTP " + strconv.Itoa(upstream.StatusCode) + "），请检查账号状态或操作日志",
+				}
+			}
+			if upstream.StatusCode == http.StatusOK && upstream.Kind == apple.ErrService && adminAppleServiceCode(upstream.ServiceCode) != "" {
+				return adminAPIAppleError{
+					Status:  http.StatusUnprocessableEntity,
+					Code:    hmesync.CodeUpstreamError,
+					Message: "Apple 未接受此次操作，请检查账号状态或操作日志",
+				}
+			}
 		}
 		return adminAPIAppleError{Status: http.StatusBadGateway, Code: hmesync.CodeUpstreamError, Message: "Apple 服务暂时异常，请稍后再试"}
 	}
@@ -523,10 +685,15 @@ func (s *Server) adminAPIFinishAppleFailure(
 		"upstream_status", apiErr.UpstreamStatus,
 		"upstream_service_code", apiErr.UpstreamServiceCode,
 		"account_failure_diagnostics", apiErr.AccountFailureDiagnostics,
+		"account_action_diagnostics", apiErr.AccountActionDiagnostics,
 		"hme_request_diagnostics", diagnostics,
 		"request_id", requestID(c),
 	)
 	s.audit(c, &adminSession.AdminID, adminSession.Username, action, "account", strconv.FormatInt(accountID, 10), "failed", apiErr.Code)
+	if apiErr.AccountActionDiagnostics != nil {
+		writeErrorEnvelopeEx(c, apiErr.Status, apiErr.Code, apiErr.Message, errorEnvelopeOptions{ErrorExtra: gin.H{"account_action": apiErr.AccountActionDiagnostics}})
+		return
+	}
 	writeAdminAPIError(c, apiErr.Status, apiErr.Code, apiErr.Message)
 }
 

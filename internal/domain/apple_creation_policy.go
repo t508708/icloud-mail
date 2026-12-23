@@ -5,8 +5,11 @@ import (
 	"time"
 )
 
-// Background creation and manual probes use independent per-account budgets.
+// Background, manual, and probe creations share the same per-account hourly/daily budget ledger.
 const (
+	// Only confirmed, enabled aliases count towards the scheduler stop limit.
+	AutoCreationAliasLimit = 750
+
 	AppleAccountCreationHourlyLimit  = 19
 	ICloudWebCreationHourlyLimit     = 4
 	ICloudWebOnlyCreationHourlyLimit = 5
@@ -15,8 +18,8 @@ const (
 	AppleCreationDailyLimit  = 24 * AppleCreationHourlyLimit
 	AppleCreationMinInterval = 2 * time.Minute
 
-	AppleCreationProbeHourlyLimit  = 25
-	AppleCreationProbeDailyLimit   = 24 * AppleCreationProbeHourlyLimit
+	AppleCreationProbeHourlyLimit  = AppleCreationHourlyLimit
+	AppleCreationProbeDailyLimit   = AppleCreationDailyLimit
 	AppleCreationRateLimitCooldown = time.Hour
 )
 
@@ -24,6 +27,7 @@ type scheduledCreationChannelKey struct{}
 type webOnlyCreationKey struct{}
 
 type CreationChannelAvailability struct {
+	AppleNative  bool
 	AppleAccount bool
 	ICloudWeb    bool
 }
@@ -37,6 +41,13 @@ func WebOnlyCreationSlot(slot int) bool {
 func WithWebOnlyCreation(ctx context.Context) context.Context {
 	ctx = context.WithValue(ctx, scheduledCreationChannelKey{}, "icloud_web")
 	return context.WithValue(ctx, webOnlyCreationKey{}, true)
+}
+
+func WithNativeCreation(ctx context.Context) context.Context {
+	if ScheduledCreationChannel(ctx) != "" {
+		return ctx
+	}
+	return context.WithValue(ctx, scheduledCreationChannelKey{}, ReceiveModeNative)
 }
 
 func WebOnlyCreation(ctx context.Context) bool {

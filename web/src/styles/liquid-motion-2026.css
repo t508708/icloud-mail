@@ -1,0 +1,931 @@
+/* ==========================================================================
+   Wave 22 — Motion Learning Pack (Batch 1 + Batch 2, Single Source of Truth)
+   Inherits Stage 3 Spring & Duration Tokens from liquid-glass.css.
+   Rules:
+   - Zero infinite ambient animations (only event-driven / active-loading states)
+   - List/table rows: transform & opacity ONLY (zero backdrop-filter)
+   - No pointer spotlight (explicitly excluded)
+   - Full prefers-reduced-motion & data-lg-quality="lite" graceful degradation
+   ========================================================================== */
+
+:root {
+  --lg-motion-skeleton-dur: 1350ms;
+  --lg-motion-copy-hold: 1200ms;
+  --lg-motion-hold-dur: 950ms;
+  --lg-motion-bell-dur: 540ms;
+  --lg-motion-island-dur: 260ms;
+  --lg-motion-theme-ripple-dur: 420ms;
+  --lg-motion-shared-dur: 300ms;
+  --lg-motion-wave-dur: 520ms;
+  --lg-motion-drawer-dur: 240ms;
+  --lg-motion-route-leave-dur: 36ms;
+  --lg-motion-route-enter-dur: 120ms;
+
+  --lg-skeleton-surface: rgba(255, 255, 255, 0.42);
+  --lg-skeleton-border: rgba(148, 178, 218, 0.24);
+  --lg-skeleton-shimmer: linear-gradient(
+    105deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.72) 50%,
+    transparent 80%
+  );
+
+  --lg-switch-glass-off: linear-gradient(160deg, rgba(148, 163, 184, 0.30), rgba(148, 163, 184, 0.18));
+  --lg-switch-glass-on: linear-gradient(145deg, #2ecc71 0%, #34c759 55%, #1fb865 100%);
+  --lg-switch-thumb-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.98) 0%, rgba(238, 246, 255, 0.92) 100%);
+  --lg-switch-border-off: rgba(148, 163, 184, 0.34);
+  --lg-switch-border-on: rgba(52, 199, 89, 0.48);
+
+  --lg-liquid-track-bg: rgba(255, 255, 255, 0.38);
+  --lg-liquid-track-border: rgba(148, 178, 218, 0.28);
+  --lg-liquid-fill-primary: linear-gradient(95deg, rgba(37, 99, 235, 0.86) 0%, rgba(56, 189, 248, 0.90) 100%);
+  --lg-liquid-fill-ok: linear-gradient(95deg, rgba(16, 185, 129, 0.86) 0%, rgba(52, 211, 153, 0.90) 100%);
+  --lg-liquid-fill-warn: linear-gradient(95deg, rgba(245, 158, 11, 0.88) 0%, rgba(251, 191, 36, 0.92) 100%);
+  --lg-liquid-fill-err: linear-gradient(95deg, rgba(239, 68, 68, 0.88) 0%, rgba(248, 113, 113, 0.92) 100%);
+
+  --lg-island-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.78) 0%, rgba(236, 245, 255, 0.64) 100%);
+  --lg-island-border: rgba(148, 182, 228, 0.38);
+  --lg-island-shadow: 0 8px 22px -10px rgba(37, 99, 235, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+
+  --lg-slider-track: rgba(148, 163, 184, 0.24);
+  --lg-slider-fill: linear-gradient(90deg, #2563eb 0%, #38bdf8 100%);
+  --lg-slider-bubble-bg: rgba(15, 23, 42, 0.88);
+  --lg-slider-bubble-fg: #f8fafc;
+}
+
+html:is(.dark, [data-theme="dark"]) {
+  --lg-skeleton-surface: rgba(44, 62, 94, 0.42);
+  --lg-skeleton-border: rgba(148, 184, 236, 0.16);
+  --lg-skeleton-shimmer: linear-gradient(
+    105deg,
+    transparent 20%,
+    rgba(196, 224, 255, 0.18) 50%,
+    transparent 80%
+  );
+
+  --lg-switch-glass-off: linear-gradient(160deg, rgba(71, 85, 105, 0.50), rgba(30, 41, 59, 0.54));
+  --lg-switch-glass-on: linear-gradient(145deg, #22c55e 0%, #16a34a 100%);
+  --lg-switch-thumb-bg: linear-gradient(155deg, rgba(241, 245, 249, 0.96) 0%, rgba(203, 213, 225, 0.90) 100%);
+  --lg-switch-border-off: rgba(148, 178, 218, 0.22);
+  --lg-switch-border-on: rgba(74, 222, 128, 0.42);
+
+  --lg-liquid-track-bg: rgba(15, 23, 42, 0.46);
+  --lg-liquid-track-border: rgba(148, 184, 236, 0.18);
+
+  --lg-island-bg: linear-gradient(155deg, rgba(28, 42, 70, 0.86) 0%, rgba(16, 26, 48, 0.82) 100%);
+  --lg-island-border: rgba(148, 184, 236, 0.26);
+  --lg-island-shadow: 0 10px 26px -10px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(214, 234, 255, 0.18);
+
+  --lg-slider-track: rgba(148, 163, 184, 0.22);
+  --lg-slider-bubble-bg: rgba(241, 245, 249, 0.92);
+  --lg-slider-bubble-fg: #0f172a;
+}
+
+/* ==========================================================================
+   [16] Glass Skeleton Shimmer (Active Loading Only — Unmounted When Loaded)
+   ========================================================================== */
+@keyframes lg-glass-skeleton-sweep {
+  0% { transform: translate3d(-110%, 0, 0); }
+  100% { transform: translate3d(110%, 0, 0); }
+}
+
+.lg-glass-skeleton {
+  display: grid;
+  gap: 12px;
+  width: 100%;
+}
+
+.lg-glass-skeleton__bar,
+.lg-glass-skeleton__card,
+.admin-shell .el-skeleton__item {
+  position: relative;
+  overflow: hidden;
+  background: var(--lg-skeleton-surface) !important;
+  border: 1px solid var(--lg-skeleton-border);
+  border-radius: var(--lg-radius-sm, 10px);
+}
+
+.lg-glass-skeleton__bar::after,
+.lg-glass-skeleton__card::after,
+.admin-shell .el-skeleton.is-animated .el-skeleton__item::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--lg-skeleton-shimmer);
+  transform: translate3d(-110%, 0, 0);
+  animation: lg-glass-skeleton-sweep var(--lg-motion-skeleton-dur) var(--lg-ease-smooth, cubic-bezier(0.25, 0.9, 0.3, 1)) infinite;
+  will-change: transform;
+  pointer-events: none;
+}
+
+/* Suppress Element Plus default background-position gradient animation in favor of GPU transform sweep */
+.admin-shell .el-skeleton.is-animated .el-skeleton__item {
+  animation: none !important;
+  background-image: none !important;
+}
+
+/* ==========================================================================
+   [01] Liquid Droplet Switch (Unified across all 17 <el-switch> instances)
+   Zero backdrop-filter so table/list rows stay 100% compliant with perf redline
+   ========================================================================== */
+.admin-shell .el-switch {
+  --el-switch-on-color: #34c759;
+  --el-switch-off-color: rgba(148, 163, 184, 0.28);
+}
+
+.admin-shell .el-switch .el-switch__core {
+  background: var(--lg-switch-glass-off) !important;
+  border: 1px solid var(--lg-switch-border-off) !important;
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.10), inset 0 -1px 0 rgba(255, 255, 255, 0.28);
+  transition:
+    background-color var(--lg-dur-morph, 240ms) var(--lg-ease-smooth),
+    border-color var(--lg-dur-morph, 240ms) var(--lg-ease-smooth),
+    box-shadow var(--lg-dur-morph, 240ms) var(--lg-ease-smooth);
+}
+
+.admin-shell .el-switch.is-checked .el-switch__core {
+  background: var(--lg-switch-glass-on) !important;
+  border-color: var(--lg-switch-border-on) !important;
+  box-shadow:
+    0 2px 10px -2px rgba(52, 199, 89, 0.38),
+    inset 0 1px 1px rgba(255, 255, 255, 0.42);
+}
+
+.admin-shell .el-switch .el-switch__action {
+  background: var(--lg-switch-thumb-bg) !important;
+  box-shadow:
+    0 2px 6px rgba(15, 23, 42, 0.18),
+    inset 0 1px 0.8px rgba(255, 255, 255, 0.92);
+  transform-origin: center center;
+  transition:
+    left var(--lg-dur-morph, 240ms) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1.12, 0.36, 1)),
+    transform var(--lg-dur-press, 110ms) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1.12, 0.36, 1)),
+    box-shadow var(--lg-dur-morph, 240ms) var(--lg-ease-smooth) !important;
+}
+
+.admin-shell .el-switch:not(.is-disabled):active .el-switch__action {
+  transform: scaleX(1.22) scaleY(0.90);
+}
+
+.admin-shell .el-switch.is-disabled .el-switch__core {
+  opacity: 0.52;
+  filter: grayscale(0.35);
+}
+
+/* ==========================================================================
+   [06] In-Place Copy Feedback Morph (Checkmark + Pill, 1.2s auto-restore)
+   ========================================================================== */
+@keyframes lg-copy-pop {
+  0% { transform: scale(0.90); }
+  55% { transform: scale(1.05); }
+  100% { transform: scale(1); }
+}
+
+.lg-copy-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(51, 84, 132, 0.22);
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.82), rgba(236, 244, 255, 0.64));
+  color: var(--lg-text-body, #1e3a5f);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 560;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.88),
+    0 1px 2px rgba(15, 23, 42, 0.05);
+  transition:
+    transform var(--lg-dur-press, 110ms) var(--lg-ease-overlay-spring),
+    background-color var(--lg-dur-state, 240ms) var(--lg-ease-smooth),
+    border-color var(--lg-dur-state, 240ms) var(--lg-ease-smooth),
+    color var(--lg-dur-state, 240ms) var(--lg-ease-smooth);
+}
+
+.lg-copy-btn:hover:not(:disabled):not(.is-copied) {
+  border-color: rgba(37, 99, 235, 0.44);
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.96), rgba(224, 239, 255, 0.86));
+  color: var(--primary, #1d4ed8);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 2px 6px rgba(37, 99, 235, 0.14);
+}
+
+.lg-copy-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.lg-copy-btn:focus-visible {
+  outline: 2px solid var(--focus-ring, rgba(37, 99, 235, 0.48));
+  outline-offset: 1px;
+}
+
+.lg-copy-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+html:is(.dark, [data-theme="dark"]) .lg-copy-btn {
+  border-color: rgba(148, 197, 255, 0.24);
+  background: linear-gradient(155deg, rgba(30, 48, 80, 0.72), rgba(17, 30, 52, 0.58));
+  color: var(--lg-text-body, #dbeafe);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    0 1px 3px rgba(2, 6, 23, 0.32);
+}
+
+html:is(.dark, [data-theme="dark"]) .lg-copy-btn:hover:not(:disabled):not(.is-copied) {
+  border-color: rgba(96, 165, 250, 0.56);
+  background: linear-gradient(155deg, rgba(37, 68, 118, 0.84), rgba(24, 48, 86, 0.74));
+  color: #eff6ff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 2px 8px rgba(59, 130, 246, 0.24);
+}
+
+.lg-copy-btn.is-copied {
+  color: #0f766e !important;
+  border-color: rgba(16, 185, 129, 0.48) !important;
+  background: linear-gradient(155deg, rgba(209, 250, 229, 0.88), rgba(167, 243, 208, 0.68)) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.82),
+    0 2px 6px rgba(16, 185, 129, 0.16) !important;
+  animation: lg-copy-pop 240ms var(--lg-ease-overlay-spring) 1;
+}
+
+html:is(.dark, [data-theme="dark"]) .lg-copy-btn.is-copied {
+  color: #6ee7b7 !important;
+  border-color: rgba(52, 211, 153, 0.44) !important;
+  background: linear-gradient(155deg, rgba(6, 78, 59, 0.72), rgba(4, 120, 87, 0.48)) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(167, 243, 208, 0.22),
+    0 2px 8px rgba(16, 185, 129, 0.22) !important;
+}
+
+.lg-copy-btn__icon,
+.lg-copy-btn__check {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+}
+
+/* ==========================================================================
+   [04] Press-and-Hold Charge Confirm Button (Dangerous Actions)
+   ========================================================================== */
+@keyframes lg-hold-cancel-shake {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  25% { transform: translate3d(-3px, 0, 0); }
+  75% { transform: translate3d(3px, 0, 0); }
+}
+
+.lg-hold-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  cursor: pointer;
+  border-radius: var(--lg-radius-sm, 10px);
+  padding: 7px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: #dc2626;
+  background: linear-gradient(155deg, rgba(254, 226, 226, 0.74), rgba(254, 202, 202, 0.48));
+  border: 1px solid rgba(239, 68, 68, 0.36);
+  transition:
+    transform var(--lg-dur-press, 110ms) var(--lg-ease-overlay-spring),
+    border-color var(--lg-dur-state, 240ms) var(--lg-ease-smooth),
+    background-color var(--lg-dur-state, 240ms) var(--lg-ease-smooth);
+}
+
+html:is(.dark, [data-theme="dark"]) .lg-hold-btn {
+  color: #fca5a5;
+  background: linear-gradient(155deg, rgba(127, 29, 29, 0.52), rgba(153, 27, 27, 0.34));
+  border-color: rgba(248, 113, 113, 0.38);
+}
+
+.lg-hold-btn--small {
+  padding: 5px 10px;
+  font-size: 12px;
+  border-radius: var(--lg-radius-xs, 8px);
+}
+
+.lg-hold-btn.is-holding {
+  transform: scale(0.975);
+  border-color: rgba(220, 38, 38, 0.72);
+}
+
+.lg-hold-btn.is-cancelled {
+  animation: lg-hold-cancel-shake 220ms var(--lg-ease-out) 1;
+}
+
+.lg-hold-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+  filter: grayscale(0.45);
+}
+
+.lg-hold-btn__fill {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, rgba(239, 68, 68, 0.24), rgba(220, 38, 38, 0.42));
+  transform-origin: left center;
+  transform: scaleX(var(--lg-hold-progress, 0));
+  pointer-events: none;
+}
+
+.lg-hold-btn__ring {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+  transform: rotate(-90deg);
+  position: relative;
+  z-index: 1;
+}
+
+.lg-hold-btn__label {
+  position: relative;
+  z-index: 1;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   [13] Upload / Submit Morph + [18] Segmented Batch Progress
+   ========================================================================== */
+.lg-morph-submit {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 128px;
+  min-height: 34px;
+  padding: 6px 16px;
+  border-radius: var(--lg-radius-pill, 999px);
+  border: 1px solid rgba(59, 130, 246, 0.46);
+  background: linear-gradient(145deg, #2563eb 0%, #3b82f6 100%);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  overflow: hidden;
+  transition:
+    min-width var(--lg-dur-morph, 240ms) var(--lg-ease-overlay-spring),
+    border-radius var(--lg-dur-morph, 240ms) var(--lg-ease-overlay-spring),
+    background var(--lg-dur-state, 240ms) var(--lg-ease-smooth),
+    transform var(--lg-dur-press, 110ms) var(--lg-ease-overlay-spring);
+}
+
+.lg-morph-submit:disabled {
+  opacity: 0.56;
+  cursor: not-allowed;
+}
+
+.lg-morph-submit.is-progress {
+  min-width: 172px;
+  background: linear-gradient(155deg, rgba(30, 64, 175, 0.88), rgba(37, 99, 235, 0.82));
+}
+
+.lg-morph-submit.is-done {
+  min-width: 118px;
+  border-color: rgba(16, 185, 129, 0.56);
+  background: linear-gradient(145deg, #059669 0%, #10b981 100%);
+}
+
+.lg-morph-submit__bar {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, rgba(147, 197, 253, 0.34), rgba(56, 189, 248, 0.48));
+  transform-origin: left center;
+  transition: transform var(--lg-dur-morph, 240ms) var(--lg-ease-smooth);
+  pointer-events: none;
+}
+
+.lg-morph-submit__content {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lg-seg-progress {
+  display: grid;
+  gap: 5px;
+  width: 100%;
+}
+
+.lg-seg-progress__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.lg-seg-progress__track {
+  display: grid;
+  gap: 3px;
+  width: 100%;
+}
+
+.lg-seg-progress__cell {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--lg-liquid-track-bg);
+  border: 1px solid var(--lg-liquid-track-border);
+  overflow: hidden;
+  position: relative;
+}
+
+.lg-seg-progress__fill {
+  height: 100%;
+  width: 100%;
+  background: var(--lg-liquid-fill-primary);
+  transform-origin: left center;
+  transition: transform var(--lg-dur-morph, 240ms) var(--lg-ease-overlay-spring);
+}
+
+.lg-seg-progress__cell.is-done .lg-seg-progress__fill {
+  background: var(--lg-liquid-fill-ok);
+}
+
+.lg-seg-progress__cell.is-failed .lg-seg-progress__fill {
+  background: var(--lg-liquid-fill-err);
+}
+
+/* ==========================================================================
+   [10] Notification Bell Swing + Badge Bounce (Event-Driven One-Shot ONLY)
+   ========================================================================== */
+@keyframes lg-bell-ring {
+  0% { transform: rotate(0deg); }
+  16% { transform: rotate(15deg); }
+  34% { transform: rotate(-13deg); }
+  52% { transform: rotate(9deg); }
+  70% { transform: rotate(-6deg); }
+  86% { transform: rotate(3deg); }
+  100% { transform: rotate(0deg); }
+}
+
+@keyframes lg-badge-pop {
+  0% { transform: scale(0.76); }
+  48% { transform: scale(1.24); }
+  100% { transform: scale(1); }
+}
+
+.lg-bell-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--lg-radius-pill, 999px);
+  border: 1px solid var(--lg-carrier-border, rgba(148, 178, 218, 0.30));
+  background: var(--lg-island-bg);
+  color: var(--lg-text-strong, #0f172a);
+  cursor: pointer;
+  transition: transform var(--lg-dur-press, 110ms) var(--lg-ease-overlay-spring), border-color var(--lg-dur-state, 240ms) var(--lg-ease-smooth);
+}
+
+html:is(.dark, [data-theme="dark"]) .lg-bell-btn {
+  color: #e2e8f0;
+}
+
+.lg-bell-btn:active {
+  transform: scale(0.93);
+}
+
+.lg-bell-btn__icon {
+  width: 16px;
+  height: 16px;
+  transform-origin: 50% 15%;
+}
+
+.lg-bell-btn.is-ringing .lg-bell-btn__icon {
+  animation: lg-bell-ring var(--lg-motion-bell-dur) var(--lg-ease-smooth) 1;
+}
+
+.lg-bell-btn__badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #ef4444;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 17px;
+  text-align: center;
+  box-shadow: 0 2px 6px rgba(239, 68, 68, 0.36);
+}
+
+.lg-bell-btn__badge.is-popping {
+  animation: lg-badge-pop 340ms var(--lg-ease-overlay-spring) 1;
+}
+
+/* ==========================================================================
+   [14] Liquid Fill Capacity Meter (One-Shot Wave Slosh on Change, Zero Loop)
+   ========================================================================== */
+@keyframes lg-liquid-slosh {
+  0% { transform: translate3d(-16%, 0, 0) scaleY(1); }
+  45% { transform: translate3d(8%, -1px, 0) scaleY(1.18); }
+  100% { transform: translate3d(0, 0, 0) scaleY(1); }
+}
+
+.lg-liquid-meter {
+  position: relative;
+  width: 100%;
+  height: 12px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--lg-liquid-track-bg);
+  border: 1px solid var(--lg-liquid-track-border);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.10);
+}
+
+.lg-liquid-meter--tall {
+  height: 16px;
+}
+
+.lg-liquid-meter__fill {
+  position: relative;
+  height: 100%;
+  min-width: 0;
+  border-radius: inherit;
+  background: var(--lg-liquid-fill-primary);
+  transition: width 360ms var(--lg-ease-overlay-spring);
+  overflow: hidden;
+}
+
+.lg-liquid-meter[data-tone="ok"] .lg-liquid-meter__fill { background: var(--lg-liquid-fill-ok); }
+.lg-liquid-meter[data-tone="warn"] .lg-liquid-meter__fill { background: var(--lg-liquid-fill-warn); }
+.lg-liquid-meter[data-tone="err"] .lg-liquid-meter__fill { background: var(--lg-liquid-fill-err); }
+
+.lg-liquid-meter__wave {
+  position: absolute;
+  inset: 0 -20% 0 -20%;
+  background:
+    radial-gradient(ellipse 36% 75% at 25% 15%, rgba(255, 255, 255, 0.46), transparent 70%),
+    radial-gradient(ellipse 36% 75% at 75% 15%, rgba(255, 255, 255, 0.34), transparent 70%);
+  pointer-events: none;
+}
+
+.lg-liquid-meter.is-sloshing .lg-liquid-meter__wave {
+  animation: lg-liquid-slosh var(--lg-motion-wave-dur) var(--lg-ease-smooth) 1;
+}
+
+/* ==========================================================================
+   [43] Circular Ripple Theme Switch (View Transitions API Progressive)
+   ========================================================================== */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-new(root) {
+  z-index: 2147483646;
+}
+
+::view-transition-old(root) {
+  z-index: 1;
+}
+
+/* ==========================================================================
+   [44] Shared Element Flight Ghost (Accounts List -> Account Detail)
+   ========================================================================== */
+.lg-shared-flight-ghost {
+  position: fixed;
+  z-index: 9998;
+  pointer-events: none;
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: var(--lg-radius-pill, 999px);
+  background: var(--lg-island-bg);
+  border: 1px solid var(--lg-island-border);
+  box-shadow: var(--lg-island-shadow);
+  color: var(--lg-text-strong, #0f172a);
+  font-size: 13px;
+  font-weight: 600;
+  will-change: transform, opacity;
+}
+
+html:is(.dark, [data-theme="dark"]) .lg-shared-flight-ghost {
+  color: #f1f5f9;
+}
+
+/* ==========================================================================
+   [55] Dynamic Status Island (Topbar Async Activity Morph Capsule)
+   ========================================================================== */
+.lg-dynamic-island {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  max-width: 148px;
+  padding: 0 12px;
+  border-radius: var(--lg-radius-pill, 999px);
+  border: 1px solid var(--lg-island-border);
+  background: var(--lg-island-bg);
+  box-shadow: var(--lg-island-shadow);
+  color: var(--lg-text-strong, #0f172a);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  overflow: hidden;
+  white-space: nowrap;
+  transition:
+    max-width var(--lg-motion-island-dur) var(--lg-ease-overlay-spring),
+    padding var(--lg-motion-island-dur) var(--lg-ease-overlay-spring),
+    border-color var(--lg-dur-state, 240ms) var(--lg-ease-smooth),
+    transform var(--lg-dur-press, 110ms) var(--lg-ease-overlay-spring);
+}
+
+html:is(.dark, [data-theme="dark"]) .lg-dynamic-island {
+  color: #f1f5f9;
+}
+
+.lg-dynamic-island.is-expanded {
+  max-width: 286px;
+  padding: 0 14px;
+  border-color: rgba(59, 130, 246, 0.48);
+}
+
+.lg-dynamic-island.is-done {
+  border-color: rgba(16, 185, 129, 0.56);
+}
+
+.lg-dynamic-island__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #3b82f6;
+  flex: 0 0 auto;
+}
+
+.lg-dynamic-island.is-done .lg-dynamic-island__dot {
+  background: #10b981;
+}
+
+.lg-dynamic-island__bar {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 2px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.24);
+  overflow: hidden;
+}
+
+.lg-dynamic-island__bar-fill {
+  height: 100%;
+  width: 100%;
+  background: var(--lg-liquid-fill-primary);
+  transform-origin: left center;
+  transition: transform var(--lg-dur-morph, 240ms) var(--lg-ease-smooth);
+}
+
+/* ==========================================================================
+   [47] Elastic Drawer Spring + [37] Elastic Slider
+   ========================================================================== */
+body .el-drawer-fade-enter-active .el-drawer.rtl,
+body .el-drawer-fade-enter-active .el-drawer.ltr,
+body .el-drawer-fade-enter-active .el-drawer.btt {
+  transition: transform var(--lg-motion-drawer-dur) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1.12, 0.36, 1)) !important;
+}
+
+body .el-drawer-fade-leave-active .el-drawer.rtl,
+body .el-drawer-fade-leave-active .el-drawer.ltr,
+body .el-drawer-fade-leave-active .el-drawer.btt {
+  transition: transform var(--lg-dur-overlay-exit, 170ms) var(--lg-ease-smooth) !important;
+}
+
+.lg-elastic-slider {
+  position: relative;
+  display: grid;
+  gap: 6px;
+  padding-top: 22px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.lg-elastic-slider__rail {
+  position: relative;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.lg-elastic-slider__track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--lg-slider-track);
+  overflow: hidden;
+  transition: transform var(--lg-dur-press, 110ms) var(--lg-ease-overlay-spring);
+}
+
+.lg-elastic-slider__fill {
+  height: 100%;
+  background: var(--lg-slider-fill);
+  border-radius: inherit;
+}
+
+.lg-elastic-slider__thumb {
+  position: absolute;
+  top: 50%;
+  width: 18px;
+  height: 18px;
+  margin-left: -9px;
+  margin-top: -9px;
+  border-radius: 999px;
+  background: var(--lg-switch-thumb-bg);
+  border: 1.5px solid rgba(59, 130, 246, 0.56);
+  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.24), inset 0 1px 0.8px rgba(255, 255, 255, 0.92);
+  transition: transform var(--lg-dur-press, 110ms) var(--lg-ease-overlay-spring);
+}
+
+.lg-elastic-slider.is-dragging .lg-elastic-slider__thumb {
+  transform: scale(1.18);
+}
+
+.lg-elastic-slider__bubble {
+  position: absolute;
+  top: 0;
+  transform: translate3d(-50%, 4px, 0) scale(0.86);
+  opacity: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--lg-slider-bubble-bg);
+  color: var(--lg-slider-bubble-fg);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  transition:
+    opacity 140ms var(--lg-ease-smooth),
+    transform 180ms var(--lg-ease-overlay-spring);
+}
+
+.lg-elastic-slider.is-dragging .lg-elastic-slider__bubble,
+.lg-elastic-slider:focus-within .lg-elastic-slider__bubble {
+  opacity: 1;
+  transform: translate3d(-50%, 0, 0) scale(1);
+}
+
+.lg-elastic-slider__ticks {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+
+.lg-elastic-slider__tick {
+  background: transparent;
+  border: 0;
+  padding: 0 3px;
+  color: inherit;
+  font-size: inherit;
+  cursor: pointer;
+}
+
+.lg-elastic-slider__tick.is-active {
+  color: var(--el-color-primary);
+  font-weight: 600;
+}
+
+/* ==========================================================================
+   [42] Drag Split Compare (Glass Tier / Theme Interactive Preview)
+   ========================================================================== */
+.lg-split-compare {
+  position: relative;
+  width: 100%;
+  height: 220px;
+  border-radius: var(--lg-radius-lg, 16px);
+  overflow: hidden;
+  border: 1px solid var(--lg-island-border);
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+
+.lg-split-compare__layer {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+
+.lg-split-compare__handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 0 12px rgba(15, 23, 42, 0.32);
+  cursor: ew-resize;
+  z-index: 4;
+}
+
+.lg-split-compare__knob {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 30px;
+  height: 30px;
+  margin: -15px 0 0 -15px;
+  border-radius: 999px;
+  background: var(--lg-island-bg);
+  border: 1.5px solid rgba(255, 255, 255, 0.85);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.24);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--lg-text-strong, #0f172a);
+}
+
+/* ==========================================================================
+   Route Swap Zero-Black-Flash Guard (Dual-Theme, Desktop + Mobile)
+   Root causes eliminated:
+   1. No out-in blank window: leave view hides immediately (0ms) while enter view
+      slides 4px without changing the backdrop root.
+   2. Stable content min-height prevents viewport collapse / ambient repaint flash.
+   3. Double-buffered SDF lens mounting (registry.whenReady) keeps unready lenses on
+      gpu-glass until decoded, so we must NOT override active chromium-sdf surfaces
+      to blur() during route swaps (which caused a visible 150ms snap-back flash).
+   ========================================================================== */
+html {
+  background-color: var(--lg-canvas-bg, var(--app-bg, #edf2f9));
+}
+
+html:is(.dark, [data-theme="dark"]) {
+  background-color: var(--lg-canvas-bg, var(--app-bg, #0b0f17));
+}
+
+.admin-shell .admin-content {
+  min-height: calc(100dvh - 86px);
+}
+
+/* ==========================================================================
+   Accessibility & Lite Tier Degradation
+   ========================================================================== */
+@media (prefers-reduced-motion: reduce) {
+  .lg-glass-skeleton__bar::after,
+  .lg-glass-skeleton__card::after,
+  .admin-shell .el-skeleton.is-animated .el-skeleton__item::after,
+  .lg-copy-btn.is-copied,
+  .lg-hold-btn.is-cancelled,
+  .lg-bell-btn.is-ringing .lg-bell-btn__icon,
+  .lg-bell-btn__badge.is-popping,
+  .lg-liquid-meter.is-sloshing .lg-liquid-meter__wave {
+    animation: none !important;
+  }
+
+  .lg-dynamic-island,
+  .lg-morph-submit,
+  .lg-liquid-meter__fill,
+  .lg-elastic-slider__thumb,
+  .lg-elastic-slider__bubble,
+  .admin-shell .el-switch .el-switch__action {
+    transition-duration: 1ms !important;
+  }
+}
+
+html[data-lg-quality="lite"] .lg-liquid-meter.is-sloshing .lg-liquid-meter__wave {
+  animation: none !important;
+}

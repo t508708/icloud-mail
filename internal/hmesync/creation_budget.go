@@ -8,12 +8,50 @@ import (
 
 	"icloud-api/internal/apple"
 	"icloud-api/internal/domain"
+	"icloud-api/internal/store"
 )
 
 // Optional for repository adapters; the production Store always implements it.
 type appleCreationBudgetRepository interface {
 	ClaimAppleCreationAttempt(context.Context, int64, time.Time) error
 	PauseAppleCreation(context.Context, int64, time.Time) error
+}
+
+type scheduledAppleCreationBudgetRepository interface {
+	ClaimScheduledAppleCreationAttempt(context.Context, int64, time.Time) error
+}
+
+func (s *Service) claimBackgroundCreationBudget(
+	ctx context.Context,
+	budget appleCreationBudgetRepository,
+	accountID int64,
+	now time.Time,
+	probe bool,
+) error {
+	if isScheduledAutoCreation(ctx, probe) {
+		if guarded, ok := s.repo.(scheduledAppleCreationBudgetRepository); ok {
+			if err := guarded.ClaimScheduledAppleCreationAttempt(ctx, accountID, now); err != nil {
+				if errors.Is(err, store.ErrAccountDisabled) {
+					return wrapError(CodeAccountDisabled, ErrAccountDisabled, err)
+				}
+				if errors.Is(err, store.ErrSelfHealIsolated) {
+					return wrapError(CodeSelfHealIsolated, ErrSelfHealIsolated, err)
+				}
+				return err
+			}
+			return nil
+		}
+	}
+	if err := budget.ClaimAppleCreationAttempt(ctx, accountID, now); err != nil {
+		if errors.Is(err, store.ErrAccountDisabled) {
+			return wrapError(CodeAccountDisabled, ErrAccountDisabled, err)
+		}
+		if errors.Is(err, store.ErrSelfHealIsolated) {
+			return wrapError(CodeSelfHealIsolated, ErrSelfHealIsolated, err)
+		}
+		return err
+	}
+	return nil
 }
 
 type appleChannelCreationBudgetRepository interface {
@@ -37,7 +75,7 @@ type candidateDetailRepository interface {
 
 func (s *Service) creationChannelPausedUntil(ctx context.Context, id int64, channel string) (time.Time, error) {
 	s.operationMu.Lock()
-	until := s.creationCooldowns[id][channel]
+	until := s.creationChannelCooldownLocked(id, channel)
 	s.operationMu.Unlock()
 	if repo, ok := s.repo.(interface {
 		AppleCreationChannelPausedUntil(context.Context, int64, string) (time.Time, error)
@@ -64,15 +102,7 @@ func (s *Service) scopeCreationThrottle(ctx context.Context, id int64, channel s
 	}
 	until := s.now().Add(max(domain.AppleCreationRateLimitCooldown, apple.RetryDelay(err)))
 	s.operationMu.Lock()
-	if s.creationCooldowns == nil {
-		s.creationCooldowns = make(map[int64]map[string]time.Time)
-	}
-	if s.creationCooldowns[id] == nil {
-		s.creationCooldowns[id] = make(map[string]time.Time)
-	}
-	if until.After(s.creationCooldowns[id][channel]) {
-		s.creationCooldowns[id][channel] = until
-	}
+	s.rememberCreationCooldownLocked(id, channel, until)
 	s.operationMu.Unlock()
 	if budget, ok := s.repo.(appleChannelCreationBudgetRepository); ok {
 		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
@@ -82,6 +112,50 @@ func (s *Service) scopeCreationThrottle(ctx context.Context, id int64, channel s
 		}
 	}
 	return &creationChannelWaitError{cause: err}
+}
+
+// Caller holds operationMu. Overflow retains the deadline for the channel so
+// capacity pressure cannot discard an upstream pause.
+func (s *Service) creationChannelCooldownLocked(id int64, channel string) time.Time {
+	until := s.creationCooldowns[id][channel]
+	if overflow := s.creationCooldownOverflow[channel]; overflow.After(until) {
+		until = overflow
+	}
+	return until
+}
+
+func (s *Service) rememberCreationCooldownLocked(id int64, channel string, until time.Time) {
+	if s.creationCooldowns == nil {
+		s.creationCooldowns = make(map[int64]map[string]time.Time)
+	}
+	if len(s.creationCooldowns) >= 1024 {
+		now := s.now()
+		for accountID, channels := range s.creationCooldowns {
+			for name, deadline := range channels {
+				if !deadline.After(now) {
+					delete(channels, name)
+				}
+			}
+			if len(channels) == 0 {
+				delete(s.creationCooldowns, accountID)
+			}
+		}
+	}
+	if s.creationCooldowns[id] == nil {
+		if len(s.creationCooldowns) >= 4096 {
+			if s.creationCooldownOverflow == nil {
+				s.creationCooldownOverflow = make(map[string]time.Time)
+			}
+			if until.After(s.creationCooldownOverflow[channel]) {
+				s.creationCooldownOverflow[channel] = until
+			}
+			return
+		}
+		s.creationCooldowns[id] = make(map[string]time.Time)
+	}
+	if until.After(s.creationCooldowns[id][channel]) {
+		s.creationCooldowns[id][channel] = until
+	}
 }
 
 func creationCooldownError(until, now time.Time) error {

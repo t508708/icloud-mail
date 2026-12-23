@@ -13,7 +13,7 @@ func (s *Store) migrateAliasCreationEvents(ctx context.Context, tx *sql.Tx) erro
 	statements := []string{
 		`CREATE TABLE IF NOT EXISTS apple_alias_creation_candidates (
 		alias_id BIGINT PRIMARY KEY REFERENCES aliases(id) ON DELETE CASCADE,
-		channel TEXT NOT NULL CHECK(channel IN ('apple_account','icloud_web')),
+		channel TEXT NOT NULL CHECK(channel IN ('apple_account','icloud_web','apple_native')),
 		remote_id TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE IF NOT EXISTS apple_alias_candidate_reviews (
 		alias_id BIGINT PRIMARY KEY REFERENCES aliases(id) ON DELETE CASCADE,

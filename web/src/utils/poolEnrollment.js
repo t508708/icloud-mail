@@ -1,7 +1,19 @@
 export function poolAliasSelectable(alias, enabledAccounts) {
-  return Boolean(alias?.enabled && alias.credentialMode === "v2" &&
-    alias.credentialVersion > 0 && enabledAccounts.has(alias.accountId) &&
-    alias.lastSyncError !== "APPLE_ALIAS_CONFIRMATION_PENDING");
+  const rowAccountEnabled = alias?.accountEnabled ?? alias?.account_enabled;
+  const accountOk =
+    rowAccountEnabled !== undefined
+      ? Boolean(rowAccountEnabled) &&
+        (!(enabledAccounts instanceof Set) || enabledAccounts.has(alias?.accountId))
+      : enabledAccounts instanceof Set
+        ? enabledAccounts.has(alias?.accountId)
+        : Boolean(rowAccountEnabled ?? true);
+  return Boolean(
+    alias?.enabled &&
+      alias.credentialMode === "v2" &&
+      alias.credentialVersion > 0 &&
+      accountOk &&
+      alias.lastSyncError !== "APPLE_ALIAS_CONFIRMATION_PENDING",
+  );
 }
 
 export function mergePoolPageSelection(selected, page, checked) {

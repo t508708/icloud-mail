@@ -43,13 +43,14 @@ func (s *Service) takeAutomaticLoginEvents() map[int64]struct{} {
 	return ids
 }
 
-// deadlineWake is a test clock wakeup; production uses only the one-shot timer.
-func (s *Service) runAutomaticLogin(ctx context.Context, logger *slog.Logger, deadlineWake <-chan time.Time) {
+// RunAutomaticLogin restores durable work once, then handles account events and
+// individual deadlines. It never periodically scans accounts for expired sessions.
+func (s *Service) RunAutomaticLogin(ctx context.Context, logger *slog.Logger) {
 	repo, ok := s.repo.(automaticLoginRepository)
 	if !ok {
 		return
 	}
-	if _, ok := s.cipher.(automaticLoginCipher); !ok {
+	if !s.hasAutomaticLoginCipher() {
 		return
 	}
 	s.autoLoginEventMu.Lock()
@@ -57,6 +58,7 @@ func (s *Service) runAutomaticLogin(ctx context.Context, logger *slog.Logger, de
 	wake := s.autoLoginWake
 	s.autoLoginEventMu.Unlock()
 	active := make(map[int64]bool)
+	rerun := make(map[int64]bool)
 	deadlines := make(map[int64]time.Time)
 	type completion struct {
 		id, revision int64
@@ -94,11 +96,19 @@ func (s *Service) runAutomaticLogin(ctx context.Context, logger *slog.Logger, de
 			deadlines[id] = s.now().Add(5 * time.Minute)
 			return
 		}
+		flowCtx, finish, err := s.beginRuntimeFlow(ctx, id)
+		if err != nil {
+			if errors.Is(err, errRuntimeCapacity) {
+				deadlines[id] = s.now().Add(5 * time.Second)
+			}
+			return
+		}
 		active[id] = true
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			callCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+			defer finish()
+			callCtx, cancel := context.WithTimeout(flowCtx, 210*time.Second)
 			defer cancel()
 			for _, channel := range []string{domain.AutoLoginChannelAppleAccount, domain.AutoLoginChannelICloudWeb} {
 				if callCtx.Err() != nil {
@@ -124,7 +134,16 @@ func (s *Service) runAutomaticLogin(ctx context.Context, logger *slog.Logger, de
 			return
 		}
 		delete(deadlines, 0)
+		staggerIdx := 0
 		for _, config := range configs {
+			if s.autoLoginWait == nil {
+				_, next, nextErr := s.nextAutomaticLogin(ctx, config.AccountID)
+				if nextErr == nil && !next.IsZero() && !next.After(s.now()) {
+					deadlines[config.AccountID] = s.now().Add(time.Duration(staggerIdx+1) * 6 * time.Second)
+					staggerIdx++
+					continue
+				}
+			}
 			reconcile(config.AccountID, 0)
 		}
 	}
@@ -146,13 +165,21 @@ func (s *Service) runAutomaticLogin(ctx context.Context, logger *slog.Logger, de
 			return
 		case <-wake:
 			for id := range s.takeAutomaticLoginEvents() {
+				if active[id] {
+					rerun[id] = true
+					continue
+				}
 				reconcile(id, 0)
 			}
 		case result := <-done:
 			delete(active, result.id)
+			if rerun[result.id] {
+				delete(rerun, result.id)
+				// A new demand can target a channel already visited this round.
+				result.revision = 0
+			}
 			reconcile(result.id, result.revision)
 		case <-timerC:
-		case <-deadlineWake:
 		}
 		if !timer.Stop() {
 			select {
@@ -195,32 +222,101 @@ func (s *Service) nextAutomaticLogin(ctx context.Context, id int64) (domain.Acco
 	if err != nil {
 		return config, time.Time{}, err
 	}
+	if until, permanent, riskErr := s.accountRiskSchedule(ctx, id); riskErr != nil || permanent || !until.IsZero() {
+		if permanent {
+			until = time.Time{}
+		}
+		return config, until, riskErr
+	}
 	now := s.now()
 	interactive := s.automaticInteractiveDeadline(id)
-	var next time.Time
-	for _, channel := range []string{domain.AutoLoginChannelAppleAccount, domain.AutoLoginChannelICloudWeb} {
-		var info SessionInfo
-		if channel == domain.AutoLoginChannelAppleAccount {
-			info, err = s.GetAccountSession(ctx, id)
-		} else {
-			info, err = s.GetSession(ctx, id)
+	nativeStandbyPaced := false
+	if domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeWebmail {
+		if nativeHealthy, err := s.hasHealthyNativeSession(ctx, id); err == nil && nativeHealthy {
+			nativeStandbyPaced = true
 		}
+	}
+	var next time.Time
+	var readinessErr error
+	for _, channel := range []string{domain.AutoLoginChannelAppleAccount, domain.AutoLoginChannelICloudWeb} {
+		enabled, err := s.automaticWebChannelEnabled(ctx, account, config, channel)
+		if err != nil {
+			return config, time.Time{}, err
+		}
+		if !enabled {
+			if err := s.idleUnusedAutomaticChannel(ctx, config, channel); err != nil {
+				return config, time.Time{}, err
+			}
+			continue
+		}
+		if err := s.requireAutomaticFirstLoginReady(ctx, id, channel); err != nil {
+			readinessErr = err
+			continue
+		}
+		info, err := s.automaticChannelSession(ctx, id, channel)
 		if err != nil && Code(err) != CodeAccountSessionExpired {
 			return config, time.Time{}, err
 		}
 		var candidate time.Time
 		if err == nil && info.Status == StatusAuthenticated {
-			s.observeHealthyAutomaticChannel(ctx, config, channel)
-			if info.ExpiresAt != nil && info.ExpiresAt.After(now) {
-				candidate = *info.ExpiresAt
+			candidate = s.nextAutomaticLoginWake(ctx, config, channel, info)
+			if interactive.After(candidate) && !candidate.IsZero() {
+				candidate = interactive
 			}
 		} else {
 			state, stateErr := repo.GetAccountAutoLoginState(ctx, id, channel)
 			if stateErr != nil && !errors.Is(stateErr, store.ErrNotFound) {
 				return config, time.Time{}, stateErr
 			}
-			if stateErr == nil && (state.ConfigRevision != config.Revision || state.Status == "needs_action") {
+			if stateErr == nil && (state.ConfigRevision != config.Revision || state.Status == "needs_action" && state.LastErrorCode != codeAutoLoginNoProvider) {
 				continue
+			}
+			// Standby self-healing for healthy native accounts is rate-limited
+			// and staggered by the renewal loop, which publishes demanded_at
+			// for 1-2 accounts per pass to prevent startup thundering herds.
+			if nativeStandbyPaced && (stateErr != nil || state.ConfigRevision != config.Revision || state.DemandedAt == nil) {
+				continue
+			}
+			if domain.NormalizeAutoLoginCodeSource(config.CodeSource) == domain.AutoLoginCodeSourceTrustedDeviceLocal {
+				credentials, err := s.decryptAccountAutoLogin(account, config.CredentialsCiphertext)
+				if err != nil {
+					return config, time.Time{}, wrapError(codeAutoLoginCredentials, ErrCredentialsInvalid, nil)
+				}
+				_, providerErr := s.chooseAutomaticCodeProvider(ctx, account, config, channel, credentials)
+				credentials.Password, credentials.FallbackCodeURL = "", ""
+				if Code(providerErr) == codeAutoLoginNoProvider {
+					if err := s.WithAutoLoginSettingsLock(ctx, id, func() error { return s.pauseAutomaticLoginForProvider(ctx, config, channel) }); err != nil {
+						return config, time.Time{}, err
+					}
+					continue
+				}
+				if providerErr != nil {
+					readinessErr = providerErr
+					continue
+				}
+				if state.Status == "needs_action" && state.LastErrorCode == codeAutoLoginNoProvider {
+					if err := s.WithAutoLoginSettingsLock(ctx, id, func() error {
+						current, err := repo.GetAccountAutoLoginConfig(ctx, id)
+						if err != nil || current.Revision != config.Revision || !current.Enabled {
+							return wrapError(codeAutoLoginChanged, ErrAccountChanged, nil)
+						}
+						latest, err := repo.GetAccountAutoLoginState(ctx, id, channel)
+						if err != nil {
+							return err
+						}
+						state = latest
+						if state.ConfigRevision != config.Revision || state.Status != "needs_action" || state.LastErrorCode != codeAutoLoginNoProvider {
+							return nil
+						}
+						state.Status, state.LastErrorCode = "idle", ""
+						return repo.SaveAccountAutoLoginState(ctx, state)
+					}); err != nil {
+						return config, time.Time{}, err
+					}
+					if state.Status == "needs_action" || state.ConfigRevision != config.Revision {
+						continue
+					}
+				}
 			}
 			candidate = now
 			if state.NextAttemptAt != nil && state.NextAttemptAt.After(candidate) {
@@ -233,6 +329,9 @@ func (s *Service) nextAutomaticLogin(ctx context.Context, id int64) (domain.Acco
 		if !candidate.IsZero() && (next.IsZero() || candidate.Before(next)) {
 			next = candidate
 		}
+	}
+	if next.IsZero() && readinessErr != nil {
+		return config, next, readinessErr
 	}
 	return config, next, nil
 }

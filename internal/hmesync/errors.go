@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"icloud-api/internal/apple"
+	"icloud-api/internal/applenative"
 	"icloud-api/internal/domain"
 )
 
@@ -14,12 +15,16 @@ const (
 	CodeHMEUnavailable                = "APPLE_HME_UNAVAILABLE"
 	CodeHMEAuthentication             = "APPLE_HME_AUTH_FAILED"
 	CodeCredentialsInvalid            = "APPLE_CREDENTIALS_INVALID"
+	CodeAccountLocked                 = "APPLE_ACCOUNT_LOCKED"
+	CodeSignInRestricted              = "APPLE_SIGNIN_RESTRICTED"
 	CodeVerificationInvalid           = "APPLE_VERIFICATION_INVALID"
 	CodeFlowExpired                   = "APPLE_FLOW_EXPIRED"
 	CodePhoneSelectionRequired        = "APPLE_PHONE_SELECTION_REQUIRED"
 	CodeVerificationMethodUnavailable = "APPLE_VERIFICATION_METHOD_UNAVAILABLE"
 	CodeAccountActionRequired         = "APPLE_ACCOUNT_ACTION_REQUIRED"
+	CodeAccountRepairRequired         = "APPLE_ACCOUNT_REPAIR_REQUIRED"
 	CodeRateLimited                   = "APPLE_RATE_LIMITED"
+	CodeConnectionRetryWait           = "HME_CONNECTION_RETRY_WAIT"
 	CodeAliasCapacity                 = "APPLE_ALIAS_CAPACITY_REACHED"
 	CodeCreationNotAllowed            = "APPLE_CREATION_NOT_ALLOWED"
 	CodeUpstreamError                 = "APPLE_UPSTREAM_ERROR"
@@ -223,6 +228,22 @@ func mapAppleError(err error, duringVerification bool) error {
 		return err
 	}
 	switch {
+	case errors.Is(err, domain.ErrNativeAuthRequired), errors.Is(err, applenative.ErrNativeSessionExpired):
+		return wrapError(CodeSessionExpired, ErrSessionExpired, err)
+	case isSignInRestricted(err):
+		return wrapError(CodeSignInRestricted, ErrUpstream, err)
+	case errors.Is(err, apple.ErrSecurityQuestionsPaused):
+		return wrapError(apple.ErrSecurityQuestionsPaused.Error(), ErrAccountActionRequired, err)
+	case errors.Is(err, apple.ErrAccountLocked), errors.Is(err, applenative.ErrAccountLocked):
+		return wrapError(CodeAccountLocked, ErrAccountActionRequired, err)
+	case errors.Is(err, applenative.ErrGSALoginReview):
+		return wrapError(applenative.ErrGSALoginReview.Error(), ErrAccountActionRequired, err)
+	case applenative.AccountRiskEvidence(err) == applenative.ErrRiskBlocked:
+		return wrapError(applenative.ErrRiskBlocked.Error(), ErrUpstream, err)
+	case errors.Is(err, applenative.ErrInvalidCredentials):
+		return wrapError(CodeCredentialsInvalid, ErrCredentialsInvalid, err)
+	case errors.Is(err, applenative.ErrRateLimited):
+		return wrapError(CodeRateLimited, ErrRateLimited, err)
 	case errors.Is(err, apple.ErrAliasCapacity):
 		return wrapError(CodeAliasCapacity, ErrAliasCapacity, err)
 	case errors.Is(err, apple.ErrCreationNotAllowed):
@@ -239,7 +260,11 @@ func mapAppleError(err error, duringVerification bool) error {
 		return wrapError(CodeCredentialsInvalid, ErrCredentialsInvalid, err)
 	case errors.Is(err, apple.ErrTwoFactorCode):
 		return wrapError(CodeVerificationInvalid, ErrVerificationInvalid, err)
-	case errors.Is(err, apple.ErrTermsRequired):
+	case errors.Is(err, applenative.ErrAccountRepairRequired):
+		return wrapError(CodeAccountRepairRequired, ErrAccountActionRequired, err)
+	case errors.Is(err, applenative.ErrNativeTermsMismatch):
+		return wrapError(CodeAccountMismatch, ErrAccountMismatch, err)
+	case errors.Is(err, apple.ErrTermsRequired), errors.Is(err, applenative.ErrICloudTermsStillPending):
 		return wrapError(CodeAccountActionRequired, ErrAccountActionRequired, err)
 	}
 	if apple.IsRateLimited(err) {

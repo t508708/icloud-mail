@@ -132,6 +132,7 @@ func (s *Server) createExternalAlias(c *gin.Context) {
 		s.writeExternalInternalError(c, err)
 		return
 	}
+	s.rememberPublicationAlias(c, alias)
 	directLink, err := s.cipher.RecentMailToken(alias.ID, alias.APIKeyHash)
 	if err != nil {
 		s.writeExternalInternalError(c, err)

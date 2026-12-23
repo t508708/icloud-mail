@@ -1,6 +1,7 @@
 package httpserver
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ const (
 type limiterEntry struct {
 	count int
 	reset time.Time
+	seq   uint64
 }
 
 type windowLimiter struct {
@@ -36,6 +38,7 @@ type windowLimiter struct {
 	limit       int
 	window      time.Duration
 	maxItems    int
+	seq         uint64
 	nextCleanup time.Time
 	items       map[string]limiterEntry
 }
@@ -83,10 +86,12 @@ var routeAccountID = regexp.MustCompile(`/accounts/([0-9]+)`)
 
 var httpOperations = map[string]string{
 	"GET /auth/csrf": "准备后台登录", "POST /auth/login": "登录后台", "GET /auth/session": "确认后台登录状态", "POST /auth/logout": "退出后台", "PUT /auth/password": "修改管理员密码",
-	"POST /accounts/:id/sync":          "请求同步主号邮件",
-	"GET /accounts/:id/auto-login":     "读取自动保活配置与状态",
-	"PUT /accounts/:id/mail-transport": "切换邮件接收通道",
-	"POST /accounts/:id/apple-auth":    "登录 iCloud Web 通道", "POST /accounts/:id/apple-auth/verify": "验证 iCloud Web 登录", "DELETE /accounts/:id/apple-auth": "退出 iCloud Web 通道",
+	"POST /accounts/:id/sync":           "请求同步主号邮件",
+	"GET /accounts/:id/auto-login":      "读取自动保活配置与状态",
+	"GET /accounts/:id/hme-connection":  "读取 HME 连接状态",
+	"POST /accounts/:id/hme-connection": "连接 HME 服务",
+	"PUT /accounts/:id/mail-transport":  "切换邮件接收通道",
+	"POST /accounts/:id/apple-auth":     "登录 iCloud Web 通道", "POST /accounts/:id/apple-auth/verify": "验证 iCloud Web 登录", "DELETE /accounts/:id/apple-auth": "退出 iCloud Web 通道",
 	"POST /accounts/:id/apple-auth/code":         "发送 iCloud Web 登录验证码",
 	"POST /accounts/:id/apple-account-auth/code": "发送 Apple Account 登录验证码",
 	"GET /accounts/:id/apple-account-auth":       "读取 Apple Account 登录状态", "POST /accounts/:id/apple-account-auth": "登录 Apple Account 通道", "POST /accounts/:id/apple-account-auth/verify": "验证 Apple Account 登录", "DELETE /accounts/:id/apple-account-auth": "退出 Apple Account 通道",
@@ -105,7 +110,10 @@ var httpOperations = map[string]string{
 	"GET /otp": "查询验证码", "GET /inbox": "查询收件预览", "GET /inbox/view": "查看收件分享页", "GET /mail/latest": "获取最新邮件", "GET /mail/recent": "获取最近邮件", "POST /pool/claim": "领取邮箱",
 	"GET /dashboard/summary": "读取运行概览", "POST /archive/gc": "整理邮件归档与缓存", "GET /inbox/lookup": "检索隐藏邮箱收件", "GET /inbox/suggest": "联想隐藏邮箱列表", "GET /aliases/:id/messages": "读取最近五封邮件", "POST /aliases/:id/messages/sync": "按需同步隐藏邮箱最近邮件",
 	"GET /logs": "读取日志", "GET /health": "健康检查", "GET /healthz": "健康检查",
-	"GET /pool/accounts": "读取邮箱池主号", "PUT /pool/accounts/:id": "更新邮箱池主号", "GET /pool/members": "读取邮箱池成员", "POST /pool/members": "添加邮箱池成员", "PATCH /pool/members/:id": "更新邮箱池成员", "GET /pool/leases": "读取邮箱池租约", "GET /pool/leases/:leaseID": "读取邮箱池租约详情", "GET /pool/clients": "读取邮箱池客户端", "POST /pool/clients": "创建邮箱池客户端", "PATCH /pool/clients/:clientID": "更新邮箱池客户端",
+	"GET /pool/accounts": "读取邮箱池主号", "PUT /pool/accounts/:id": "更新邮箱池主号", "POST /pool/accounts/:id/enroll-missing": "补入主号未入池邮箱", "POST /pool/accounts/auto-enroll-all": "全量开启主号自动入池", "GET /pool/members": "读取邮箱池成员", "POST /pool/members": "添加邮箱池成员", "PATCH /pool/members/:id": "更新邮箱池成员", "GET /pool/leases": "读取邮箱池租约", "GET /pool/leases/:leaseID": "读取邮箱池租约详情", "GET /pool/clients": "读取邮箱池客户端", "POST /pool/clients": "创建邮箱池客户端", "POST /pool/clients/:clientID/key": "复制项目密钥", "PATCH /pool/clients/:clientID": "更新邮箱池客户端", "DELETE /pool/clients/:clientID": "删除邮箱池客户端",
+	"PUT /pool/clients/:clientID/policy": "更新项目配额与 Webhook 策略", "POST /pool/clients/:clientID/webhook/test": "发送项目 Webhook 测试事件", "GET /pool/clients/:clientID/webhook/deliveries": "读取项目 Webhook 投递记录", "GET /pool/usage-summary": "读取邮箱池项目用量汇总",
+	"GET /accounts/:id/doctor": "读取托管设备六层诊断证据", "POST /accounts/:id/goals/:goal": "执行目标驱动原生自动恢复",
+	"GET /receivers": "读取独立收件器列表", "POST /receivers": "新建独立收件器", "PUT /receivers/:id": "更新独立收件器", "DELETE /receivers/:id": "删除独立收件器", "POST /receivers/:id/test": "测试独立收件器连接",
 }
 
 func httpOperation(path, method string) string {
@@ -119,7 +127,7 @@ func httpOperation(path, method string) string {
 	if op, ok := httpOperations[method+" "+p]; ok {
 		return op
 	}
-	return "其他请求"
+	return additionalHTTPOperation(p, method)
 }
 
 func newWindowLimiter(limit int, window time.Duration) *windowLimiter {
@@ -130,27 +138,69 @@ func (l *windowLimiter) Allow(key string) bool {
 	return l.allowAt(key, time.Now()) == 0
 }
 
+func (l *windowLimiter) Blocked(key string) bool {
+	return l.blockedAt(key, time.Now())
+}
+
+func (l *windowLimiter) blockedAt(key string, now time.Time) bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, exists := l.items[key]
+	if !exists || !entry.reset.After(now) {
+		return false
+	}
+	return entry.count >= l.limit
+}
+
+func (l *windowLimiter) sweepExpiredLocked(now time.Time) {
+	for itemKey, item := range l.items {
+		if !item.reset.After(now) {
+			delete(l.items, itemKey)
+		}
+	}
+}
+
 func (l *windowLimiter) allowAt(key string, now time.Time) time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.nextCleanup.IsZero() || !now.Before(l.nextCleanup) {
-		for itemKey, item := range l.items {
-			if !item.reset.After(now) {
-				delete(l.items, itemKey)
-			}
-		}
+		l.sweepExpiredLocked(now)
 		cleanupInterval := min(l.window, time.Minute)
 		if cleanupInterval <= 0 {
 			cleanupInterval = time.Minute
 		}
 		l.nextCleanup = now.Add(cleanupInterval)
 	}
-	entry := l.items[key]
-	if _, exists := l.items[key]; !exists && len(l.items) >= l.maxItems {
-		return max(l.window, time.Second)
+	entry, exists := l.items[key]
+	if !exists && len(l.items) >= l.maxItems {
+		l.sweepExpiredLocked(now)
+		if len(l.items) >= l.maxItems {
+			if l.limit <= 0 {
+				return max(l.window, time.Second)
+			}
+			var oldestKey string
+			var oldest limiterEntry
+			found := false
+			for itemKey, item := range l.items {
+				earlier := item.reset.Before(oldest.reset) || (item.reset.Equal(oldest.reset) && item.seq < oldest.seq)
+				if !found || item.count < oldest.count || (item.count == oldest.count && earlier) {
+					oldestKey = itemKey
+					oldest = item
+					found = true
+				}
+			}
+			if !found {
+				return max(l.window, time.Second)
+			}
+			delete(l.items, oldestKey)
+		}
 	}
 	if !entry.reset.After(now) {
-		entry = limiterEntry{reset: now.Add(l.window)}
+		l.seq++
+		entry = limiterEntry{reset: now.Add(l.window), seq: l.seq}
 	}
 	if entry.count >= l.limit {
 		return max(entry.reset.Sub(now), time.Millisecond)
@@ -158,6 +208,19 @@ func (l *windowLimiter) allowAt(key string, now time.Time) time.Duration {
 	entry.count++
 	l.items[key] = entry
 	return 0
+}
+
+func quietInspection(path string) bool {
+	_, route, ok := strings.Cut(path, "/api/v1/")
+	if !ok {
+		return false
+	}
+	switch route {
+	case "events/recent", "system/metrics", "system/self-check", "system/self-test",
+		"system/key-rotation/status", "system/key-rotation/inventory":
+		return true
+	}
+	return false
 }
 
 func (s *Server) requestContext() gin.HandlerFunc {
@@ -174,6 +237,9 @@ func (s *Server) requestContext() gin.HandlerFunc {
 		c.Next()
 		status := c.Writer.Status()
 		duration := time.Since(started)
+		if c.Request.Method == http.MethodGet && status >= 200 && status < 300 && duration < time.Second && quietInspection(c.FullPath()) {
+			return
+		}
 		operation := httpOperation(c.FullPath(), c.Request.Method)
 		if c.FullPath() == "" {
 			operation = "访问未匹配路由"
@@ -185,7 +251,11 @@ func (s *Server) requestContext() gin.HandlerFunc {
 		if status >= 200 && status < 400 && duration < time.Second && (operation == "健康检查" || operation == "读取日志" || strings.HasPrefix(c.Request.URL.Path, s.cfg.AdminPath+"/assets/")) {
 			return
 		}
-		attrs := []any{"method", c.Request.Method, "path", s.redactedRequestPath(c.Request.URL.Path), "status", status, "duration_ms", duration.Milliseconds(), "request_id", requestID, "operation", operation}
+		isSSE := strings.HasSuffix(c.Request.URL.Path, "/events/stream") ||
+			strings.Contains(strings.ToLower(c.Writer.Header().Get("Content-Type")), "text/event-stream") ||
+			strings.Contains(strings.ToLower(c.GetHeader("Accept")), "text/event-stream")
+		isSlow := !isSSE && duration >= 3*time.Second
+		attrs := []any{"method", c.Request.Method, "path", s.redactedRequestPath(c.Request.URL.Path), "status", status, "duration_ms", duration.Milliseconds(), "is_slow", isSlow, "request_id", requestID, "operation", operation}
 		// GET collection/status endpoints are sampled per route and main account.
 		key := c.FullPath() + " " + c.Request.Method
 		if m := routeAccountID.FindStringSubmatch(c.Request.URL.Path); len(m) > 1 {
@@ -212,18 +282,19 @@ func (s *Server) requestContext() gin.HandlerFunc {
 				key += " " + fmt.Sprint(reason)
 			}
 		}
-		if status == http.StatusTooManyRequests || pickupBusy || c.Request.Method == http.MethodGet && status < http.StatusBadRequest && duration < time.Second {
+		if duration < 3*time.Second && (status == http.StatusTooManyRequests || pickupBusy || c.Request.Method == http.MethodGet && status < http.StatusBadRequest && duration < time.Second) {
 			if ok, suppressed := sampler.allow(key, time.Now()); !ok {
 				return
 			} else if suppressed > 0 {
 				attrs = append(attrs, "suppressed_count", suppressed)
 			}
 		}
+		clientCanceled := c.GetBool("client_canceled") || (c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled))
 		if pickupBusy {
 			s.logger.Warn(operation, attrs...)
-		} else if status >= 500 {
+		} else if status >= 500 && !clientCanceled {
 			s.logger.Error(operation, attrs...)
-		} else if status >= 400 && status != http.StatusTooManyRequests {
+		} else if status >= 400 && status != http.StatusTooManyRequests && !clientCanceled {
 			s.logger.Warn(operation, attrs...)
 		} else {
 			s.logger.Info(operation, attrs...)
@@ -243,6 +314,9 @@ func (s *Server) securityHeaders() gin.HandlerFunc {
 		c.Header("Referrer-Policy", "no-referrer")
 		c.Header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		c.Header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'")
+		if c.Request.URL.Path == "/inbox/view" || c.Request.URL.Path == "/inbox/view.js" || strings.HasPrefix(c.Request.URL.Path, "/inbox/assets/") {
+			c.Header("Content-Security-Policy", publicWebmailCSP)
+		}
 		c.Next()
 	}
 }
@@ -277,11 +351,17 @@ func validAPIKey(token string) bool {
 		prefix       = "icm_"
 		secretLength = 43
 	)
-	if len(token) != len(prefix)+secretLength || !strings.HasPrefix(token, prefix) {
+	if !strings.HasPrefix(token, prefix) {
 		return false
 	}
-	decoded, err := base64.RawURLEncoding.Strict().DecodeString(token[len(prefix):])
-	return err == nil && len(decoded) == 32
+	if len(token) == len(prefix)+secretLength {
+		decoded, err := base64.RawURLEncoding.Strict().DecodeString(token[len(prefix):])
+		if err == nil && len(decoded) == 32 {
+			return true
+		}
+	}
+	_, _, keyed, ok := secure.InspectDerivedToken(token)
+	return ok && keyed
 }
 
 // apiKeyAuth authenticates the original Bearer API Key contract. It is kept
@@ -294,18 +374,42 @@ func (s *Server) apiKeyAuth() gin.HandlerFunc {
 	}, false)
 }
 
-// apiKeyQueryAuth accepts the legacy direct-link query parameter.
+// recentMailCredential rejects ambiguous credentials before authentication or rate accounting.
+func recentMailCredential(r *http.Request) (token string, query bool, ok bool) {
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return "", false, false
+	}
+	keys, hasQuery := values["api_key"]
+	auth, apiKey := r.Header.Values("Authorization"), r.Header.Values("X-API-Key")
+	sources := 0
+	if len(auth) > 0 {
+		sources++
+	}
+	if len(apiKey) > 0 {
+		sources++
+	}
+	if hasQuery {
+		sources++
+	}
+	if sources != 1 || len(auth) > 1 || len(apiKey) > 1 || hasQuery && len(keys) != 1 {
+		return "", false, false
+	}
+	if hasQuery {
+		return keys[0], true, true
+	}
+	if len(apiKey) == 1 {
+		return apiKey[0], false, true
+	}
+	token, ok = strictBearerToken(r)
+	return token, false, ok
+}
+
 func (s *Server) apiKeyQueryAuth() gin.HandlerFunc {
 	return s.apiKeyAuthWithToken(func(c *gin.Context) (string, bool) {
-		values, err := url.ParseQuery(c.Request.URL.RawQuery)
-		if err != nil {
-			return "", false
-		}
-		keys, ok := values["api_key"]
-		if !ok || len(keys) != 1 {
-			return "", false
-		}
-		return keys[0], true
+		token, query, ok := recentMailCredential(c.Request)
+		c.Set("recent_mail_query", query)
+		return token, ok
 	}, true)
 }
 
@@ -334,6 +438,10 @@ func (s *Server) apiKeyAuthWithToken(
 			return
 		}
 		c.Set(bindingKey, binding)
+		if c.GetBool("recent_mail_raw_query") {
+			c.Header("Deprecation", "true")
+			c.Header("Sunset", "Tue, 05 Jan 2027 00:00:00 GMT")
+		}
 		c.Next()
 	}
 }
@@ -361,6 +469,12 @@ func (s *Server) mailboxBindingForToken(c *gin.Context, token string, allowDirec
 			}
 		}
 	}
+	if c.GetBool("recent_mail_query") {
+		if !s.cfg.AllowRawAPIKeyInQuery {
+			return domain.MailboxBinding{}, store.ErrNotFound
+		}
+		c.Set("recent_mail_raw_query", true)
+	}
 	return s.store.GetMailboxBindingByAPIKeyHash(c.Request.Context(), secure.HashToken(token))
 }
 
@@ -382,6 +496,58 @@ func requestID(c *gin.Context) string {
 	return requestID
 }
 
+// writeErrorEnvelope is the single writer for the API error contract:
+// {"error":{"code","message","request_id"[,"details"]}}. Every error
+// response in the server goes through here (wave15 contract freeze);
+// OAuth2 token errors and HTML error pages are the documented
+// exceptions and keep their own shapes.
+func writeErrorEnvelope(c *gin.Context, status int, code, message string, details gin.H) {
+	writeErrorEnvelopeEx(c, status, code, message, errorEnvelopeOptions{Details: details})
+}
+
+// errorEnvelopeOptions covers the documented envelope extensions:
+// Details lands at error.details; ErrorExtra merges extra keys into
+// the error object (e.g. error.account_action diagnostics); Data adds
+// a top-level "data" sibling for the two hybrid responses whose
+// clients read state alongside the error; Abort uses
+// AbortWithStatusJSON for middleware-style rejections.
+type errorEnvelopeOptions struct {
+	Details    gin.H
+	ErrorExtra gin.H
+	Data       any
+	Abort      bool
+}
+
+func writeErrorEnvelopeEx(c *gin.Context, status int, code, message string, opts errorEnvelopeOptions) {
+	msgZH, msgEN := localizeAPIErrorMessage(code, message)
+	outMsg := message
+	if requestPrefersEnglish(c) {
+		outMsg = msgEN
+	}
+	errBody := gin.H{
+		"code":       code,
+		"message":    outMsg,
+		"message_zh": msgZH,
+		"message_en": msgEN,
+		"request_id": requestID(c),
+	}
+	if opts.Details != nil {
+		errBody["details"] = opts.Details
+	}
+	for key, value := range opts.ErrorExtra {
+		errBody[key] = value
+	}
+	body := gin.H{"error": errBody}
+	if opts.Data != nil {
+		body["data"] = opts.Data
+	}
+	if opts.Abort {
+		c.AbortWithStatusJSON(status, body)
+		return
+	}
+	c.JSON(status, body)
+}
+
 func (s *Server) writeAPIError(c *gin.Context, status int, code, message string) {
-	c.JSON(status, gin.H{"error": gin.H{"code": code, "message": message, "request_id": requestID(c)}})
+	writeErrorEnvelope(c, status, code, message, nil)
 }

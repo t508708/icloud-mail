@@ -1,0 +1,190 @@
+/* Apple iOS 26 Liquid Glass Button & Interactive Control Physics — Pure GPU Compositor (transform + opacity only)
+ * Covers: .el-button (all variants), segmented switches (.lg-segmented__btn / .el-segmented__item / .el-radio-button__inner / .el-tabs__item),
+ *         pagination buttons (.el-pagination button / .el-pager li), shell & action links (.topbar-cmdk-trigger / .theme-control / .quiet-action / .admin-nav__item),
+ *         filter pills, and clickable summary / KPI cards across all 12 core subpages. */
+
+:root {
+  --ios26-press-dur: 95ms;
+  --ios26-press-ease: cubic-bezier(0.2, 0, 0, 1);
+  --ios26-release-dur: 320ms;
+  --ios26-gleam-default: radial-gradient(125% 96% at 50% 6%, rgba(255, 255, 255, 0.68) 0%, rgba(210, 232, 255, 0.24) 48%, transparent 78%);
+  --ios26-gleam-primary: radial-gradient(125% 96% at 50% 4%, rgba(255, 255, 255, 0.52) 0%, rgba(186, 224, 255, 0.22) 50%, transparent 80%);
+  --ios26-gleam-danger: radial-gradient(125% 96% at 50% 4%, rgba(255, 255, 255, 0.48) 0%, rgba(254, 202, 202, 0.24) 50%, transparent 80%);
+  --ios26-gleam-quiet: radial-gradient(110% 90% at 50% 50%, rgba(59, 130, 246, 0.16) 0%, rgba(255, 255, 255, 0.28) 65%, transparent 100%);
+  --ios26-rim-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.72);
+}
+
+html.dark,
+html[data-theme="dark"] {
+  --ios26-gleam-default: radial-gradient(125% 96% at 50% 6%, rgba(224, 240, 255, 0.34) 0%, rgba(96, 165, 250, 0.16) 50%, transparent 80%);
+  --ios26-gleam-primary: radial-gradient(125% 96% at 50% 4%, rgba(255, 255, 255, 0.42) 0%, rgba(147, 197, 253, 0.20) 50%, transparent 80%);
+  --ios26-gleam-danger: radial-gradient(125% 96% at 50% 4%, rgba(255, 228, 234, 0.38) 0%, rgba(251, 113, 133, 0.20) 50%, transparent 80%);
+  --ios26-gleam-quiet: radial-gradient(110% 90% at 50% 50%, rgba(96, 165, 250, 0.20) 0%, rgba(148, 197, 255, 0.08) 68%, transparent 100%);
+  --ios26-rim-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+/* Base spring release physics — compositor properties (transform & opacity) ONLY */
+.el-button,
+.lg-segmented__btn,
+.topbar-cmdk-trigger,
+:where(.admin-topbar__tools, .cockpit-masthead__actions, .cockpit-attention-row, .platter-card__archive-foot) .el-button,
+:where(.el-segmented__item, .el-radio-button__inner, .el-tabs__item, .detail-workspace-nav__tab),
+:where(.el-pagination button, .el-pager li),
+:where(.theme-control, .quiet-action, .admin-sidebar__qq, .inbox-inline-link, .account-detail-portal-link),
+:where(.health-pill, .cap-filter-pill, .tasks-pill, .roi-pill, .batch-pill, .billing-period-btn, .wizard-step-pill, .intent-chip-btn, .inbox-recent-chip, .inbox-global-account-btn, .td-account-pill, .status-strip__pill--btn) {
+  --_btn-gleam: var(--ios26-gleam-default);
+  --_btn-hover-gleam: 0.34;
+  --_btn-active-gleam: 0.92;
+  position: relative;
+  isolation: isolate;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    transform var(--ios26-release-dur) var(--lg-ease-spring-fallback, cubic-bezier(0.22, 1, 0.36, 1)),
+    opacity 180ms var(--lg-ease-out, cubic-bezier(0.16, 1, 0.3, 1));
+  transition-timing-function:
+    var(--lg-ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+    var(--lg-ease-out, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+/* Specular refraction highlight layer (GPU opacity sweep only, zero layout/paint thrash) */
+.el-button::after,
+.lg-segmented__btn::after,
+.topbar-cmdk-trigger::after,
+:where(.el-segmented__item, .el-radio-button__inner, .el-pagination button, .el-pager li, .theme-control, .quiet-action)::after,
+:where(.health-pill, .cap-filter-pill, .tasks-pill, .roi-pill, .batch-pill, .billing-period-btn, .intent-chip-btn, .inbox-recent-chip)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 1;
+  opacity: 0;
+  background: var(--_btn-gleam);
+  box-shadow: var(--ios26-rim-sheen);
+  transition: opacity 220ms var(--lg-ease-out, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+/* Archetype variants: Primary, Secondary/Default, Danger, Text/Link, Icon Circle/Pill, Segmented, Cmd+K */
+.el-button--default,
+.el-button.is-plain:not(.el-button--primary):not(.el-button--danger) {
+  --_btn-gleam: var(--ios26-gleam-default);
+  --_btn-hover-gleam: 0.38;
+  --_btn-active-gleam: 0.94;
+}
+
+.el-button--primary {
+  --_btn-gleam: var(--ios26-gleam-primary);
+  --_btn-hover-gleam: 0.36;
+  --_btn-active-gleam: 0.96;
+}
+
+.el-button--danger {
+  --_btn-gleam: var(--ios26-gleam-danger);
+  --_btn-hover-gleam: 0.36;
+  --_btn-active-gleam: 0.96;
+}
+
+.el-button.is-text,
+.el-button.is-link,
+.el-button--text {
+  --_btn-gleam: var(--ios26-gleam-quiet);
+  --_btn-hover-gleam: 0.42;
+  --_btn-active-gleam: 0.88;
+  border-radius: var(--lg-radius-xs, 10px);
+}
+
+.el-button.is-circle,
+.el-button.is-round,
+.topbar-cmdk-trigger,
+.theme-control {
+  --_btn-hover-gleam: 0.44;
+  --_btn-active-gleam: 1;
+}
+
+.lg-segmented__btn,
+:where(.el-segmented__item, .el-radio-button__inner, .el-tabs__item, .el-pagination button, .el-pager li, .quiet-action) {
+  --_btn-gleam: var(--ios26-gleam-quiet);
+  --_btn-hover-gleam: 0.30;
+  --_btn-active-gleam: 0.85;
+}
+
+/* Only small controls without a lens lift on pointer hover. */
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .el-button:hover:not(:disabled):not(.is-disabled):not(.is-loading):where(:not(:active, [data-lg-lens-mode], .lg-motion-press)),
+  .lg-segmented__btn:hover:not(:disabled):not(.is-disabled):where(:not(:active, [data-lg-lens-mode], .lg-motion-press)) {
+    transform: translate3d(0, -1px, 0);
+  }
+}
+
+/* Wave 23: Glass platter/KPI cards host live SDF refraction; keep hover stationary (zero per-frame feDisplacementMap resampling) */
+.platter-card {
+  position: relative;
+  isolation: isolate;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.el-button:hover:not(:disabled):not(.is-disabled):not(.is-loading)::after,
+.lg-segmented__btn:hover:not(:disabled):not(.is-disabled)::after,
+.topbar-cmdk-trigger:hover:not(:disabled):not(.is-disabled)::after,
+:where(.el-segmented__item, .el-radio-button__inner, .el-pagination button, .el-pager li, .theme-control, .quiet-action):hover:not(:disabled):not(.is-disabled)::after,
+:where(.health-pill, .cap-filter-pill, .tasks-pill, .roi-pill, .batch-pill, .billing-period-btn, .intent-chip-btn, .inbox-recent-chip):hover:not(:disabled):not(.is-disabled)::after {
+  opacity: var(--_btn-hover-gleam);
+}
+
+/* Active press: 95ms cubic-bezier(0.2, 0, 0, 1) -> scale3d(0.962, 0.962, 1) + bright internal specular refraction */
+.el-button:active:not(:disabled):not(.is-disabled):not(.is-loading),
+.lg-segmented__btn:active:not(:disabled):not(.is-disabled),
+.topbar-cmdk-trigger:active:not(:disabled):not(.is-disabled),
+:where(.admin-topbar__tools, .cockpit-masthead__actions, .cockpit-attention-row, .platter-card__archive-foot) .el-button:active:not(:disabled):not(.is-disabled),
+:where(.el-segmented__item, .el-radio-button__inner, .el-tabs__item, .detail-workspace-nav__tab, .el-pagination button, .el-pager li):active:not(:disabled):not(.is-disabled),
+:where(.theme-control, .quiet-action, .admin-sidebar__qq, .admin-nav__item, .inbox-inline-link, .account-detail-portal-link):active:not(:disabled):not(.is-disabled),
+:where(.health-pill, .cap-filter-pill, .tasks-pill, .roi-pill, .batch-pill, .billing-period-btn, .wizard-step-pill, .intent-chip-btn, .inbox-recent-chip, .inbox-global-account-btn, .td-account-pill, .status-strip__pill--btn):active:not(:disabled):not(.is-disabled) {
+  transform: translate3d(0, 0, 0) scale3d(0.962, 0.962, 1);
+  transition:
+    transform var(--ios26-press-dur) var(--ios26-press-ease),
+    opacity var(--ios26-press-dur) var(--ios26-press-ease);
+}
+
+/* Weighted spring compression for larger clickable summary / KPI cards */
+:where(.family-summary-card, .tasks-kpi-card, .observability-view__kpi, .observability-shortcut, .shortcut-tile, .intent-service-tile, .platter-card, .telemetry-pill--link):active {
+  transform: translate3d(0, 0, 0) scale3d(0.974, 0.974, 1);
+  transition:
+    transform var(--ios26-press-dur) var(--ios26-press-ease),
+    opacity var(--ios26-press-dur) var(--ios26-press-ease);
+}
+
+.el-button:active:not(:disabled):not(.is-disabled):not(.is-loading)::after,
+.lg-segmented__btn:active:not(:disabled):not(.is-disabled)::after,
+.topbar-cmdk-trigger:active:not(:disabled):not(.is-disabled)::after,
+:where(.el-segmented__item, .el-radio-button__inner, .el-pagination button, .el-pager li, .theme-control, .quiet-action):active:not(:disabled):not(.is-disabled)::after,
+:where(.health-pill, .cap-filter-pill, .tasks-pill, .roi-pill, .batch-pill, .billing-period-btn, .intent-chip-btn, .inbox-recent-chip):active:not(:disabled):not(.is-disabled)::after {
+  opacity: var(--_btn-active-gleam);
+  transition: opacity var(--ios26-press-dur) var(--ios26-press-ease);
+}
+
+/* Accessibility: Strict prefers-reduced-motion compliance (zero translation/scale, gentle opacity feedback only) */
+@media (prefers-reduced-motion: reduce) {
+  .el-button,
+  .lg-segmented__btn,
+  .topbar-cmdk-trigger,
+  :where(.admin-topbar__tools, .cockpit-masthead__actions, .cockpit-attention-row, .platter-card__archive-foot) .el-button,
+  :where(.el-segmented__item, .el-radio-button__inner, .el-tabs__item, .detail-workspace-nav__tab, .el-pagination button, .el-pager li),
+  :where(.theme-control, .quiet-action, .admin-sidebar__qq, .admin-nav__item, .inbox-inline-link, .account-detail-portal-link),
+  :where(.health-pill, .cap-filter-pill, .tasks-pill, .roi-pill, .batch-pill, .billing-period-btn, .wizard-step-pill, .intent-chip-btn, .inbox-recent-chip, .inbox-global-account-btn, .td-account-pill, .status-strip__pill--btn),
+  :where(.family-summary-card, .tasks-kpi-card, .observability-view__kpi, .observability-shortcut, .shortcut-tile, .intent-service-tile, .platter-card, .telemetry-pill--link),
+  :is(.el-button, .lg-segmented__btn, .topbar-cmdk-trigger, .el-segmented__item, .el-radio-button__inner, .el-tabs__item, .detail-workspace-nav__tab, .el-pagination button, .el-pager li, .theme-control, .quiet-action, .admin-sidebar__qq, .admin-nav__item, .inbox-inline-link, .account-detail-portal-link, .health-pill, .cap-filter-pill, .tasks-pill, .roi-pill, .batch-pill, .billing-period-btn, .wizard-step-pill, .intent-chip-btn, .inbox-recent-chip, .inbox-global-account-btn, .td-account-pill, .status-strip__pill--btn, .family-summary-card, .tasks-kpi-card, .observability-view__kpi, .observability-shortcut, .shortcut-tile, .intent-service-tile, .platter-card, .telemetry-pill--link):is(:hover, :active) {
+    transform: none !important;
+    transition: opacity 120ms linear !important;
+  }
+
+  :is(.el-button, .lg-segmented__btn, .topbar-cmdk-trigger, .el-pagination button, .el-pager li, .theme-control, .quiet-action):active:not(:disabled):not(.is-disabled) {
+    opacity: 0.82;
+  }
+
+  .el-button::after,
+  .lg-segmented__btn::after,
+  .topbar-cmdk-trigger::after,
+  :where(.el-segmented__item, .el-radio-button__inner, .el-pagination button, .el-pager li, .theme-control, .quiet-action, .health-pill, .cap-filter-pill, .tasks-pill, .roi-pill, .batch-pill, .billing-period-btn, .intent-chip-btn, .inbox-recent-chip)::after {
+    transition: opacity 120ms linear !important;
+  }
+}

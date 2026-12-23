@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 
 	"icloud-api/internal/apple"
 	"icloud-api/internal/domain"
@@ -48,7 +50,7 @@ func (s *Service) readAccountManagementSession(ctx context.Context, id int64) (*
 			if !record.Authenticated {
 				return nil, store.ErrNotFound
 			}
-			envelope, err := s.decryptSession(record)
+			envelope, err := s.decryptSessionForChannel(ctx, record, LocalCodePurposeAccountWeb)
 			if err != nil {
 				return nil, wrapError(CodeAccountSessionExpired, ErrSessionExpired, err)
 			}
@@ -60,7 +62,7 @@ func (s *Service) readAccountManagementSession(ctx context.Context, id int64) (*
 		return nil, err
 	}
 	if err == nil {
-		web, decodeErr := s.decryptSession(record)
+		web, decodeErr := s.decryptSessionForChannel(ctx, record, LocalCodePurposeICloudWeb)
 		newer := record.UpdatedAt.After(current.UpdatedAt)
 		if managed != nil && web.Account != nil && (!managed.UpdatedAt.IsZero() || !web.Account.UpdatedAt.IsZero()) {
 			// Web mail/directory writes can carry older embedded ACC cookies.
@@ -76,6 +78,82 @@ func (s *Service) readAccountManagementSession(ctx context.Context, id int64) (*
 		return nil, store.ErrNotFound
 	}
 	return managed, nil
+}
+
+// readAccountManagementSessionForSignIn preserves any persisted TrustToken from
+// expired/unauthenticated apple_account or apple_web records so re-login can
+// skip 2FA instead of discarding trust on store.ErrNotFound.
+func (s *Service) readAccountManagementSessionForSignIn(ctx context.Context, id int64, appleID string) (*apple.AccountSession, error) {
+	managed, err := s.readAccountManagementSession(ctx, id)
+	if err == nil && managed != nil {
+		if strings.TrimSpace(managed.TrustToken) == "" {
+			if trust, country, region := s.fallbackSignInTrustToken(ctx, id, managed.AppleID); trust != "" {
+				cloned := *managed
+				cloned.TrustToken = trust
+				if cloned.CountryCode == "" {
+					cloned.CountryCode = country
+				}
+				if cloned.Region == "" {
+					cloned.Region = region
+				}
+				return &cloned, nil
+			}
+		}
+		return managed, nil
+	}
+	if err != nil && !errors.Is(err, store.ErrNotFound) && Code(err) != CodeAccountSessionExpired {
+		return nil, err
+	}
+	if repo, ok := s.repo.(accountSessionRepository); ok {
+		record, recErr := repo.GetAppleAccountSession(ctx, id)
+		if recErr == nil && strings.TrimSpace(record.Ciphertext) != "" {
+			if envelope, decErr := s.decryptSessionForChannel(ctx, record, LocalCodePurposeAccountWeb); decErr == nil && envelope.Account != nil {
+				acc := envelope.Account
+				if (appleID == "" || sameEmail(acc.AppleID, appleID)) && strings.TrimSpace(acc.TrustToken) != "" {
+					return &apple.AccountSession{
+						AppleID:     acc.AppleID,
+						Region:      acc.Region,
+						CountryCode: acc.CountryCode,
+						TrustToken:  acc.TrustToken,
+					}, nil
+				}
+			}
+		}
+	}
+	if trust, country, region := s.fallbackSignInTrustToken(ctx, id, appleID); trust != "" {
+		return &apple.AccountSession{
+			AppleID:     appleID,
+			Region:      region,
+			CountryCode: country,
+			TrustToken:  trust,
+		}, nil
+	}
+	return nil, store.ErrNotFound
+}
+
+func (s *Service) fallbackSignInTrustToken(ctx context.Context, id int64, appleID string) (trustToken, countryCode string, region apple.Region) {
+	if record, err := s.repo.GetAppleWebSession(ctx, id); err == nil && strings.TrimSpace(record.Ciphertext) != "" {
+		if web, decErr := s.decryptSessionForChannel(ctx, record, LocalCodePurposeICloudWeb); decErr == nil {
+			if appleID == "" || sameEmail(web.AppleID, appleID) {
+				if web.Account != nil && strings.TrimSpace(web.Account.TrustToken) != "" {
+					return web.Account.TrustToken, web.Account.CountryCode, web.Account.Region
+				}
+				if strings.TrimSpace(web.TrustToken) != "" {
+					return web.TrustToken, web.CountryCode, web.Region
+				}
+			}
+		}
+	}
+	if repo, ok := s.repo.(accountSessionRepository); ok {
+		if record, err := repo.GetAppleAccountSession(ctx, id); err == nil && strings.TrimSpace(record.Ciphertext) != "" {
+			if envelope, decErr := s.decryptSessionForChannel(ctx, record, LocalCodePurposeAccountWeb); decErr == nil && envelope.Account != nil {
+				if (appleID == "" || sameEmail(envelope.Account.AppleID, appleID)) && strings.TrimSpace(envelope.Account.TrustToken) != "" {
+					return envelope.Account.TrustToken, envelope.Account.CountryCode, envelope.Account.Region
+				}
+			}
+		}
+	}
+	return "", "", ""
 }
 
 func (s *Service) saveAccountManagementSession(ctx context.Context, id int64, managed apple.AccountSession) error {
@@ -99,19 +177,70 @@ func (s *Service) saveAccountManagementSession(ctx context.Context, id int64, ma
 	if err != nil {
 		return err
 	}
-	ciphertext, err := s.cipher.EncryptAppleSession(string(payload))
+	ciphertext, err := s.encryptAppleSessionPayload(ctx, id, LocalCodePurposeAccountWeb, string(payload))
 	if err != nil {
 		return fmt.Errorf("encrypt Apple Account session: %w", err)
 	}
 	now := s.now().UTC()
-	_, err = repo.UpsertAppleAccountSession(ctx, domain.AppleWebSession{
+	_, err = repo.UpsertAppleAccountSession(ctx, withSessionRefreshProjection(domain.AppleWebSession{
 		AccountID: id, Ciphertext: ciphertext, AppleID: managed.AppleID,
 		Region: publicRegion(string(region)), Authenticated: true, LastValidatedAt: &now,
-	})
+	}, apple.Session{Account: &managed}))
 	if err == nil {
+		if !managed.RefreshRejected && managed.RefreshFailures == 0 && !managed.AuthenticatedAt.IsZero() && len(managed.Cookies) > 0 {
+			s.markWebCapabilityReady(ctx, id, LocalCodePurposeAccountWeb, now)
+		}
+		s.syncAuthoritativeAutoLoginRegion(ctx, id, publicRegion(string(region)))
 		s.NotifyAutomaticLogin(id)
 	}
 	return err
+}
+
+type capabilitySessionRepository interface {
+	GetCapabilitySession(context.Context, int64, string) (store.CapabilitySession, error)
+	SaveCapabilitySession(context.Context, store.CapabilitySession) error
+}
+
+func (s *Service) markWebCapabilityReady(ctx context.Context, accountID int64, capability string, successAt time.Time) {
+	if accountID < 1 || (capability != LocalCodePurposeAccountWeb && capability != LocalCodePurposeICloudWeb) {
+		return
+	}
+	repo, ok := s.repo.(capabilitySessionRepository)
+	if !ok {
+		return
+	}
+	if successAt.IsZero() {
+		successAt = s.now().UTC()
+	} else {
+		successAt = successAt.UTC()
+	}
+	var generation int
+	if genRepo, ok := s.repo.(interface {
+		GetActiveDeviceGeneration(context.Context, int64) (store.DeviceGeneration, error)
+	}); ok {
+		if gen, err := genRepo.GetActiveDeviceGeneration(ctx, accountID); err == nil && gen.Status == "active" {
+			generation = gen.GenerationNo
+		}
+	}
+	previous, err := repo.GetCapabilitySession(ctx, accountID, capability)
+	var prevRev int64
+	if err == nil {
+		prevRev = previous.SessionRevision
+		if previous.DeviceGeneration > generation {
+			generation = previous.DeviceGeneration
+		}
+	}
+	row := store.CapabilitySession{
+		AccountID:        accountID,
+		Capability:       capability,
+		Status:           "ready",
+		SessionRevision:  max(prevRev+1, s.now().UnixNano()),
+		DeviceGeneration: generation,
+		LastSuccessAt:    successAt,
+		LastErrorCode:    "",
+		LastErrorMessage: "",
+	}
+	_ = repo.SaveCapabilitySession(ctx, row)
 }
 
 func (s *Service) persistAccountManagementSession(ctx context.Context, id int64, expected accountIdentity, managed apple.AccountSession) error {

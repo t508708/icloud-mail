@@ -5,17 +5,21 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
-	"path/filepath"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"icloud-api/internal/domain"
+	"icloud-api/internal/events"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
-	_ "modernc.org/sqlite"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 var (
@@ -37,22 +41,22 @@ var (
 	ErrCustomMailboxRequired    = errors.New("custom mailbox is required")
 	ErrICloudMailboxRequired    = errors.New("iCloud mailbox is required")
 	ErrCredentialsChanged       = errors.New("administrator credentials changed")
-	memoryID                    atomic.Uint64
 )
-
-type dialect uint8
 
 const (
-	dialectSQLite dialect = iota
-	dialectPostgres
+	addressNamespaceAdvisoryLock = int64(0x49434c4f55444144)
+	adminPrivilegeAdvisoryLock   = int64(0x49434c4f55444150)
+	defaultDBMaxOpenConns        = 64
+	minDBMaxOpenConns            = 4
+	maxDBMaxOpenConns            = 256
 )
-
-const addressNamespaceAdvisoryLock = int64(0x49434c4f55444144)
 
 // Store owns the application's persistence layer.
 type Store struct {
+	runtimeInstanceID                   string
+	stopRuntime                         func() error
+	operationalEvents                   atomic.Pointer[events.Bus]
 	db                                  *sql.DB
-	dialect                             dialect
 	now                                 func() time.Time
 	credentialFactory                   func(aliasID, version int64) (domain.AliasCredentialMaterial, error)
 	credentialReuseFactory              func(aliasID, version int64, pendingCiphertext string) (domain.AliasCredentialMaterial, error)
@@ -65,114 +69,393 @@ type Store struct {
 		aliasID, version int64,
 		credentialCiphertext, apiKey string,
 	) (domain.AliasCredentialMaterial, error)
-	mailArchiveDir          string
-	mailArchiveLimit        int64
-	mailArchiveAccountLocks sync.Map
+	rowCipher                RowCipher
+	mailArchiveDir           string
+	mailArchivePolicyMu      sync.Mutex
+	mailArchiveDefaults      atomic.Pointer[domain.MailArchivePolicy]
+	mailArchivePolicy        atomic.Pointer[domain.MailArchivePolicy]
+	archiveEvictPolicyMu     sync.RWMutex
+	mailArchivePolicyGen     atomic.Uint64
+	orphanArchiveCursorMu    sync.Mutex
+	orphanArchiveCursor      string
+	mailArchiveLocksMu       sync.Mutex
+	unattributedArchiveMu    sync.Mutex
+	mailArchiveAccountLocks  map[int64]*archiveAccountLock
+	archiveDirs              sync.Map
+	archiveRevMu             sync.Mutex
+	archiveRevNext           int64
+	archiveRevMax            int64
+	archiveUsageMu           sync.Mutex
+	archiveUsageKnown        atomic.Bool
+	archiveUsedBytes         atomic.Int64
+	archiveMaintenanceGate   chan struct{}
+	archiveMaintenanceInit   sync.Once
+	archiveMaintenanceRounds atomic.Int64
+	archiveDirSync          sync.Map
+	webhookActivity         atomic.Pointer[webhookActivity]
+	mailboxCache            mailboxHotCache
+	slowQueryThresholdNS    atomic.Int64
+	slowQueryLogger         atomic.Pointer[slog.Logger]
+	mailboxChangesMu        sync.Mutex
+	mailboxChanges          map[int64]chan struct{}
+	mailJourneyMu           sync.Mutex
+	mailJourneyQueue        chan func(context.Context)
+	mailJourneyDone         chan struct{}
+	mailJourneyCancel       context.CancelFunc
+	mailJourneyClosed       bool
+	analyzeCancel           context.CancelFunc
+	analyzeDone             chan struct{}
 }
 
-// Open opens a PostgreSQL connection URL or a legacy SQLite database and
-// applies all migrations.
+// Open opens a PostgreSQL database and applies all migrations.
 func Open(dataSource string) (*Store, error) {
 	return OpenContext(context.Background(), dataSource)
 }
 
 // OpenContext is Open with a caller-provided context for setup and migration.
 func OpenContext(ctx context.Context, dataSource string) (*Store, error) {
-	dataSource = strings.TrimSpace(dataSource)
-	if hasPostgresScheme(dataSource) {
-		postgresURL, err := normalizePostgresURL(dataSource)
-		if err != nil {
-			return nil, err
-		}
-		return openPostgres(ctx, postgresURL)
-	}
-	return openSQLite(ctx, dataSource)
+	return OpenContextWithMaxConns(ctx, dataSource, 0)
 }
 
-func openPostgres(ctx context.Context, dataSource string) (*Store, error) {
-	db, err := sql.Open("pgx", dataSource)
-	if err != nil {
-		return nil, fmt.Errorf("open postgres: %w", err)
+// OpenContextWithMaxConns opens a PostgreSQL store with an explicit connection
+// pool cap (4..256). Values of 0 fall back to ICLOUD_API_DB_MAX_OPEN_CONNS or
+// the default (64); out-of-range explicit values also fall back to 64.
+func OpenContextWithMaxConns(ctx context.Context, dataSource string, maxOpenConns int) (*Store, error) {
+	dataSource = strings.TrimSpace(dataSource)
+	if !hasPostgresScheme(dataSource) {
+		return nil, errors.New("postgres data source URL is required")
 	}
-	db.SetMaxOpenConns(16)
-	db.SetMaxIdleConns(4)
+	postgresURL, err := normalizePostgresURL(dataSource)
+	if err != nil {
+		return nil, err
+	}
+	return openPostgres(ctx, postgresURL, maxOpenConns)
+}
+
+func resolveDBMaxOpenConns(explicit int) int {
+	if explicit >= minDBMaxOpenConns && explicit <= maxDBMaxOpenConns {
+		return explicit
+	}
+	if explicit != 0 {
+		return defaultDBMaxOpenConns
+	}
+	if raw := strings.TrimSpace(os.Getenv("ICLOUD_API_DB_MAX_OPEN_CONNS")); raw != "" {
+		if parsed, parseErr := strconv.Atoi(raw); parseErr == nil && parsed >= minDBMaxOpenConns && parsed <= maxDBMaxOpenConns {
+			return parsed
+		}
+	}
+	return defaultDBMaxOpenConns
+}
+
+func openPostgres(ctx context.Context, dataSource string, maxOpenConns int) (*Store, error) {
+	pgxCfg, err := pgx.ParseConfig(dataSource)
+	if err != nil {
+		return nil, fmt.Errorf("parse postgres config: %w", err)
+	}
+	if pgxCfg.RuntimeParams == nil {
+		pgxCfg.RuntimeParams = make(map[string]string)
+	}
+	if _, explicitJIT := pgxCfg.RuntimeParams["jit"]; !explicitJIT {
+		// Disable LLVM JIT by default for OLTP workloads; unanalyzed empty 1:1 extension tables
+		// otherwise inflate cost estimates and add ~200ms JIT compilation overhead per query.
+		pgxCfg.RuntimeParams["jit"] = "off"
+	}
+	// Resolve URL aliases, defaults and parameter order without retaining passwords.
+	normHost := normalizePostgresCacheHost(pgxCfg.Host)
+	primarySchema, wildcardSchema := primarySearchSchema(pgxCfg.RuntimeParams["search_path"])
+	schemaKey := primarySchema
+	if wildcardSchema {
+		schemaKey = strings.TrimSpace(pgxCfg.RuntimeParams["search_path"])
+	}
+	key := struct {
+		host, database, schema string
+		port                   uint16
+	}{normHost, pgxCfg.Database, schemaKey, pgxCfg.Port}
+	value, _ := sharedMailboxEpochs.LoadOrStore(key, &sharedMailboxEpoch{})
+	shared := value.(*sharedMailboxEpoch)
+	pgxCfg.Tracer = mailboxWriteTracer{shared}
+	db := stdlib.OpenDB(*pgxCfg)
+	maxOpen := resolveDBMaxOpenConns(maxOpenConns)
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxOpen)
 	db.SetConnMaxLifetime(30 * time.Minute)
 	db.SetConnMaxIdleTime(5 * time.Minute)
 
-	s := newStore(db, dialectPostgres)
+	s := newStore(db)
+	s.mailboxCache.shared = shared
 	if err := s.Migrate(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := s.startRuntimeHeartbeat(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("register runtime instance: %w", err)
+	}
+	s.mailboxCache.releaseFn = acquireMailboxNotifyHub(
+		ctx,
+		mailboxDBEndpointKey{host: normHost, database: pgxCfg.Database, port: pgxCfg.Port},
+		pgxCfg,
+		primarySchema,
+		wildcardSchema,
+		shared,
+	)
+	s.startBackgroundAnalyze()
 	return s, nil
 }
 
-func openSQLite(ctx context.Context, path string) (*Store, error) {
-	dsn, err := sqliteDSN(path)
-	if err != nil {
-		return nil, err
-	}
+const (
+	defaultSlowQueryThresholdMS = 1500
+	startupAnalyzeInitialDelay  = 5 * time.Second
+	startupAnalyzeTableSpacing  = 300 * time.Millisecond
+	startupAnalyzeTableTimeout  = 10 * time.Second
+)
 
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
-	}
-	db.SetMaxOpenConns(8)
-	db.SetMaxIdleConns(8)
-	db.SetConnMaxLifetime(0)
-
-	s := newStore(db, dialectSQLite)
-	if err := s.configure(ctx); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if err := s.Migrate(ctx); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	return s, nil
+var startupAnalyzeTables = [...]string{
+	"accounts",
+	"aliases",
+	"account_mailbox_settings",
+	"account_mail_transports",
+	"account_proxy_configs",
+	"hme_forwarding_snapshots",
+	"pool_clients",
+	"pool_members",
+	"pool_leases",
+	"pool_webhook_deliveries",
 }
 
-// New wraps an existing SQLite database. Call Migrate before using it.
-// The caller remains responsible for ensuring every pooled connection enables
-// SQLite foreign keys (Open does this through its DSN).
-func New(db *sql.DB) *Store {
-	return newStore(db, dialectSQLite)
+func (s *Store) startBackgroundAnalyze() {
+	analyzeCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	s.analyzeCancel = cancel
+	s.analyzeDone = done
+	go func() {
+		defer close(done)
+		timer := time.NewTimer(startupAnalyzeInitialDelay)
+		select {
+		case <-analyzeCtx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		for i, table := range startupAnalyzeTables {
+			if analyzeCtx.Err() != nil {
+				return
+			}
+			tableCtx, stop := context.WithTimeout(analyzeCtx, startupAnalyzeTableTimeout)
+			_, _ = s.db.ExecContext(tableCtx, "ANALYZE "+table)
+			stop()
+			if i+1 < len(startupAnalyzeTables) {
+				pause := time.NewTimer(startupAnalyzeTableSpacing)
+				select {
+				case <-analyzeCtx.Done():
+					pause.Stop()
+					return
+				case <-pause.C:
+				}
+			}
+		}
+	}()
 }
 
-func newStore(db *sql.DB, databaseDialect dialect) *Store {
-	return &Store{
-		db:      db,
-		dialect: databaseDialect,
-		now:     func() time.Time { return time.Now().UTC() },
+func newStore(db *sql.DB) *Store {
+	s := &Store{
+		runtimeInstanceID: uuid.NewString(),
+		db:                db,
+		now:               func() time.Time { return time.Now().UTC() },
+	}
+	policy := domain.DefaultMailArchivePolicy(0, 0)
+	s.mailArchiveDefaults.Store(&policy)
+	s.mailArchivePolicy.Store(&policy)
+	return s
+}
+
+func (s *Store) mailArchiveDefaultSnapshot() domain.MailArchivePolicy {
+	if s == nil {
+		return domain.DefaultMailArchivePolicy(0, 0)
+	}
+	if defaults := s.mailArchiveDefaults.Load(); defaults != nil {
+		return *defaults
+	}
+	return s.mailArchivePolicySnapshot()
+}
+
+func (s *Store) setMailArchiveDefaults(policy domain.MailArchivePolicy) {
+	policy.UpdatedAt = policy.UpdatedAt.UTC()
+	s.mailArchiveDefaults.Store(&policy)
+}
+
+func (s *Store) mailArchivePolicySnapshot() domain.MailArchivePolicy {
+	if s == nil {
+		return domain.DefaultMailArchivePolicy(0, 0)
+	}
+	if policy := s.mailArchivePolicy.Load(); policy != nil {
+		return *policy
+	}
+	return domain.DefaultMailArchivePolicy(0, 0)
+}
+
+func sameMailArchivePolicyConfig(a, b domain.MailArchivePolicy) bool {
+	return a.AutoCleanupEnabled == b.AutoCleanupEnabled &&
+		a.DiskLimitBytes == b.DiskLimitBytes &&
+		a.DiskRetentionDays == b.DiskRetentionDays &&
+		a.MetadataRetentionDays == b.MetadataRetentionDays &&
+		a.KeepLatestPerAlias == b.KeepLatestPerAlias &&
+		a.ClearEvictedSearchBody == b.ClearEvictedSearchBody &&
+		a.BatchJobRetentionDays == b.BatchJobRetentionDays &&
+		a.UnattributedRetentionDays == b.UnattributedRetentionDays &&
+		a.OrphanFileGCEnabled == b.OrphanFileGCEnabled
+}
+
+func (s *Store) setMailArchivePolicy(policy domain.MailArchivePolicy) {
+	policy.UpdatedAt = policy.UpdatedAt.UTC()
+	if prev := s.mailArchivePolicy.Load(); prev != nil && *prev == policy {
+		return
+	}
+	s.archiveEvictPolicyMu.Lock()
+	defer s.archiveEvictPolicyMu.Unlock()
+	prev := s.mailArchivePolicy.Load()
+	if prev != nil && *prev == policy {
+		return
+	}
+	s.mailArchivePolicy.Store(&policy)
+	if prev == nil || !sameMailArchivePolicyConfig(*prev, policy) {
+		s.mailArchivePolicyGen.Add(1)
 	}
 }
 
-// DB exposes the underlying handle for health checks and transaction-aware
-// integration code. Business queries should use Store methods.
-func (s *Store) DB() *sql.DB { return s.db }
+func (s *Store) mailArchivePolicyLimitSnapshot() (int64, uint64) {
+	if s == nil {
+		return 0, 0
+	}
+	s.archiveEvictPolicyMu.RLock()
+	defer s.archiveEvictPolicyMu.RUnlock()
+	return s.mailArchivePolicySnapshot().DiskLimitBytes, s.mailArchivePolicyGen.Load()
+}
+
+func (s *Store) archiveEvictionPolicyCurrentLocked(limit int64, gen uint64) bool {
+	if s == nil || limit < 1 {
+		return false
+	}
+	return s.mailArchivePolicyGen.Load() == gen && s.mailArchivePolicySnapshot().DiskLimitBytes == limit
+}
+
+func (s *Store) archiveEvictionPolicyCurrent(limit int64, gen uint64) bool {
+	if s == nil || limit < 1 {
+		return false
+	}
+	s.archiveEvictPolicyMu.RLock()
+	defer s.archiveEvictPolicyMu.RUnlock()
+	return s.archiveEvictionPolicyCurrentLocked(limit, gen)
+}
+
+// SetSlowQueryLogger enables redacted structured slow-query diagnostics. Query
+// text and arguments are deliberately excluded because they can contain mail
+// content or credentials.
+func (s *Store) SetSlowQueryLogger(thresholdMS int, logger *slog.Logger) {
+	s.slowQueryLogger.Store(logger)
+	if logger == nil || thresholdMS <= 0 {
+		s.slowQueryThresholdNS.Store(0)
+		return
+	}
+	if thresholdMS < defaultSlowQueryThresholdMS && strings.TrimSpace(os.Getenv("ICLOUD_DB_SLOW_QUERY_MS")) == "" {
+		thresholdMS = defaultSlowQueryThresholdMS
+	}
+	s.slowQueryThresholdNS.Store(int64(time.Duration(thresholdMS) * time.Millisecond))
+}
+
+func (s *Store) recordSlowQuery(start time.Time, operation string) {
+	duration := time.Since(start)
+	threshold := time.Duration(s.slowQueryThresholdNS.Load())
+	if threshold > 0 && duration >= threshold {
+		if logger := s.slowQueryLogger.Load(); logger != nil {
+			logger.Warn("database slow query", "event", "slow_query", "operation", operation, "duration_ms", duration.Milliseconds(), "threshold_ms", threshold.Milliseconds(), "dialect", "postgres")
+		}
+	}
+}
+
+// PingContext checks connectivity without exposing a writable handle.
+func (s *Store) PingContext(ctx context.Context) error {
+	return s.db.PingContext(ctx)
+}
+
+// Observe the driver's commit result, including transactions using raw sql.Tx
+// helpers and autocommit writes with RETURNING. Rollbacks do not publish data.
+type mailboxWriteTracer struct{ shared *sharedMailboxEpoch }
+
+func (mailboxWriteTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	return ctx
+}
+
+func (t mailboxWriteTracer) TraceQueryEnd(_ context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
+	tag := data.CommandTag
+	if data.Err == nil && (tag.String() == "COMMIT" ||
+		(conn.PgConn().TxStatus() == 'I' && (tag.Insert() || tag.Update() || tag.Delete()))) {
+		t.shared.epoch.Add(1)
+	}
+}
+
+func (s *Store) startRuntimeHeartbeat(ctx context.Context) error {
+	started := s.now().UTC()
+	heartbeat := func(ctx context.Context) error {
+		// Re-register after a long outage. A SELECT command tag keeps this
+		// periodic write from invalidating the shared mailbox cache.
+		var alive bool
+		return s.db.QueryRowContext(ctx, `WITH expired AS (
+			DELETE FROM runtime_instances WHERE instance_id <> $1 AND heartbeat_at < now() - interval '24 hours'
+		), refreshed AS (
+			INSERT INTO runtime_instances(instance_id, started_at, heartbeat_at) VALUES ($1, $2, now())
+			ON CONFLICT(instance_id) DO UPDATE SET heartbeat_at = excluded.heartbeat_at
+			WHERE runtime_instances.stopped_at IS NULL RETURNING true
+		) SELECT * FROM refreshed`, s.runtimeInstanceID, started).Scan(&alive)
+	}
+	if err := heartbeat(ctx); err != nil {
+		return err
+	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+				pulseCtx, stop := context.WithTimeout(runCtx, 3*time.Second)
+				_ = heartbeat(pulseCtx)
+				stop()
+			}
+		}
+	}()
+	s.stopRuntime = sync.OnceValue(func() error {
+		cancel()
+		<-done
+		stopCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stop()
+		_, err := s.db.ExecContext(stopCtx, `UPDATE runtime_instances SET stopped_at = now() WHERE instance_id = $1`, s.runtimeInstanceID)
+		return err
+	})
+	return nil
+}
 
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	return s.db.Close()
-}
-
-func (s *Store) configure(ctx context.Context) error {
-	if s.dialect != dialectSQLite {
-		return nil
-	}
-	for _, statement := range []string{
-		"PRAGMA foreign_keys = ON",
-		"PRAGMA busy_timeout = 5000",
-		"PRAGMA journal_mode = WAL",
-	} {
-		if _, err := s.db.ExecContext(ctx, statement); err != nil {
-			return fmt.Errorf("configure sqlite (%s): %w", statement, err)
+	var stopErr error
+	if s.analyzeCancel != nil {
+		s.analyzeCancel()
+		if s.analyzeDone != nil {
+			<-s.analyzeDone
 		}
 	}
-	return nil
+	if s.stopRuntime != nil {
+		stopErr = s.stopRuntime()
+	}
+	s.closeMailJourneyRecorder()
+	s.mailboxCache.close()
+	return errors.Join(stopErr, s.db.Close())
 }
 
 // ValidatePostgresURL verifies that dataSource uses the URL form supported by
@@ -215,37 +498,53 @@ func normalizePostgresURL(dataSource string) (string, error) {
 }
 
 func (s *Store) execContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	return s.db.ExecContext(ctx, s.rebind(query), args...)
+	if s.slowQueryThresholdNS.Load() > 0 {
+		defer s.recordSlowQuery(time.Now(), "exec")
+	}
+	result, err := s.db.ExecContext(ctx, s.rebind(query), args...)
+	if err == nil {
+		s.mailboxCache.bump()
+	}
+	return result, err
 }
 
 func (s *Store) queryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if s.slowQueryThresholdNS.Load() > 0 {
+		defer s.recordSlowQuery(time.Now(), "query")
+	}
 	return s.db.QueryContext(ctx, s.rebind(query), args...)
 }
 
 func (s *Store) queryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if s.slowQueryThresholdNS.Load() > 0 {
+		defer s.recordSlowQuery(time.Now(), "query_row")
+	}
 	return s.db.QueryRowContext(ctx, s.rebind(query), args...)
 }
 
 func (s *Store) txExecContext(ctx context.Context, tx *sql.Tx, query string, args ...any) (sql.Result, error) {
+	if s.slowQueryThresholdNS.Load() > 0 {
+		defer s.recordSlowQuery(time.Now(), "tx_exec")
+	}
 	return tx.ExecContext(ctx, s.rebind(query), args...)
 }
 
 func (s *Store) txQueryContext(ctx context.Context, tx *sql.Tx, query string, args ...any) (*sql.Rows, error) {
+	if s.slowQueryThresholdNS.Load() > 0 {
+		defer s.recordSlowQuery(time.Now(), "tx_query")
+	}
 	return tx.QueryContext(ctx, s.rebind(query), args...)
 }
 
 func (s *Store) txQueryRowContext(ctx context.Context, tx *sql.Tx, query string, args ...any) *sql.Row {
+	if s.slowQueryThresholdNS.Load() > 0 {
+		defer s.recordSlowQuery(time.Now(), "tx_query_row")
+	}
 	return tx.QueryRowContext(ctx, s.rebind(query), args...)
 }
 
 func (s *Store) beginAddressNamespaceTx(ctx context.Context) (*sql.Tx, error) {
-	options := &sql.TxOptions{}
-	if s.dialect == dialectPostgres {
-		// The conflict query must receive a fresh snapshot after waiting for a
-		// preceding namespace owner to commit.
-		options.Isolation = sql.LevelReadCommitted
-	}
-	tx, err := s.db.BeginTx(ctx, options)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, err
 	}
@@ -261,16 +560,7 @@ func (s *Store) beginAddressNamespaceTx(ctx context.Context) (*sql.Tx, error) {
 // this lock before any account row lock so account updates and custom alias
 // generation cannot deadlock while enforcing the shared identity invariant.
 func (s *Store) lockAddressNamespaceTx(ctx context.Context, tx *sql.Tx) error {
-	if s.dialect == dialectPostgres {
-		_, err := s.txExecContext(ctx, tx,
-			`SELECT pg_advisory_xact_lock(?)`, addressNamespaceAdvisoryLock,
-		)
-		return err
-	}
-	// SQLite has one database writer at a time. A no-op UPDATE starts the write
-	// transaction without changing an account row, providing the same ordering
-	// before callers inspect either side of the address namespace.
-	_, err := s.txExecContext(ctx, tx, `UPDATE accounts SET updated_at = updated_at WHERE 0`)
+	_, err := s.txExecContext(ctx, tx, `SELECT pg_advisory_xact_lock($1)`, addressNamespaceAdvisoryLock)
 	return err
 }
 
@@ -282,38 +572,12 @@ func (s *Store) lockAccountForUpdate(ctx context.Context, tx *sql.Tx, accountID 
 }
 
 func (s *Store) lockAccountVersionForUpdate(ctx context.Context, tx *sql.Tx, accountID int64) (int64, error) {
-	if s.dialect == dialectPostgres {
-		var version int64
-		err := s.txQueryRowContext(ctx, tx,
-			`SELECT updated_at FROM accounts WHERE id = ? FOR UPDATE`, accountID,
-		).Scan(&version)
-		if err == sql.ErrNoRows {
-			return 0, ErrNotFound
-		}
-		return version, err
-	}
-
-	// SQLite has no row-level SELECT FOR UPDATE. Taking its write lock before
-	// reading the capacity or cursor gives the equivalent transaction ordering.
-	result, err := s.txExecContext(ctx, tx,
-		`UPDATE accounts SET updated_at = updated_at WHERE id = ?`, accountID,
-	)
-	if err != nil {
-		return 0, err
-	}
-	if err := requireAffected(result, "account"); err != nil {
-		return 0, err
-	}
 	var version int64
-	if err := s.txQueryRowContext(ctx, tx,
-		`SELECT updated_at FROM accounts WHERE id = ?`, accountID,
-	).Scan(&version); err != nil {
-		if err == sql.ErrNoRows {
-			return 0, ErrNotFound
-		}
-		return 0, err
+	err := s.txQueryRowContext(ctx, tx, `SELECT updated_at FROM accounts WHERE id = $1 FOR UPDATE`, accountID).Scan(&version)
+	if err == nil {
+		recordArchiveAccountLock(tx, accountID)
 	}
-	return version, nil
+	return version, err
 }
 
 func (s *Store) nextAccountVersion(current int64) (int64, error) {
@@ -344,11 +608,47 @@ func (s *Store) bumpAccountVersionTx(ctx context.Context, tx *sql.Tx, accountID,
 	return next, nil
 }
 
+const (
+	rebindCacheMaxEntries  = 4096
+	rebindCacheMaxQueryLen = 8192
+)
+
+var (
+	rebindCache     sync.Map
+	rebindCacheSize atomic.Int32
+)
+
 func (s *Store) rebind(query string) string {
-	if s.dialect != dialectPostgres || !strings.Contains(query, "?") {
+	if strings.IndexByte(query, '?') < 0 {
 		return query
 	}
-	return rebindPostgres(query)
+	return cachedRebindPostgres(query)
+}
+
+func cachedRebindPostgres(query string) string {
+	if strings.IndexByte(query, '?') < 0 {
+		return query
+	}
+	if len(query) > rebindCacheMaxQueryLen {
+		return rebindPostgres(query)
+	}
+	if cached, ok := rebindCache.Load(query); ok {
+		return cached.(string)
+	}
+	rebound := rebindPostgres(query)
+	for {
+		current := rebindCacheSize.Load()
+		if current >= rebindCacheMaxEntries {
+			return rebound
+		}
+		if rebindCacheSize.CompareAndSwap(current, current+1) {
+			if actual, loaded := rebindCache.LoadOrStore(query, rebound); loaded {
+				rebindCacheSize.Add(-1)
+				return actual.(string)
+			}
+			return rebound
+		}
+	}
 }
 
 // rebindPostgres replaces placeholders while leaving quoted text, identifiers,
@@ -472,39 +772,6 @@ func postgresDollarDelimiterEnd(query string, start int) int {
 		}
 	}
 	return -1
-}
-
-func sqliteDSN(path string) (string, error) {
-	if strings.TrimSpace(path) == "" {
-		return "", errors.New("sqlite path is empty")
-	}
-
-	var dsn string
-	if path == ":memory:" {
-		dsn = fmt.Sprintf("file:icloud_api_%d?mode=memory&cache=shared", memoryID.Add(1))
-	} else if strings.HasPrefix(path, "file:") {
-		dsn = path
-	} else {
-		absolute, err := filepath.Abs(path)
-		if err != nil {
-			return "", fmt.Errorf("resolve sqlite path: %w", err)
-		}
-		normalized := filepath.ToSlash(absolute)
-		if !strings.HasPrefix(normalized, "/") {
-			normalized = "/" + normalized
-		}
-		dsn = (&url.URL{Scheme: "file", Path: normalized}).String()
-	}
-
-	separator := "?"
-	if strings.Contains(dsn, "?") {
-		separator = "&"
-	}
-	return dsn + separator + strings.Join([]string{
-		"_pragma=foreign_keys(1)",
-		"_pragma=busy_timeout(5000)",
-		"_pragma=journal_mode(WAL)",
-	}, "&"), nil
 }
 
 func timestamp(t time.Time) int64 { return t.UTC().UnixNano() }

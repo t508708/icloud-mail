@@ -31,6 +31,19 @@ func (s *Store) saveAccountProxyConfigTx(ctx context.Context, tx *sql.Tx, accoun
 	if config.Enabled && config.EndpointCiphertext == "" {
 		return ErrInvalidAccountProxy
 	}
+	if endpointCT, _, err := s.upgradeProxyValueV1(accountID, "endpoint", config.EndpointCiphertext); err != nil {
+		return err
+	} else {
+		config.EndpointCiphertext = endpointCT
+	}
+	if upstreamCT, _, err := s.upgradeProxyValueV1(accountID, "upstream", config.UpstreamCiphertext); err != nil {
+		return err
+	} else {
+		config.UpstreamCiphertext = upstreamCT
+	}
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, config.EndpointCiphertext, config.UpstreamCiphertext); err != nil {
+		return err
+	}
 	var prior domain.AccountProxyConfig
 	err := s.txQueryRowContext(ctx, tx, `SELECT enabled, endpoint_ciphertext, upstream_ciphertext, revision
 		FROM account_proxy_configs WHERE account_id = ?`, accountID).

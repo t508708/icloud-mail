@@ -20,9 +20,24 @@ import (
 // ArchiveWebMail converts Apple's text parts to a MIME projection for the
 // existing read API. It does not advance an IMAP cursor or claim a full MIME download.
 func (f *Fetcher) ArchiveWebMail(ctx context.Context, account domain.Account, alias domain.Alias, known []domain.Alias, remote apple.WebMailResult) (domain.MailboxSyncResult, error) {
-	result := domain.MailboxSyncResult{State: domain.IMAPSyncState{AccountID: account.ID, UIDValidity: remote.UIDValidity, UpdatedAt: time.Now().UTC()}}
-	if !account.Enabled || !alias.Enabled || alias.AccountID != account.ID || remote.UIDValidity == 0 {
+	if !alias.Enabled || alias.AccountID != account.ID {
+		return domain.MailboxSyncResult{}, ErrInvalidAlias
+	}
+	return f.archiveWebMail(ctx, account, alias.ID, known, remote)
+}
+
+// ArchiveAccountWebMail dispatches a single INBOX response to all known aliases.
+func (f *Fetcher) ArchiveAccountWebMail(ctx context.Context, account domain.Account, aliases []domain.Alias, remote apple.WebMailResult) (domain.MailboxSyncResult, error) {
+	return f.archiveWebMail(ctx, account, 0, aliases, remote)
+}
+
+func (f *Fetcher) archiveWebMail(ctx context.Context, account domain.Account, targetID int64, known []domain.Alias, remote apple.WebMailResult) (domain.MailboxSyncResult, error) {
+	result := domain.MailboxSyncResult{AfterPublish: remote.AfterPublish, HasMore: remote.HasMore, State: domain.IMAPSyncState{AccountID: account.ID, UIDValidity: remote.UIDValidity, UpdatedAt: time.Now().UTC()}}
+	if !account.Enabled || remote.UIDValidity == 0 {
 		return result, ErrInvalidAlias
+	}
+	if len(remote.DeliveryEmails) > 0 {
+		account.DirectDeliveryEmails = domain.MergeDirectDeliveryEmails(account.DirectDeliveryEmails, remote.DeliveryEmails...)
 	}
 	addresses, err := prepareAliases(account, known, f.settings().maxAliases)
 	if err != nil {
@@ -33,19 +48,27 @@ func (f *Fetcher) ArchiveWebMail(ctx context.Context, account domain.Account, al
 			return domain.MailboxSyncResult{}, err
 		}
 		if message.UID == 0 {
-			return domain.MailboxSyncResult{}, errors.New("web mail UID is empty")
+			continue
+		}
+		// The page position includes unrelated mail and unreadable headers.
+		result.State.LastUID = max(result.State.LastUID, message.UID)
+		if len(addresses) == 0 {
+			continue
 		}
 		header, err := stdmail.ReadMessage(strings.NewReader(strings.TrimRight(message.LongHeader, "\r\n") + "\r\n\r\n"))
 		if err != nil {
-			return domain.MailboxSyncResult{}, errors.New("web mail delivery header invalid")
+			continue
 		}
 		ids, valid := classifyArchiveRecipientAliases(header.Header, addresses, account, f.AllowWeakRecipientHeaders)
-		matches := false
+		matches := targetID == 0 && len(ids) > 0
 		for _, id := range ids {
-			matches = matches || id == alias.ID
+			matches = matches || id == targetID
 		}
 		if !valid || !matches {
 			continue
+		}
+		if targetID != 0 {
+			ids = []int64{targetID}
 		}
 		raw, err := webMailProjection(header.Header, message)
 		if err != nil {
@@ -64,12 +87,11 @@ func (f *Fetcher) ArchiveWebMail(ctx context.Context, account domain.Account, al
 		}
 		archived := domain.ArchivedMessage{AccountID: account.ID, UIDValidity: remote.UIDValidity, UID: message.UID,
 			InternalDate: received.UTC(), RawMIME: raw, RawSize: int64(len(raw)), ContentState: domain.ArchiveContentAvailable,
-			AliasIDs: []int64{alias.ID}, SyncedAt: result.State.UpdatedAt}
+			AliasIDs: ids, SyncedAt: result.State.UpdatedAt}
 		projectParsedArchiveContent(&archived, parsed)
 		archived.BodyTruncated = archived.BodyTruncated || message.BodyTruncated
 		archived.OTP = ExtractOTP(archived.Subject, archived.TextBody, archived.HTMLBody)
 		result.ArchivedMessages = append(result.ArchivedMessages, archived)
-		result.State.LastUID = max(result.State.LastUID, archived.UID)
 	}
 	sort.Slice(result.ArchivedMessages, func(i, j int) bool { return result.ArchivedMessages[i].UID < result.ArchivedMessages[j].UID })
 	return result, nil
@@ -77,13 +99,14 @@ func (f *Fetcher) ArchiveWebMail(ctx context.Context, account domain.Account, al
 
 func webMailProjection(header stdmail.Header, message apple.WebMailMessage) ([]byte, error) {
 	var raw bytes.Buffer
-	for _, key := range []string{"From", "To", "Cc", "Subject", "Date", "Message-Id"} {
-		value := header.Get(key)
-		if strings.ContainsAny(value, "\r\n") {
-			return nil, errors.New("web mail header contains invalid line break")
-		}
-		if value != "" {
-			fmt.Fprintf(&raw, "%s: %s\r\n", key, value)
+	for _, key := range []string{"From", "To", "Cc", "Subject", "Date", "Message-Id", "Reply-To", "X-Icloud-Hme"} {
+		for _, value := range headerValues(header, key) {
+			if strings.ContainsAny(value, "\r\n") {
+				return nil, errors.New("web mail header contains invalid line break")
+			}
+			if value != "" {
+				fmt.Fprintf(&raw, "%s: %s\r\n", key, value)
+			}
 		}
 	}
 	writer := multipart.NewWriter(&raw)

@@ -1,0 +1,150 @@
+/* ==========================================================================
+   Wave 17n-19 Producer Adversarial Audit — Mobile Viewport & Layout Fixes
+   Covers: #43 (G1 Sticky Topbar Overlap), #46 (Mobile Table Horizontal Scroll),
+           #47 (Excessive Empty/Blank Zones), #48 (Per-Page Mobile Typography)
+   ========================================================================== */
+
+@media (max-width: 900px) {
+  /* Release secondary page toolbars from sticky stacking on <=900px viewports so table headers are never clipped by topbar */
+  .admin-shell .admin-content :is(.list-sticky-toolbar, .pool-toolbar, .family-filter-bar, .inbox-toolbar-panel) {
+    position: relative !important;
+    top: auto !important;
+    z-index: 4 !important;
+  }
+}
+
+@media (max-width: 768px) {
+  /* 1. #43 (G1): Sticky topbar anti-ghosting high-occlusion liquid glass is governed uniformly by liquid-glass-tokens-2026.css across <=900px */
+
+  /* 2. #46: Mobile wide-table horizontal scroll, momentum & subtle edge cue */
+  .admin-shell .admin-content :is(
+    .el-table__body-wrapper,
+    .obs-table-scroll,
+    .pacing-table-wrap,
+    .gov-table-wrap,
+    .tasks-table-wrap,
+    .records-table-wrap
+  ) {
+    overflow-x: auto !important;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* Prevent fixed-right action column from swallowing >45% of 390px viewport */
+  .admin-shell .admin-content .el-table :is(
+    td.el-table-fixed-column--right,
+    th.el-table-fixed-column--right
+  ) {
+    max-width: 124px;
+  }
+
+  .admin-shell .admin-content :is(.list-table-card, .lg-table-shell) {
+    position: relative;
+  }
+
+  .admin-shell .admin-content :is(.list-table-card, .lg-table-shell)::after {
+    content: "";
+    position: absolute;
+    top: 42px;
+    right: 0;
+    bottom: 0;
+    width: 14px;
+    pointer-events: none;
+    background: linear-gradient(90deg, rgba(15, 23, 42, 0), rgba(15, 23, 42, 0.06));
+    border-top-right-radius: inherit;
+    border-bottom-right-radius: inherit;
+  }
+
+  html:is(.dark, [data-theme="dark"]) .admin-shell .admin-content :is(.list-table-card, .lg-table-shell)::after {
+    background: linear-gradient(90deg, rgba(0, 0, 0, 0), rgba(2, 6, 23, 0.34));
+  }
+
+  /* 3. #47: Compress oversized empty states & redundant vertical dead zones */
+  .admin-shell .admin-content :is(.empty-state, .el-empty, .challenges-empty-card) {
+    min-height: 0 !important;
+    padding: 20px 16px !important;
+  }
+
+  .admin-shell .admin-content .el-empty__image {
+    width: 64px !important;
+  }
+
+  .admin-shell .admin-content {
+    padding: 12px 12px 76px !important;
+    gap: 12px !important;
+  }
+
+  /* 4. #48: Per-page mobile typography & control alignment polish */
+  /* Inbox & list pagination: wrap cleanly instead of crushing into 1-char columns */
+  .admin-shell .admin-content :is(.list-pagination, .el-pagination) {
+    flex-wrap: wrap !important;
+    justify-content: center !important;
+    row-gap: 8px !important;
+    max-width: 100%;
+  }
+
+  /* iCloud+ plan & Observability headings: balanced CJK line-breaks */
+  .admin-shell .admin-content :is(
+    .apple-icloud-plus-panel h2,
+    .apple-icloud-plus-panel h3,
+    .obs-header h1,
+    .obs-header h2,
+    .page-header h1
+  ) {
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
+  }
+
+  /* Family panel member action alignment */
+  .admin-shell .admin-content .apple-family-panel__member-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  /* Account detail aliases batch bar: align checkboxes & 2-col compact buttons */
+  .admin-shell .admin-content .account-alias-search__selection {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+  }
+
+  .admin-shell .admin-content .account-alias-search__actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    width: 100%;
+  }
+
+  /* Security view 3-segment tabs: prevent '密钥环退役驾驶舱' truncation on 390px */
+  .admin-shell .admin-content :is(.security-tabs, .security-mode-switch, .el-radio-group) .el-radio-button__inner {
+    padding: 8px 10px !important;
+    font-size: 12px !important;
+    white-space: nowrap;
+  }
+
+  /* 5. System Accessibility Priority lies below; solid intensity keeps frosted glass tokens from liquid-glass-tokens-2026.css */
+}
+
+@media (max-width: 768px) and (prefers-reduced-transparency: reduce) {
+  .admin-shell .admin-topbar,
+  html:is(.dark, [data-theme="dark"]) .admin-shell .admin-topbar {
+    background: var(--lg-solid-surface) !important;
+    border-bottom: 1px solid var(--lg-solid-rim) !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}
+
+@media (max-width: 768px) and (prefers-contrast: more) {
+  .admin-shell .admin-topbar,
+  html:is(.dark, [data-theme="dark"]) .admin-shell .admin-topbar {
+    background: var(--lg-solid-surface) !important;
+    border-bottom: 1.5px solid var(--border-strong) !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}

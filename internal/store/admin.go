@@ -9,36 +9,53 @@ import (
 	"icloud-api/internal/domain"
 )
 
+// NormalizeAdminUsername applies the exact username normalization used when
+// storing and looking up administrator accounts.
+func NormalizeAdminUsername(username string) string {
+	return strings.TrimSpace(sanitizePostgresText(username))
+}
+
 func (s *Store) CreateAdmin(ctx context.Context, username, passwordHash string) (domain.Admin, error) {
-	username = strings.TrimSpace(sanitizePostgresText(username))
+	username = NormalizeAdminUsername(username)
 	createdAt := s.now()
 	var id int64
 	err := s.queryRowContext(ctx,
-		`INSERT INTO admins(username, password_hash, password_version, created_at) VALUES(?, ?, 1, ?) RETURNING id`,
-		username, passwordHash, timestamp(createdAt),
+		`INSERT INTO admins(username, password_hash, password_version, created_at, password_updated_at) VALUES(?, ?, 1, ?, ?) RETURNING id`,
+		username, passwordHash, timestamp(createdAt), timestamp(createdAt),
 	).Scan(&id)
 	if err != nil {
 		return domain.Admin{}, fmt.Errorf("create admin: %w", err)
 	}
-	return domain.Admin{ID: id, Username: username, PasswordHash: passwordHash, PasswordVersion: 1, CreatedAt: createdAt}, nil
+	return domain.Admin{ID: id, Username: username, PasswordHash: passwordHash, PasswordVersion: 1, CreatedAt: createdAt, RoleTemplate: "super_admin"}, nil
 }
 
 func (s *Store) GetAdminByID(ctx context.Context, id int64) (domain.Admin, error) {
 	return scanAdmin(s.queryRowContext(ctx,
-		`SELECT id, username, password_hash, password_version, created_at FROM admins WHERE id = ?`, id,
+		`SELECT id, username, password_hash, password_version, created_at, role_template, disabled, pool_client_id FROM admins WHERE id = ?`, id,
 	))
+}
+
+// AdminEmail is deliberately separate from domain.Admin: authentication paths
+// do not need contact data, while the authenticated session DTO does.
+func (s *Store) AdminEmail(ctx context.Context, id int64) (string, error) {
+	var email string
+	err := s.queryRowContext(ctx, `SELECT COALESCE(email,'') FROM admins WHERE id=?`, id).Scan(&email)
+	if err == sql.ErrNoRows {
+		return "", ErrNotFound
+	}
+	return email, err
 }
 
 func (s *Store) GetAdminByUsername(ctx context.Context, username string) (domain.Admin, error) {
 	return scanAdmin(s.queryRowContext(ctx,
-		`SELECT id, username, password_hash, password_version, created_at FROM admins WHERE username = ?`,
-		strings.TrimSpace(sanitizePostgresText(username)),
+		`SELECT id, username, password_hash, password_version, created_at, role_template, disabled, pool_client_id FROM admins WHERE username = ?`,
+		NormalizeAdminUsername(username),
 	))
 }
 
 func (s *Store) ListAdmins(ctx context.Context) ([]domain.Admin, error) {
 	rows, err := s.queryContext(ctx,
-		`SELECT id, username, password_hash, password_version, created_at FROM admins ORDER BY username, id`,
+		`SELECT id, username, password_hash, password_version, created_at, role_template, disabled, pool_client_id FROM admins ORDER BY username, id`,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list admins: %w", err)
@@ -68,7 +85,7 @@ func (s *Store) CountAdmins(ctx context.Context) (int, error) {
 }
 
 func (s *Store) UpdateAdminPassword(ctx context.Context, id int64, passwordHash string) error {
-	result, err := s.execContext(ctx, `UPDATE admins SET password_hash = ?, password_version = password_version + 1 WHERE id = ?`, passwordHash, id)
+	result, err := s.execContext(ctx, `UPDATE admins SET password_hash = ?, password_updated_at = ?, password_version = password_version + 1 WHERE id = ?`, passwordHash, timestamp(s.now()), id)
 	if err != nil {
 		return fmt.Errorf("update admin password: %w", err)
 	}
@@ -83,8 +100,8 @@ func (s *Store) ChangeAdminPasswordAndRevokeSessions(ctx context.Context, id, ex
 	defer func() { _ = tx.Rollback() }()
 	result, err := s.txExecContext(ctx, tx, `
 		UPDATE admins
-		SET password_hash = ?, password_version = password_version + 1
-		WHERE id = ? AND password_version = ?`, passwordHash, id, expectedVersion)
+		SET password_hash = ?, password_updated_at = ?, password_version = password_version + 1
+		WHERE id = ? AND password_version = ?`, passwordHash, timestamp(s.now()), id, expectedVersion)
 	if err != nil {
 		return fmt.Errorf("update admin password: %w", err)
 	}
@@ -115,9 +132,9 @@ func (s *Store) ResetAdminCredentialsAndRevokeSessions(ctx context.Context, id, 
 
 	result, err := s.txExecContext(ctx, tx, `
 		UPDATE admins
-		SET username = ?, password_hash = ?, password_version = password_version + 1
+		SET username = ?, password_hash = ?, password_updated_at = ?, password_version = password_version + 1
 		WHERE id = ? AND password_version = ?`,
-		strings.TrimSpace(sanitizePostgresText(username)), passwordHash, id, expectedVersion,
+		NormalizeAdminUsername(username), passwordHash, timestamp(s.now()), id, expectedVersion,
 	)
 	if err != nil {
 		return fmt.Errorf("reset admin credentials: %w", err)
@@ -149,18 +166,35 @@ func (s *Store) DeleteAdmin(ctx context.Context, id int64) error {
 // CreateSession persists only the caller-supplied token hash; raw session
 // tokens never cross the storage boundary.
 func (s *Store) CreateSession(ctx context.Context, tokenHash []byte, session domain.Session) error {
+	return s.CreateSessionWithMetadata(ctx, tokenHash, session, "", "")
+}
+
+func (s *Store) CreateSessionWithMetadata(ctx context.Context, tokenHash []byte, session domain.Session, clientIP, userAgent string) error {
 	if len(tokenHash) == 0 {
 		return fmt.Errorf("create session: token hash is empty")
 	}
 	if session.PasswordVersion < 1 {
 		return fmt.Errorf("create session: %w", ErrCredentialsChanged)
 	}
-	result, err := s.execContext(ctx, `
-		INSERT INTO admin_sessions(token_hash, admin_id, password_version, csrf, expires_at, created_at)
-		SELECT ?, a.id, a.password_version, ?, ?, ?
+	id, err := newSessionDisplayID()
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Lock the owner before publishing a session or recording its login time.
+	if _, err := s.txExecContext(ctx, tx, `UPDATE admins SET id=id WHERE id=?`, session.AdminID); err != nil {
+		return err
+	}
+	result, err := s.txExecContext(ctx, tx, `
+		INSERT INTO admin_sessions(token_hash, admin_id, password_version, csrf, expires_at, created_at, display_id, client_ip, user_agent)
+		SELECT ?, a.id, a.password_version, ?, ?, ?, ?, ?, ?
 		FROM admins a
-		WHERE a.id = ? AND a.password_version = ?`,
-		tokenHash, session.CSRF, timestamp(session.ExpiresAt), timestamp(s.now()),
+		WHERE a.id = ? AND a.password_version = ? AND a.disabled = FALSE`,
+		tokenHash, session.CSRF, timestamp(session.ExpiresAt), timestamp(s.now()), id, sessionMetadataText(clientIP, 128), sessionMetadataText(userAgent, 256),
 		session.AdminID, session.PasswordVersion,
 	)
 	if err != nil {
@@ -173,7 +207,10 @@ func (s *Store) CreateSession(ctx context.Context, tokenHash []byte, session dom
 	if changed == 0 {
 		return fmt.Errorf("create session: %w", ErrCredentialsChanged)
 	}
-	return nil
+	if _, err := s.txExecContext(ctx, tx, `UPDATE admins SET last_login_at=? WHERE id=?`, timestamp(s.now()), session.AdminID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) CreateAdminSession(ctx context.Context, tokenHash []byte, session domain.Session) error {
@@ -189,7 +226,7 @@ func (s *Store) GetSessionByHash(ctx context.Context, tokenHash []byte) (domain.
 		SELECT s.admin_id, a.username, s.password_version, s.csrf, s.expires_at
 		FROM admin_sessions s
 		JOIN admins a ON a.id = s.admin_id AND a.password_version = s.password_version
-		WHERE s.token_hash = ? AND s.expires_at > ?`,
+		WHERE s.token_hash = ? AND s.expires_at > ? AND a.disabled = FALSE`,
 		tokenHash, timestamp(s.now()),
 	).Scan(&session.AdminID, &session.Username, &session.PasswordVersion, &session.CSRF, &expiresAt)
 	if err != nil {
@@ -243,7 +280,7 @@ type rowScanner interface {
 func scanAdmin(scanner rowScanner) (domain.Admin, error) {
 	var admin domain.Admin
 	var createdAt int64
-	if err := scanner.Scan(&admin.ID, &admin.Username, &admin.PasswordHash, &admin.PasswordVersion, &createdAt); err != nil {
+	if err := scanner.Scan(&admin.ID, &admin.Username, &admin.PasswordHash, &admin.PasswordVersion, &createdAt, &admin.RoleTemplate, &admin.Disabled, &admin.PoolClientID); err != nil {
 		if err == sql.ErrNoRows {
 			return domain.Admin{}, ErrNotFound
 		}

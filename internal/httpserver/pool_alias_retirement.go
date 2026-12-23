@@ -17,12 +17,15 @@ import (
 const poolAliasRetirementJobTimeout = 2 * time.Hour
 
 type poolAliasRetirementJobRuntime struct {
-	mu              sync.Mutex
-	ctx             context.Context
-	active          map[string]struct{}
-	reconcileResume map[string]bool
-	stopping        bool
-	wg              sync.WaitGroup
+	mu                  sync.Mutex
+	ctx                 context.Context
+	active              map[string]struct{}
+	reconcileResume     map[string]bool
+	stopping            bool
+	wg                  sync.WaitGroup
+	startupObservations []store.PoolAliasRetirementJob
+	healthMu            sync.Mutex
+	health              poolRetirementHealth
 }
 
 type poolAliasRetirementRequest struct {
@@ -37,8 +40,8 @@ func (s *Server) registerPoolAliasRetirementRoutes(api *gin.RouterGroup) {
 	api.POST("/aliases/batch/jobs/:operationID/reconcile", s.adminAPIPoolAliasRetirementReconcile)
 }
 
-// StartPoolAliasRetirementJobs marks abandoned work interrupted before this
-// process accepts jobs. It intentionally does not replay remote mutations.
+// StartPoolAliasRetirementJobs interrupts expired executors and captures the
+// first observation batch before this process accepts new deletion jobs.
 func (s *Server) StartPoolAliasRetirementJobs(ctx context.Context) error {
 	runtime := &s.poolAliasRetirementJobs
 	runtime.mu.Lock()
@@ -46,12 +49,23 @@ func (s *Server) StartPoolAliasRetirementJobs(ctx context.Context) error {
 	if runtime.ctx != nil {
 		return errors.New("pool alias retirement jobs already started")
 	}
-	if err := s.store.InterruptPoolAliasRetirementJobs(ctx); err != nil {
-		return err
+	pass, stop := context.WithTimeout(ctx, store.PoolAliasRetirementPassTimeout)
+	defer stop()
+	result, recoveryErr := s.store.InterruptStalePoolAliasRetirementJobsResult(pass)
+	jobs, readErr := s.store.ListPoolAliasRetirementObservations(pass, store.PoolAliasRetirementCandidateLimit)
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	runtime.ctx = ctx
 	runtime.active = make(map[string]struct{})
 	runtime.reconcileResume = make(map[string]bool)
+	runtime.startupObservations = jobs
+	runtime.healthMu.Lock()
+	defer runtime.healthMu.Unlock()
+	runtime.health = poolRetirementHealth{Status: "healthy", LastPassAt: s.now(), Recovery: result, SkippedTotal: int64(result.Skipped)}
+	if recoveryErr != nil || readErr != nil || result.Skipped > 0 {
+		runtime.health.Status = "degraded"
+	}
 	return nil
 }
 
@@ -59,11 +73,22 @@ func (s *Server) RunPoolAliasRetirementJobs() {
 	runtime := &s.poolAliasRetirementJobs
 	runtime.mu.Lock()
 	ctx := runtime.ctx
+	initial := runtime.startupObservations
+	runtime.startupObservations = nil
 	runtime.mu.Unlock()
 	if ctx == nil {
 		return
 	}
-	<-ctx.Done()
+	s.observePoolAliasRetirementJobs(ctx, initial)
+	ticker := time.NewTicker(store.PoolAliasRetirementObservationInterval)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+			s.runPoolRetirementObservationPass(ctx)
+		}
+	}
 	runtime.mu.Lock()
 	runtime.stopping = true
 	runtime.mu.Unlock()
@@ -103,7 +128,8 @@ func (s *Server) adminAPIPoolAliasRetirementStart(c *gin.Context) {
 		s.poolAliasRetirementError(c, err)
 		return
 	}
-	if s.hmeSync == nil {
+	hme := s.hmeSyncSnapshot()
+	if hme == nil {
 		writeAdminAPIError(c, http.StatusServiceUnavailable, "APPLE_HME_UNAVAILABLE", "Apple 隐私邮箱删除服务暂不可用")
 		return
 	}
@@ -114,7 +140,7 @@ func (s *Server) adminAPIPoolAliasRetirementStart(c *gin.Context) {
 		return
 	}
 	for _, accountID := range accounts {
-		info, err := s.hmeSync.GetSession(c.Request.Context(), accountID)
+		info, err := hme.GetSession(c.Request.Context(), accountID)
 		if err != nil {
 			s.poolAliasRetirementApplePreflightError(c, err)
 			return
@@ -196,9 +222,13 @@ func poolAliasRetirementDTO(job store.PoolAliasRetirementJob) gin.H {
 		if item.State != "retiring" {
 			processed++
 		}
+		message := item.ResultMessage
+		if item.State == "review" {
+			message = poolRetirementAccountMessage(item.ResultCode, message)
+		}
 		items = append(items, gin.H{
 			"alias_id": item.AliasID, "lease_id": item.LeaseID, "state": item.State, "result_code": item.ResultCode,
-			"result_message": item.ResultMessage,
+			"result_message": message,
 		})
 	}
 	return gin.H{
@@ -324,7 +354,10 @@ func (s *Server) runPoolAliasRetirementJob(parent context.Context, client store.
 
 	var outcomes []hmesync.AliasDeletionOutcome
 	var runErr error
-	if batch, ok := s.hmeSync.(HMEBatchDeletionService); ok {
+	hme := s.hmeSyncSnapshot()
+	if hme == nil {
+		runErr = errors.New("HME service unavailable")
+	} else if batch, ok := hme.(HMEBatchDeletionService); ok {
 		outcomes, runErr = batch.DeleteAliases(ctx, ids)
 	} else {
 		for _, aliasID := range ids {
@@ -332,7 +365,7 @@ func (s *Server) runPoolAliasRetirementJob(parent context.Context, client store.
 				runErr = err
 				break
 			}
-			err := s.hmeSync.DeleteAlias(ctx, aliasID)
+			err := hme.DeleteAlias(ctx, aliasID)
 			record(hmesync.AliasDeletionOutcome{AliasID: aliasID, Err: err})
 		}
 	}
@@ -392,7 +425,7 @@ func poolAliasRetirementOutcomeUnknown(err error) bool {
 		return true
 	}
 	if errors.Is(err, hmesync.ErrUpstream) || errors.Is(err, hmesync.ErrPersistence) || errors.Is(err, hmesync.ErrCrypto) ||
-		errors.Is(err, hmesync.ErrRateLimited) || errors.Is(err, hmesync.ErrBatchDeferred) {
+		errors.Is(err, hmesync.ErrRateLimited) || errors.Is(err, hmesync.ErrHMEConnectionRetryWait) || errors.Is(err, hmesync.ErrBatchDeferred) {
 		return true
 	}
 	for _, definite := range []error{hmesync.ErrAccountDisabled, hmesync.ErrAccountChanged, hmesync.ErrAccountMismatch,
@@ -404,7 +437,7 @@ func poolAliasRetirementOutcomeUnknown(err error) bool {
 	}
 	switch hmesync.Code(err) {
 	case hmesync.CodeUpstreamError, hmesync.CodePersistenceError, hmesync.CodeCryptoError,
-		hmesync.CodeRateLimited, hmesync.CodeBatchDeferred, hmesync.CodeSessionExpired, hmesync.CodeLoginRequired:
+		hmesync.CodeRateLimited, hmesync.CodeConnectionRetryWait, hmesync.CodeBatchDeferred, hmesync.CodeSessionExpired, hmesync.CodeLoginRequired:
 		return true
 	case hmesync.CodeAccountDisabled, hmesync.CodeAccountChanged, hmesync.CodeAccountMismatch,
 		hmesync.CodeAliasOwnershipConflict, hmesync.CodeAliasConfirmationPending, hmesync.CodeCredentialsInvalid,
@@ -418,10 +451,20 @@ func poolAliasRetirementOutcomeUnknown(err error) bool {
 }
 
 func poolAliasRetirementOutcomeCode(err error) string {
+	switch {
+	case errors.Is(err, hmesync.ErrAccountDisabled):
+		return hmesync.CodeAccountDisabled
+	case errors.Is(err, hmesync.ErrAccountChanged):
+		return hmesync.CodeAccountChanged
+	case errors.Is(err, hmesync.ErrAccountMismatch):
+		return hmesync.CodeAccountMismatch
+	}
 	if code := hmesync.Code(err); code != "" {
 		return code
 	}
 	switch {
+	case errors.Is(err, hmesync.ErrHMEConnectionRetryWait):
+		return hmesync.CodeConnectionRetryWait
 	case errors.Is(err, hmesync.ErrRateLimited):
 		return hmesync.CodeRateLimited
 	case errors.Is(err, hmesync.ErrBatchDeferred):

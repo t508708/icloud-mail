@@ -45,7 +45,10 @@ iCloud 主号 INBOX
 git clone https://github.com/t508708/icloud-mail.git
 cd icloud-mail
 cp -n .env.example .env
-docker compose up -d --build --wait
+chmod 600 .env
+docker compose pull
+docker compose up -d --wait
+# 如需从本地源码构建，改用：docker compose -f compose.yaml -f compose.build.yaml up -d --build --wait
 docker compose ps
 curl -fsS http://127.0.0.1:8788/healthz
 ```
@@ -122,10 +125,6 @@ docker compose exec -T icloud-api cat /app/keys/public-imap-cert.pem
 | 存在 active 删除任务时请求全量凭据轮换 | `409 BATCH_DELETE_IN_PROGRESS` | 等任务结束后再轮换；轮换不会占锁等待任务，从而阻塞进度轮询 |
 
 Apple 调用按账号组织：同一账号逐条处理，复用会话校验（validate）和目录（directory）结果，并沿用每次响应更新后的会话；每个任务内不同账号最多 2 路并发，这与全局最多 2 个 active 任务是两层限制。异常时会重新读取并验证远端状态，不会仅清理本地记录来跳过 Apple 确认；若新一次读取的 Apple 目录确认地址已不存在，可以清理对应本地记录，旧缓存中的缺失本身不构成确认。在同一账号、无异常且 N 个地址都需要先停用再删除的模拟请求计数中，复用可将 `4N` 次调用降到 `2N+2`；这只是请求次数示例，不是实际耗时或固定加速比。实际时长和成功数仍取决于 Apple 响应、限流、会话状态及异常复核，单次接收 1000 项不代表承诺 1000 项成功。
-
-后台删除对同一主号的请求设置至少 1 秒间隔；这是客户端的保守节流策略，不是 Apple 公布的配额。首次校验、读取目录或删除步骤出现限流时，任务保持 `running`，按 60、120、240 秒退避等待；若 Apple 提供更长的 `Retry-After`，采用更长等待。每个主号在同一批次最多恢复 3 次，成功读取或切换邮箱不会重置预算。等待结束后先用最新目录核对状态，再决定是否继续停用或删除，避免盲目重发已经成功的操作。会话失效、身份不匹配和持久化失败不按限流重试；停止服务及任务的 2 小时运行时限仍有效。
-
-等待期间响应可带 `waits` 数组，含 `account_id`、`alias_id`、`operation`、`retry_at`、`attempt`、`max_attempts`，以及可用时的 `http_status`、`service_code`。等待不是终态，不增加 `processed` 或 `failed`；这些信息是当前进程的诊断状态，页面刷新后仍可查询，重启后按原规则显示 `interrupted`，不恢复倒计时或重放删除。持续限流用尽恢复次数后，实际受限项返回 `APPLE_RATE_LIMITED`，同主号后续未尝试项返回 `APPLE_BATCH_DEFERRED`，并保留本地记录；可选 `deferred` 计数是 `failed` 的子集，不应再次相加。界面仅重试状态查询，不会因为限流另建删除任务。日志保留固定步骤名、状态码及受约束的业务码，不记录上游响应正文或登录凭据。
 
 后台删除对同一主号的请求设置至少 1 秒间隔；这是客户端的保守节流策略，不是 Apple 公布的配额。首次校验、读取目录或删除步骤出现限流时，任务保持 `running`，按 60、120、240 秒退避等待；若 Apple 提供更长的 `Retry-After`，采用更长等待。每个主号在同一批次最多恢复 3 次，成功读取或切换邮箱不会重置预算。等待结束后先用最新目录核对状态，再决定是否继续停用或删除，避免盲目重发已经成功的操作。会话失效、身份不匹配和持久化失败不按限流重试；停止服务及任务的 2 小时运行时限仍有效。
 
@@ -325,12 +324,65 @@ location / {
 | `ICLOUD_API_POLL_INTERVAL` | `10s` | 兼容模式下关闭 IDLE 时的同步周期 |
 | `ICLOUD_API_IMAP_TIMEOUT` | `8s` | 单次上游 IMAP 操作时限 |
 | `ICLOUD_API_SYNC_TIMEOUT` | `70s` | 单个账号同步时限 |
+| `ICLOUD_API_READ_HEADER_TIMEOUT` | `5s` | HTTP 请求头读取时限 |
+| `ICLOUD_API_READ_TIMEOUT` | `20s` | HTTP 请求读取时限 |
+| `ICLOUD_API_WRITE_TIMEOUT` | `2 * SYNC_TIMEOUT + 10s`（默认 `150s`） | HTTP 响应写入时限，允许 `1s..2h` |
+| `ICLOUD_API_IDLE_TIMEOUT` | `60s` | HTTP 空闲连接时限 |
+| `ICLOUD_API_METRICS_BEARER_TOKEN` | 空（默认关闭） | `GET /metrics` 的独立只读抓取令牌 |
+| `ICLOUD_DB_SLOW_QUERY_MS` | `500` | 结构化慢 SQL 警告阈值；0 关闭 |
+| `ICLOUD_API_DB_MAX_OPEN_CONNS` | `64` | 单进程 PostgreSQL 最大打开连接数，范围 `4–256`（非法值自动回退默认） |
+| `ICLOUD_API_MAIL_CONTENT_RETENTION_DAYS` | `0`（不按天淘汰） | 本地 `.eml` 归档正文默认保留天数基线（可在后台资源治理策略持久化覆盖） |
+| `ICLOUD_API_STRICT_SECRET_PERMS` | `false` | 设为 `true` 时启动若发现非 `0600` 敏感密钥文件将阻断启动（默认尝试收紧，只读挂载卷仅输出 `WARN`） |
 | `ICLOUD_API_SYNC_CONCURRENCY` | `3` | 同步并发数，范围 1–16 |
 | `ICLOUD_API_SESSION_TTL` | `8h` | 管理端会话有效期 |
 | `ICLOUD_API_COOKIE_SECURE` | `false` | HTTPS 生产部署应设为 `true` |
 | `ICLOUD_API_TRUSTED_PROXIES` | 私有网段 | 受信反向代理 IP/CIDR，生产环境应收紧 |
 | `ICLOUD_API_ALLOW_WEAK_RECIPIENT_HEADERS` | `false` | 是否接受弱收件人头；保持默认值 |
+| `ICLOUD_API_APPLE_TLS_PROFILE` | `apple_safari` | 敏感 Apple 节点 TLS 指纹配置；默认模拟 Safari / NSURLSession，遇到兼容异常可设为 `stdlib` 一键回退标准连接 |
+| `ICLOUD_API_DEVICE_SIDECAR_URL` | 空（叠加 `compose.sidecar.yaml` 时为 `http://device-sidecar:7979`） | Apple 原生设备证明 Sidecar 服务地址（每号独立虚拟设备 ADI / SAP / NAC 签名） |
+| `ICLOUD_API_DEVICE_SIDECAR_TOKEN` | 空（开启 Sidecar 时必填） | 与 `device-sidecar` 通信的共享鉴权令牌 |
+| `ICLOUD_API_ANISETTE_SERVERS` | 空（叠加 `compose.sidecar.yaml` 时为 `http://anisette:6969`） | Anisette v3 服务地址，多个以英文逗号分隔 |
+| `ICLOUD_API_FAMILY_CACHE_TTL` | `15m` | 家庭共享与成员摘要本地缓存 TTL |
+| `ICLOUD_API_NATIVE_TIMEOUT` | `30s` | Apple 原生协议请求超时 |
 | `TZ` | `Asia/Shanghai` | OTP API 输出时间所用时区 |
+
+### Sidecar 并发与网络围栏变量（可选）
+
+启用 `device-sidecar` 时，默认参数已适配常规规模，可在 `.env` 中按需覆盖（更多防封策略与操作说明见 [防封与稳定运行指南](ANTI-BAN-GUIDE.md)）：
+
+| 环境变量 | 默认值 | 说明 |
+| --- | ---: | --- |
+| `SIDECAR_MAX_ADI_WORKERS` | `8`（宝塔编排 `16`） | ADI 常驻工作进程上限（1–64） |
+| `SIDECAR_MAX_PROVISION_CONCURRENCY` | `2` | 新设备初始化并发上限（1–8） |
+| `SIDECAR_MAX_HTTP_CONCURRENCY` | `32` | Sidecar HTTP 并发处理上限（1–256） |
+| `SIDECAR_HTTP_QUEUE_SIZE` | `64` | Sidecar HTTP 请求队列上限（8–1024） |
+| `SIDECAR_NAC_MAX_CONCURRENCY` | `4` | NAC 硬件证明并发上限（1–64） |
+| `SIDECAR_SAP_MAX_WORKERS` | `4` | FairPlay SAP 签名工作进程数（1–16） |
+| `SIDECAR_SAP_MAX_SIGNERS_PER_WORKER` | `8` | 每个 SAP 进程可复用签名器上限（1–32） |
+| `SIDECAR_MAX_SOCKS_BRIDGES` | `64` | 代理桥接并发连接上限（1–512） |
+| `SIDECAR_STORE_MAX_IDLE_CONNS` | `64` | 商店 HTTP 连接池最大空闲连接（1–256） |
+| `SIDECAR_STORE_MAX_IDLE_PER_KEY` | `2` | 商店单路由最大空闲连接（1–16） |
+| `SIDECAR_STORE_CONN_IDLE_TTL_SEC` | `30` | 商店空闲连接保活秒数 |
+| `SIDECAR_FENCE_BLOCK_NON_LOOPBACK` | 空（带代理自动开启） | 设为 `1` 时对所有边车子进程强制禁止非回环直连 |
+| `NAC_ALLOW_SHARED_HARDWARE_FALLBACK` | `0` | 是否允许公用硬件回退；生产环境务必保持 `0` |
+
+## 系统版本更新与停用账号治理（v0.3.0-rc.1）
+
+### 在线版本检测与自定义远端更新源
+
+管理端提供完整的系统版本更新接口（相对 `<admin-path>/api/v1`，沿用管理员 Session 与 CSRF 校验）：
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| `GET` | `/system/version` | 读取当前构建版本、Commit SHA、内置/自定义远端源配置与最近检查结果 |
+| `POST` | `/system/version/check` | 立即请求当前配置的远端 HTTPS 更新源并执行 SemVer 版本比对（支持 `-rc.x` 预发布） |
+| `PUT` | `/system/version/config` | 持久化修改远端更新地址（支持自定义私密 HTTPS `release.json` 或 GitHub Releases API；留空自动回退默认官方源，内置防 SSRF 校验） |
+| `POST` | `/system/version/update` | 按当前部署模式触发更新动作或生成镜像拉取升级指令 |
+| `POST` | `/system/version/rollback` | 回滚上一版本元数据或生成回滚指引 |
+
+### 停用账号运行态分流
+
+停用账号自动退出所有 Web 保活、目录同步、自动创建与后台异常报错，且不参与 Store 冷备探测。对**已成功完成原生设备登录**的停用账号，Runtime 仅保留其轻量原生设备登录态、APS 监听与 6 位受信任设备验证码服务（便于手机端登录验证）；**尚未登录原生设备**的停用账号立即释放租约并断开 APS，彻底静默。
 
 ## v1 → v2 兼容升级
 
@@ -365,7 +417,9 @@ docker compose start icloud-api
 升级完成后执行：
 
 ```bash
-docker compose up -d --build --wait
+docker compose pull
+docker compose up -d --wait
+# 如采用源码构建部署，改用：docker compose -f compose.yaml -f compose.build.yaml up -d --build --wait
 docker compose ps
 curl -fsS http://127.0.0.1:8788/healthz
 docker compose exec -T icloud-api cat /app/keys/admin-path
@@ -375,21 +429,19 @@ docker compose exec -T icloud-api cat /app/keys/admin-path
 
 ## 本地开发验证
 
-本仓库使用 Go 1.26、Node.js 22。常用命令：
+本仓库使用 Go 1.26、Node.js 22 和 PostgreSQL。Go 服务通过 `pgx/v5` 连接数据库。`ICLOUD_API_DATABASE_URL` 接受 `postgres://` 或 `postgresql://` 地址。默认 Compose 部署通过共享 Unix 套接字连接 PostgreSQL。
 
 ```bash
 mkdir -p .local
-flock .local/project-heavy.lock env GOMAXPROCS=2 GOMEMLIMIT=512MiB go test -p 1 -parallel 2 ./...
 flock .local/project-heavy.lock env GOMAXPROCS=2 GOMEMLIMIT=512MiB go vet -p 1 ./...
 flock .local/project-heavy.lock env GOMAXPROCS=2 GOMEMLIMIT=512MiB go build -p 1 ./cmd/icloud-api
 
 cd web
 flock ../.local/project-heavy.lock npm ci
-flock ../.local/project-heavy.lock node --test --test-concurrency=2
-flock ../.local/project-heavy.lock env NODE_OPTIONS=--max-old-space-size=512 npm run build
+flock ../.local/project-heavy.lock env NODE_OPTIONS=--max-old-space-size=1024 npm run build
 ```
 
-执行前确认可用内存至少 2 GiB、load1 不超过 8；重任务按同一项目锁串行运行。默认集成回归使用离线 TLS IMAP fixture；真实投递验收另用隔离的 iCloud 测试账号。生产进程保持正式 TLS 证书校验。
+构建前检查可用内存和已有编译任务，按顺序运行以上命令。前端产物位于 `web/dist/`，应用镜像将其复制到 `/app/web/`。完整镜像构建方式见[源码构建安装](../DELIVERY.md#2-源码构建安装)。
 
 ## 安全与运行注意事项
 

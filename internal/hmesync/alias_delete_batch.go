@@ -97,7 +97,7 @@ func (s *Service) DeleteAliases(ctx context.Context, aliasIDs []int64) ([]AliasD
 	var unavailable error
 	if !repoOK {
 		unavailable = errors.New("alias deletion persistence is unavailable")
-	} else if !clientOK {
+	} else if !clientOK && s.nativeHME == nil {
 		unavailable = errors.New("Apple alias deletion client is unavailable")
 	}
 
@@ -162,6 +162,30 @@ func (s *Service) DeleteAliases(ctx context.Context, aliasIDs []int64) ([]AliasD
 			// cannot catch worker panics. Defers release both account locks first.
 			if err, panicked := runAliasDeletionSafely(func() error {
 				err, panicked := runAliasDeletionSafely(func() error {
+					ctx, finish, err := s.beginRuntimeFlow(ctx, group.accountID)
+					if err != nil {
+						return err
+					}
+					defer finish()
+					if err := s.ensureHMEOperation(ctx, group.accountID, domain.HMEIntentManage, ""); err != nil {
+						return err
+					}
+					if native, err := s.nativeHMEForOperation(ctx, group.accountID); err != nil {
+						return err
+					} else if native {
+						slot := aliasDeletionExecutionSlot{pool: slots}
+						if err := slot.acquire(ctx); err != nil {
+							return err
+						}
+						defer slot.release()
+						for _, item := range group.items {
+							complete(item, s.DeleteAlias(ctx, item.aliasID))
+						}
+						return nil
+					}
+					if !clientOK {
+						return errors.New("Apple alias deletion client is unavailable")
+					}
 					return s.withAliasDeletionAccount(ctx, group.accountID, slots, func(waitCooldown func(context.Context, time.Duration) error) error {
 						batch := aliasDeletionBatch{s: s, repo: deleteRepo, client: deleteClient, accountID: group.accountID, waitCooldown: waitCooldown}
 						batch.recovery = newAliasDeletionRecovery(ctx)
@@ -243,6 +267,9 @@ func (slot *aliasDeletionExecutionSlot) release() {
 
 func (s *Service) withAliasDeletionAccount(ctx context.Context, accountID int64, slots chan struct{}, operation func(func(context.Context, time.Duration) error) error) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.ensureHMEOperation(ctx, accountID, domain.HMEIntentManage, ""); err != nil {
 		return err
 	}
 	releaseOperation, err := s.acquireOperation(ctx, accountID)

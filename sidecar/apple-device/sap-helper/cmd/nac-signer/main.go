@@ -1,0 +1,2414 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+	"howett.net/plist"
+
+	"sidecar-sap-helper/internal/sap"
+	"sidecar-sap-helper/internal/sap/machimage"
+	"sidecar-sap-helper/internal/sap/unicorn"
+)
+
+const (
+	expectedNACBinarySHA1 = "e1181ccad82e6629d52c6a006645ad87ee59bd13"
+
+	offsetNACInit             = uint64(0xB1DB0)
+	offsetNACKeyEstablishment = uint64(0xB1DD0)
+	offsetNACSign             = uint64(0xB1DF0)
+
+	returnAddress    = uint64(0x0000000100000000)
+	nacBase          = uint64(0x0000100000000000)
+	shimBase         = uint64(0x0000200000000000)
+	shimCodeSize     = uint64(0x0000000000080000)
+	shimSize         = uint64(0x0000000000100000)
+	shimSlotSize     = uint64(16)
+	heapBase         = uint64(0x0000400000000000)
+	heapSize         = uint64(64 << 20)
+	stackBase        = uint64(0x0000500000000000)
+	stackSize        = uint64(8 << 20)
+	stackEnd         = stackBase + stackSize
+	cfHandleBase     = uint64(0x0000600000000000)
+	pageSize         = uint64(0x1000)
+	maxGuestTransfer = uint64(32 << 20)
+
+	defaultCertURL   = "https://static.ess.apple.com/identity/validation/cert-1.0.plist"
+	defaultIDSBagURL = "https://init.ess.apple.com/WebObjects/VCInit.woa/wa/getBag?ix=3"
+	defaultInitURL   = "https://identity.ess.apple.com/WebObjects/TDIdentityService.woa/wa/initializeValidation"
+
+	defaultCertCacheTTL = 10 * time.Minute
+	maxCertCacheEntries = 64
+	maxCertBodyBytes    = int64(2 << 20)
+	maxBagBodyBytes     = int64(1 << 20)
+	maxCacheRecordBytes = int64(3<<20) + 4096
+)
+
+type nacRequest struct {
+	AccountKey string           `json:"account_key"`
+	BinaryPath string           `json:"binary_path"`
+	XNULibPath string           `json:"xnu_lib_path"`
+	ProxyURL   string           `json:"proxy_url"`
+	UserAgent  string           `json:"user_agent,omitempty"`
+	OSVersion  string           `json:"os_version,omitempty"`
+	Hardware   *nacHardwareJSON `json:"hardware,omitempty"`
+}
+
+type nacHardwareJSON struct {
+	SerialNumber    string `json:"serial_number"`
+	DeviceID        string `json:"device_id"`
+	IdentityVersion int    `json:"identity_version"`
+	ProductName     string `json:"product_name"`
+	BoardID         string `json:"board_id"`
+	OSBuild         string `json:"os_build"`
+	OSVersion       string `json:"os_version,omitempty"`
+	UserAgent       string `json:"user_agent,omitempty"`
+	MACAddressHex   string `json:"mac_address_hex"`
+	MLB             string `json:"mlb"`
+	ROMHex          string `json:"rom_hex"`
+}
+
+type nacResponse struct {
+	Available     bool   `json:"available"`
+	Reason        string `json:"reason,omitempty"`
+	ValidationB64 string `json:"validation_b64,omitempty"`
+	ProductName   string `json:"product_name,omitempty"`
+	BoardID       string `json:"board_id,omitempty"`
+	OSBuild       string `json:"os_build,omitempty"`
+	SerialNumber  string `json:"serial_number,omitempty"`
+	PlatformUUID  string `json:"platform_uuid,omitempty"`
+}
+
+type resolvedHardware struct {
+	ProductName     string
+	BoardID         string
+	OSBuild         string
+	Serial          string
+	PlatformUUID    string
+	RootDiskUUID    string
+	MLB             string
+	MAC             [6]byte
+	ROM             [6]byte
+	SerialEnc       [17]byte
+	PlatformUUIDEnc [17]byte
+	RootDiskUUIDEnc [17]byte
+	ROMEnc          [17]byte
+	MLBEnc          [17]byte
+}
+
+func writeOutput(resp nacResponse) {
+	enc, _ := json.Marshal(resp)
+	_, _ = os.Stdout.Write(append(enc, '\n'))
+}
+
+func main() {
+	os.Exit(run())
+}
+
+func run() int {
+	rawIn, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "read stdin failed")
+		return 1
+	}
+	var req nacRequest
+	if trimmed := bytes.TrimSpace(rawIn); len(trimmed) > 0 {
+		if err := json.Unmarshal(trimmed, &req); err != nil {
+			fmt.Fprintln(os.Stderr, "invalid request json")
+			return 1
+		}
+	}
+
+	binPath := strings.TrimSpace(req.BinaryPath)
+	if binPath == "" {
+		binPath = strings.TrimSpace(os.Getenv("NAC_BINARY_PATH"))
+	}
+	if binPath == "" {
+		binPath = strings.TrimSpace(os.Getenv("SIDECAR_NAC_BINARY_PATH"))
+	}
+	if binPath == "" {
+		writeOutput(nacResponse{Available: false, Reason: "nac_asset_not_mounted"})
+		return 0
+	}
+	rawBin, err := os.ReadFile(binPath)
+	if err != nil {
+		writeOutput(nacResponse{Available: false, Reason: "nac_asset_not_mounted"})
+		return 0
+	}
+	sum := sha1.Sum(rawBin)
+	if hex.EncodeToString(sum[:]) != expectedNACBinarySHA1 {
+		writeOutput(nacResponse{Available: false, Reason: "nac_binary_hash_mismatch"})
+		return 0
+	}
+
+	xnuPath := strings.TrimSpace(req.XNULibPath)
+	if xnuPath == "" {
+		xnuPath = strings.TrimSpace(os.Getenv("SIDECAR_NAC_XNU_LIB_PATH"))
+	}
+	if xnuPath == "" {
+		xnuPath = filepath.Join(filepath.Dir(binPath), "libxnu_io_enc.so")
+	}
+
+	hw, err := buildHardware(req.AccountKey, req.Hardware, xnuPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "build hardware failed: %v\n", err)
+		return 1
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+
+	reqUA := req.UserAgent
+	reqOSVer := req.OSVersion
+	if req.Hardware != nil {
+		if strings.TrimSpace(reqUA) == "" {
+			reqUA = req.Hardware.UserAgent
+		}
+		if strings.TrimSpace(reqOSVer) == "" {
+			reqOSVer = req.Hardware.OSVersion
+		}
+	}
+	userAgent := resolveNACUserAgent(reqUA, reqOSVer, hw.OSBuild)
+
+	httpClient, effectiveProxyKey, err := buildHTTPClientWithProxyKey(req.ProxyURL)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "proxy config failed\n")
+		return 1
+	}
+	defer httpClient.CloseIdleConnections()
+
+	certCache := newCertBagCache(defaultCertCacheDir(), configuredCertCacheTTL())
+	certBytes, initURL, err := fetchValidationCertWithCache(
+		ctx,
+		httpClient,
+		effectiveProxyKey,
+		userAgent,
+		certCache,
+		defaultCertURL,
+		defaultIDSBagURL,
+		defaultInitURL,
+	)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fetch validation cert failed: %v\n", err)
+		return 1
+	}
+
+	vm, err := openNACMachine(ctx, rawBin, hw)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open nac machine failed: %v\n", err)
+		return 1
+	}
+	defer vm.close()
+
+	ctxPtr, sessionReqBytes, err := vm.nacInit(certBytes)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nac init failed: %v\n", err)
+		return 1
+	}
+
+	sessionInfoBytes, err := fetchSessionInfo(ctx, httpClient, initURL, sessionReqBytes, userAgent)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "initialize validation failed: %v\n", err)
+		return 1
+	}
+
+	if err := vm.nacKeyEstablishment(ctxPtr, sessionInfoBytes); err != nil {
+		fmt.Fprintf(os.Stderr, "nac key establishment failed: %v\n", err)
+		return 1
+	}
+
+	valBytes, err := vm.nacSign(ctxPtr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nac sign failed: %v\n", err)
+		return 1
+	}
+
+	writeOutput(nacResponse{
+		Available:     true,
+		ValidationB64: base64.StdEncoding.EncodeToString(valBytes),
+		ProductName:   hw.ProductName,
+		BoardID:       hw.BoardID,
+		OSBuild:       hw.OSBuild,
+		SerialNumber:  hw.Serial,
+		PlatformUUID:  hw.PlatformUUID,
+	})
+	return 0
+}
+
+func resolveNACUserAgent(userAgent, osVersion, osBuild string) string {
+	cleanUA := strings.TrimSpace(userAgent)
+	if cleanUA != "" && !strings.ContainsAny(cleanUA, "\r\n\x00") {
+		return cleanUA
+	}
+	cleanOS := strings.TrimSpace(osVersion)
+	if cleanOS != "" {
+		major := strings.SplitN(cleanOS, ".", 2)[0]
+		switch major {
+		case "15":
+			return "com.apple.iCloudHelper/282 CFNetwork/1568.300.101 Darwin/24.2.0"
+		case "14":
+			return "com.apple.iCloudHelper/282 CFNetwork/1498.700.2 Darwin/23.6.0"
+		case "13":
+			return "com.apple.iCloudHelper/282 CFNetwork/1410.1 Darwin/22.6.0"
+		}
+		if n, err := strconv.Atoi(major); err == nil {
+			if n >= 15 {
+				return "com.apple.iCloudHelper/282 CFNetwork/1568.300.101 Darwin/24.2.0"
+			}
+			if n <= 13 {
+				return "com.apple.iCloudHelper/282 CFNetwork/1410.1 Darwin/22.6.0"
+			}
+		}
+	}
+	cleanBuild := strings.ToUpper(strings.TrimSpace(osBuild))
+	switch {
+	case strings.HasPrefix(cleanBuild, "24"):
+		return "com.apple.iCloudHelper/282 CFNetwork/1568.300.101 Darwin/24.2.0"
+	case strings.HasPrefix(cleanBuild, "23"):
+		return "com.apple.iCloudHelper/282 CFNetwork/1498.700.2 Darwin/23.6.0"
+	case strings.HasPrefix(cleanBuild, "22"):
+		return "com.apple.iCloudHelper/282 CFNetwork/1410.1 Darwin/22.6.0"
+	}
+	return "com.apple.iCloudHelper/282 CFNetwork/1498.700.2 Darwin/23.6.0"
+}
+
+func resolveEffectiveProxy(rawProxy string) string {
+	if p := strings.TrimSpace(rawProxy); p != "" {
+		return p
+	}
+	for _, key := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func proxyCacheDigest(proxyKey string) string {
+	norm := strings.TrimSpace(proxyKey)
+	if norm == "" {
+		norm = "direct"
+	}
+	sum := sha256.Sum256([]byte("nac-cert-bag-v1:" + norm))
+	return hex.EncodeToString(sum[:])
+}
+
+func buildHTTPClient(rawProxy string) (*http.Client, error) {
+	client, _, err := buildHTTPClientWithProxyKey(rawProxy)
+	return client, err
+}
+
+var exactTrustedAppleNACHosts = map[string]struct{}{
+	"static.ess.apple.com":   {},
+	"init.ess.apple.com":     {},
+	"identity.ess.apple.com": {},
+	"albert.apple.com":       {},
+	"gsas.apple.com":         {},
+	"gsa.apple.com":          {},
+	"idmsa.apple.com":        {},
+	"swcdn.apple.com":        {},
+	"s.mzstatic.com":         {},
+}
+
+var trustedAppleNACDomainSuffixes = []string{
+	".ess.apple.com",
+	".ips.apple.com",
+	".push.apple.com",
+	".itunes.apple.com",
+	".mzstatic.com",
+}
+
+func isTrustedAppleNACHost(rawHost string) bool {
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rawHost)), ".")
+	if host == "" || net.ParseIP(host) != nil {
+		return false
+	}
+	if _, ok := exactTrustedAppleNACHosts[host]; ok {
+		return true
+	}
+	for _, suffix := range trustedAppleNACDomainSuffixes {
+		if strings.HasSuffix(host, suffix) {
+			sub := strings.TrimSuffix(host, suffix)
+			return sub != "" && !strings.HasPrefix(sub, ".") && !strings.HasSuffix(sub, ".") && !strings.Contains(sub, "..")
+		}
+	}
+	return false
+}
+
+func validateAppleNACURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || u.Opaque != "" || u.Fragment != "" {
+		return nil, errors.New("untrusted or non-https NAC URL")
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return nil, errors.New("disallowed NAC URL port")
+	}
+	if !isTrustedAppleNACHost(u.Hostname()) {
+		return nil, errors.New("NAC URL host is not in Apple allowlist")
+	}
+	return u, nil
+}
+
+func checkNACRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return errors.New("too many redirects")
+	}
+	if req == nil || req.URL == nil {
+		return errors.New("invalid redirect target")
+	}
+	if _, err := validateAppleNACURL(req.URL.String()); err != nil {
+		return fmt.Errorf("redirect blocked: %w", err)
+	}
+	return nil
+}
+
+func isBlockedDirectNACIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return true
+		}
+		if v4[0] == 0 {
+			return true
+		}
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
+func dialPublicNACContext(baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid NAC dial target: %w", err)
+		}
+		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+			if isBlockedDirectNACIP(ip) {
+				return nil, fmt.Errorf("blocked non-public NAC address %s", ip.String())
+			}
+			return baseDial(ctx, network, addr)
+		}
+		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		var publicIPs []net.IP
+		for _, a := range addrs {
+			if isBlockedDirectNACIP(a.IP) {
+				return nil, fmt.Errorf("blocked non-public NAC resolved IP for %s", host)
+			}
+			publicIPs = append(publicIPs, a.IP)
+		}
+		if len(publicIPs) == 0 {
+			return nil, fmt.Errorf("no public IP resolved for NAC host %s", host)
+		}
+		var lastErr error
+		for _, ip := range publicIPs {
+			conn, dialErr := baseDial(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+}
+
+func buildHTTPClientWithProxyKey(rawProxy string) (*http.Client, string, error) {
+	effective := resolveEffectiveProxy(rawProxy)
+	client, err := sap.NewHTTPClient(effective, 22*time.Second, checkNACRedirect)
+	if err != nil {
+		return nil, "", err
+	}
+	if effective == "" {
+		if tr, ok := client.Transport.(*http.Transport); ok && tr.DialContext != nil {
+			tr.DialContext = dialPublicNACContext(tr.DialContext)
+		}
+	}
+	return client, effective, nil
+}
+
+type certBagCacheRecord struct {
+	CertB64       string `json:"cert_b64"`
+	InitURL       string `json:"init_url"`
+	FetchedAtUnix int64  `json:"fetched_at_unix"`
+}
+
+type certBagCache struct {
+	mu       sync.Mutex
+	cacheDir string
+	ttl      time.Duration
+	nowFn    func() time.Time
+	mem      map[string]certBagCacheRecord
+}
+
+func defaultCertCacheDir() string {
+	base := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME"))
+	if base == "" {
+		base = os.TempDir()
+	}
+	return filepath.Join(base, "nac-cert-cache")
+}
+
+func configuredCertCacheTTL() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("NAC_CERT_CACHE_TTL_SECONDS"))
+	if raw == "" {
+		return defaultCertCacheTTL
+	}
+	sec, err := strconv.Atoi(raw)
+	if err != nil || sec < 0 {
+		return defaultCertCacheTTL
+	}
+	if sec > 86400 {
+		sec = 86400
+	}
+	return time.Duration(sec) * time.Second
+}
+
+func newCertBagCache(cacheDir string, ttl time.Duration) *certBagCache {
+	return &certBagCache{
+		cacheDir: strings.TrimSpace(cacheDir),
+		ttl:      ttl,
+		nowFn:    time.Now,
+		mem:      make(map[string]certBagCacheRecord),
+	}
+}
+
+func (c *certBagCache) get(proxyKey string) ([]byte, string, bool) {
+	if c == nil || c.ttl <= 0 {
+		return nil, "", false
+	}
+	digest := proxyCacheDigest(proxyKey)
+	now := c.nowFn()
+
+	c.mu.Lock()
+	rec, ok := c.mem[digest]
+	c.mu.Unlock()
+
+	if !ok && c.cacheDir != "" {
+		path := filepath.Join(c.cacheDir, digest+".json")
+		if raw, err := readCacheRecord(path); err == nil {
+			var diskRec certBagCacheRecord
+			if err := json.Unmarshal(raw, &diskRec); err == nil {
+				rec = diskRec
+				ok = true
+			}
+		}
+	}
+	if !ok || rec.CertB64 == "" || rec.InitURL == "" || rec.FetchedAtUnix <= 0 {
+		return nil, "", false
+	}
+	age := now.Sub(time.Unix(rec.FetchedAtUnix, 0))
+	if age < 0 || age >= c.ttl {
+		c.mu.Lock()
+		if c.mem[digest] == rec {
+			delete(c.mem, digest)
+		}
+		c.mu.Unlock()
+		return nil, "", false
+	}
+	if int64(len(rec.CertB64)) > maxCertBodyBytes*4/3+4 {
+		return nil, "", false
+	}
+	cert, err := base64.StdEncoding.DecodeString(rec.CertB64)
+	if err != nil || len(cert) == 0 {
+		return nil, "", false
+	}
+	c.mu.Lock()
+	c.rememberLocked(digest, rec)
+	c.mu.Unlock()
+	return cert, rec.InitURL, true
+}
+
+func (c *certBagCache) put(proxyKey string, cert []byte, initURL string) {
+	if c == nil || c.ttl <= 0 || len(cert) == 0 || int64(len(cert)) > maxCertBodyBytes || strings.TrimSpace(initURL) == "" {
+		return
+	}
+	digest := proxyCacheDigest(proxyKey)
+	rec := certBagCacheRecord{
+		CertB64:       base64.StdEncoding.EncodeToString(cert),
+		InitURL:       strings.TrimSpace(initURL),
+		FetchedAtUnix: c.nowFn().Unix(),
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.rememberLocked(digest, rec)
+
+	if c.cacheDir == "" {
+		return
+	}
+	if err := os.MkdirAll(c.cacheDir, 0o700); err != nil {
+		return
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil || int64(len(raw)) > maxCacheRecordBytes {
+		return
+	}
+	tmpFile, err := os.CreateTemp(c.cacheDir, digest+".*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+	_, wErr := tmpFile.Write(raw)
+	cErr := tmpFile.Close()
+	if wErr != nil || cErr != nil {
+		return
+	}
+	if err := os.Rename(tmpPath, filepath.Join(c.cacheDir, digest+".json")); err == nil {
+		c.pruneDiskLocked()
+	}
+}
+
+func readCacheRecord(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return readBounded(f, maxCacheRecordBytes)
+}
+
+func (c *certBagCache) rememberLocked(key string, rec certBagCacheRecord) {
+	for k, old := range c.mem {
+		age := c.nowFn().Sub(time.Unix(old.FetchedAtUnix, 0))
+		if age < 0 || age >= c.ttl {
+			delete(c.mem, k)
+		}
+	}
+	c.mem[key] = rec
+	for len(c.mem) > maxCertCacheEntries {
+		victim := ""
+		var oldest int64
+		for k, old := range c.mem {
+			if k != key && (victim == "" || old.FetchedAtUnix < oldest) {
+				victim, oldest = k, old.FetchedAtUnix
+			}
+		}
+		delete(c.mem, victim)
+	}
+}
+
+func (c *certBagCache) pruneDiskLocked() {
+	entries, err := os.ReadDir(c.cacheDir)
+	if err != nil {
+		return
+	}
+	type diskEntry struct {
+		name  string
+		mtime time.Time
+	}
+	var records []diskEntry
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || len(name) != 69 || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		if _, err := hex.DecodeString(strings.TrimSuffix(name, ".json")); err != nil {
+			continue
+		}
+		if info, err := entry.Info(); err == nil {
+			records = append(records, diskEntry{name, info.ModTime()})
+		}
+	}
+	sort.Slice(records, func(i, j int) bool { return records[i].mtime.Before(records[j].mtime) })
+	for len(records) > maxCertCacheEntries {
+		_ = os.Remove(filepath.Join(c.cacheDir, records[0].name))
+		records = records[1:]
+	}
+}
+
+func readBounded(reader io.Reader, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > limit {
+		return nil, errors.New("response exceeds byte limit")
+	}
+	return body, nil
+}
+
+func readResponseBody(resp *http.Response, limit int64) ([]byte, error) {
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("HTTP status %d", resp.StatusCode)
+	}
+	return readBounded(resp.Body, limit)
+}
+
+func fetchValidationCert(ctx context.Context, client *http.Client, userAgent string) ([]byte, string, error) {
+	return fetchValidationCertWithCache(
+		ctx,
+		client,
+		"",
+		userAgent,
+		nil,
+		defaultCertURL,
+		defaultIDSBagURL,
+		defaultInitURL,
+	)
+}
+
+func fetchValidationCertWithCache(
+	ctx context.Context,
+	client *http.Client,
+	proxyKey string,
+	userAgent string,
+	cache *certBagCache,
+	certEndpoint string,
+	bagEndpoint string,
+	fallbackInitURL string,
+) ([]byte, string, error) {
+	ua := resolveNACUserAgent(userAgent, "", "")
+	cacheParts, _ := json.Marshal([]string{strings.TrimSpace(proxyKey), ua, certEndpoint, bagEndpoint, fallbackInitURL})
+	cacheKey := string(cacheParts)
+	if cache != nil {
+		if cachedCert, cachedInit, ok := cache.get(cacheKey); ok {
+			return cachedCert, cachedInit, nil
+		}
+	}
+
+	certURL := certEndpoint
+	initURL := fallbackInitURL
+	if _, err := validateAppleNACURL(certURL); err != nil {
+		return nil, "", fmt.Errorf("invalid cert url: %w", err)
+	}
+	if _, err := validateAppleNACURL(bagEndpoint); err != nil {
+		return nil, "", fmt.Errorf("invalid bag url: %w", err)
+	}
+	if _, err := validateAppleNACURL(initURL); err != nil {
+		return nil, "", fmt.Errorf("invalid init url: %w", err)
+	}
+
+	if cert, err := getPlistBytesField(ctx, client, certURL, "cert", ua); err == nil && len(cert) > 0 {
+		if cache != nil {
+			cache.put(cacheKey, cert, initURL)
+		}
+		return cert, initURL, nil
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, bagEndpoint, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("User-Agent", ua)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	body, rErr := readResponseBody(resp, maxBagBodyBytes)
+	if rErr != nil {
+		return nil, "", fmt.Errorf("ids bag: %w", rErr)
+	}
+	var bagDoc map[string]any
+	if _, err := plist.Unmarshal(body, &bagDoc); err == nil {
+		if bagMap, ok := bagDoc["bag"].([]byte); ok && len(bagMap) > 0 {
+			var inner map[string]any
+			if _, err := plist.Unmarshal(bagMap, &inner); err == nil {
+				bagDoc = inner
+			}
+		}
+		if u, ok := bagDoc["id-validation-cert"].(string); ok && strings.TrimSpace(u) != "" {
+			parsed, vErr := validateAppleNACURL(u)
+			if vErr != nil {
+				return nil, "", fmt.Errorf("invalid bag cert url: %w", vErr)
+			}
+			certURL = parsed.String()
+		}
+		if u, ok := bagDoc["id-initialize-validation"].(string); ok && strings.TrimSpace(u) != "" {
+			parsed, vErr := validateAppleNACURL(u)
+			if vErr != nil {
+				return nil, "", fmt.Errorf("invalid bag init url: %w", vErr)
+			}
+			initURL = parsed.String()
+		}
+	}
+	cert, err := getPlistBytesField(ctx, client, certURL, "cert", ua)
+	if err != nil || len(cert) == 0 {
+		return nil, "", fmt.Errorf("validation cert unavailable: %w", err)
+	}
+	if cache != nil {
+		cache.put(cacheKey, cert, initURL)
+	}
+	return cert, initURL, nil
+}
+
+func getPlistBytesField(ctx context.Context, client *http.Client, endpoint, field, userAgent string) ([]byte, error) {
+	if _, err := validateAppleNACURL(endpoint); err != nil {
+		return nil, fmt.Errorf("invalid endpoint url: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", resolveNACUserAgent(userAgent, "", ""))
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	body, rErr := readResponseBody(resp, maxCertBodyBytes)
+	if rErr != nil {
+		return nil, rErr
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(body, &doc); err != nil {
+		return nil, err
+	}
+	raw, ok := doc[field].([]byte)
+	if !ok || len(raw) == 0 {
+		return nil, fmt.Errorf("missing %s field", field)
+	}
+	return raw, nil
+}
+
+func fetchSessionInfo(ctx context.Context, client *http.Client, endpoint string, sessionReq []byte, userAgent string) ([]byte, error) {
+	if _, err := validateAppleNACURL(endpoint); err != nil {
+		return nil, fmt.Errorf("invalid session endpoint url: %w", err)
+	}
+	payload, err := plist.Marshal(map[string]any{
+		"session-info-request": sessionReq,
+	}, plist.XMLFormat)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", resolveNACUserAgent(userAgent, "", ""))
+	req.Header.Set("Content-Type", "application/x-apple-plist")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	body, rErr := readResponseBody(resp, maxCertBodyBytes)
+	if rErr != nil {
+		return nil, rErr
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(body, &doc); err != nil {
+		return nil, err
+	}
+	raw, ok := doc["session-info"].([]byte)
+	if !ok || len(raw) == 0 {
+		return nil, errors.New("missing session-info in response")
+	}
+	return raw, nil
+}
+
+func parseUUID16(raw string) ([16]byte, string, error) {
+	var out [16]byte
+	clean := strings.ReplaceAll(strings.TrimSpace(raw), "-", "")
+	if len(clean) != 32 {
+		return out, "", errors.New("invalid uuid length")
+	}
+	decoded, err := hex.DecodeString(clean)
+	if err != nil || len(decoded) != 16 {
+		return out, "", errors.New("invalid uuid hex")
+	}
+	copy(out[:], decoded)
+	formatted := strings.ToUpper(fmt.Sprintf("%x-%x-%x-%x-%x", out[0:4], out[4:6], out[6:8], out[8:10], out[10:16]))
+	return out, formatted, nil
+}
+
+func uuidV5(ns [16]byte, name string) ([16]byte, string) {
+	h := sha1.New()
+	_, _ = h.Write(ns[:])
+	_, _ = h.Write([]byte(name))
+	sum := h.Sum(nil)
+	var out [16]byte
+	copy(out[:], sum[:16])
+	out[6] = (out[6] & 0x0f) | 0x50
+	out[8] = (out[8] & 0x3f) | 0x80
+	formatted := strings.ToUpper(fmt.Sprintf("%x-%x-%x-%x-%x", out[0:4], out[4:6], out[6:8], out[8:10], out[10:16]))
+	return out, formatted
+}
+
+func fallbackBaselineHardware() resolvedHardware {
+	var hw resolvedHardware
+	hw.ProductName = "MacBookAir8,1"
+	hw.BoardID = "Mac-827FAC58A8FDFA22"
+	hw.OSBuild = "22F8"
+	hw.Serial = "FVFYL0E8JK78"
+	hw.PlatformUUID = "79463C0B-E460-53A1-AB04-B16E4BF99F1C"
+	hw.RootDiskUUID = "E5F0081D-1456-404C-B0E5-9D088F59483A"
+	hw.MLB = "FV9902207HVKN2RA1"
+	mustCopyHex(hw.MAC[:], "38f9d36ca832")
+	mustCopyHex(hw.ROM[:], "9f3dfcb227bf")
+	mustCopyHex(hw.SerialEnc[:], "aee8442c6a442d785a228d5304484546fe")
+	mustCopyHex(hw.PlatformUUIDEnc[:], "6318ca2c2abfb2eef4f797b1a85b9631e9")
+	mustCopyHex(hw.RootDiskUUIDEnc[:], "c603ddceb4f311d4689ae968ada5926151")
+	mustCopyHex(hw.ROMEnc[:], "8fff9b448348de204659b8107e693cf459")
+	mustCopyHex(hw.MLBEnc[:], "df8f11fa526a73058cef2fd144cdbbc115")
+	return hw
+}
+
+func mustCopyHex(dst []byte, hexStr string) {
+	b, _ := hex.DecodeString(hexStr)
+	copy(dst, b)
+}
+
+func loadXNUEncryptor(libPath string) (func([]byte) ([17]byte, error), func(), bool) {
+	if libPath == "" {
+		return nil, nil, false
+	}
+	st, err := os.Stat(libPath)
+	if err != nil || st.IsDir() {
+		return nil, nil, false
+	}
+	handle, err := purego.Dlopen(libPath, purego.RTLD_NOW|purego.RTLD_LOCAL)
+	if err != nil || handle == 0 {
+		return nil, nil, false
+	}
+	var closeOnce sync.Once
+	closeLibrary := func() { closeOnce.Do(func() { _ = purego.Dlclose(handle) }) }
+	symbol, err := purego.Dlsym(handle, "xnu_io_encrypt")
+	if err != nil {
+		closeLibrary()
+		return nil, nil, false
+	}
+	var cEncrypt func(inPtr uintptr, inLen uintptr, outPtr uintptr) int32
+	purego.RegisterFunc(&cEncrypt, symbol)
+	return func(in []byte) ([17]byte, error) {
+		var out [17]byte
+		if len(in) == 0 {
+			return out, errors.New("empty xnu input")
+		}
+		rc := cEncrypt(uintptr(unsafe.Pointer(&in[0])), uintptr(len(in)), uintptr(unsafe.Pointer(&out[0])))
+		if rc != 0 {
+			return out, fmt.Errorf("xnu_io_encrypt rc=%d", rc)
+		}
+		return out, nil
+	}, closeLibrary, true
+}
+
+func deriveDeterministicSerial(seed string) string {
+	const alphabet = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+	sum := sha256.Sum256([]byte("nac-serial:" + seed))
+	var b strings.Builder
+	b.WriteString("C02")
+	for i := 0; i < 9; i++ {
+		b.WriteByte(alphabet[int(sum[i])%len(alphabet)])
+	}
+	return b.String()
+}
+
+func deriveOpenCoreMLB(productName, serial string) string {
+	const (
+		base34    = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+		weekChars = "123456789CDFGHJKLMNPQRSTVW"
+		mlbAlpha  = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+		mlbRev    = "ABCDEFGHJKLMNPQRSTUVWXYZ123456789"
+	)
+	cleanModel := strings.ToUpper(strings.TrimSpace(productName))
+	cleanSerial := strings.ToUpper(strings.TrimSpace(serial))
+	mlbPrefix := "C02"
+	eeeCodes := []string{"J1GH", "J1GJ", "KGYG", "L40G"}
+	switch {
+	case strings.EqualFold(cleanModel, "MacBookPro16,1"):
+		mlbPrefix = "C02"
+		eeeCodes = []string{"N72F", "N72G", "MD6H", "MD6J"}
+	case strings.EqualFold(cleanModel, "MacBookAir8,1"):
+		mlbPrefix = "FV9"
+		eeeCodes = []string{"KN2R", "KN2P", "KN2Q", "KN2T"}
+	case strings.EqualFold(cleanModel, "Macmini8,1"):
+		mlbPrefix = "C07"
+		eeeCodes = []string{"K41F", "K41G", "K41H", "K41J"}
+	case strings.EqualFold(cleanModel, "MacBookPro15,2"):
+		mlbPrefix = "C02"
+		eeeCodes = []string{"LVCG", "LVCH", "J1GQ", "J1GR"}
+	case strings.EqualFold(cleanModel, "MacBookPro15,4"):
+		mlbPrefix = "FV9"
+		eeeCodes = []string{"N3H7", "N3H8", "N3H9", "N3HC"}
+	case strings.EqualFold(cleanModel, "MacBookPro16,2"):
+		mlbPrefix = "C02"
+		eeeCodes = []string{"P43K", "P43L", "P43M", "P43N"}
+	case strings.EqualFold(cleanModel, "MacBookPro16,3"):
+		mlbPrefix = "C02"
+		eeeCodes = []string{"P29F", "P29G", "P29H", "P29J"}
+	case strings.EqualFold(cleanModel, "MacBookAir8,2"):
+		mlbPrefix = "FV9"
+		eeeCodes = []string{"MD7F", "MD7G", "MD7H", "MD7J"}
+	case strings.EqualFold(cleanModel, "MacBookAir9,1"):
+		mlbPrefix = "C02"
+		eeeCodes = []string{"P3Q6", "P3Q7", "P3Q8", "P3Q9"}
+	case strings.EqualFold(cleanModel, "iMac19,1"):
+		mlbPrefix = "C02"
+		eeeCodes = []string{"L9X6", "L9X7", "L9X8", "L9X9"}
+	case strings.EqualFold(cleanModel, "iMac20,1"):
+		mlbPrefix = "C02"
+		eeeCodes = []string{"Q11F", "Q11G", "Q11H", "Q11J"}
+	case strings.HasPrefix(cleanSerial, "FVF"), strings.HasPrefix(cleanSerial, "FV9"):
+		mlbPrefix = "FV9"
+		eeeCodes = []string{"KN2R", "KN2P", "KN2Q", "KN2T"}
+	case strings.HasPrefix(cleanSerial, "C07"):
+		mlbPrefix = "C07"
+		eeeCodes = []string{"K41F", "K41G", "K41H", "K41J"}
+	}
+	sum := sha256.Sum256([]byte("opencore-mlb-v1:" + cleanModel + ":" + cleanSerial))
+	yearDigit := byte('9')
+	halfOffset := 0
+	if len(cleanSerial) >= 4 {
+		switch cleanSerial[3] {
+		case 'W':
+			yearDigit, halfOffset = '8', 0
+		case 'X':
+			yearDigit, halfOffset = '8', 26
+		case 'Y':
+			yearDigit, halfOffset = '9', 0
+		case 'Z':
+			yearDigit, halfOffset = '9', 26
+		case 'C':
+			yearDigit, halfOffset = '0', 0
+		case 'D':
+			yearDigit, halfOffset = '0', 26
+		case 'F':
+			yearDigit, halfOffset = '1', 0
+		case 'G':
+			yearDigit, halfOffset = '1', 26
+		}
+	}
+	weekNum := int(sum[6]%52) + 1
+	if len(cleanSerial) >= 5 {
+		if wIdx := strings.IndexByte(weekChars, cleanSerial[4]); wIdx >= 0 {
+			weekNum = halfOffset + wIdx + 1
+		}
+	}
+	weekStr := fmt.Sprintf("%02d", weekNum)
+	eee := eeeCodes[int(sum[4])%len(eeeCodes)]
+
+	var mlb [17]byte
+	copy(mlb[0:3], mlbPrefix)
+	mlb[3] = yearDigit
+	copy(mlb[4:6], weekStr)
+	mlb[6] = byte('1' + (sum[0] % 7))
+	mlb[7] = '0'
+	mlb[8] = byte('0' + (sum[1] % 10))
+	mlb[9] = mlbAlpha[int(sum[2])%len(mlbAlpha)]
+	mlb[10] = mlbAlpha[int(sum[3])%len(mlbAlpha)]
+	copy(mlb[11:15], eee)
+	mlb[15] = mlbRev[int(sum[5])%len(mlbRev)]
+
+	total := 0
+	for i := 0; i < 16; i++ {
+		idx := strings.IndexByte(base34, mlb[i])
+		if idx < 0 {
+			idx = 0
+		}
+		weight := 1
+		if i%2 == 1 {
+			weight = 3
+		}
+		total += idx * weight
+	}
+	checkIdx := (34 - (total % 34)) % 34
+	mlb[16] = base34[checkIdx]
+	return string(mlb[:])
+}
+
+func isAppleSiliconProductName(model string) bool {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		return false
+	}
+	lower := strings.ToLower(m)
+	for _, prefix := range []string{
+		"mac13,", "mac14,", "mac15,", "mac16,", "mac17,",
+		"macbookair10,", "macbookpro17,", "macbookpro18,",
+		"macmini9,", "imac21,",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCompleteIntelHardware(in *nacHardwareJSON) bool {
+	if in == nil {
+		return false
+	}
+	serial := strings.TrimSpace(in.SerialNumber)
+	mlb := strings.TrimSpace(in.MLB)
+	if len(serial) < 10 || len(serial) > 14 || len(mlb) != 17 {
+		return false
+	}
+	if isAppleSiliconProductName(in.ProductName) {
+		return false
+	}
+	return true
+}
+
+var appleMACOUIs = [][3]byte{
+	{0x38, 0xf9, 0xd3},
+	{0xac, 0xbc, 0x32},
+	{0xa4, 0x83, 0xe7},
+	{0xf0, 0x18, 0x98},
+	{0xdc, 0xa9, 0x04},
+	{0x8c, 0x85, 0x90},
+	{0x3c, 0x22, 0xfb},
+	{0xf4, 0x5c, 0x89},
+	{0x78, 0x4f, 0x43},
+	{0xbc, 0xd0, 0x74},
+}
+
+func deriveDeterministicROM(deviceID, serial string, mac [6]byte) [6]byte {
+	cleanDev := strings.ToUpper(strings.TrimSpace(deviceID))
+	cleanSerial := strings.ToUpper(strings.TrimSpace(serial))
+	macHex := strings.ToLower(hex.EncodeToString(mac[:]))
+	sum := sha256.Sum256([]byte("intel-rom-v1:" + cleanDev + ":" + cleanSerial + ":" + macHex))
+	var rom [6]byte
+	copy(rom[:], sum[:6])
+	if rom == mac {
+		rom[5] ^= 0xff
+	}
+	return rom
+}
+
+func allowSharedHardwareFallback() bool {
+	return strings.TrimSpace(os.Getenv("NAC_ALLOW_SHARED_HARDWARE_FALLBACK")) == "1"
+}
+
+func selectConfiguredIntelHardware(seed string, in *nacHardwareJSON) *nacHardwareJSON {
+	// Always prefer the caller's complete per-account Intel hardware over any shared pool.
+	if hasCompleteIntelHardware(in) {
+		return in
+	}
+	if in != nil {
+		return nil
+	}
+	if !allowSharedHardwareFallback() {
+		return nil
+	}
+	rawPool := strings.TrimSpace(os.Getenv("SIDECAR_NAC_HARDWARE_JSON"))
+	if rawPool == "" {
+		if path := strings.TrimSpace(os.Getenv("SIDECAR_NAC_HARDWARE_FILE")); path != "" {
+			if b, err := os.ReadFile(path); err == nil {
+				rawPool = strings.TrimSpace(string(b))
+			}
+		}
+	}
+	if rawPool != "" {
+		var list []nacHardwareJSON
+		if strings.HasPrefix(rawPool, "[") {
+			_ = json.Unmarshal([]byte(rawPool), &list)
+		} else {
+			var single nacHardwareJSON
+			if err := json.Unmarshal([]byte(rawPool), &single); err == nil {
+				list = []nacHardwareJSON{single}
+			}
+		}
+		var valid []nacHardwareJSON
+		for _, item := range list {
+			c := item
+			if hasCompleteIntelHardware(&c) {
+				valid = append(valid, c)
+			}
+		}
+		if len(valid) > 0 {
+			sum := sha256.Sum256([]byte("nac-pool:" + seed))
+			idx := int(binary.BigEndian.Uint32(sum[:4]) % uint32(len(valid)))
+			picked := valid[idx]
+			return &picked
+		}
+	}
+	return nil
+}
+
+func buildHardware(accountKey string, in *nacHardwareJSON, xnuPath string) (resolvedHardware, error) {
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	return buildHardwareWithEncryptor(accountKey, in, func() (func([]byte) ([17]byte, error), bool) {
+		enc, closeLibrary, ok := loadXNUEncryptor(xnuPath)
+		release = closeLibrary
+		return enc, ok
+	})
+}
+
+func buildHardwareWithEncryptor(accountKey string, in *nacHardwareJSON, loadEnc func() (func([]byte) ([17]byte, error), bool)) (resolvedHardware, error) {
+	seed := strings.TrimSpace(accountKey)
+	if seed == "" {
+		seed = "default-account"
+	}
+
+	chosen := selectConfiguredIntelHardware(seed, in)
+	if chosen == nil {
+		if allowSharedHardwareFallback() || os.Getenv("SIDECAR_ALLOW_UNSAFE_BASELINE_FALLBACK") == "1" {
+			return fallbackBaselineHardware(), nil
+		}
+		return resolvedHardware{}, errors.New("NAC_HARDWARE_REQUIRED: refusing shared hardware pool and baseline fallback")
+	}
+
+	encFn, ok := loadEnc()
+	if !ok || encFn == nil {
+		return resolvedHardware{}, errors.New("NAC_XNU_ENCRYPT_UNAVAILABLE: libxnu_io_enc.so unavailable")
+	}
+
+	var hw resolvedHardware
+	hw.ProductName = "MacBookAir8,1"
+	hw.BoardID = "Mac-827FAC58A8FDFA22"
+	hw.OSBuild = "22F8"
+	if v := strings.TrimSpace(chosen.ProductName); v != "" {
+		hw.ProductName = v
+	}
+	if v := strings.TrimSpace(chosen.BoardID); v != "" {
+		hw.BoardID = v
+	}
+	if v := strings.TrimSpace(chosen.OSBuild); v != "" {
+		hw.OSBuild = v
+	}
+	hw.Serial = strings.ToUpper(strings.TrimSpace(chosen.SerialNumber))
+	rawDevID := strings.TrimSpace(chosen.DeviceID)
+	idVer := chosen.IdentityVersion
+	rawMAC := strings.TrimSpace(chosen.MACAddressHex)
+	rawROM := strings.TrimSpace(chosen.ROMHex)
+	rawMLB := strings.ToUpper(strings.TrimSpace(chosen.MLB))
+
+	if hw.Serial == "" {
+		hw.Serial = deriveDeterministicSerial(seed)
+	}
+
+	var devBytes [16]byte
+	var devStr string
+	if parsedBytes, parsedStr, err := parseUUID16(rawDevID); err == nil {
+		devBytes = parsedBytes
+		devStr = parsedStr
+	} else {
+		var ns [16]byte
+		sum := sha256.Sum256([]byte("nac-dev-ns:" + seed))
+		copy(ns[:], sum[:16])
+		devBytes, devStr = uuidV5(ns, hw.Serial)
+	}
+
+	var platBytes, rootBytes [16]byte
+	if idVer >= 2 {
+		platBytes, hw.PlatformUUID = uuidV5(devBytes, "icloud-mail-platform-v2")
+		rootBytes, hw.RootDiskUUID = uuidV5(devBytes, "icloud-mail-root-v2")
+	} else {
+		platBytes = devBytes
+		rootBytes = devBytes
+		hw.PlatformUUID = devStr
+		hw.RootDiskUUID = devStr
+	}
+
+	if b, err := hex.DecodeString(strings.ReplaceAll(rawMAC, ":", "")); err == nil && len(b) == 6 {
+		copy(hw.MAC[:], b)
+	} else if idVer >= 3 {
+		macHash := sha256.Sum256([]byte("nac-mac-v3:" + seed + ":" + hw.Serial))
+		oui := appleMACOUIs[int(macHash[0])%len(appleMACOUIs)]
+		copy(hw.MAC[0:3], oui[:])
+		hw.MAC[0] &= 0xfc
+		copy(hw.MAC[3:6], macHash[1:4])
+	} else {
+		macHash := sha256.Sum256([]byte("nac-mac:" + seed + ":" + hw.Serial))
+		copy(hw.MAC[:], macHash[:6])
+		hw.MAC[0] = (hw.MAC[0] & 0xfe) | 0x02
+	}
+
+	if b, err := hex.DecodeString(strings.ReplaceAll(rawROM, ":", "")); err == nil && len(b) == 6 {
+		copy(hw.ROM[:], b)
+	} else if idVer >= 3 {
+		hw.ROM = deriveDeterministicROM(devStr, hw.Serial, hw.MAC)
+	} else {
+		hw.ROM = hw.MAC
+	}
+
+	if len(rawMLB) == 17 {
+		hw.MLB = rawMLB
+	} else {
+		hw.MLB = deriveOpenCoreMLB(hw.ProductName, hw.Serial)
+	}
+
+	var err error
+	if hw.SerialEnc, err = encFn([]byte(hw.Serial)); err != nil {
+		return resolvedHardware{}, fmt.Errorf("NAC_XNU_ENCRYPT_FAILED: serial: %w", err)
+	}
+	if hw.PlatformUUIDEnc, err = encFn(platBytes[:]); err != nil {
+		return resolvedHardware{}, fmt.Errorf("NAC_XNU_ENCRYPT_FAILED: platform_uuid: %w", err)
+	}
+	if hw.RootDiskUUIDEnc, err = encFn(rootBytes[:]); err != nil {
+		return resolvedHardware{}, fmt.Errorf("NAC_XNU_ENCRYPT_FAILED: root_disk_uuid: %w", err)
+	}
+	if hw.ROMEnc, err = encFn(hw.ROM[:]); err != nil {
+		return resolvedHardware{}, fmt.Errorf("NAC_XNU_ENCRYPT_FAILED: rom: %w", err)
+	}
+	if hw.MLBEnc, err = encFn([]byte(hw.MLB)); err != nil {
+		return resolvedHardware{}, fmt.Errorf("NAC_XNU_ENCRYPT_FAILED: mlb: %w", err)
+	}
+	return hw, nil
+}
+
+type cfObjectKind int
+
+const (
+	cfKindData cfObjectKind = 1
+	cfKindStr  cfObjectKind = 2
+	cfKindDict cfObjectKind = 3
+)
+
+type cfObject struct {
+	kind     cfObjectKind
+	strVal   string
+	dataVal  []byte
+	dataAddr uint64
+	dictVal  map[string]uint64
+}
+
+type nacAllocation struct {
+	size     uint64
+	reserved uint64
+}
+
+type nacMachine struct {
+	engine         *unicorn.Engine
+	hook           *unicorn.Hook
+	hw             resolvedHardware
+	entries        map[uint64]nacShimEntry
+	symbols        map[string]uint64
+	codeCursor     uint64
+	dataCursor     uint64
+	heapCursor     uint64
+	allocations    map[uint64]nacAllocation
+	errnoAddr      uint64
+	cfNextID       uint64
+	cfObjects      map[uint64]*cfObject
+	ethIterPending bool
+	fault          error
+}
+
+type nacShimEntry struct {
+	name    string
+	handler func() error
+}
+
+func alignUp(v, a uint64) uint64 {
+	return (v + a - 1) &^ (a - 1)
+}
+
+func openNACMachine(ctx context.Context, rawBinary []byte, hw resolvedHardware) (*nacMachine, error) {
+	img, err := machimage.Open("IMDAppleServices", rawBinary)
+	if err != nil {
+		return nil, err
+	}
+	engine, err := unicorn.New(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	m := &nacMachine{
+		engine:      engine,
+		hw:          hw,
+		entries:     make(map[uint64]nacShimEntry),
+		symbols:     make(map[string]uint64),
+		codeCursor:  shimBase,
+		dataCursor:  shimBase + shimCodeSize,
+		allocations: make(map[uint64]nacAllocation),
+		cfObjects:   make(map[uint64]*cfObject),
+	}
+
+	cleanup := func(cause error) (*nacMachine, error) {
+		m.close()
+		return nil, cause
+	}
+
+	if err := engine.MemMap(returnAddress, pageSize); err != nil {
+		return cleanup(err)
+	}
+	if err := engine.MemWrite(returnAddress, []byte{0xC3}); err != nil {
+		return cleanup(err)
+	}
+	if err := engine.MemMap(shimBase, shimSize); err != nil {
+		return cleanup(err)
+	}
+	if err := engine.MemMap(heapBase, heapSize); err != nil {
+		return cleanup(err)
+	}
+	if err := engine.MemMap(stackBase, stackSize); err != nil {
+		return cleanup(err)
+	}
+
+	if err := m.registerShims(); err != nil {
+		return cleanup(err)
+	}
+
+	if err := img.Relocate(nacBase, m.resolveSymbol); err != nil {
+		return cleanup(err)
+	}
+	if err := img.Load(engine); err != nil {
+		return cleanup(err)
+	}
+
+	m.hook, err = engine.AddCodeHook(shimBase, shimBase+shimCodeSize-1, m.dispatch)
+	if err != nil {
+		return cleanup(err)
+	}
+	return m, nil
+}
+
+func (m *nacMachine) close() {
+	if m.hook != nil {
+		_ = m.hook.Close()
+		m.hook = nil
+	}
+	if m.engine != nil {
+		_ = m.engine.Close()
+		m.engine = nil
+	}
+}
+
+func (m *nacMachine) newCFString(v string) uint64 {
+	m.cfNextID++
+	h := cfHandleBase + m.cfNextID
+	m.cfObjects[h] = &cfObject{kind: cfKindStr, strVal: v}
+	return h
+}
+
+func (m *nacMachine) newCFData(v []byte) uint64 {
+	m.cfNextID++
+	h := cfHandleBase + m.cfNextID
+	m.cfObjects[h] = &cfObject{kind: cfKindData, dataVal: bytes.Clone(v)}
+	return h
+}
+
+func (m *nacMachine) newCFDict() uint64 {
+	m.cfNextID++
+	h := cfHandleBase + m.cfNextID
+	m.cfObjects[h] = &cfObject{kind: cfKindDict, dictVal: make(map[string]uint64)}
+	return h
+}
+
+func (m *nacMachine) readCFStringAny(ptr uint64) (string, error) {
+	if ptr == 0 {
+		return "", errors.New("null CFStringRef")
+	}
+	if ptr == 0xc3c3c3c3c3c3c3c3 {
+		return "DADiskDescriptionVolumeUUIDKey", nil
+	}
+	if obj, ok := m.cfObjects[ptr]; ok {
+		if obj.kind != cfKindStr {
+			return "", fmt.Errorf("handle %#x is not CFString", ptr)
+		}
+		return obj.strVal, nil
+	}
+	hdr, err := m.engine.MemRead(ptr, 32)
+	if err != nil {
+		return "", fmt.Errorf("read static CFString at %#x: %w", ptr, err)
+	}
+	strPtr := binary.LittleEndian.Uint64(hdr[16:24])
+	strLen := binary.LittleEndian.Uint64(hdr[24:32])
+	if strLen > 4096 {
+		return "", fmt.Errorf("CFString length %d too large", strLen)
+	}
+	if strLen == 0 {
+		return "", nil
+	}
+	raw, err := m.engine.MemRead(strPtr, strLen)
+	if err != nil {
+		return "", fmt.Errorf("read CFString bytes at %#x: %w", strPtr, err)
+	}
+	return string(raw), nil
+}
+
+func (m *nacMachine) addFunction(name string, fn func() error) (uint64, error) {
+	if addr, ok := m.symbols[name]; ok {
+		return addr, nil
+	}
+	if m.codeCursor+shimSlotSize > shimBase+shimCodeSize {
+		return 0, errors.New("shim code full")
+	}
+	addr := m.codeCursor
+	m.codeCursor += shimSlotSize
+	if err := m.engine.MemWrite(addr, []byte{0xC3}); err != nil {
+		return 0, err
+	}
+	m.entries[addr] = nacShimEntry{name: name, handler: fn}
+	m.symbols[name] = addr
+	return addr, nil
+}
+
+func (m *nacMachine) addAliases(names []string, fn func() error) error {
+	for _, n := range names {
+		if _, err := m.addFunction(n, fn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *nacMachine) addData(name string, data []byte) (uint64, error) {
+	if addr, ok := m.symbols[name]; ok {
+		return addr, nil
+	}
+	m.dataCursor = alignUp(m.dataCursor, 8)
+	if m.dataCursor+uint64(max(len(data), 8)) > shimBase+shimSize {
+		return 0, errors.New("shim data full")
+	}
+	addr := m.dataCursor
+	m.dataCursor += uint64(max(len(data), 8))
+	if len(data) > 0 {
+		if err := m.engine.MemWrite(addr, data); err != nil {
+			return 0, err
+		}
+	}
+	m.symbols[name] = addr
+	return addr, nil
+}
+
+func (m *nacMachine) resolveSymbol(name string) (uint64, error) {
+	if addr, ok := m.symbols[name]; ok {
+		return addr, nil
+	}
+	return m.addFunction(name, func() error {
+		return fmt.Errorf("unsupported guest import %s", name)
+	})
+}
+
+func (m *nacMachine) dispatch(address uint64, _ uint32) {
+	entry, ok := m.entries[address]
+	if !ok {
+		m.fail(fmt.Errorf("unknown shim address %#x", address))
+		return
+	}
+	if err := entry.handler(); err != nil {
+		m.fail(fmt.Errorf("%s: %w", entry.name, err))
+	}
+}
+
+func (m *nacMachine) fail(err error) {
+	if m.fault == nil {
+		m.fault = err
+	}
+	_ = m.engine.Stop()
+}
+
+func (m *nacMachine) arg(idx int) (uint64, error) {
+	regs := [...]int{
+		unicorn.RegRDI,
+		unicorn.RegRSI,
+		unicorn.RegRDX,
+		unicorn.RegRCX,
+		unicorn.RegR8,
+		unicorn.RegR9,
+	}
+	if idx >= 0 && idx < len(regs) {
+		return m.engine.RegRead(regs[idx])
+	}
+	rsp, err := m.engine.RegRead(unicorn.RegRSP)
+	if err != nil {
+		return 0, err
+	}
+	return m.readUint64(rsp + 8 + uint64(idx-len(regs))*8)
+}
+
+func (m *nacMachine) setResult(v uint64) error {
+	return m.engine.RegWrite(unicorn.RegRAX, v)
+}
+
+func (m *nacMachine) readUint32(addr uint64) (uint32, error) {
+	b, err := m.engine.MemRead(addr, 4)
+	if err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint32(b), nil
+}
+
+func (m *nacMachine) writeUint32(addr uint64, v uint32) error {
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], v)
+	return m.engine.MemWrite(addr, b[:])
+}
+
+func (m *nacMachine) readUint64(addr uint64) (uint64, error) {
+	b, err := m.engine.MemRead(addr, 8)
+	if err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint64(b), nil
+}
+
+func (m *nacMachine) writeUint64(addr, v uint64) error {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], v)
+	return m.engine.MemWrite(addr, b[:])
+}
+
+func (m *nacMachine) readCString(addr uint64) (string, error) {
+	var buf []byte
+	for len(buf) < 4096 {
+		b, err := m.engine.MemRead(addr+uint64(len(buf)), 1)
+		if err != nil {
+			return "", err
+		}
+		if b[0] == 0 {
+			return string(buf), nil
+		}
+		buf = append(buf, b[0])
+	}
+	return "", errors.New("c string too long")
+}
+
+func (m *nacMachine) allocate(size uint64) (uint64, error) {
+	if size > maxGuestTransfer {
+		return 0, fmt.Errorf("allocation %d too large", size)
+	}
+	reserved := alignUp(max(size, 1), 16)
+	if m.heapCursor > heapSize || reserved > heapSize-m.heapCursor {
+		return 0, errors.New("guest heap exhausted")
+	}
+	addr := heapBase + m.heapCursor
+	m.heapCursor += reserved
+	m.allocations[addr] = nacAllocation{size: size, reserved: reserved}
+	return addr, nil
+}
+
+func (m *nacMachine) registerShims() error {
+	var err error
+	m.errnoAddr, err = m.addData("guest.errno", make([]byte, 8))
+	if err != nil {
+		return err
+	}
+	if _, err := m.addData("___stack_chk_guard", []byte{0x4B, 0x91, 0x2E, 0x7A, 0xC3, 0x58, 0x1F, 0xD4}); err != nil {
+		return err
+	}
+
+	volKeyHandle := m.newCFString("DADiskDescriptionVolumeUUIDKey")
+	var volKeyBuf [8]byte
+	binary.LittleEndian.PutUint64(volKeyBuf[:], volKeyHandle)
+	if _, err := m.addData("_kDADiskDescriptionVolumeUUIDKey", volKeyBuf[:]); err != nil {
+		return err
+	}
+
+	for _, sym := range []string{
+		"_kCFAllocatorDefault",
+		"_kCFAllocatorNull",
+		"_kIOMasterPortDefault",
+		"_kCFBooleanTrue",
+		"_kCFBooleanFalse",
+		"_kCFRunLoopDefaultMode",
+		"_kCFTypeDictionaryKeyCallBacks",
+		"_kCFTypeDictionaryValueCallBacks",
+		"___CFConstantStringClassReference",
+		"__NSConcreteGlobalBlock",
+		"__NSConcreteStackBlock",
+		"___objc_personality_v0",
+		"__objc_empty_cache",
+		"__objc_empty_vtable",
+		"__dispatch_main_q",
+	} {
+		if _, err := m.addData(sym, make([]byte, 32)); err != nil {
+			return err
+		}
+	}
+
+	retZero := func() error { return m.setResult(0) }
+	retOne := func() error { return m.setResult(1) }
+
+	if err := m.addAliases([]string{
+		"_CFRelease",
+		"_IOObjectRelease",
+	}, retZero); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_sysctlbyname", func() error {
+		namePtr, _ := m.arg(0)
+		oldp, _ := m.arg(1)
+		oldlenp, _ := m.arg(2)
+		name, _ := m.readCString(namePtr)
+		var oldLen uint64
+		if oldlenp != 0 {
+			oldLen, _ = m.readUint64(oldlenp)
+		}
+		var val []byte
+		switch name {
+		case "kern.osversion":
+			osBuild := m.hw.OSBuild
+			if osBuild == "" {
+				osBuild = "22F8"
+			}
+			val = append([]byte(osBuild), 0)
+		case "kern.osrevision":
+			var rev [4]byte
+			binary.LittleEndian.PutUint32(rev[:], 199506)
+			val = rev[:]
+		case "hw.model":
+			model := m.hw.ProductName
+			if model == "" {
+				model = "MacBookAir8,1"
+			}
+			val = append([]byte(model), 0)
+		case "kern.osrelease":
+			val = append([]byte("22.5.0"), 0)
+		case "kern.ostype":
+			val = append([]byte("Darwin"), 0)
+		case "hw.machine":
+			val = append([]byte("x86_64"), 0)
+		}
+		if len(val) > 0 {
+			if oldlenp != 0 {
+				_ = m.writeUint64(oldlenp, uint64(len(val)))
+			}
+			if oldp != 0 {
+				if oldLen > 0 && uint64(len(val)) > oldLen {
+					return m.setResult(^uint64(0))
+				}
+				if err := m.engine.MemWrite(oldp, val); err != nil {
+					return err
+				}
+			}
+		}
+		return m.setResult(0)
+	}); err != nil {
+		return err
+	}
+	if err := m.addAliases([]string{"_statfs", "_statfs$INODE64"}, func() error {
+		bufPtr, _ := m.arg(1)
+		if bufPtr != 0 {
+			buf := make([]byte, 2168)
+			binary.LittleEndian.PutUint32(buf[0:4], 4096)
+			binary.LittleEndian.PutUint32(buf[4:8], 1048576)
+			copy(buf[72:88], "apfs\x00")
+			copy(buf[88:1112], "/\x00")
+			copy(buf[1112:2136], "/dev/disk1s1\x00")
+			if err := m.engine.MemWrite(bufPtr, buf); err != nil {
+				return err
+			}
+		}
+		return m.setResult(0)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_pthread_self", retOne); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_IORegistryEntryFromPath", retOne); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("___error", func() error { return m.setResult(m.errnoAddr) }); err != nil {
+		return err
+	}
+	if err := m.addAliases([]string{"___stack_chk_fail", "_abort", "dyld_stub_binder"}, func() error {
+		return errors.New("guest aborted")
+	}); err != nil {
+		return err
+	}
+
+	// Memory functions
+	if _, err := m.addFunction("_malloc", func() error {
+		sz, err := m.arg(0)
+		if err != nil {
+			return err
+		}
+		addr, err := m.allocate(sz)
+		if err != nil {
+			return err
+		}
+		return m.setResult(addr)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_calloc", func() error {
+		cnt, err := m.arg(0)
+		if err != nil {
+			return err
+		}
+		sz, err := m.arg(1)
+		if err != nil {
+			return err
+		}
+		if cnt != 0 && sz > maxGuestTransfer/cnt {
+			return errors.New("calloc overflow")
+		}
+		total := cnt * sz
+		addr, err := m.allocate(total)
+		if err != nil {
+			return err
+		}
+		if total > 0 {
+			if err := m.engine.MemWrite(addr, make([]byte, total)); err != nil {
+				return err
+			}
+		}
+		return m.setResult(addr)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_realloc", func() error {
+		oldAddr, err := m.arg(0)
+		if err != nil {
+			return err
+		}
+		newSz, err := m.arg(1)
+		if err != nil {
+			return err
+		}
+		if oldAddr == 0 {
+			addr, err := m.allocate(newSz)
+			if err != nil {
+				return err
+			}
+			return m.setResult(addr)
+		}
+		oldAlloc, ok := m.allocations[oldAddr]
+		if ok && newSz <= oldAlloc.reserved {
+			oldAlloc.size = newSz
+			m.allocations[oldAddr] = oldAlloc
+			return m.setResult(oldAddr)
+		}
+		newAddr, err := m.allocate(newSz)
+		if err != nil {
+			return err
+		}
+		if ok && oldAlloc.size > 0 {
+			prev, err := m.engine.MemRead(oldAddr, min(oldAlloc.size, newSz))
+			if err != nil {
+				return err
+			}
+			if err := m.engine.MemWrite(newAddr, prev); err != nil {
+				return err
+			}
+		}
+		return m.setResult(newAddr)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_free", retZero); err != nil {
+		return err
+	}
+	if err := m.addAliases([]string{"_memcpy", "_memmove", "___memcpy_chk"}, func() error {
+		dst, err := m.arg(0)
+		if err != nil {
+			return err
+		}
+		src, err := m.arg(1)
+		if err != nil {
+			return err
+		}
+		n, err := m.arg(2)
+		if err != nil {
+			return err
+		}
+		if n > maxGuestTransfer {
+			return errors.New("memcpy size too large")
+		}
+		if n > 0 && dst != src {
+			b, err := m.engine.MemRead(src, n)
+			if err != nil {
+				return err
+			}
+			if err := m.engine.MemWrite(dst, b); err != nil {
+				return err
+			}
+		}
+		return m.setResult(dst)
+	}); err != nil {
+		return err
+	}
+	if err := m.addAliases([]string{"_memset", "___memset_chk"}, func() error {
+		dst, err := m.arg(0)
+		if err != nil {
+			return err
+		}
+		c, err := m.arg(1)
+		if err != nil {
+			return err
+		}
+		n, err := m.arg(2)
+		if err != nil {
+			return err
+		}
+		if n > maxGuestTransfer {
+			return errors.New("memset size too large")
+		}
+		if n > 0 {
+			buf := bytes.Repeat([]byte{byte(c)}, int(n))
+			if err := m.engine.MemWrite(dst, buf); err != nil {
+				return err
+			}
+		}
+		return m.setResult(dst)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("___bzero", func() error {
+		dst, err := m.arg(0)
+		if err != nil {
+			return err
+		}
+		n, err := m.arg(1)
+		if err != nil {
+			return err
+		}
+		if n > maxGuestTransfer {
+			return errors.New("bzero size too large")
+		}
+		if n > 0 {
+			if err := m.engine.MemWrite(dst, make([]byte, n)); err != nil {
+				return err
+			}
+		}
+		return m.setResult(0)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_strlen", func() error {
+		p, err := m.arg(0)
+		if err != nil {
+			return err
+		}
+		s, err := m.readCString(p)
+		if err != nil {
+			return err
+		}
+		return m.setResult(uint64(len(s)))
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_memcmp", func() error {
+		a, _ := m.arg(0)
+		b, _ := m.arg(1)
+		n, _ := m.arg(2)
+		if n == 0 {
+			return m.setResult(0)
+		}
+		if n > maxGuestTransfer {
+			return errors.New("memcmp too large")
+		}
+		ba, err := m.engine.MemRead(a, n)
+		if err != nil {
+			return err
+		}
+		bb, err := m.engine.MemRead(b, n)
+		if err != nil {
+			return err
+		}
+		return m.setResult(uint64(int64(bytes.Compare(ba, bb))))
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_arc4random", func() error {
+		var b [4]byte
+		_, _ = rand.Read(b[:])
+		return m.setResult(uint64(binary.LittleEndian.Uint32(b[:])))
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_gettimeofday", func() error {
+		tv, _ := m.arg(0)
+		tz, _ := m.arg(1)
+		now := time.Now()
+		if tv != 0 {
+			var b [16]byte
+			binary.LittleEndian.PutUint64(b[0:8], uint64(now.Unix()))
+			binary.LittleEndian.PutUint32(b[8:12], uint32(now.Nanosecond()/1000))
+			if err := m.engine.MemWrite(tv, b[:]); err != nil {
+				return err
+			}
+		}
+		if tz != 0 {
+			if err := m.engine.MemWrite(tz, make([]byte, 8)); err != nil {
+				return err
+			}
+		}
+		return m.setResult(0)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_floor", func() error {
+		return m.setResult(0)
+	}); err != nil {
+		return err
+	}
+
+	// DiskArbitration
+	if _, err := m.addFunction("_DASessionCreate", func() error {
+		return m.setResult(201)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_DADiskCreateFromBSDName", func() error {
+		return m.setResult(202)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_DADiskCopyDescription", func() error {
+		d := m.newCFDict()
+		m.cfObjects[d].dictVal["DADiskDescriptionVolumeUUIDKey"] = m.newCFString(m.hw.RootDiskUUID)
+		return m.setResult(d)
+	}); err != nil {
+		return err
+	}
+
+	// IOKit
+	if _, err := m.addFunction("_IOServiceMatching", func() error {
+		p, err := m.arg(0)
+		if err != nil {
+			return err
+		}
+		name, err := m.readCString(p)
+		if err != nil {
+			return err
+		}
+		d := m.newCFDict()
+		m.cfObjects[d].dictVal["IOProviderClass"] = m.newCFString(name)
+		return m.setResult(d)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_IOServiceGetMatchingService", func() error {
+		return m.setResult(92)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_IOServiceGetMatchingServices", func() error {
+		outIter, err := m.arg(2)
+		if err != nil {
+			return err
+		}
+		if outIter == 0 {
+			return errors.New("null IOServiceGetMatchingServices out")
+		}
+		m.ethIterPending = true
+		if err := m.writeUint32(outIter, 93); err != nil {
+			return err
+		}
+		return m.setResult(0)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_IOIteratorNext", func() error {
+		if m.ethIterPending {
+			m.ethIterPending = false
+			return m.setResult(94)
+		}
+		return m.setResult(0)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_IORegistryEntryGetParentEntry", func() error {
+		entry, _ := m.arg(0)
+		parentPtr, err := m.arg(2)
+		if err != nil {
+			return err
+		}
+		if parentPtr == 0 {
+			return errors.New("null parentPtr")
+		}
+		if err := m.writeUint32(parentPtr, uint32(entry)+100); err != nil {
+			return err
+		}
+		return m.setResult(0)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_IORegistryEntryCreateCFProperty", func() error {
+		keyPtr, err := m.arg(1)
+		if err != nil {
+			return err
+		}
+		key, err := m.readCFStringAny(keyPtr)
+		if err != nil {
+			return err
+		}
+		var h uint64
+		switch key {
+		case "IOPlatformSerialNumber":
+			h = m.newCFString(m.hw.Serial)
+		case "IOPlatformUUID":
+			h = m.newCFString(m.hw.PlatformUUID)
+		case "IOMACAddress":
+			h = m.newCFData(m.hw.MAC[:])
+		case "4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:ROM":
+			h = m.newCFData(m.hw.ROM[:])
+		case "4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:MLB":
+			h = m.newCFData([]byte(m.hw.MLB))
+		case "product-name":
+			h = m.newCFData(append([]byte(m.hw.ProductName), 0))
+		case "board-id":
+			h = m.newCFData(append([]byte(m.hw.BoardID), 0))
+		case "Gq3489ugfi":
+			h = m.newCFData(m.hw.SerialEnc[:])
+		case "Fyp98tpgj":
+			h = m.newCFData(m.hw.PlatformUUIDEnc[:])
+		case "kbjfrfpoJU":
+			h = m.newCFData(m.hw.RootDiskUUIDEnc[:])
+		case "oycqAZloTNDm":
+			h = m.newCFData(m.hw.ROMEnc[:])
+		case "abKPld1EcMni":
+			h = m.newCFData(m.hw.MLBEnc[:])
+		default:
+			h = 0
+		}
+		return m.setResult(h)
+	}); err != nil {
+		return err
+	}
+
+	// CoreFoundation
+	if _, err := m.addFunction("_CFDataGetTypeID", func() error { return m.setResult(uint64(cfKindData)) }); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_CFStringGetTypeID", func() error { return m.setResult(uint64(cfKindStr)) }); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_CFGetTypeID", func() error {
+		h, _ := m.arg(0)
+		if obj, ok := m.cfObjects[h]; ok {
+			return m.setResult(uint64(obj.kind))
+		}
+		return m.setResult(uint64(cfKindStr))
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_CFDataGetLength", func() error {
+		h, _ := m.arg(0)
+		obj, ok := m.cfObjects[h]
+		if !ok || obj.kind != cfKindData {
+			return fmt.Errorf("invalid CFData %#x", h)
+		}
+		return m.setResult(uint64(len(obj.dataVal)))
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_CFDataGetBytes", func() error {
+		h, _ := m.arg(0)
+		loc, _ := m.arg(1)
+		length, _ := m.arg(2)
+		bufPtr, _ := m.arg(3)
+		obj, ok := m.cfObjects[h]
+		if !ok || obj.kind != cfKindData {
+			return fmt.Errorf("invalid CFData %#x", h)
+		}
+		if loc > uint64(len(obj.dataVal)) {
+			return errors.New("CFDataGetBytes loc out of range")
+		}
+		end := loc + length
+		if end > uint64(len(obj.dataVal)) {
+			end = uint64(len(obj.dataVal))
+		}
+		if end > loc {
+			if err := m.engine.MemWrite(bufPtr, obj.dataVal[loc:end]); err != nil {
+				return err
+			}
+		}
+		return m.setResult(0)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_CFDataGetBytePtr", func() error {
+		h, _ := m.arg(0)
+		obj, ok := m.cfObjects[h]
+		if !ok || obj.kind != cfKindData {
+			return fmt.Errorf("invalid CFData %#x", h)
+		}
+		if obj.dataAddr == 0 {
+			addr, err := m.allocate(uint64(max(len(obj.dataVal), 1)))
+			if err != nil {
+				return err
+			}
+			if len(obj.dataVal) > 0 {
+				if err := m.engine.MemWrite(addr, obj.dataVal); err != nil {
+					return err
+				}
+			}
+			obj.dataAddr = addr
+		}
+		return m.setResult(obj.dataAddr)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_CFStringGetLength", func() error {
+		h, _ := m.arg(0)
+		s, err := m.readCFStringAny(h)
+		if err != nil {
+			return err
+		}
+		return m.setResult(uint64(len(s)))
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_CFStringGetMaximumSizeForEncoding", func() error {
+		length, _ := m.arg(0)
+		return m.setResult(length*4 + 1)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_CFStringGetCString", func() error {
+		h, _ := m.arg(0)
+		bufPtr, _ := m.arg(1)
+		bufSize, _ := m.arg(2)
+		s, err := m.readCFStringAny(h)
+		if err != nil {
+			return err
+		}
+		if bufPtr == 0 || bufSize < uint64(len(s))+1 {
+			return m.setResult(0)
+		}
+		out := append([]byte(s), 0)
+		if err := m.engine.MemWrite(bufPtr, out); err != nil {
+			return err
+		}
+		return m.setResult(1)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_CFUUIDCreateString", func() error {
+		uuidArg, _ := m.arg(1)
+		return m.setResult(uuidArg)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_CFDictionaryCreateMutable", func() error {
+		return m.setResult(m.newCFDict())
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_CFDictionarySetValue", func() error {
+		d, _ := m.arg(0)
+		k, _ := m.arg(1)
+		v, _ := m.arg(2)
+		obj, ok := m.cfObjects[d]
+		if !ok || obj.kind != cfKindDict {
+			return fmt.Errorf("invalid CFDict %#x", d)
+		}
+		ks, err := m.readCFStringAny(k)
+		if err != nil {
+			return err
+		}
+		obj.dictVal[ks] = v
+		return m.setResult(0)
+	}); err != nil {
+		return err
+	}
+	if _, err := m.addFunction("_CFDictionaryGetValue", func() error {
+		d, _ := m.arg(0)
+		k, _ := m.arg(1)
+		obj, ok := m.cfObjects[d]
+		if !ok || obj.kind != cfKindDict {
+			return fmt.Errorf("invalid CFDict %#x", d)
+		}
+		ks, err := m.readCFStringAny(k)
+		if err != nil {
+			return err
+		}
+		return m.setResult(obj.dictVal[ks])
+	}); err != nil {
+		return err
+	}
+	if err := m.addAliases([]string{"_CFRetain", "_CFMakeCollectable"}, func() error {
+		v, _ := m.arg(0)
+		return m.setResult(v)
+	}); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (m *nacMachine) callGuest(fnAddr uint64, args ...uint64) (uint64, error) {
+	regs := [...]int{
+		unicorn.RegRDI,
+		unicorn.RegRSI,
+		unicorn.RegRDX,
+		unicorn.RegRCX,
+		unicorn.RegR8,
+		unicorn.RegR9,
+	}
+	for i, r := range regs {
+		var v uint64
+		if i < len(args) {
+			v = args[i]
+		}
+		if err := m.engine.RegWrite(r, v); err != nil {
+			return 0, err
+		}
+	}
+	extra := max(len(args)-len(regs), 0)
+	sp := stackEnd - uint64(extra+1)*8
+	if sp%16 != 8 {
+		sp -= 8
+	}
+	if err := m.writeUint64(sp, returnAddress); err != nil {
+		return 0, err
+	}
+	for i := range extra {
+		if err := m.writeUint64(sp+8+uint64(i)*8, args[len(regs)+i]); err != nil {
+			return 0, err
+		}
+	}
+	if err := m.engine.RegWrite(unicorn.RegRSP, sp); err != nil {
+		return 0, err
+	}
+	m.fault = nil
+	if err := m.engine.StartBounded(fnAddr, returnAddress, 15*time.Second, 0); err != nil {
+		if m.fault != nil {
+			return 0, m.fault
+		}
+		return 0, err
+	}
+	if m.fault != nil {
+		return 0, m.fault
+	}
+	rip, err := m.engine.RegRead(unicorn.RegRIP)
+	if err != nil {
+		return 0, err
+	}
+	if rip != returnAddress {
+		return 0, fmt.Errorf("guest stopped at %#x", rip)
+	}
+	return m.engine.RegRead(unicorn.RegRAX)
+}
+
+func (m *nacMachine) allocZero8() (uint64, error) {
+	p, err := m.allocate(8)
+	if err != nil {
+		return 0, err
+	}
+	if err := m.writeUint64(p, 0); err != nil {
+		return 0, err
+	}
+	return p, nil
+}
+
+func (m *nacMachine) nacInit(cert []byte) (uint64, []byte, error) {
+	certPtr, err := m.allocate(uint64(len(cert)))
+	if err != nil {
+		return 0, nil, err
+	}
+	if err := m.engine.MemWrite(certPtr, cert); err != nil {
+		return 0, nil, err
+	}
+	outCtx, err := m.allocZero8()
+	if err != nil {
+		return 0, nil, err
+	}
+	outReqPtr, err := m.allocZero8()
+	if err != nil {
+		return 0, nil, err
+	}
+	outReqLen, err := m.allocZero8()
+	if err != nil {
+		return 0, nil, err
+	}
+
+	ret, err := m.callGuest(nacBase+offsetNACInit, certPtr, uint64(len(cert)), outCtx, outReqPtr, outReqLen)
+	if err != nil {
+		return 0, nil, err
+	}
+	if rc := int32(uint32(ret)); rc != 0 {
+		return 0, nil, fmt.Errorf("NACInit status=%d", rc)
+	}
+	ctxAddr, err := m.readUint64(outCtx)
+	if err != nil {
+		return 0, nil, err
+	}
+	reqPtr, err := m.readUint64(outReqPtr)
+	if err != nil {
+		return 0, nil, err
+	}
+	reqLen32, err := m.readUint32(outReqLen)
+	if err != nil {
+		return 0, nil, err
+	}
+	reqLen := uint64(reqLen32)
+	if ctxAddr == 0 || reqPtr == 0 || reqLen == 0 || reqLen > 65536 {
+		return 0, nil, fmt.Errorf("NACInit invalid outputs ctx=%#x ptr=%#x len=%d", ctxAddr, reqPtr, reqLen)
+	}
+	reqBytes, err := m.engine.MemRead(reqPtr, reqLen)
+	if err != nil {
+		return 0, nil, err
+	}
+	return ctxAddr, reqBytes, nil
+}
+
+func (m *nacMachine) nacKeyEstablishment(ctxAddr uint64, sessionInfo []byte) error {
+	respPtr, err := m.allocate(uint64(len(sessionInfo)))
+	if err != nil {
+		return err
+	}
+	if err := m.engine.MemWrite(respPtr, sessionInfo); err != nil {
+		return err
+	}
+	ret, err := m.callGuest(nacBase+offsetNACKeyEstablishment, ctxAddr, respPtr, uint64(len(sessionInfo)))
+	if err != nil {
+		return err
+	}
+	if rc := int32(uint32(ret)); rc != 0 {
+		return fmt.Errorf("NACKeyEstablishment status=%d", rc)
+	}
+	return nil
+}
+
+func (m *nacMachine) nacSign(ctxAddr uint64) ([]byte, error) {
+	outValPtr, err := m.allocZero8()
+	if err != nil {
+		return nil, err
+	}
+	outValLen, err := m.allocZero8()
+	if err != nil {
+		return nil, err
+	}
+	ret, err := m.callGuest(nacBase+offsetNACSign, ctxAddr, 0, 0, outValPtr, outValLen)
+	if err != nil {
+		return nil, err
+	}
+	if rc := int32(uint32(ret)); rc != 0 {
+		return nil, fmt.Errorf("NACSign status=%d", rc)
+	}
+	valPtr, err := m.readUint64(outValPtr)
+	if err != nil {
+		return nil, err
+	}
+	valLen32, err := m.readUint32(outValLen)
+	if err != nil {
+		return nil, err
+	}
+	valLen := uint64(valLen32)
+	if valPtr == 0 || valLen == 0 || valLen > 65536 {
+		return nil, fmt.Errorf("NACSign invalid outputs ptr=%#x len=%d", valPtr, valLen)
+	}
+	return m.engine.MemRead(valPtr, valLen)
+}
+
+func min(a, b uint64) uint64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func max[T ~int | ~uint64](a, b T) T {
+	if a > b {
+		return a
+	}
+	return b
+}

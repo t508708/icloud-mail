@@ -2,8 +2,10 @@ package apple
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -11,11 +13,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptrace"
 	"net/mail"
 	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"icloud-api/internal/netproxy"
@@ -45,6 +51,8 @@ type Config struct {
 type Client struct {
 	endpoints             map[Region]Endpoints
 	transport             http.RoundTripper
+	baseTransport         *http.Transport
+	customTransport       bool
 	timeout               time.Duration
 	maxResponseBytes      int64
 	random                io.Reader
@@ -52,8 +60,19 @@ type Client struct {
 	clientBuildNumber     string
 	clientMasteringNumber string
 	proxyMu               sync.Mutex
-	proxyTransports       map[string]*http.Transport
-	proxyTransportOrder   []string
+	proxyTransports       map[string]*list.Element
+	proxyTransportOrder   list.List
+}
+
+type accountTransport struct {
+	key       string
+	transport http.RoundTripper
+}
+
+func closeIdleRoundTripper(rt http.RoundTripper) {
+	if closer, ok := rt.(interface{ CloseIdleConnections() }); ok && closer != nil {
+		closer.CloseIdleConnections()
+	}
 }
 
 // NewClient validates all security-sensitive configuration up front.
@@ -96,10 +115,17 @@ func NewClient(config Config) (*Client, error) {
 		return nil, fmt.Errorf("%w: response limit must be between 1 KiB and 64 MiB", ErrInvalidConfig)
 	}
 	transport := config.Transport
+	var baseTransport *http.Transport
 	if transport == nil {
 		direct := http.DefaultTransport.(*http.Transport).Clone()
 		direct.Proxy = nil
-		transport = direct
+		hardenAppleHTTPTransport(direct)
+		baseTransport = direct
+		transport = netproxy.NewDirectAppleTransport(direct.Clone())
+	} else if stdTransport, ok := transport.(*http.Transport); ok {
+		cloned := stdTransport.Clone()
+		baseTransport = cloned
+		transport = netproxy.WrapAppleTransport(cloned.Clone(), cloned.DialContext)
 	}
 	randomSource := config.Random
 	if randomSource == nil {
@@ -119,12 +145,14 @@ func NewClient(config Config) (*Client, error) {
 	return &Client{
 		endpoints:             endpoints,
 		transport:             transport,
+		baseTransport:         baseTransport,
+		customTransport:       config.Transport != nil,
 		timeout:               timeout,
 		maxResponseBytes:      maxResponseBytes,
 		random:                randomSource,
 		clientBuildNumber:     build,
 		clientMasteringNumber: mastering,
-		proxyTransports:       make(map[string]*http.Transport),
+		proxyTransports:       make(map[string]*list.Element),
 	}, nil
 }
 
@@ -157,20 +185,17 @@ func (c *Client) EvictAccountTransports(accountID int64) {
 		return
 	}
 	prefix := fmt.Sprintf("acct:%d:", accountID)
+	var retired []http.RoundTripper
 	c.proxyMu.Lock()
-	defer c.proxyMu.Unlock()
-	kept := c.proxyTransportOrder[:0]
-	for _, key := range c.proxyTransportOrder {
+	for key, element := range c.proxyTransports {
 		if strings.HasPrefix(key, prefix) {
-			if old := c.proxyTransports[key]; old != nil {
-				old.CloseIdleConnections()
-			}
-			delete(c.proxyTransports, key)
-			continue
+			retired = append(retired, c.removeTransportLocked(element))
 		}
-		kept = append(kept, key)
 	}
-	c.proxyTransportOrder = kept
+	c.proxyMu.Unlock()
+	for _, tr := range retired {
+		closeIdleRoundTripper(tr)
+	}
 }
 
 // ProxyConfigFromContext returns the proxy configuration bound to ctx.
@@ -182,54 +207,83 @@ func ProxyConfigFromContext(ctx context.Context) (netproxy.Config, bool) {
 func (c *Client) requestTransport(ctx context.Context) (http.RoundTripper, error) {
 	config, hasProxy := ProxyConfigFromContext(ctx)
 	accountID, _ := ctx.Value(proxyAccountContextKey{}).(int64)
-	if !hasProxy {
-		// Preserve custom injected test RoundTrippers untouched.
-		if _, isStdTransport := c.transport.(*http.Transport); !isStdTransport || accountID < 1 {
-			return c.transport, nil
-		}
-		key := fmt.Sprintf("acct:%d:direct", accountID)
-		c.proxyMu.Lock()
-		defer c.proxyMu.Unlock()
-		if transport := c.proxyTransports[key]; transport != nil {
-			return transport, nil
-		}
-		cloned := c.transport.(*http.Transport).Clone()
-		cloned.Proxy = nil
-		c.storeTransportLocked(key, cloned)
-		return cloned, nil
+	base := c.baseTransport
+	if !hasProxy && (base == nil || accountID < 1) {
+		return c.transport, nil
 	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s", accountID, config.Endpoint, config.Upstream)))
-	key := fmt.Sprintf("acct:%d:%x", accountID, sum)
+	key := fmt.Sprintf("acct:%d:direct", accountID)
+	if hasProxy {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s", accountID, config.Endpoint, config.Upstream)))
+		key = fmt.Sprintf("acct:%d:%x", accountID, sum)
+	}
 	c.proxyMu.Lock()
-	defer c.proxyMu.Unlock()
-	if transport := c.proxyTransports[key]; transport != nil {
-		return transport, nil
+	if element := c.proxyTransports[key]; element != nil {
+		c.proxyTransportOrder.MoveToFront(element)
+		c.proxyMu.Unlock()
+		return element.Value.(accountTransport).transport, nil
 	}
-	transport, err := config.HTTPTransport()
-	if err != nil {
-		return nil, fmt.Errorf("configure Apple proxy: %w", err)
+	var transport http.RoundTripper
+	if hasProxy {
+		var err error
+		transport, err = config.AppleHTTPTransport()
+		if err != nil {
+			c.proxyMu.Unlock()
+			return nil, fmt.Errorf("configure Apple proxy: %w", err)
+		}
+	} else {
+		cloned := base.Clone()
+		cloned.Proxy = nil
+		if !c.customTransport {
+			hardenAppleHTTPTransport(cloned)
+		}
+		transport = netproxy.NewDirectAppleTransport(cloned)
 	}
-	c.storeTransportLocked(key, transport)
+	c.proxyTransports[key] = c.proxyTransportOrder.PushFront(accountTransport{key, transport})
+	var retired http.RoundTripper
+	if len(c.proxyTransports) > 256 {
+		retired = c.removeTransportLocked(c.proxyTransportOrder.Back())
+	}
+	c.proxyMu.Unlock()
+	if retired != nil {
+		closeIdleRoundTripper(retired)
+	}
 	return transport, nil
 }
 
-func (c *Client) storeTransportLocked(key string, transport *http.Transport) {
-	c.proxyTransports[key] = transport
-	c.proxyTransportOrder = append(c.proxyTransportOrder, key)
-	if len(c.proxyTransportOrder) > 256 {
-		oldest := c.proxyTransportOrder[0]
-		c.proxyTransportOrder = c.proxyTransportOrder[1:]
-		if old := c.proxyTransports[oldest]; old != nil {
-			old.CloseIdleConnections()
-			delete(c.proxyTransports, oldest)
-		}
-	}
+func (c *Client) removeTransportLocked(element *list.Element) http.RoundTripper {
+	entry := c.proxyTransportOrder.Remove(element).(accountTransport)
+	delete(c.proxyTransports, entry.key)
+	return entry.transport
 }
 
 // SignIn performs Apple's current SRP login flow. The returned bool reports
 // whether a two-factor code is required. The password is used only for local
 // proof generation and is never copied into Session.
 func (c *Client) SignIn(ctx context.Context, appleID, password string, region Region, previous *Session) (result Session, needsTwoFactor bool, err error) {
+	defer func() {
+		password = ""
+	}()
+	result, needsTwoFactor, err = c.signInAttempt(ctx, appleID, password, region, previous)
+	if err != nil && ctx.Err() == nil && previous != nil && (len(previous.Cookies) > 0 || strings.TrimSpace(previous.TrustToken) != "") {
+		var appleErr *Error
+		retryStaleTrust := errors.As(err, &appleErr) && (appleErr.StatusCode == http.StatusBadRequest ||
+			(appleErr.Op == "exchange Apple session token" && appleErr.StatusCode == http.StatusMisdirectedRequest && !IsRateLimited(err) && !errors.Is(err, ErrTermsRequired)))
+		if retryStaleTrust && !errors.Is(err, ErrSignInRestricted) && !errors.Is(err, ErrAccountLocked) {
+			cleanPrev := &Session{
+				AppleID:     previous.AppleID,
+				Region:      previous.Region,
+				CountryCode: previous.CountryCode,
+			}
+			if _, setupRegion, ok := normalizeSetupServiceURL(previous.SetupServiceURL); ok && (previous.Region == "" || setupRegion == previous.Region) {
+				cleanPrev.SetupServiceURL = previous.SetupServiceURL
+			}
+			return c.signInAttempt(ctx, appleID, password, region, cleanPrev)
+		}
+	}
+	return result, needsTwoFactor, err
+}
+
+func (c *Client) signInAttempt(ctx context.Context, appleID, password string, region Region, previous *Session) (result Session, needsTwoFactor bool, err error) {
 	if c == nil {
 		return result, false, fmt.Errorf("%w: nil client", ErrInvalidConfig)
 	}
@@ -246,8 +300,11 @@ func (c *Client) SignIn(ctx context.Context, appleID, password string, region Re
 	if previous != nil {
 		result = *previous
 		result.Cookies = append([]PersistentCookie(nil), previous.Cookies...)
-		if result.Region != "" && result.Region != region {
-			return result, false, fmt.Errorf("%w: session region mismatch", ErrInvalidSession)
+		if result.AppleID != "" && !strings.EqualFold(strings.TrimSpace(result.AppleID), appleID) {
+			return result, false, fmt.Errorf("%w: session identity mismatch", ErrInvalidSession)
+		}
+		if result.Region != "" {
+			region = result.Region
 		}
 	}
 	result.Region = region
@@ -273,35 +330,24 @@ func (c *Client) SignIn(ctx context.Context, appleID, password string, region Re
 	if err := op.authorize(ctx); err != nil {
 		return result, false, err
 	}
-	if err := op.federate(ctx, appleID); err != nil {
-		return result, false, err
-	}
-	secret := make([]byte, 32)
-	if err := c.readRandom(secret); err != nil {
-		return result, false, operationError("initialize SRP", ErrAuthentication, 0, err)
-	}
-	srp, err := newSRPClient(bytes.NewReader(secret))
-	if err != nil {
-		return result, false, operationError("initialize SRP", ErrAuthentication, 0, err)
-	}
-	challenge, err := op.srpInit(ctx, appleID, srp.publicKey())
-	if err != nil {
-		return result, false, err
-	}
-	passwordKey, err := deriveApplePassword(password, challenge.salt, challenge.iterations, challenge.protocol)
-	if err != nil {
-		return result, false, operationError("derive SRP proof", ErrInvalidResponse, 0, err)
-	}
-	if err := srp.processChallenge([]byte(appleID), passwordKey, challenge.salt, challenge.serverPublic); err != nil {
-		return result, false, operationError("derive SRP proof", ErrInvalidResponse, 0, err)
-	}
-	status, err := op.srpComplete(ctx, appleID, challenge.challenge, srp.m1, srp.m2)
+	status, completeBody, err := op.authenticateSRP(ctx, appleID, password)
 	if err != nil {
 		return result, false, err
 	}
 	switch status {
 	case http.StatusConflict:
-		if err := op.prepareWebVerification(ctx); err != nil {
+		if inlineLocale, ok := inlinePre2FATermsFromContext(ctx); ok && op.session.SessionToken != "" {
+			savedSCNT := op.session.SCNT
+			savedSessionID := op.session.SessionID
+			savedSessionToken := op.session.SessionToken
+			savedAuthAttrs := op.session.AuthAttributes
+			_, _ = op.acceptPre2FATermsInCurrentSession(ctx, inlineLocale)
+			op.session.SCNT = savedSCNT
+			op.session.SessionID = savedSessionID
+			op.session.SessionToken = savedSessionToken
+			op.session.AuthAttributes = savedAuthAttrs
+		}
+		if err := op.prepareWebVerification(ctx, completeBody); err != nil {
 			return result, false, err
 		}
 		return result, true, nil
@@ -332,6 +378,9 @@ func (c *Client) RequestCode(ctx context.Context, session Session) (result Sessi
 	if session.WebVerification != nil {
 		method, phoneID = session.WebVerification.Method, session.WebVerification.PhoneID
 	}
+	if trustedDeviceVerification(ctx) {
+		method, phoneID = "device", 0
+	}
 	err = op.sendWebVerification(ctx, method, phoneID)
 	return result, err
 }
@@ -340,6 +389,9 @@ func (c *Client) RequestCode(ctx context.Context, session Session) (result Sessi
 // the IDMSA token for an iCloud web session.
 func (c *Client) VerifyCode(ctx context.Context, session Session, code string) (result Session, err error) {
 	result = session
+	if trustedDeviceVerification(ctx) {
+		result.WebVerification = trustedDeviceVerificationState(session.WebVerification)
+	}
 	if !validSecurityCode(code) {
 		return result, operationError("verify two-factor code", ErrTwoFactorCode, 0, nil)
 	}
@@ -368,6 +420,14 @@ func (c *Client) VerifyCode(ctx context.Context, session Session, code string) (
 	acceptedConflict := response.status == http.StatusConflict && response.header.Get("X-Apple-Session-Token") != ""
 	if response.status == http.StatusPreconditionFailed {
 		if !repairCodeWasAccepted(response) {
+			if repairCodeWasRejected(response) {
+				return result, &Error{
+					Op:          "verify two-factor code",
+					Kind:        ErrTwoFactorCode,
+					StatusCode:  response.status,
+					ServiceCode: responseServiceCode(response.body),
+				}
+			}
 			return result, response.operationError(loginRepairDiagnostic(response, defaultWidgetKey), ErrTermsRequired, nil)
 		}
 		if err := op.repairPhoneRequirement(ctx, response); err != nil {
@@ -414,14 +474,16 @@ func (c *Client) Validate(ctx context.Context, session Session) (result Session,
 	account, err := op.validate(ctx)
 	op.persist(&result)
 	var upstream *Error
-	if errors.As(err, &upstream) && upstream.StatusCode == http.StatusMisdirectedRequest && session.SessionToken != "" && !IsRateLimited(err) {
+	if errors.As(err, &upstream) && upstream.StatusCode == http.StatusMisdirectedRequest && session.SessionToken != "" && !IsRateLimited(err) && !errors.Is(err, ErrTermsRequired) {
 		// A rejected Web cookie does not prove the trusted session token expired.
 		// Exchange that checkpoint once; never repeat SRP, 2FA or an HME mutation.
 		checkpoint := session
 		checkpoint.Region = result.Region
-		if checkpoint.Region == RegionChina {
-			checkpoint.CountryCode = "CN"
+		if _, setupRegion, ok := normalizeSetupServiceURL(checkpoint.SetupServiceURL); ok && setupRegion != result.Region {
+			checkpoint.SetupServiceURL = ""
 		}
+		checkpoint.CountryCode = result.CountryCode
+		checkpoint.Account = result.Account
 		recovery, recoveryErr := c.newOperationForContext(ctx, &checkpoint)
 		if recoveryErr != nil {
 			return session, recoveryErr
@@ -476,7 +538,7 @@ func (c *Client) ListAliases(ctx context.Context, session Session) (list ListRes
 	if err != nil {
 		return list, result, fmt.Errorf("%w: invalid premium mail service URL", ErrInvalidSession)
 	}
-	headers := op.serviceHeaders()
+	headers := op.serviceHeadersForURL(requestURL)
 	headers.Set("Accept", "*/*")
 	headers.Set("Content-Type", "text/plain")
 	diagnostics := op.webSessionDiagnostics(requestURL)
@@ -484,7 +546,7 @@ func (c *Client) ListAliases(ctx context.Context, session Session) (list ListRes
 	if err != nil {
 		return list, result, err
 	}
-	if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden || response.status == 450 {
+	if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden || response.status == 450 || response.status == http.StatusMisdirectedRequest {
 		failure := response.operationError("list Hide My Email aliases", ErrHMEAuthentication, nil)
 		failure.WebSession = &diagnostics
 		return list, result, failure
@@ -609,7 +671,7 @@ func (c *Client) UpdateForwardTo(ctx context.Context, session Session, forwardTo
 		http.MethodPost,
 		requestURL,
 		map[string]string{"forwardToEmail": forwardToEmail},
-		op.serviceHeaders(),
+		op.serviceHeadersForURL(requestURL),
 	)
 	if err != nil {
 		return result, err
@@ -662,7 +724,7 @@ func (c *Client) mutateAlias(
 		http.MethodPost,
 		requestURL,
 		map[string]string{"anonymousId": anonymousID},
-		op.serviceHeaders(),
+		op.serviceHeadersForURL(requestURL),
 	)
 	if err != nil {
 		return result, nonRetryableAppleError(err)
@@ -694,17 +756,14 @@ func (c *Client) CreateAlias(ctx context.Context, session Session, label, note s
 	if err != nil {
 		return created, result, fmt.Errorf("%w: invalid premium mail service URL", ErrInvalidSession)
 	}
-	language := "en-us"
-	if result.Region == RegionChina {
-		language = "zh-cn"
-	}
+	language := strings.ToLower(op.resolvedLanguageForContext(ctx))
 	response, err := op.request(
 		ctx,
 		"generate Hide My Email alias",
 		http.MethodPost,
 		generateURL,
 		map[string]string{"langCode": language},
-		op.serviceHeaders(),
+		op.serviceHeadersForURL(generateURL),
 	)
 	if err != nil {
 		return created, result, err
@@ -728,7 +787,7 @@ func (c *Client) CreateAlias(ctx context.Context, session Session, label, note s
 		http.MethodPost,
 		reserveURL,
 		map[string]string{"hme": candidate, "label": label, "note": note},
-		op.serviceHeaders(),
+		op.serviceHeadersForURL(reserveURL),
 	)
 	if err != nil {
 		err = nonRetryableAppleError(err)
@@ -794,8 +853,46 @@ func (c *Client) premiumMailSettingsRequestURL(session Session, endpoint string)
 	return base.String(), nil
 }
 
+func isHMEAuthFailureBody(body []byte) bool {
+	if code := strings.TrimSpace(responseServiceCode(body)); code != "" {
+		switch strings.ToUpper(code) {
+		case "401", "403", "421", "UNAUTHORIZED", "UNAUTHENTICATED":
+			return true
+		}
+	}
+	var doc struct {
+		ErrorCode json.RawMessage `json:"errorCode"`
+		Code      json.RawMessage `json:"code"`
+		Error     *struct {
+			ErrorCode json.RawMessage `json:"errorCode"`
+			Code      json.RawMessage `json:"code"`
+			Reason    json.RawMessage `json:"reason"`
+		} `json:"error"`
+		ServiceErrors []struct {
+			Code json.RawMessage `json:"code"`
+		} `json:"serviceErrors"`
+	}
+	if json.Unmarshal(body, &doc) != nil {
+		return false
+	}
+	candidates := []json.RawMessage{doc.ErrorCode, doc.Code}
+	if doc.Error != nil {
+		candidates = append(candidates, doc.Error.ErrorCode, doc.Error.Code, doc.Error.Reason)
+	}
+	for _, item := range doc.ServiceErrors {
+		candidates = append(candidates, item.Code)
+	}
+	for _, raw := range candidates {
+		switch strings.ToUpper(strings.TrimSpace(serviceCodeValue(raw))) {
+		case "401", "403", "421", "UNAUTHORIZED", "UNAUTHENTICATED":
+			return true
+		}
+	}
+	return false
+}
+
 func decodeHMEResult(operation string, response responseData) (json.RawMessage, error) {
-	if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden || response.status == 450 {
+	if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden || response.status == http.StatusMisdirectedRequest || response.status == 450 {
 		return nil, responseError(operation, ErrInvalidSession, response)
 	}
 	if response.status == http.StatusPreconditionFailed {
@@ -815,6 +912,9 @@ func decodeHMEResult(operation string, response responseData) (json.RawMessage, 
 		return nil, response.operationError("decode "+operation, ErrInvalidResponse, errors.New("success must be a boolean"))
 	}
 	if !*envelope.Success {
+		if isHMEAuthFailureBody(response.body) {
+			return nil, responseError(operation, ErrInvalidSession, response)
+		}
 		return nil, responseError(operation, ErrService, response)
 	}
 	trimmed := bytes.TrimSpace(envelope.Result)
@@ -825,7 +925,7 @@ func decodeHMEResult(operation string, response responseData) (json.RawMessage, 
 }
 
 func decodeHMEMutation(operation string, response responseData) error {
-	if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden || response.status == 450 {
+	if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden || response.status == http.StatusMisdirectedRequest || response.status == 450 {
 		return responseError(operation, ErrInvalidSession, response)
 	}
 	if response.status == http.StatusPreconditionFailed {
@@ -845,6 +945,9 @@ func decodeHMEMutation(operation string, response responseData) error {
 			errors.New("success must be a boolean"))
 	}
 	if !*envelope.Success {
+		if isHMEAuthFailureBody(response.body) {
+			return responseError(operation, ErrInvalidSession, response)
+		}
 		return responseError(operation, ErrService, response)
 	}
 	return nil
@@ -986,11 +1089,13 @@ func nonRetryableAppleError(err error) error {
 }
 
 type operation struct {
-	owner     *Client
-	session   *Session
-	jar       *PersistentJar
-	http      *http.Client
-	endpoints Endpoints
+	mu          sync.Mutex
+	owner       *Client
+	session     *Session
+	jar         *PersistentJar
+	http        *http.Client
+	endpoints   Endpoints
+	deviceModel string
 }
 
 type responseData struct {
@@ -1002,6 +1107,13 @@ type responseData struct {
 func (response responseData) operationError(operation string, kind error, cause error) *Error {
 	err := operationError(operation, kind, response.status, cause)
 	err.ServiceCode = responseServiceCode(response.body)
+	if isAccountLockedServiceCode(err.ServiceCode) {
+		err.Kind = ErrAccountLocked
+		err.Retryable = false
+	} else if err.ServiceCode == "-20283" {
+		err.Kind = ErrSignInRestricted
+		err.Retryable = false
+	}
 	err.RetryAfter = parseRetryAfter(response.header.Get("Retry-After"), time.Now())
 	return err
 }
@@ -1034,6 +1146,9 @@ func (c *Client) newOperation(session *Session) (*operation, error) {
 		Jar:       jar,
 		Timeout:   c.timeout,
 		CheckRedirect: func(request *http.Request, via []*http.Request) error {
+			if len(via) > 0 && strings.HasPrefix(via[0].URL.Path, "/setup/ws/1/") {
+				return http.ErrUseLastResponse
+			}
 			if len(via) >= 5 {
 				return errors.New("too many Apple redirects")
 			}
@@ -1056,10 +1171,13 @@ func (c *Client) newOperationForContext(ctx context.Context, session *Session) (
 		return nil, err
 	}
 	op.http.Transport = transport
+	op.deviceModel = AccountDeviceModelFromContext(ctx)
 	return op, nil
 }
 
 func (op *operation) persist(session *Session) {
+	op.mu.Lock()
+	defer op.mu.Unlock()
 	session.Cookies = op.jar.Export()
 }
 
@@ -1068,7 +1186,8 @@ func (op *operation) authorize(ctx context.Context) error {
 	u, _ := url.Parse(op.endpoints.Auth + "/authorize/signin")
 	query := u.Query()
 	query.Set("frame_id", frame)
-	query.Set("language", "en_US")
+	authLang := strings.ReplaceAll(op.resolvedLanguageForContext(ctx), "-", "_")
+	query.Set("language", authLang)
 	query.Set("skVersion", "7")
 	query.Set("iframeId", frame)
 	query.Set("client_id", defaultWidgetKey)
@@ -1088,6 +1207,32 @@ func (op *operation) authorize(ctx context.Context) error {
 		return response.operationError("initialize sign in", ErrAuthentication, nil)
 	}
 	return nil
+}
+
+func (op *operation) authenticateSRP(ctx context.Context, appleID, password string) (int, []byte, error) {
+	if err := op.federate(ctx, appleID); err != nil {
+		return 0, nil, err
+	}
+	secret := make([]byte, 32)
+	if err := op.owner.readRandom(secret); err != nil {
+		return 0, nil, operationError("initialize SRP", ErrAuthentication, 0, err)
+	}
+	srp, err := newSRPClient(bytes.NewReader(secret))
+	if err != nil {
+		return 0, nil, operationError("initialize SRP", ErrAuthentication, 0, err)
+	}
+	challenge, err := op.srpInit(ctx, appleID, srp.publicKey())
+	if err != nil {
+		return 0, nil, err
+	}
+	passwordKey, err := deriveApplePassword(password, challenge.salt, challenge.iterations, challenge.protocol)
+	if err != nil {
+		return 0, nil, operationError("derive SRP proof", ErrInvalidResponse, 0, err)
+	}
+	if err := srp.processChallenge([]byte(appleID), passwordKey, challenge.salt, challenge.serverPublic); err != nil {
+		return 0, nil, operationError("derive SRP proof", ErrInvalidResponse, 0, err)
+	}
+	return op.srpComplete(ctx, appleID, challenge.challenge, srp.m1, srp.m2)
 }
 
 func (op *operation) federate(ctx context.Context, appleID string) error {
@@ -1156,7 +1301,7 @@ func (op *operation) srpInit(ctx context.Context, appleID string, public []byte)
 	return srpChallenge{salt: salt, serverPublic: serverPublic, challenge: body.C, iterations: body.Iteration, protocol: body.Protocol}, nil
 }
 
-func (op *operation) srpComplete(ctx context.Context, appleID, challenge string, m1, m2 []byte) (int, error) {
+func (op *operation) srpComplete(ctx context.Context, appleID, challenge string, m1, m2 []byte) (int, []byte, error) {
 	trustTokens := []string{}
 	if op.session.TrustToken != "" {
 		trustTokens = append(trustTokens, op.session.TrustToken)
@@ -1170,35 +1315,27 @@ func (op *operation) srpComplete(ctx context.Context, appleID, challenge string,
 		"trustTokens": trustTokens,
 	}, op.authHeaders())
 	if err != nil {
-		return 0, err
+		return 0, nil, err
+	}
+	if securityQuestionsRequired(response.status, response.body) {
+		return 0, nil, ErrSecurityQuestionsPaused
 	}
 	switch response.status {
 	case http.StatusOK, http.StatusConflict:
-		return response.status, nil
+		return response.status, response.body, nil
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return 0, response.operationError("complete SRP sign in", ErrAuthentication, nil)
+		return 0, nil, response.operationError("complete SRP sign in", ErrAuthentication, nil)
 	case http.StatusPreconditionFailed:
 		if err := op.repairPhoneRequirement(ctx, response); err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		if err := op.trust(ctx); err != nil {
-			return 0, err
+			return 0, nil, err
 		}
-		return http.StatusOK, nil
+		return http.StatusOK, response.body, nil
 	default:
-		return 0, response.operationError("complete SRP sign in", ErrService, nil)
+		return 0, nil, response.operationError("complete SRP sign in", ErrService, nil)
 	}
-}
-
-func (op *operation) requestTrustedDeviceCode(ctx context.Context) (int, error) {
-	response, err := op.request(ctx, "request two-factor code", http.MethodPut, op.endpoints.Auth+"/verify/trusteddevice/securitycode", nil, op.authHeaders())
-	if err != nil {
-		return 0, err
-	}
-	if response.status != http.StatusOK && response.status != http.StatusNoContent && response.status != http.StatusMethodNotAllowed {
-		return response.status, response.operationError("request two-factor code", ErrService, nil)
-	}
-	return response.status, nil
 }
 
 func (op *operation) trust(ctx context.Context) error {
@@ -1212,88 +1349,345 @@ func (op *operation) trust(ctx context.Context) error {
 	return nil
 }
 
+func (response responseData) hasSetupRepairCookie(targetURL string) bool {
+	const name = "X-APPLE-WEBAUTH-REPAIR"
+	var repair []*http.Cookie
+	for _, cookie := range (&http.Response{Header: response.header}).Cookies() {
+		if strings.EqualFold(cookie.Name, name) {
+			cookie.Name = name
+			repair = append(repair, cookie)
+		}
+	}
+	if len(repair) == 0 {
+		return false
+	}
+	u, err := url.Parse(targetURL)
+	if err != nil {
+		return false
+	}
+	// Apply expiry, domain, path and deletion rules to this response alone.
+	jar, _ := cookiejar.New(nil)
+	jar.SetCookies(u, repair)
+	for _, cookie := range jar.Cookies(u) {
+		switch strings.ToLower(strings.TrimSpace(cookie.Value)) {
+		case "", "deleted", "expired", "null":
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (op *operation) pendingSetupAction(response responseData, targetURL, opName string) *Error {
+	ok := response.status >= 200 && response.status < 300
+	if !ok && response.status != http.StatusConflict && response.status != http.StatusPreconditionFailed && response.status != http.StatusMisdirectedRequest {
+		return nil
+	}
+	var flags struct {
+		Success                   *bool `json:"success"`
+		ShowGCBDTermsNotification bool  `json:"showGCBDTermsNotification"`
+		ShowGCBDPrivacyNotice     bool  `json:"showGcbdPrivacyNotice"`
+		ShowApplePrivacyNotice    bool  `json:"showApplePrivacyNotice"`
+	}
+	if len(bytes.TrimSpace(response.body)) != 0 && json.Unmarshal(response.body, &flags) != nil {
+		return nil
+	}
+	failure := response.accountActionError(opName)
+	notice := flags.ShowGCBDTermsNotification || flags.ShowGCBDPrivacyNotice || flags.ShowApplePrivacyNotice
+	repair := response.hasSetupRepairCookie(targetURL)
+	if failure == nil {
+		if !notice && !repair {
+			return nil
+		}
+		if code := responseServiceCode(response.body); code != "" && code != "0" && code != "TERMS_REQUIRED" {
+			return response.operationError(opName, ErrService, nil)
+		}
+		if ok && !notice && flags.Success != nil && !*flags.Success {
+			return response.operationError(opName, ErrService, nil)
+		}
+		failure = response.operationError(opName, ErrTermsRequired, nil)
+		failure.AccountAction = &AccountActionDiagnostics{Reason: "terms_notice"}
+		if !notice {
+			failure.AccountAction.Reason = "repair_cookie"
+		}
+	}
+	if !errors.Is(failure, ErrTermsRequired) {
+		return failure
+	}
+	op.session.applyPendingAccountMetadata(response.body, targetURL)
+	if flags.ShowGCBDTermsNotification {
+		op.session.ShowGCBDPrivacyNotice = true
+	}
+	if notice || repair {
+		op.session.TermsUpdateNeeded = true
+	}
+	if repair {
+		op.session.RepairNeeded = true
+	}
+	return failure
+}
+
+func (op *operation) seedWebClientCookies(targetURL, dsid string) {
+	if op == nil || op.jar == nil {
+		return
+	}
+	home := strings.TrimSpace(op.serviceHomeOriginForURL(targetURL))
+	if home == "" {
+		return
+	}
+	u, err := url.Parse(home)
+	if err != nil || u.Hostname() == "" {
+		return
+	}
+	cookieDomain := "icloud.com"
+	if strings.HasSuffix(strings.ToLower(u.Hostname()), ".icloud.com.cn") || strings.EqualFold(u.Hostname(), "icloud.com.cn") {
+		cookieDomain = "icloud.com.cn"
+	}
+	hasGroup := false
+	for _, ck := range op.jar.Cookies(u) {
+		if ck.Name == "x-apple-group" && ck.Value != "" {
+			hasGroup = true
+			break
+		}
+	}
+	var toSet []*http.Cookie
+	if !hasGroup {
+		toSet = append(toSet, &http.Cookie{
+			Name:   "x-apple-group",
+			Value:  "false",
+			Domain: cookieDomain,
+			Path:   "/",
+			Secure: true,
+		})
+	}
+	if trimmedDSID := strings.TrimSpace(dsid); trimmedDSID != "" {
+		sum := sha1.Sum([]byte(trimmedDSID + "2"))
+		webID := strings.ToUpper(hex.EncodeToString(sum[:]))
+		toSet = append(toSet, &http.Cookie{
+			Name:   "X-APPLE-WEB-ID",
+			Value:  webID,
+			Domain: cookieDomain,
+			Path:   "/",
+			Secure: true,
+		})
+	}
+	if len(toSet) > 0 {
+		op.jar.SetCookies(u, toSet)
+	}
+}
+
+func (op *operation) requestSetupAction(
+	ctx context.Context,
+	opName string,
+	baseSetup string,
+	action string,
+	query url.Values,
+	checkAccountAction bool,
+	makeBody func() ([]byte, error),
+) (responseData, string, error) {
+	targetURL := op.setupActionURL(baseSetup, action, query)
+	seen := map[string]bool{targetURL: true}
+	for attempt := 0; ; attempt++ {
+		var body []byte
+		if makeBody != nil {
+			var err error
+			body, err = makeBody()
+			if err != nil {
+				return responseData{}, targetURL, operationError(opName, ErrInvalidConfig, 0, err)
+			}
+		}
+		op.seedWebClientCookies(targetURL, op.session.DSID)
+		headers := op.serviceHeadersForURL(targetURL)
+		headers.Set("Accept", "*/*")
+		if len(body) > 0 {
+			headers.Set("Content-Type", "text/plain;charset=UTF-8")
+		} else {
+			headers.Del("Content-Type")
+		}
+		response, err := op.requestRaw(ctx, opName, http.MethodPost, targetURL, body, headers)
+		if err != nil {
+			return responseData{}, targetURL, err
+		}
+		if checkAccountAction {
+			if failure := op.pendingSetupAction(response, targetURL, opName); failure != nil {
+				return response, targetURL, failure
+			}
+		}
+		if attempt < maxSetupRedirects {
+			if nextURL, ok := op.nextSetupRedirectURL(response, action, query, seen); ok {
+				seen[nextURL] = true
+				targetURL = nextURL
+				continue
+			}
+		}
+		return response, targetURL, nil
+	}
+}
+
 func (op *operation) accountLogin(ctx context.Context) (accountResponse, error) {
 	if op.session.SessionToken == "" {
 		return accountResponse{}, operationError("exchange Apple session token", ErrInvalidSession, 0, nil)
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		response, err := op.request(ctx, "exchange Apple session token", http.MethodPost, op.endpoints.Setup+"/accountLogin", map[string]any{
+	op.resolveSetupRegion()
+	q := op.setupQuery()
+	if reqID, err := op.owner.newUUID(); err == nil && reqID != "" {
+		q.Set("requestId", reqID)
+	}
+	response, targetURL, err := op.requestSetupAction(ctx, "exchange Apple session token", op.endpoints.Setup, "accountLogin", q, true, func() ([]byte, error) {
+		payload := map[string]any{
 			"accountCountryCode": op.session.CountryCode,
 			"dsWebAuthToken":     op.session.SessionToken,
-			"extended_login":     true,
-			"trustToken":         op.session.TrustToken,
-		}, op.serviceHeaders())
-		if err != nil {
-			return accountResponse{}, err
+			"extended_login":     false,
 		}
-		if response.status == http.StatusMisdirectedRequest && attempt == 0 && op.session.Region != RegionChina && responseCountry(response.body) == "CN" {
-			op.setRegion(RegionChina)
-			continue
+		if op.session.TrustToken != "" {
+			payload["trustToken"] = op.session.TrustToken
 		}
-		if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden || response.status == 450 {
-			return accountResponse{}, response.operationError("exchange Apple session token", ErrInvalidSession, nil)
-		}
-		if response.status < 200 || response.status >= 300 {
-			return accountResponse{}, response.operationError("exchange Apple session token", ErrService, nil)
-		}
-		account, err := decodeAccountResponse(response.body)
-		if err != nil {
-			return accountResponse{}, response.operationError("decode Apple account", ErrInvalidResponse, err)
-		}
-		if account.TermsUpdateNeeded || account.IsRepairNeeded {
-			return accountResponse{}, response.operationError("exchange Apple session token", ErrTermsRequired, nil)
-		}
-		return account, nil
+		return json.Marshal(payload)
+	})
+	if err != nil {
+		return accountResponse{}, err
 	}
-	return accountResponse{}, operationError("exchange Apple session token", ErrInvalidSession, http.StatusMisdirectedRequest, nil)
+	if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden || response.status == 450 {
+		return accountResponse{}, response.operationError("exchange Apple session token", ErrInvalidSession, nil)
+	}
+	if response.status < 200 || response.status >= 300 {
+		return accountResponse{}, response.operationError("exchange Apple session token", ErrService, nil)
+	}
+	account, err := decodeAccountResponse(response.body)
+	if err != nil {
+		return accountResponse{}, response.operationError("decode Apple account", ErrInvalidResponse, err)
+	}
+	account.setupOrigin = setupOriginFromURL(targetURL)
+	op.seedWebClientCookies(targetURL, string(account.DSInfo.DSID))
+	return account, nil
 }
 
 func (op *operation) validate(ctx context.Context) (accountResponse, error) {
-	for attempt := 0; attempt < 2; attempt++ {
-		response, err := op.requestRaw(ctx, "validate Apple session", http.MethodPost, op.endpoints.Setup+"/validate", []byte("null"), op.serviceHeaders())
-		if err != nil {
-			return accountResponse{}, err
-		}
-		if response.status == http.StatusMisdirectedRequest && attempt == 0 && op.session.Region != RegionChina && responseCountry(response.body) == "CN" {
-			op.setRegion(RegionChina)
-			continue
-		}
-		if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden || response.status == 450 {
-			return accountResponse{}, response.operationError("validate Apple session", ErrInvalidSession, nil)
-		}
-		if response.status < 200 || response.status >= 300 {
-			return accountResponse{}, response.operationError("validate Apple session", ErrService, nil)
-		}
-		account, err := decodeAccountResponse(response.body)
-		if err != nil {
-			return accountResponse{}, response.operationError("decode Apple session", ErrInvalidResponse, err)
-		}
-		if account.Success != nil && !*account.Success && string(account.DSInfo.DSID) == "" {
-			return accountResponse{}, response.operationError("validate Apple session", ErrInvalidSession, nil)
-		}
-		return account, nil
+	op.resolveSetupRegion()
+	q := op.setupQuery()
+	if reqID, err := op.owner.newUUID(); err == nil && reqID != "" {
+		q.Set("requestId", reqID)
 	}
-	return accountResponse{}, operationError("validate Apple session", ErrService, http.StatusMisdirectedRequest, nil)
-}
-
-func (op *operation) setRegion(region Region) {
-	op.session.Region = region
-	op.session.CountryCode = "CN"
-	op.endpoints = op.owner.endpoints[region]
+	response, targetURL, err := op.requestSetupAction(ctx, "validate Apple session", op.endpoints.Setup, "validate", q, true, nil)
+	if err != nil {
+		return accountResponse{}, err
+	}
+	if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden || response.status == 450 {
+		return accountResponse{}, response.operationError("validate Apple session", ErrInvalidSession, nil)
+	}
+	if response.status < 200 || response.status >= 300 {
+		return accountResponse{}, response.operationError("validate Apple session", ErrService, nil)
+	}
+	account, err := decodeAccountResponse(response.body)
+	if err != nil {
+		return accountResponse{}, response.operationError("decode Apple session", ErrInvalidResponse, err)
+	}
+	if account.Success != nil && !*account.Success && string(account.DSInfo.DSID) == "" {
+		return accountResponse{}, response.operationError("validate Apple session", ErrInvalidSession, nil)
+	}
+	account.setupOrigin = setupOriginFromURL(targetURL)
+	op.seedWebClientCookies(targetURL, string(account.DSInfo.DSID))
+	return account, nil
 }
 
 func (op *operation) regionLocale() (acceptLang, fdLang, fdTZ string) {
-	if op.session != nil && op.session.Region == RegionChina {
-		return "zh-CN,zh;q=0.9,en;q=0.8", "zh-CN", "GMT+08:00"
+	op.mu.Lock()
+	region := RegionGlobal
+	country := ""
+	if op.session != nil {
+		region = op.session.Region
+		country = op.session.CountryCode
 	}
-	return "en-US,en;q=0.9", "en-US", "GMT+00:00"
+	op.mu.Unlock()
+	profile := LocaleProfileForCountry(country, region)
+	return profile.AcceptLanguage, profile.Language, profile.GMTOffset
+}
+
+func (op *operation) sessionCountryCode() string {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	if op.session == nil {
+		return ""
+	}
+	return op.session.CountryCode
+}
+
+func (op *operation) sessionRegion() Region {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	if op.session == nil {
+		return RegionGlobal
+	}
+	return op.session.Region
+}
+
+func (op *operation) resolvedLanguageForContext(ctx context.Context) string {
+	persona := accountPersonaFromContextForSession(ctx, op.sessionRegion(), op.sessionCountryCode())
+	lang, _ := persona.locale()
+	if strings.TrimSpace(lang) != "" {
+		return lang
+	}
+	return LocaleProfileForCountry(op.sessionCountryCode(), op.sessionRegion()).Language
+}
+
+func (op *operation) fingerprintSeed() string {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	if op.session == nil {
+		return ""
+	}
+	for _, candidate := range []string{op.session.ClientID, op.session.DSID, op.session.AppleID} {
+		if s := strings.TrimSpace(candidate); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func applyAccountFDClientInfo(headers http.Header, persona AccountPersona, seed, model string, now time.Time) {
+	if headers.Get("X-Apple-I-FD-Client-Info") == "" {
+		return
+	}
+	language, location := persona.locale()
+	ua := strings.TrimSpace(persona.UserAgent)
+	if ua == "" || strings.IndexFunc(ua, func(r rune) bool { return r < 32 || r > 126 }) >= 0 {
+		ua = userAgent
+	}
+	localNow := now.In(location)
+	_, offset := localNow.Zone()
+	sign := "+"
+	if offset < 0 {
+		sign, offset = "-", -offset
+	}
+	fd, _ := json.Marshal(map[string]string{
+		"U": ua,
+		"L": language,
+		"Z": fmt.Sprintf("GMT%s%02d:%02d", sign, offset/3600, offset%3600/60),
+		"V": "1.1",
+		"F": accountFingerprintFor(localNow, AccountFingerprintInput{
+			Seed:      seed,
+			UserAgent: ua,
+			Locale:    language,
+			Timezone:  location.String(),
+			Model:     model,
+		}),
+	})
+	headers.Set("X-Apple-I-FD-Client-Info", string(fd))
 }
 
 func (op *operation) authHeaders() http.Header {
-	frame := "auth-" + op.session.FrameID
+	op.mu.Lock()
+	frameID := op.session.FrameID
+	region := op.session.Region
+	country := op.session.CountryCode
+	scnt := op.session.SCNT
+	sessionID := op.session.SessionID
+	authAttrs := op.session.AuthAttributes
+	op.mu.Unlock()
+	frame := "auth-" + frameID
 	originURL, _ := url.Parse(op.endpoints.Auth)
 	origin := "https://" + originURL.Host
-	acceptLang, fdLang, fdTZ := op.regionLocale()
+	acceptLang, _, _ := op.regionLocale()
 	headers := make(http.Header)
 	headers.Set("Accept", "application/json")
 	headers.Set("Accept-Language", acceptLang)
@@ -1317,34 +1711,47 @@ func (op *operation) authHeaders() http.Header {
 	headers.Set("X-Requested-With", "XMLHttpRequest")
 	headers.Set("X-Apple-Mandate-Security-Upgrade", "0")
 	headers.Set("X-Apple-I-Require-UE", "true")
-	fdInfo, _ := json.Marshal(map[string]string{
-		"U": userAgent,
-		"L": fdLang,
-		"Z": fdTZ,
-		"V": "1.1",
-		"F": accountFingerprint(time.Now()),
-	})
-	headers.Set("X-Apple-I-FD-Client-Info", string(fdInfo))
-	if op.session.SCNT != "" {
-		headers.Set("scnt", op.session.SCNT)
+	headers.Set("X-Apple-I-FD-Client-Info", "{}")
+	now := time.Now()
+	defaultPersona := defaultAccountPersonaForSession(region, country)
+	applyAccountPersonaHeaders(headers, defaultPersona, now)
+	applyAccountFDClientInfo(headers, defaultPersona, op.fingerprintSeed(), op.deviceModel, now)
+	if scnt != "" {
+		headers.Set("scnt", scnt)
 	}
-	if op.session.SessionID != "" {
-		headers.Set("X-Apple-ID-Session-Id", op.session.SessionID)
+	if sessionID != "" {
+		headers.Set("X-Apple-ID-Session-Id", sessionID)
 	}
-	if op.session.AuthAttributes != "" {
-		headers.Set("X-Apple-Auth-Attributes", op.session.AuthAttributes)
+	if authAttrs != "" {
+		headers.Set("X-Apple-Auth-Attributes", authAttrs)
 	}
 	return headers
 }
 
-func (op *operation) serviceHeaders() http.Header {
+func (op *operation) serviceHomeOriginForURL(targetURL string) string {
+	if raw := strings.TrimSpace(targetURL); raw != "" {
+		if u, err := url.Parse(raw); err == nil {
+			host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+			switch {
+			case strings.HasSuffix(host, ".cn"):
+				return "https://www.icloud.com.cn"
+			case host == "icloud.com" || strings.HasSuffix(host, ".icloud.com"):
+				return "https://www.icloud.com"
+			}
+		}
+	}
+	return op.endpoints.Home
+}
+
+func (op *operation) serviceHeadersForURL(targetURL string) http.Header {
 	acceptLang, _, _ := op.regionLocale()
+	home := op.serviceHomeOriginForURL(targetURL)
 	headers := make(http.Header)
 	headers.Set("Accept", "application/json")
 	headers.Set("Accept-Language", acceptLang)
 	headers.Set("Content-Type", "application/json")
-	headers.Set("Origin", op.endpoints.Home)
-	headers.Set("Referer", op.endpoints.Home+"/")
+	headers.Set("Origin", home)
+	headers.Set("Referer", home+"/")
 	headers.Set("Sec-Fetch-Dest", "empty")
 	headers.Set("Sec-Fetch-Mode", "cors")
 	headers.Set("Sec-Fetch-Site", "same-site")
@@ -1371,16 +1778,41 @@ func (op *operation) requestRaw(ctx context.Context, operation, method, rawURL s
 	}
 	requestContext, cancel := context.WithTimeout(ctx, op.owner.timeout)
 	defer cancel()
-	var reader io.Reader
-	if body != nil {
-		reader = bytes.NewReader(body)
+	idempotent := method == http.MethodGet || method == http.MethodHead ||
+		operation == "validate Apple session" || operation == "authenticate iCloud web session"
+	buildReq := func() (*http.Request, error) {
+		var reader io.Reader
+		if body != nil {
+			reader = bytes.NewReader(body)
+		}
+		req, reqErr := http.NewRequestWithContext(requestContext, method, u.String(), reader)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header = headers.Clone()
+		if strings.EqualFold(req.Header.Get("Sec-Fetch-Site"), "same-site") {
+			switch req.Header.Get("Origin") {
+			case "https://www.icloud.com", "https://www.icloud.com.cn":
+				home := op.serviceHomeOriginForURL(u.String())
+				req.Header.Set("Origin", home)
+				req.Header.Set("Referer", home+"/")
+			}
+		}
+		persona := accountPersonaFromContextForSession(ctx, op.sessionRegion(), op.sessionCountryCode())
+		if strings.HasPrefix(u.Path, "/mailacct/") || strings.HasPrefix(u.Path, "/setup/ws/") {
+			applyBrowserOnlyPersonaHeaders(req.Header, persona)
+		} else {
+			now := time.Now()
+			applyAccountPersonaHeaders(req.Header, persona, now)
+			model := AccountDeviceModelFromContext(ctx)
+			if model == "" {
+				model = op.deviceModel
+			}
+			applyAccountFDClientInfo(req.Header, persona, op.fingerprintSeed(), model, now)
+		}
+		return req, nil
 	}
-	request, err := http.NewRequestWithContext(requestContext, method, u.String(), reader)
-	if err != nil {
-		return responseData{}, operationError(operation, ErrInvalidConfig, 0, err)
-	}
-	request.Header = headers.Clone()
-	response, err := op.http.Do(request)
+	response, err := doAppleWithTransientRetry(requestContext, op.http, idempotent, buildReq)
 	var data responseData
 	if response != nil {
 		data.status = response.StatusCode
@@ -1392,6 +1824,9 @@ func (op *operation) requestRaw(ctx context.Context, operation, method, rawURL s
 			if response.Body != nil {
 				_ = response.Body.Close()
 			}
+		}
+		if errors.Is(err, errAppleRequestBuild) {
+			return responseData{}, operationError(operation, ErrInvalidConfig, 0, err)
 		}
 		if requestContext.Err() != nil {
 			err = requestContext.Err()
@@ -1415,6 +1850,8 @@ func (op *operation) requestRaw(ctx context.Context, operation, method, rawURL s
 }
 
 func (op *operation) capture(headers http.Header) {
+	op.mu.Lock()
+	defer op.mu.Unlock()
 	if value := headers.Get("X-Apple-ID-Account-Country"); value != "" {
 		op.session.CountryCode = value
 	}
@@ -1456,30 +1893,93 @@ func responseCountry(body []byte) string {
 		} `json:"requestInfo"`
 	}
 	if json.Unmarshal(body, &response) == nil && len(response.RequestInfo) != 0 {
-		return strings.ToUpper(response.RequestInfo[0].Country)
+		return response.RequestInfo[0].Country
 	}
 	return ""
+}
+
+func responseDomainToUse(body []byte) (region Region, present bool, valid bool) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil || fields == nil {
+		return "", false, false
+	}
+	raw, exists := fields["domainToUse"]
+	if !exists {
+		return "", false, false
+	}
+	trimmedRaw := bytes.TrimSpace(raw)
+	if len(trimmedRaw) == 0 || trimmedRaw[0] != '"' {
+		return "", true, false
+	}
+	var domain string
+	if json.Unmarshal(trimmedRaw, &domain) != nil {
+		return "", true, false
+	}
+	domain = strings.TrimSpace(domain)
+	switch {
+	case strings.EqualFold(domain, "icloud.com"):
+		return RegionGlobal, true, true
+	case strings.EqualFold(domain, "icloud.com.cn"):
+		return RegionChina, true, true
+	default:
+		return "", true, false
+	}
 }
 
 func responseServiceCode(body []byte) string {
 	var response struct {
 		ErrorCode       json.RawMessage `json:"errorCode"`
+		Code            json.RawMessage `json:"code"`
 		ServerErrorCode json.RawMessage `json:"serverErrorCode"`
 		Error           *struct {
 			ErrorCode json.RawMessage `json:"errorCode"`
+			Code      json.RawMessage `json:"code"`
 		} `json:"error"`
+		ServiceErrors []struct {
+			Code json.RawMessage `json:"code"`
+		} `json:"serviceErrors"`
 	}
 	if json.Unmarshal(body, &response) != nil {
 		return ""
 	}
+	codes := []json.RawMessage{response.ErrorCode, response.Code, response.ServerErrorCode}
+	if response.Error != nil {
+		codes = append(codes, response.Error.ErrorCode, response.Error.Code)
+	}
+	for _, item := range response.ServiceErrors {
+		codes = append(codes, item.Code)
+	}
+	for _, raw := range codes {
+		if code := serviceCodeValue(raw); isAccountLockedServiceCode(code) {
+			return code
+		}
+	}
+	for _, raw := range codes {
+		if code := serviceCodeValue(raw); code == "-20283" {
+			return code
+		}
+	}
 	if code := serviceCodeValue(response.ErrorCode); code != "" {
+		return code
+	}
+	if code := serviceCodeValue(response.Code); code != "" {
 		return code
 	}
 	if code := serviceCodeValue(response.ServerErrorCode); code != "" {
 		return code
 	}
 	if response.Error != nil {
-		return serviceCodeValue(response.Error.ErrorCode)
+		if code := serviceCodeValue(response.Error.ErrorCode); code != "" {
+			return code
+		}
+		if code := serviceCodeValue(response.Error.Code); code != "" {
+			return code
+		}
+	}
+	for _, item := range response.ServiceErrors {
+		if code := serviceCodeValue(item.Code); code != "" {
+			return code
+		}
 	}
 	return ""
 }
@@ -1729,4 +2229,101 @@ func validHMEAnonymousID(value string) bool {
 		}
 	}
 	return true
+}
+
+const (
+	appleMinTLSHandshakeTimeout = 20 * time.Second
+	appleMaxIdleConnTimeout     = 45 * time.Second
+	appleTransientRetryDelay    = 150 * time.Millisecond
+)
+
+var errAppleRequestBuild = errors.New("apple request build failed")
+
+func hardenAppleHTTPTransport(tr *http.Transport) {
+	if tr == nil {
+		return
+	}
+	if tr.TLSHandshakeTimeout == 0 || tr.TLSHandshakeTimeout <= 10*time.Second {
+		tr.TLSHandshakeTimeout = appleMinTLSHandshakeTimeout
+	}
+	if tr.IdleConnTimeout == 0 || tr.IdleConnTimeout > appleMaxIdleConnTimeout {
+		tr.IdleConnTimeout = appleMaxIdleConnTimeout
+	}
+	if tr.HTTP2 == nil {
+		tr.HTTP2 = &http.HTTP2Config{
+			SendPingTimeout: 30 * time.Second,
+			PingTimeout:     10 * time.Second,
+		}
+	}
+}
+
+func isTransientAppleTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, token := range []string{
+		"eof",
+		"connection reset",
+		"broken pipe",
+		"tls handshake timeout",
+		"client connection lost",
+		"http2: client connection",
+		"use of closed network connection",
+		"server closed idle connection",
+	} {
+		if strings.Contains(msg, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func doAppleWithTransientRetry(ctx context.Context, client *http.Client, idempotent bool, buildReq func() (*http.Request, error)) (*http.Response, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := buildReq()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", errAppleRequestBuild, err)
+		}
+		enteredTransport := false
+		wroteHeaders := false
+		trace := &httptrace.ClientTrace{
+			GetConn:      func(string) { enteredTransport = true },
+			WroteHeaders: func() { wroteHeaders = true },
+		}
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+		resp, doErr := client.Do(req)
+		if doErr == nil {
+			return resp, nil
+		}
+		canRetry := idempotent || (enteredTransport && !wroteHeaders)
+		if attempt == 0 && ctx.Err() == nil && canRetry && isTransientAppleTransportError(doErr) {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			client.CloseIdleConnections()
+			timer := time.NewTimer(appleTransientRetryDelay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		return resp, doErr
+	}
+	return nil, errors.New("apple request exhausted")
 }

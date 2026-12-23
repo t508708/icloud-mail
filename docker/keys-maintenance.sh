@@ -27,13 +27,154 @@ random_hex() {
 
 is_known_key_name() {
 	case "$1" in
-		master.key|admin-password|admin-password.pending|admin-password.source|oauth-token|oauth-token.source|admin-path|public-imap-cert.pem|public-imap-key.pem)
+		master.key|master-key-ring.conf|master-key-ring.source|admin-password|admin-password.pending|admin-password.source|oauth-token|oauth-token.source|admin-path|public-imap-cert.pem|public-imap-key.pem)
 			return 0
 			;;
 		*)
+			if [ "${ICLOUD_API_MASTER_KEY_RING_FILE:-}" = "$keys_directory/$1" ]; then
+				return 0
+			fi
 			return 1
 			;;
 	esac
+}
+
+validate_key_ring() {
+	ring_file=$1
+	active_id=$2
+	[ "${#active_id}" -le 64 ] && [ -n "$active_id" ] || die "active_key_id 格式错误"
+	case "$active_id" in *[!A-Za-z0-9_-]*) die "active_key_id 格式错误" ;; esac
+	if [ ! -s "$ring_file" ]; then
+		[ "${has_master_key:-false}" = true ] && [ "$active_id" = primary ] || die "active_key_id 缺少对应密钥"
+		return
+	fi
+	[ "$(wc -c < "$ring_file")" -le 65536 ] || die "密钥环配置超过 64 KiB"
+	[ "$(LC_ALL=C tr -d '\000' < "$ring_file" | wc -c)" -eq "$(wc -c < "$ring_file")" ] || die "密钥环配置包含空字节"
+	# Parse the same separators and IDs as internal/secure/keyring_config.go.
+	entries=$(tr ';\r' '\n\n' < "$ring_file")
+	seen_ids=' '
+	found_active=false
+	if [ "${has_master_key:-false}" = true ] && [ "$active_id" = primary ]; then
+		found_active=true
+	fi
+	while IFS= read -r entry || [ -n "$entry" ]; do
+		entry=$(printf '%s' "$entry" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+		[ -n "$entry" ] || continue
+		case "$entry" in *:*) ;; *) die "密钥环条目格式错误" ;; esac
+		id=${entry%%:*}
+		encoded=${entry#*:}
+		[ -n "$id" ] && [ "${#id}" -le 64 ] || die "密钥环 ID 格式错误"
+		case "$id" in *[!A-Za-z0-9_-]*) die "密钥环 ID 格式错误" ;; esac
+		case "$encoded" in *[!A-Za-z0-9+/=]*|'') die "密钥环值格式错误" ;; esac
+		case "$seen_ids" in *" $id "*) [ "${has_master_key:-false}" = true ] && [ "$id" = primary ] || die "密钥环 ID 重复" ;; esac
+		case "${#encoded}" in
+			43) padded="${encoded}=" ;;
+			44) padded=$encoded ;;
+			*) die "密钥环值长度错误" ;;
+		esac
+		decoded=$(mktemp "${TMPDIR:-/tmp}/icloud-api-ring-key.XXXXXX")
+		if ! printf '%s' "$padded" | base64 -d > "$decoded" 2>/dev/null; then
+			rm -f "$decoded"; die "密钥环值格式错误"
+		fi
+		canonical=$(base64 < "$decoded" | tr -d '\n')
+		if [ "$(wc -c < "$decoded")" -ne 32 ] || [ "$canonical" != "$padded" ]; then
+			rm -f "$decoded"; die "密钥环值格式错误"
+		fi
+		if [ "$id" = primary ] && [ "${has_master_key:-false}" = true ]; then
+			primary_hex=$(od -An -v -tx1 "$decoded" | tr -d ' \n')
+			case "$master_file_value" in
+				????????????????????????????????????????????????????????????????) expected_primary=$(printf '%s' "$master_file_value" | tr A-F a-f) ;;
+				*)
+					primary_encoded=$(printf '%s' "$master_file_value" | tr '_-' '/+')
+					[ "${#primary_encoded}" -ne 43 ] || primary_encoded="${primary_encoded}="
+					expected_primary=$(printf '%s' "$primary_encoded" | base64 -d | od -An -v -tx1 | tr -d ' \n') ;;
+			esac
+			[ "$primary_hex" = "$expected_primary" ] || { rm -f "$decoded"; die "密钥环 primary 与主密钥不一致"; }
+		fi
+		rm -f "$decoded"
+		seen_ids="${seen_ids}${id} "
+		[ "$id" != "$active_id" ] || found_active=true
+	done <<EOF
+$entries
+EOF
+	[ "$found_active" = true ] || die "active_key_id 缺少对应密钥"
+}
+
+validate_ring_material() {
+	directory=$1
+	ring_active=${ICLOUD_API_ACTIVE_KEY_ID:-primary}
+	ring_source=none
+	ring_path=${ICLOUD_API_MASTER_KEY_RING_FILE:-}
+	saved_primary_key=""
+	if has_text "${ICLOUD_API_MASTER_KEY_RING:-}"; then
+		[ -z "$ring_path" ] || die "密钥环 inline 与文件配置同时存在"
+		ring_source=inline
+	elif has_text "$ring_path"; then
+		ring_source=file
+	elif [ "$directory" = "$keys_directory" ] && [ -e "$directory/$default_ring_filename" ]; then
+		die "检测到 ${directory}/${default_ring_filename}，但未显式设置 ICLOUD_API_MASTER_KEY_RING_FILE；请设置 ICLOUD_API_MASTER_KEY_RING_FILE=${directory}/${default_ring_filename} 或移除未使用的密钥环文件"
+	fi
+	if [ "$directory" != "$keys_directory" ] && [ -f "$directory/master-key-ring.source" ]; then
+		[ "$(sed -n '1p' "$directory/master-key-ring.source")" = 'format=1' ] || die "密钥环恢复来源格式错误"
+		saved_source=$(sed -n '2s/^source=//p' "$directory/master-key-ring.source")
+		saved_active=$(sed -n '3s/^active_key_id=//p' "$directory/master-key-ring.source")
+		saved_original_path=$(sed -n '4s/^original_path=//p' "$directory/master-key-ring.source")
+		saved_primary_key=$(sed -n '6s/^primary_key=//p' "$directory/master-key-ring.source")
+		case "$saved_source" in file|inline|none) ;; *) die "密钥环恢复来源错误" ;; esac
+		case "$saved_primary_key" in ""|file|environment|retired) ;; *) die "密钥环主密钥状态错误" ;; esac
+		if [ "$saved_primary_key" = retired ] && ! has_text "${ICLOUD_API_ACTIVE_KEY_ID:-}" && \
+			[ -n "$saved_active" ] && [ "$saved_active" != primary ]; then
+			ring_active="$saved_active"
+		fi
+		[ "$ring_active" = "$saved_active" ] || die "请从 deployment.env 恢复 ICLOUD_API_ACTIVE_KEY_ID=$saved_active"
+		if [ "$saved_source" = inline ]; then
+			has_text "${ICLOUD_API_MASTER_KEY_RING:-}" || die "请先从 deployment.env 恢复 ICLOUD_API_MASTER_KEY_RING"
+		elif [ "$saved_source" = file ]; then
+			has_text "${ICLOUD_API_MASTER_KEY_RING_FILE:-}" || \
+				die "请先从 deployment.env 恢复或显式设置 ICLOUD_API_MASTER_KEY_RING_FILE=${saved_original_path:-${keys_directory}/${default_ring_filename}}"
+		fi
+	elif [ "$directory" != "$keys_directory" ] && [ -e "$directory/$default_ring_filename" ] && [ "$ring_source" = none ]; then
+		die "归档包含 ${default_ring_filename}，但未显式设置 ICLOUD_API_MASTER_KEY_RING_FILE 或 ICLOUD_API_MASTER_KEY_RING"
+	elif [ "$directory" = "$keys_directory" ] && [ "${has_master_key:-false}" = false ] && \
+		! has_text "${ICLOUD_API_ACTIVE_KEY_ID:-}" && [ -f "$directory/master-key-ring.source" ]; then
+		if [ "$(sed -n '1p' "$directory/master-key-ring.source")" = 'format=1' ]; then
+			candidate_active=$(sed -n '3s/^active_key_id=//p' "$directory/master-key-ring.source")
+			if [ -n "$candidate_active" ] && [ "$candidate_active" != primary ]; then
+				ring_active="$candidate_active"
+			fi
+		fi
+	fi
+	if [ "${has_master_key:-false}" = false ]; then
+		if [ "$saved_primary_key" = environment ] || [ "$ring_source" = none ] || [ "$ring_active" = primary ]; then
+			die "密钥集没有 master.key；请先恢复同一恢复集的 ICLOUD_API_MASTER_KEY"
+		fi
+	fi
+	ring_validation_file=$(mktemp "${TMPDIR:-/tmp}/icloud-api-ring.XXXXXX")
+	if [ "$ring_source" = inline ]; then
+		printf '%s' "$ICLOUD_API_MASTER_KEY_RING" > "$ring_validation_file"
+	elif [ "$directory" = "$keys_directory" ] && [ "$ring_source" = file ]; then
+		validate_ring_file "$ring_path"
+		cat "$ring_path" > "$ring_validation_file"
+	elif [ -f "$directory/master-key-ring.conf" ]; then
+		cat "$directory/master-key-ring.conf" > "$ring_validation_file"
+	elif [ "$ring_source" = file ]; then
+		validate_ring_file "$ring_path"
+		cat "$ring_path" > "$ring_validation_file"
+	fi
+	if ! (validate_key_ring "$ring_validation_file" "$ring_active"); then
+		rm -f "$ring_validation_file"; die "密钥环配置检查失败"
+	fi
+	if [ "$directory" != "$keys_directory" ] && [ "$ring_source" = inline ] && [ -f "$directory/master-key-ring.conf" ]; then
+		cmp -s "$ring_validation_file" "$directory/master-key-ring.conf" || die "deployment.env 密钥环与恢复包不一致"
+	fi
+	rm -f "$ring_validation_file"
+}
+
+validate_ring_file() {
+	[ -f "$1" ] && [ ! -L "$1" ] || die "密钥环配置不是普通文件"
+	[ "$(stat -c '%h' "$1")" = 1 ] || die "密钥环配置存在硬链接"
+	ring_mode=$(stat -c '%a' "$1")
+	[ "$((0$ring_mode & 077))" -eq 0 ] || die "密钥环配置权限须限制为属主读写"
 }
 
 validate_directory_entries() {
@@ -46,6 +187,9 @@ validate_directory_entries() {
 		is_known_key_name "$name" || die "密钥目录包含意外项目：$name"
 		[ -f "$candidate" ] && [ ! -L "$candidate" ] || die "$name 不是普通文件"
 		[ "$(stat -c '%h' "$candidate")" = "1" ] || die "$name 不能是硬链接"
+		case "$name" in
+			master-key-ring.conf|master-key-ring.source) validate_ring_file "$candidate" ;;
+		esac
 	done
 }
 
@@ -200,18 +344,25 @@ validate_key_set() {
 	allow_pending_admin_without_environment="${2:-false}"
 	validate_directory_entries "$directory"
 
+	master_file_value=""
+	has_master_key=false
+	master_key_source=retired
 	if [ -f "$directory/master.key" ]; then
 		master_file_value="$(cat "$directory/master.key")"
 		[ "$(wc -l < "$directory/master.key" | tr -d ' ')" = "1" ] && \
 			[ "$(wc -c < "$directory/master.key" | tr -d ' ')" -eq \
 			"$(( $(byte_length "$master_file_value") + 1 ))" ] || die "master.key 格式错误"
 		validate_master_key_value "$master_file_value"
+		has_master_key=true
+		master_key_source=file
 	fi
 	if has_text "${ICLOUD_API_MASTER_KEY:-}"; then
 		validate_master_key_value "$ICLOUD_API_MASTER_KEY"
-	elif [ ! -f "$directory/master.key" ]; then
-		die "密钥集没有 master.key；请先恢复同一恢复集的 ICLOUD_API_MASTER_KEY"
+		master_file_value=$ICLOUD_API_MASTER_KEY
+		has_master_key=true
+		master_key_source=environment
 	fi
+	validate_ring_material "$directory"
 
 	admin_password_present=false
 	admin_pending_present=false
@@ -259,12 +410,32 @@ validate_key_set() {
 
 backup_keys() {
 	validate_key_set "$keys_directory" false
+	backup_stage=$(mktemp -d "${TMPDIR:-/tmp}/icloud-api-keys-backup.XXXXXX")
+	trap 'rm -rf "$backup_stage"' EXIT
+	trap 'exit 1' HUP INT TERM
 	set --
 	for name in $known_names; do
-		[ ! -f "$keys_directory/$name" ] || set -- "$@" "$name"
+		if [ -f "$keys_directory/$name" ]; then
+			cp "$keys_directory/$name" "$backup_stage/$name"
+			set -- "$@" "$name"
+		fi
 	done
+	if [ "$ring_source" = inline ]; then
+		printf '%s' "$ICLOUD_API_MASTER_KEY_RING" > "$backup_stage/master-key-ring.conf"
+	elif [ "$ring_source" = file ] && [ "$ring_path" != "$keys_directory/$default_ring_filename" ]; then
+		cp "$ring_path" "$backup_stage/master-key-ring.conf"
+	fi
+	printf 'format=1\nsource=%s\nactive_key_id=%s\noriginal_path=%s\n' \
+		"$ring_source" "$ring_active" "$ring_path" > "$backup_stage/master-key-ring.source"
+	if [ "$ring_source" = inline ] || [ "$ring_source" = file ] || has_text "${ICLOUD_API_MASTER_KEY:-}"; then
+		printf '%s\n' 'requires=deployment.env' >> "$backup_stage/master-key-ring.source"
+	else
+		printf '%s\n' 'requires=none' >> "$backup_stage/master-key-ring.source"
+	fi
+	printf 'primary_key=%s\n' "$master_key_source" >> "$backup_stage/master-key-ring.source"
+	chmod 600 "$backup_stage"/*
 	[ "$#" -gt 0 ] || die "密钥集为空"
-	exec tar -C "$keys_directory" -cf - "$@"
+	tar -C "$backup_stage" -cf - .
 }
 
 archive_entry_name() {
@@ -290,6 +461,9 @@ restore_keys() {
 	publish_started=false
 	publish_committed=false
 	rollback_preserved=false
+	custom_ring_target=${ICLOUD_API_MASTER_KEY_RING_FILE:-}
+	custom_ring_published=false
+	custom_ring_temp=""
 	cleanup_restore() {
 		status="$?"
 		trap - EXIT
@@ -298,7 +472,14 @@ restore_keys() {
 		cleanup_failed=false
 		if [ "$publish_started" = true ] && [ "$publish_committed" = false ]; then
 			rollback_failed=false
-			for name in master.key admin-password admin-password.source oauth-token oauth-token.source admin-path public-imap-cert.pem public-imap-key.pem; do
+			if [ "$custom_ring_published" = true ]; then
+				if [ -f "$old/.custom-ring" ]; then
+					cp -p "$old/.custom-ring" "$custom_ring_target" || rollback_failed=true
+				else
+					rm -f "$custom_ring_target" || rollback_failed=true
+				fi
+			fi
+			for name in master.key master-key-ring.conf master-key-ring.source admin-password admin-password.source oauth-token oauth-token.source admin-path public-imap-cert.pem public-imap-key.pem; do
 				if [ -f "$old/$name" ]; then
 					cp -p "$old/$name" "$keys_directory/$name" || rollback_failed=true
 				else
@@ -327,6 +508,7 @@ restore_keys() {
 		[ -z "$stage" ] || rm -rf "$stage" || cleanup_failed=true
 		[ -z "$listing" ] || rm -f "$listing" || cleanup_failed=true
 		[ -z "$archive_copy" ] || rm -f "$archive_copy" || cleanup_failed=true
+		[ -z "$custom_ring_temp" ] || rm -f "$custom_ring_temp" || cleanup_failed=true
 		if [ -n "$old" ] && [ "$rollback_preserved" = false ]; then
 			rm -rf "$old" || cleanup_failed=true
 		fi
@@ -391,6 +573,14 @@ restore_keys() {
 		[ "$stale" = "$stage" ] || rm -rf "$stale" || die "清理旧恢复临时目录失败"
 	done
 	old="$(mktemp -d "$keys_directory/.restore-old.XXXXXX")" || die "创建密钥回滚目录失败"
+	if [ -n "$custom_ring_target" ] && [ "$custom_ring_target" != "$keys_directory/master-key-ring.conf" ]; then
+		case "$custom_ring_target" in /*) ;; *) die "密钥环恢复路径必须为绝对路径" ;; esac
+		[ -d "$(dirname "$custom_ring_target")" ] || die "密钥环恢复目录不存在"
+		if [ -e "$custom_ring_target" ] || [ -L "$custom_ring_target" ]; then
+			[ -f "$custom_ring_target" ] && [ ! -L "$custom_ring_target" ] || die "密钥环恢复目标不是普通文件"
+			cp -p "$custom_ring_target" "$old/.custom-ring"
+		fi
+	fi
 	for name in $known_names; do
 		target="$keys_directory/$name"
 		if [ -e "$target" ] || [ -L "$target" ]; then
@@ -456,13 +646,21 @@ restore_keys() {
 	else
 		rm -f "$keys_directory/admin-password" "$keys_directory/admin-password.source"
 	fi
-	for name in admin-path public-imap-cert.pem public-imap-key.pem; do
+	for name in master-key-ring.conf master-key-ring.source admin-path public-imap-cert.pem public-imap-key.pem; do
 		if [ -f "$stage/$name" ]; then
 			mv -f "$stage/$name" "$keys_directory/$name"
 		else
 			rm -f "$keys_directory/$name"
 		fi
 	done
+	if [ -n "$custom_ring_target" ] && [ "$custom_ring_target" != "$keys_directory/master-key-ring.conf" ] && \
+		[ -f "$keys_directory/master-key-ring.conf" ]; then
+		custom_ring_temp=$(mktemp "$(dirname "$custom_ring_target")/.ring-restore.XXXXXX")
+		cp "$keys_directory/master-key-ring.conf" "$custom_ring_temp"
+		chmod 600 "$custom_ring_temp"
+		custom_ring_published=true
+		mv -f "$custom_ring_temp" "$custom_ring_target"
+	fi
 	if [ -f "$stage/oauth-token" ]; then
 		mv -f "$stage/oauth-token" "$keys_directory/oauth-token"
 		rm -f "$keys_directory/oauth-token.source"
@@ -494,13 +692,18 @@ restore_keys() {
 	printf '%s\n' "应用密钥恢复完成。" >&2
 }
 
+default_ring_filename=master-key-ring.conf
 keys_directory="${ICLOUD_API_KEYS_DIR:-/app/keys}"
-known_names="master.key admin-password admin-password.pending admin-password.source oauth-token oauth-token.source admin-path public-imap-cert.pem public-imap-key.pem"
+known_names="master.key $default_ring_filename master-key-ring.source admin-password admin-password.pending admin-password.source oauth-token oauth-token.source admin-path public-imap-cert.pem public-imap-key.pem"
 [ -d "$keys_directory" ] && [ ! -L "$keys_directory" ] || die "密钥目录不存在或不是普通目录"
 exec 9<"$keys_directory" || die "打开密钥卷互斥锁失败"
 flock -n 9 || die "另一个密钥备份、校验或恢复任务正在运行"
 
 case "${1:-}" in
+	check)
+		[ "$#" -eq 1 ] || die "check 不接受额外参数"
+		validate_key_set "$keys_directory" false
+		;;
 	backup)
 		[ "$#" -eq 1 ] || die "backup 不接受额外参数"
 		backup_keys

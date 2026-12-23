@@ -5,11 +5,13 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 
 	"icloud-api/internal/domain"
 )
 
 const appleWebSessionColumns = `account_id, session_ciphertext, apple_id, region, authenticated, last_validated_at, created_at, updated_at`
+const appleSessionProjectionColumns = appleWebSessionColumns + `, next_refresh_at, refresh_state, projection_source_updated_at`
 const appleWebSessionTable = "apple_web_sessions"
 const appleAccountSessionTable = "apple_account_sessions"
 
@@ -40,22 +42,34 @@ func (s *Store) upsertAppleSession(ctx context.Context, v domain.AppleWebSession
 	if state.MailboxType != domain.MailboxTypeICloud {
 		return domain.AppleWebSession{}, ErrICloudMailboxRequired
 	}
+	var identity domain.Account
+	if err := s.txQueryRowContext(ctx, tx, `SELECT email,apple_login_id FROM accounts WHERE id=?`, v.AccountID).
+		Scan(&identity.Email, &identity.AppleLoginID); err != nil {
+		return domain.AppleWebSession{}, fmt.Errorf("read Apple login identity for session upsert: %w", err)
+	}
+	if domain.NormalizeEmail(appleID) != identity.LoginID() {
+		return domain.AppleWebSession{}, ErrNativeAccountChanged
+	}
 	now := s.now()
 	q := fmt.Sprintf(`INSERT INTO %s(
 		account_id, session_ciphertext, apple_id, region, authenticated,
-		last_validated_at, created_at, updated_at
-	) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+		last_validated_at, created_at, updated_at,
+		next_refresh_at, refresh_state, projection_source_updated_at
+	) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(account_id) DO UPDATE SET
 		session_ciphertext = excluded.session_ciphertext,
 		apple_id = excluded.apple_id,
 		region = excluded.region,
 		authenticated = excluded.authenticated,
 		last_validated_at = excluded.last_validated_at,
-		updated_at = excluded.updated_at`, table)
-	if _, err = s.txExecContext(ctx, tx, q, v.AccountID, v.Ciphertext, appleID, strings.TrimSpace(sanitizePostgresText(v.Region)), v.Authenticated, nullableTimestamp(v.LastValidatedAt), timestamp(now), timestamp(now)); err != nil {
+		updated_at = excluded.updated_at,
+		next_refresh_at = excluded.next_refresh_at,
+		refresh_state = excluded.refresh_state,
+		projection_source_updated_at = excluded.projection_source_updated_at`, table)
+	if _, err = s.txExecContext(ctx, tx, q, v.AccountID, v.Ciphertext, appleID, strings.TrimSpace(sanitizePostgresText(v.Region)), v.Authenticated, nullableTimestamp(v.LastValidatedAt), timestamp(now), timestamp(now), nullableTimestamp(v.NextRefreshAt), sanitizePostgresText(v.RefreshState), timestamp(now)); err != nil {
 		return domain.AppleWebSession{}, fmt.Errorf("upsert apple session: %w", err)
 	}
-	saved, err := scanAppleWebSession(s.txQueryRowContext(ctx, tx, fmt.Sprintf("SELECT %s FROM %s WHERE account_id = ?", appleWebSessionColumns, table), v.AccountID))
+	saved, err := scanAppleSessionProjection(s.txQueryRowContext(ctx, tx, fmt.Sprintf("SELECT %s FROM %s WHERE account_id = ?", appleSessionProjectionColumns, table), v.AccountID))
 	if err != nil {
 		return domain.AppleWebSession{}, err
 	}
@@ -71,7 +85,7 @@ func (s *Store) UpsertAppleAccountSession(c context.Context, v domain.AppleWebSe
 	return s.upsertAppleSession(c, v, appleAccountSessionTable)
 }
 func (s *Store) getAppleSession(c context.Context, id int64, t string) (domain.AppleWebSession, error) {
-	return scanAppleWebSession(s.queryRowContext(c, fmt.Sprintf("SELECT %s FROM %s WHERE account_id = ?", appleWebSessionColumns, t), id))
+	return scanAppleSessionProjection(s.queryRowContext(c, fmt.Sprintf("SELECT %s FROM %s WHERE account_id = ?", appleSessionProjectionColumns, t), id))
 }
 func (s *Store) GetAppleWebSession(c context.Context, id int64) (domain.AppleWebSession, error) {
 	return s.getAppleSession(c, id, appleWebSessionTable)
@@ -92,12 +106,20 @@ func (s *Store) DeleteAppleWebSession(c context.Context, id int64) error {
 func (s *Store) DeleteAppleAccountSession(c context.Context, id int64) error {
 	return s.deleteAppleSession(c, id, appleAccountSessionTable, "apple account session")
 }
-func scanAppleWebSession(x rowScanner) (domain.AppleWebSession, error) {
+func scanAppleSessionProjection(x rowScanner) (domain.AppleWebSession, error) {
+	return scanAppleSession(x, true)
+}
+
+func scanAppleSession(x rowScanner, projection bool) (domain.AppleWebSession, error) {
 	var v domain.AppleWebSession
 	var a bool
-	var lv sql.NullInt64
-	var cr, up int64
-	if e := x.Scan(&v.AccountID, &v.Ciphertext, &v.AppleID, &v.Region, &a, &lv, &cr, &up); e != nil {
+	var lv, next sql.NullInt64
+	var cr, up, source int64
+	fields := []any{&v.AccountID, &v.Ciphertext, &v.AppleID, &v.Region, &a, &lv, &cr, &up}
+	if projection {
+		fields = append(fields, &next, &v.RefreshState, &source)
+	}
+	if e := x.Scan(fields...); e != nil {
 		if e == sql.ErrNoRows {
 			return v, ErrNotFound
 		}
@@ -107,5 +129,66 @@ func scanAppleWebSession(x rowScanner) (domain.AppleWebSession, error) {
 	v.LastValidatedAt = timePtr(lv)
 	v.CreatedAt = timeFromTimestamp(cr)
 	v.UpdatedAt = timeFromTimestamp(up)
+	v.NextRefreshAt = timePtr(next)
+	if source != 0 {
+		v.ProjectionSourceUpdatedAt = timeFromTimestamp(source)
+	}
 	return v, nil
+}
+
+func appleSessionTableForChannel(channel string) (string, error) {
+	switch channel {
+	case "account_web":
+		return appleAccountSessionTable, nil
+	case "icloud_web":
+		return appleWebSessionTable, nil
+	default:
+		return "", fmt.Errorf("unknown Apple session channel %q", channel)
+	}
+}
+
+// ListAppleSessionProjectionCandidates returns a bounded batch of stale or
+// incomplete local projections without opening any encrypted envelope.
+func (s *Store) ListAppleSessionProjectionCandidates(ctx context.Context, channel string, limit int, afterAccountID int64) ([]domain.AppleWebSession, error) {
+	table, err := appleSessionTableForChannel(channel)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > 32 {
+		limit = 32
+	}
+	rows, err := s.queryContext(ctx, `SELECT `+appleSessionProjectionColumns+` FROM `+table+`
+		WHERE EXISTS (SELECT 1 FROM accounts a WHERE a.id=`+table+`.account_id AND a.enabled=TRUE)
+		AND account_id > ? AND (projection_source_updated_at != updated_at OR refresh_state = '')
+		ORDER BY account_id LIMIT ?`, afterAccountID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list Apple session projection candidates: %w", err)
+	}
+	defer rows.Close()
+	result := make([]domain.AppleWebSession, 0, limit)
+	for rows.Next() {
+		value, err := scanAppleSessionProjection(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, value)
+	}
+	return result, rows.Err()
+}
+
+// UpdateAppleSessionProjectionIfCurrent leaves the original checkpoint fields
+// intact and discards work derived from a replaced encrypted envelope.
+func (s *Store) UpdateAppleSessionProjectionIfCurrent(ctx context.Context, channel string, expected domain.AppleWebSession, next *time.Time, state string) (bool, error) {
+	table, err := appleSessionTableForChannel(channel)
+	if err != nil {
+		return false, err
+	}
+	result, err := s.execContext(ctx, `UPDATE `+table+` SET next_refresh_at=?, refresh_state=?, projection_source_updated_at=?
+		WHERE account_id=? AND updated_at=? AND session_ciphertext=?`,
+		nullableTimestamp(next), sanitizePostgresText(state), timestamp(expected.UpdatedAt), expected.AccountID, timestamp(expected.UpdatedAt), expected.Ciphertext)
+	if err != nil {
+		return false, fmt.Errorf("update Apple session projection: %w", err)
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
 }

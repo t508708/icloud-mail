@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"html"
 	"io/fs"
+	"net/url"
 	"strings"
 )
 
@@ -66,27 +67,44 @@ func adminRoutePreloads(root fs.FS) map[string]string {
 	return result
 }
 
-func adminViewForPath(path string) string {
+func adminViewForPathAndQuery(path string, query url.Values) string {
 	path = strings.Trim(path, "/")
 	switch path {
-	case "":
-		return "AccountsView"
-	case "dashboard":
+	case "", "cockpit", "dashboard":
 		return "DashboardView"
-	case "inbox":
-		return "MailboxInboxView"
-	case "login":
-		return "LoginView"
+	case "approvals", "challenges":
+		return "ChallengesInboxView"
+	case "tasks":
+		return "TasksCenterView"
+	case "accounts":
+		return "AccountsView"
+	case "devices", "trusted-devices":
+		return "TrustedDevicesView"
+	case "family":
+		return "FamilyOverviewView"
 	case "aliases":
 		return "AliasesView"
 	case "pool":
 		return "PoolView"
-	case "audit":
-		return "AuditView"
-	case "logs":
-		return "LogsView"
+	case "inbox":
+		return "MailboxInboxView"
+	case "records", "audit", "logs":
+		return "RecordsCenterView"
+	case "observability":
+		return "ObservabilityView"
+	case "ops":
+		switch strings.ToLower(strings.TrimSpace(query.Get("tab"))) {
+		case "unattributed":
+			return "MailboxInboxView"
+		case "keyring":
+			return "SecurityView"
+		default:
+			return "ObservabilityView"
+		}
 	case "security":
 		return "SecurityView"
+	case "login":
+		return "LoginView"
 	case "accounts/new":
 		return "AccountFormView"
 	}

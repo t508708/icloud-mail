@@ -13,6 +13,7 @@ export function createAliasDeletionVisibility({
   let dismissedJobId = "";
   let timer = null;
   let previousVisibility;
+  let paused = false;
   let stopped = false;
 
   function clearTimer() {
@@ -28,7 +29,7 @@ export function createAliasDeletionVisibility({
         (job.status === "interrupted" ||
           (job.status === "completed" && job.jobId === completedJobId))),
     );
-    if (!stopped && visible !== previousVisibility) {
+    if (!stopped && !paused && visible !== previousVisibility) {
       previousVisibility = visible;
       onChange(visible);
     }
@@ -56,11 +57,13 @@ export function createAliasDeletionVisibility({
         // Only a completion observed on this page gets a brief result panel.
         // Restoring historical results must not bring the panel back.
         completedJobId = id;
-        timer = setTimeoutFn(() => {
-          timer = null;
-          dismissedJobId = id;
-          publish();
-        }, delayMs);
+        if (!paused) {
+          timer = setTimeoutFn(() => {
+            timer = null;
+            dismissedJobId = id;
+            publish();
+          }, delayMs);
+        }
       }
       publish();
     },
@@ -70,8 +73,27 @@ export function createAliasDeletionVisibility({
       dismissedJobId = state.job.jobId;
       publish();
     },
+    pause() {
+      if (stopped || paused) return;
+      paused = true;
+      clearTimer();
+    },
+    resume() {
+      if (stopped || !paused) return;
+      paused = false;
+      const id = state.job?.jobId || "";
+      if (id && state.job?.status === "completed" && activeJobId === id && completedJobId === id && dismissedJobId !== id && timer === null) {
+        timer = setTimeoutFn(() => {
+          timer = null;
+          dismissedJobId = id;
+          publish();
+        }, delayMs);
+      }
+      publish();
+    },
     stop() {
       stopped = true;
+      paused = false;
       clearTimer();
     },
   };

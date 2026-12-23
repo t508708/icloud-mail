@@ -1,0 +1,644 @@
+package applefamily
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"log/slog"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"icloud-api/internal/apple"
+	"icloud-api/internal/applenative"
+	"icloud-api/internal/domain"
+	"icloud-api/internal/secure"
+	"icloud-api/internal/store"
+)
+
+func sameNativeRootCheckpoint(a, b domain.NativeSessionSecrets) bool {
+	return a.ADSID != "" &&
+		a.ADSID == b.ADSID &&
+		maps.Equal(a.GSTokens, b.GSTokens) &&
+		slices.Equal(a.GSACookies, b.GSACookies)
+}
+
+func (c *nativeChallenge) operationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.lifetime, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func post2FAFailureSummary(err error) string {
+	switch {
+	case errors.Is(err, applenative.ErrAccountRepairRequired):
+		return "account_repair_required"
+	case errors.Is(err, applenative.ErrAccountLocked):
+		return "account_locked"
+	case errors.Is(err, applenative.ErrSignInRestricted):
+		return "signin_restricted"
+	case errors.Is(err, applenative.ErrRateLimited):
+		return "rate_limited"
+	case errors.Is(err, applenative.ErrInvalidCredentials):
+		return "invalid_credentials"
+	case errors.Is(err, applenative.ErrNativeSessionExpired):
+		return "session_expired"
+	case errors.Is(err, applenative.ErrAppTokenMissing):
+		return "app_token_missing"
+	case errors.Is(err, applenative.ErrDelegateRejected):
+		return "delegate_rejected"
+	case errors.Is(err, applenative.ErrUpstreamService):
+		return "upstream_error"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "unknown"
+	}
+}
+
+func logPost2FAReloginFailure(ctx context.Context, accountID int64, summary string) {
+	// Keep upstream diagnostics on the returned error only.
+	logGSAAuthFailure(ctx, "apple_native_relogin_after_2fa", accountID, &applenative.GSAAuthError{
+		Stage:   "gsa_relogin_after_2fa",
+		Summary: summary,
+	})
+}
+
+func canFallbackToDirectPET(state *applenative.GSALogin) bool {
+	return state != nil &&
+		strings.TrimSpace(state.ADSID) != "" &&
+		strings.TrimSpace(state.PasswordEquivalentToken()) != "" &&
+		!state.RepairDeferred()
+}
+
+// Token fetching and encrypted checkpoints consume the service map. Copy the
+// direct PET before merging older tokens so a fresh login always wins.
+func prepareNativeLoginTokens(state *applenative.GSALogin, previous map[string]string) {
+	if state.Tokens == nil {
+		state.Tokens = make(map[string]string)
+	}
+	if pet := state.PasswordEquivalentToken(); pet != "" {
+		state.Tokens[applenative.TokenPET] = pet
+	}
+	for service, token := range previous {
+		if state.Tokens[service] == "" {
+			state.Tokens[service] = token
+		}
+	}
+}
+
+func post2FAReloginFatal(err error) bool {
+	return errors.Is(err, applenative.ErrAccountLocked) ||
+		errors.Is(err, applenative.ErrInvalidCredentials) ||
+		errors.Is(err, applenative.ErrSignInRestricted) ||
+		errors.Is(err, context.Canceled)
+}
+
+func hasVerifiedNativeRootCredentials(state *applenative.GSALogin, cookies []domain.NativeCookie) bool {
+	if state == nil || strings.TrimSpace(state.ADSID) == "" {
+		return false
+	}
+	return strings.TrimSpace(state.PasswordEquivalentToken()) != "" ||
+		strings.TrimSpace(state.Tokens[applenative.TokenHeartbeat]) != "" ||
+		len(cookies) > 0
+}
+
+func nativeRootSecrets(appleID string, state *applenative.GSALogin, cookies []domain.NativeCookie) domain.NativeSessionSecrets {
+	return domain.NativeSessionSecrets{AppleID: appleID, ADSID: state.ADSID, GSACookies: slices.Clone(cookies), GSTokens: maps.Clone(state.Tokens)}
+}
+
+func (s *Service) checkpointVerifiedNativeRoot(ctx context.Context, ch *nativeChallenge, code string) error {
+	if s == nil || s.cipher == nil || s.repo == nil || ch == nil || ch.state == nil || ch.client == nil || ch.lifetime == nil {
+		return nil
+	}
+	appleID := accountAppleLoginID(ch.account)
+	if !ch.sourceMissing && ch.source.Status == "authenticated" && strings.EqualFold(ch.source.AppleID, appleID) {
+		return nil
+	}
+	cookies := ch.client.Cookies()
+	if !hasVerifiedNativeRootCredentials(ch.state, cookies) {
+		return nil
+	}
+	ciphertext, err := s.cipher.EncryptNativeRootCheckpoint(ch.account.ID, nativeRootSecrets(appleID, ch.state, cookies), appleID)
+	if err != nil {
+		return err
+	}
+	return s.publishNativeLoginSession(ctx, ch, domain.NativeSession{
+		AccountID:         ch.account.ID,
+		AccountEmail:      ch.account.Email,
+		AppleID:           appleID,
+		Status:            "delegate_failed",
+		HasFamilyToken:    ch.state.Tokens[applenative.TokenFamily] != "",
+		DelegateProfile:   "iosbuddy",
+		LastErrorCode:     code,
+		SessionCiphertext: ciphertext,
+	})
+}
+
+func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (NativeAuthResult, error) {
+	riskRegion := s.resolveAccountNativeRegion(ctx, ch.account.ID)
+	abortWithRisk := func(err error) (NativeAuthResult, error) {
+		if err != nil {
+			s.RecordAccountRiskOutcome(ctx, ch.account, riskRegion, err)
+		}
+		return NativeAuthResult{}, err
+	}
+	prepareNativeLoginTokens(ch.state, nil)
+	appSession := ch.state.AppTokenSession()
+	defer appSession.Clear()
+	var plainPassword []byte
+	keepChallengePassword := false
+	defer func() {
+		clear(plainPassword)
+		if !keepChallengePassword {
+			ch.passwordBox = ""
+		}
+	}()
+	var lastCheckpointed domain.NativeSessionSecrets
+	checkpointed := false
+	checkpointRoot := func(force bool) error {
+		var curr domain.NativeSessionSecrets
+		hasRoot := ch != nil && ch.state != nil && ch.client != nil && hasVerifiedNativeRootCredentials(ch.state, ch.client.Cookies())
+		if hasRoot {
+			curr = nativeRootSecrets(accountAppleLoginID(ch.account), ch.state, ch.client.Cookies())
+		}
+		if checkpointed && !force && (!hasRoot || sameNativeRootCheckpoint(lastCheckpointed, curr)) {
+			return nil
+		}
+		if err := s.checkpointVerifiedNativeRoot(ctx, ch, "ROOT_CHECKPOINT_PENDING"); err != nil {
+			return err
+		}
+		if hasRoot {
+			lastCheckpointed = curr
+			checkpointed = true
+		}
+		return nil
+	}
+	if err := checkpointRoot(false); err != nil {
+		return NativeAuthResult{}, err
+	}
+	err := ch.client.FetchRequiredTokens(ctx, ch.state)
+	if errors.Is(err, applenative.ErrAppTokenMissing) && ch.passwordBox != "" {
+		box := ch.passwordBox
+		if !ch.webSessionTrusted && ch.state.HasWebVerificationSession() {
+			ch.webSessionTrusted = true
+			if trustErr := ch.client.TrustWebAuthSession(ctx, ch.state); trustErr != nil {
+				if ctx.Err() != nil {
+					return NativeAuthResult{}, ctx.Err()
+				}
+				logGSAAuthFailure(ctx, "apple_native_2sv_trust", ch.account.ID, trustErr)
+				if errors.Is(trustErr, applenative.ErrRateLimited) || errors.Is(trustErr, applenative.ErrAccountLocked) || errors.Is(trustErr, applenative.ErrSignInRestricted) || errors.Is(trustErr, applenative.ErrRiskBlocked) {
+					return abortWithRisk(trustErr)
+				}
+			}
+		}
+		var decryptErr error
+		plainPassword, decryptErr = s.cipher.DecryptNativeChallengePassword(ch.passwordBinding(), box)
+		if decryptErr != nil {
+			return NativeAuthResult{}, decryptErr
+		}
+		loginAfter2FA := func() (*applenative.GSALogin, error) {
+			return ch.client.LoginAfter2FAWithState(ctx, ch.state, accountAppleLoginID(ch.account), plainPassword)
+		}
+		state, loginErr := loginAfter2FA()
+		if errors.Is(loginErr, applenative.ErrAccountRepairRequired) {
+			if repairBridge := s.accountRepairBridge(); repairBridge != nil {
+				if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
+					return NativeAuthResult{}, paceErr
+				}
+				res, bridgeErr := repairBridge.BridgeStartAccountRepair(ctx, ch.adminID, ch.account.ID, string(plainPassword), false, ch.localCodeEligible, riskRegion, "")
+				if bridgeErr != nil {
+					slog.WarnContext(ctx, "apple_native_web_repair_start_failed",
+						"account_id", ch.account.ID,
+						"stage", "post_2fa",
+						"terms_pending", res.Status == "web_authenticated_terms_pending",
+						"summary", post2FAFailureSummary(bridgeErr))
+					if res.Status == "web_authenticated_terms_pending" {
+						keepChallengePassword = true
+						ch.passwordBox = box
+						ch.webRepairChallengeID = ""
+						ch.webRepairTermsPending = true
+						ch.webRepairPreGSA = false
+					}
+					return abortWithRisk(mapWebRepairBridgeError(bridgeErr))
+				}
+				if res.Status == "two_factor_required" && res.ChallengeID != "" {
+					keepChallengePassword = true
+					ch.passwordBox = box
+					ch.webRepairChallengeID = res.ChallengeID
+					ch.webRepairTermsPending = false
+					ch.webRepairPreGSA = false
+					s.applyWebVerificationToChallenge(ch, res.Verification, true)
+					if _, ok := s.repo.(challengeRepository); ok {
+						_ = s.UpdateChallengeVerification(ctx, ch.id, ch.adminID, ch.result())
+					}
+					return ch.result(), nil
+				}
+				state, loginErr = loginAfter2FA()
+			}
+		}
+		if loginErr != nil {
+			logPost2FAReloginFailure(ctx, ch.account.ID, post2FAFailureSummary(loginErr))
+			if !post2FAReloginFatal(loginErr) && canFallbackToDirectPET(ch.state) {
+				err = nil
+			} else {
+				return abortWithRisk(loginErr)
+			}
+		} else if state.Continuation != "" || state.ADSID != ch.state.ADSID {
+			summary := "continuation_still_required"
+			adsidMatches := state.ADSID == ch.state.ADSID
+			if !adsidMatches {
+				summary = "adsid_mismatch"
+			}
+			au := state.Continuation
+			state.Clear()
+			logPost2FAReloginFailure(ctx, ch.account.ID, summary)
+			if adsidMatches && canFallbackToDirectPET(ch.state) {
+				err = nil
+			} else {
+				return NativeAuthResult{}, &applenative.GSAAuthError{
+					Stage:          "gsa_relogin_after_2fa",
+					Endpoint:       "/grandslam/GsService2",
+					AppleErrorCode: au,
+					Summary:        summary,
+					Err:            applenative.ErrAppTokenMissing,
+				}
+			}
+		} else {
+			prepareNativeLoginTokens(state, ch.state.Tokens)
+			ch.state.Clear()
+			ch.state = state
+			appSession.Clear()
+			appSession = state.AppTokenSession()
+			err = ch.client.FetchRequiredTokens(ctx, state)
+			if errors.Is(err, applenative.ErrAppTokenMissing) && canFallbackToDirectPET(ch.state) {
+				err = nil
+			}
+			if err == nil {
+				if cpErr := checkpointRoot(true); cpErr != nil {
+					return NativeAuthResult{}, cpErr
+				}
+			}
+		}
+	} else if errors.Is(err, applenative.ErrAppTokenMissing) && canFallbackToDirectPET(ch.state) {
+		err = nil
+	}
+	if err != nil {
+		return abortWithRisk(err)
+	}
+	if err := checkpointRoot(false); err != nil {
+		return NativeAuthResult{}, err
+	}
+	headers, err := ch.client.Headers(ctx)
+	if err != nil {
+		return NativeAuthResult{}, err
+	}
+	if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
+		return NativeAuthResult{}, paceErr
+	}
+	state := ch.state
+	account := ch.account
+	appleID := accountAppleLoginID(account)
+	delegate, err := s.loginNativeDelegates(ctx, account, state, ch.transport, headers, ch.client)
+	var bootstrappedMailbox string
+	nativeMailboxNeedsBridge := false
+	if err == nil {
+		if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
+			return NativeAuthResult{}, paceErr
+		}
+		claimedMail, nativeMailErr := s.bootstrapFirstICloudMailboxNatively(ctx, account, state, ch.transport, headers, &delegate)
+		if nativeMailErr == nil {
+			bootstrappedMailbox = claimedMail
+		} else if errors.Is(nativeMailErr, applenative.ErrNativeSetupBridgeRequired) {
+			nativeMailboxNeedsBridge = true
+		} else {
+			slog.WarnContext(ctx, "apple_native_first_mailbox_native_failed",
+				"account_id", account.ID, "error", nativeMailErr.Error())
+			err = nativeMailErr
+		}
+	}
+	if ((!isHardwareQualificationUnsupportedError(err) && isUnsupportedDeviceDelegateError(err)) || nativeMailboxNeedsBridge) && s.icloudMailBridge() != nil {
+		if len(plainPassword) == 0 && ch.passwordBox != "" && s.cipher != nil {
+			if dec, decErr := s.cipher.DecryptNativeChallengePassword(ch.passwordBinding(), ch.passwordBox); decErr == nil {
+				plainPassword = dec
+			}
+		}
+		if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
+			return NativeAuthResult{}, paceErr
+		}
+		bootDelegate, claimedMail, bootErr := s.bootstrapFirstICloudMailboxForNativeLogin(
+			ctx, ch.adminID, account, state, ch.transport, headers, ch.client, plainPassword,
+		)
+		if bootErr == nil {
+			delegate = bootDelegate
+			bootstrappedMailbox = claimedMail
+			err = nil
+		} else if stopDelegateActivation(bootErr) {
+			err = bootErr
+		} else {
+			var appleOp, appleServiceCode string
+			var appleStatus int
+			var appleErr *apple.Error
+			if errors.As(bootErr, &appleErr) && appleErr != nil {
+				appleOp = appleErr.Op
+				appleStatus = appleErr.StatusCode
+				appleServiceCode = appleErr.ServiceCode
+			}
+			slog.WarnContext(ctx, "apple_native_first_mailbox_bootstrap_failed",
+				"account_id", account.ID,
+				"error", bootErr.Error(),
+				"apple_op", appleOp,
+				"apple_status", appleStatus,
+				"apple_service_code", appleServiceCode)
+		}
+	}
+	if errors.Is(err, applenative.ErrDelegateRejected) && !isUnsupportedDeviceDelegateError(err) {
+		if repairBridge := s.accountRepairBridge(); repairBridge != nil {
+			if len(plainPassword) == 0 && ch.passwordBox != "" && s.cipher != nil {
+				if dec, decErr := s.cipher.DecryptNativeChallengePassword(ch.passwordBinding(), ch.passwordBox); decErr == nil {
+					plainPassword = dec
+				}
+			}
+			if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
+				return NativeAuthResult{}, paceErr
+			}
+			if accepted, termsErr := repairBridge.BridgeAcceptTermsPre2FA(ctx, account.ID, string(plainPassword), riskRegion, ""); termsErr == nil && accepted {
+				if freshHeaders, hErr := ch.client.Headers(ctx); hErr == nil {
+					var retryErr error
+					delegate, retryErr = s.loginNativeDelegates(ctx, account, state, ch.transport, freshHeaders, ch.client)
+					if retryErr == nil {
+						err = nil
+					} else {
+						err = applenative.PreferDelegateError(err, retryErr)
+					}
+				} else if stopDelegateActivation(hErr) {
+					err = hErr
+				}
+			} else if stopDelegateActivation(termsErr) {
+				err = termsErr
+			} else if termsErr != nil {
+				slog.WarnContext(ctx, "apple_native_pre2fa_terms_bridge_failed",
+					"account_id", account.ID,
+					"stage", "delegate_rejected",
+					"error_category", post2FAFailureSummary(termsErr))
+			}
+		}
+	}
+	if err != nil {
+		if code := applenative.DelegateDiagnosticCode(err); code != "" {
+			if saveErr := s.checkpointVerifiedNativeRoot(ctx, ch, code); saveErr != nil {
+				s.RecordAccountRiskOutcome(ctx, ch.account, riskRegion, err)
+				return NativeAuthResult{}, saveErr
+			}
+		}
+		return abortWithRisk(err)
+	}
+	now := s.now()
+	secrets := domain.NativeSessionSecrets{
+		AppleID: appleID, ADSID: state.ADSID, DSID: delegate.DSID, MMEAuthToken: delegate.MMEAuthToken,
+		CloudKitToken: delegate.CloudKitToken, GSTokens: maps.Clone(state.Tokens), GSACookies: ch.client.Cookies(),
+		ServiceDataURLs: delegate.ServiceDataURLs,
+		DelegateProfile: "iosbuddy", AuthenticatedAt: now, UpdatedAt: now,
+	}
+	if appSession.IdentityToken != "" {
+		secrets.GSAAppSession = &appSession
+	}
+	inferredRegion := secrets.AuthoritativeRegion()
+	ciphertext, err := s.cipher.EncryptNativeSession(account.ID, secrets, appleID)
+	clear(secrets.GSTokens)
+	if err != nil {
+		return NativeAuthResult{}, err
+	}
+	if err := s.publishNativeLoginSession(ctx, ch, domain.NativeSession{
+		AccountID: account.ID, AccountEmail: account.Email, AppleID: appleID, Status: "authenticated", HasMMEToken: true, HasFamilyToken: state.Tokens[applenative.TokenFamily] != "",
+		DelegateProfile: "iosbuddy", SessionCiphertext: ciphertext, AuthenticatedAt: &now, LastValidatedAt: &now,
+	}); err != nil {
+		return NativeAuthResult{}, err
+	}
+	s.syncNativeAuthoritativeRegion(ctx, account.ID, inferredRegion)
+	if bootstrappedMailbox != "" {
+		s.promoteAccountNativeMailTransportBestEffort(ctx, account)
+	}
+	fusionPassword := plainPassword
+	var decryptedFusionPassword []byte
+	if len(fusionPassword) == 0 && ch.passwordBox != "" && s.cipher != nil {
+		if dec, decErr := s.cipher.DecryptNativeChallengePassword(ch.passwordBinding(), ch.passwordBox); decErr == nil {
+			decryptedFusionPassword = dec
+			defer clear(decryptedFusionPassword)
+			fusionPassword = decryptedFusionPassword
+		}
+	}
+	s.fuseAutoLoginAfterNativeAuth(ctx, account, inferredRegion, fusionPassword, ch.onboarding)
+	_, _ = s.promotePendingDeviceOnboardAutoLogin(ctx, account.ID)
+	status, err := s.GetAccountNativeStatus(ctx, account.ID)
+	if err != nil {
+		return NativeAuthResult{}, err
+	}
+	result := ch.result()
+	result.Status, result.Session = "authenticated", &status
+	result.ChallengeID, result.ExpiresAt = "", nil
+	return result, nil
+}
+
+func (s *Service) fuseAutoLoginAfterNativeAuth(ctx context.Context, account domain.Account, inferredRegion string, rawPassword []byte, onboarding bool) {
+	if onboarding || s.cipher == nil || strings.TrimSpace(string(rawPassword)) == "" {
+		return
+	}
+	acc, err := s.repo.GetAccount(ctx, account.ID)
+	if err != nil || domain.NormalizeMailboxType(acc.MailboxType) != domain.MailboxTypeICloud {
+		return
+	}
+	repo, ok := s.repo.(deviceFirstRepository)
+	if !ok {
+		return
+	}
+	localStatus, err := s.GetLocalDeviceStatus(ctx, acc.ID)
+	if err != nil {
+		return
+	}
+	if !localStatus.LocalCodeEligible && localStatus.NativeSessionStatus == "authenticated" {
+		if _, migErr := s.MigrateLegacyTrustedDevice(ctx, acc.ID); migErr == nil {
+			if refreshed, refreshErr := s.GetLocalDeviceStatus(ctx, acc.ID); refreshErr == nil {
+				localStatus = refreshed
+			}
+		}
+	}
+	if !localStatus.LocalCodeEligible || localStatus.NativeSessionStatus != "authenticated" {
+		return
+	}
+	region := strings.TrimSpace(inferredRegion)
+	if region != "cn" && region != "global" {
+		region = strings.TrimSpace(s.resolveAccountNativeRegion(ctx, acc.ID))
+	}
+	if region != "cn" {
+		region = "global"
+	}
+	notify := false
+	_ = s.withAccountLock(ctx, acc.ID, func() error {
+		existing, err := repo.GetAccountAutoLoginConfig(ctx, acc.ID)
+		switch {
+		case errors.Is(err, store.ErrNotFound) || errors.Is(err, sql.ErrNoRows):
+			creds := secure.AccountAutoLoginCredentials{
+				Password:             string(rawPassword),
+				CodeSource:           domain.AutoLoginCodeSourceTrustedDeviceLocal,
+				WebChannelPolicy:     domain.AutoLoginWebChannelPolicyOnDemand,
+				DeviceOnboardPending: false,
+			}
+			defer func() { creds = secure.AccountAutoLoginCredentials{} }()
+			box, encErr := s.cipher.EncryptAccountAutoLoginV2(acc.ID, accountAppleLoginID(acc), creds)
+			if encErr != nil {
+				return encErr
+			}
+			cfg := domain.AccountAutoLoginConfig{
+				AccountID:             acc.ID,
+				Enabled:               acc.Enabled,
+				Region:                region,
+				CodeSource:            domain.AutoLoginCodeSourceTrustedDeviceLocal,
+				CredentialsCiphertext: box,
+				Revision:              0,
+			}
+			if saveErr := repo.UpdateAccountAutoLoginConfig(ctx, cfg); saveErr != nil {
+				return saveErr
+			}
+			notify = true
+			return nil
+		case err != nil:
+			return err
+		}
+		if domain.NormalizeAutoLoginCodeSource(existing.CodeSource) != domain.AutoLoginCodeSourceTrustedDeviceLocal || existing.CredentialsCiphertext == "" {
+			return nil
+		}
+		creds, decErr := s.cipher.DecryptAccountAutoLoginV2(acc.ID, accountAppleLoginID(acc), existing.CredentialsCiphertext)
+		if decErr != nil {
+			return nil
+		}
+		defer func() { creds = secure.AccountAutoLoginCredentials{} }()
+		if creds.DeviceOnboardPending {
+			creds.Password = string(rawPassword)
+			creds.DeviceOnboardPending = false
+			if creds.WebChannelPolicy == "" {
+				creds.WebChannelPolicy = domain.AutoLoginWebChannelPolicyOnDemand
+			}
+			box, encErr := s.cipher.EncryptAccountAutoLoginV2(acc.ID, accountAppleLoginID(acc), creds)
+			if encErr != nil {
+				return encErr
+			}
+			if acc.Enabled {
+				existing.Enabled = true
+			}
+			existing.Region = region
+			existing.CredentialsCiphertext = box
+			if saveErr := repo.UpdateAccountAutoLoginConfig(ctx, existing); saveErr != nil {
+				return saveErr
+			}
+			notify = acc.Enabled
+			return nil
+		}
+		if (existing.Enabled || !acc.Enabled) && strings.TrimSpace(creds.Password) == "" {
+			creds.Password = string(rawPassword)
+			box, encErr := s.cipher.EncryptAccountAutoLoginV2(acc.ID, accountAppleLoginID(acc), creds)
+			if encErr != nil {
+				return encErr
+			}
+			existing.CredentialsCiphertext = box
+			if saveErr := repo.UpdateAccountAutoLoginConfig(ctx, existing); saveErr != nil {
+				return saveErr
+			}
+			notify = true
+			return nil
+		}
+		return nil
+	})
+	if notify {
+		s.notifyOnboardAutoLogin(acc.ID)
+	}
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+func (s *Service) markChallengeSyncDeviceRegistration(accountID int64, challengeID string) {
+	s.challengeMu.Lock()
+	defer s.challengeMu.Unlock()
+	if ch := s.challenges[accountID]; ch != nil && ch.id == challengeID {
+		ch.syncDeviceRegistration = true
+	}
+}
+
+func (s *Service) isChallengeSyncDeviceRegistration(accountID int64, challengeID string) bool {
+	s.challengeMu.Lock()
+	defer s.challengeMu.Unlock()
+	if ch := s.challenges[accountID]; ch != nil && ch.id == challengeID {
+		return ch.syncDeviceRegistration
+	}
+	return false
+}
+
+func (s *Service) trySyncDeviceCredentialsInPlace(ctx context.Context, accountID int64) (NativeAuthResult, bool) {
+	sess, err := s.repo.GetNativeSession(ctx, accountID)
+	if err != nil || sess.Status != "authenticated" {
+		return NativeAuthResult{}, false
+	}
+	aps, err := s.repo.GetAppleAPSDevice(ctx, accountID)
+	if err != nil || !aps.Enabled || !aps.CertNotAfter.After(s.now()) {
+		return NativeAuthResult{}, false
+	}
+	regRes, regErr := s.registerTrustedDeviceOnce(ctx, accountID, aps.DeviceName, false)
+	if regErr != nil || !regRes.Registered || regRes.deviceListErr != nil {
+		return NativeAuthResult{}, false
+	}
+	status, statusErr := s.GetAccountNativeStatus(ctx, accountID)
+	if statusErr != nil || status.Status != "authenticated" || !status.HasDeviceToken {
+		return NativeAuthResult{}, false
+	}
+	return NativeAuthResult{
+		Status:                  "authenticated",
+		Session:                 &status,
+		DeviceCredentialsSynced: true,
+		TrustedPhones:           []applenative.TrustedPhone{},
+		TrustedDeviceNames:      []string{},
+	}, true
+}
+
+func (s *Service) recordAccountLockedOnExpiredNativeSession(ctx context.Context, account domain.Account) {
+	s.RecordAccountRiskOutcome(ctx, account, "", applenative.ErrAccountLocked)
+	_ = s.withAccountLock(ctx, account.ID, func() error {
+		cur, err := s.repo.GetNativeSession(ctx, account.ID)
+		if err != nil || cur.Status == "authenticated" || cur.LastErrorCode == applenative.ErrAccountLocked.Error() {
+			return nil
+		}
+		updated := cur
+		updated.LastErrorCode = applenative.ErrAccountLocked.Error()
+		return s.saveNativeSessionCAS(ctx, cur.SessionCiphertext, updated, proxyRevision(account))
+	})
+}
+
+func (s *Service) syncExistingAPSDeviceAfterNativeLogin(ctx context.Context, accountID int64, result *NativeAuthResult) {
+	if result == nil || result.Status != "authenticated" {
+		return
+	}
+	aps, err := s.repo.GetAppleAPSDevice(ctx, accountID)
+	if err != nil || !aps.Enabled || !aps.CertNotAfter.After(s.now()) {
+		return
+	}
+	regRes, regErr := s.registerTrustedDeviceOnce(ctx, accountID, aps.DeviceName, false)
+	if regErr != nil {
+		slog.WarnContext(ctx, "native_login_post_sync_device", "account_id", accountID, "error", regErr.Error())
+		result.DeviceSyncWarning = "原生管理凭据已补全，本机推送登记待稍后在受信任设备页重试同步"
+	} else {
+		result.DeviceCredentialsSynced = regRes.Registered
+	}
+	if status, statusErr := s.GetAccountNativeStatus(ctx, accountID); statusErr == nil {
+		result.Session = &status
+	}
+}

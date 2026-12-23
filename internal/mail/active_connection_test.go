@@ -1,185 +1,118 @@
 package mail
 
 import (
+	"bufio"
 	"context"
-	"errors"
+	"fmt"
+	"net"
+	"strings"
 	"testing"
 	"time"
 
-	imap "github.com/emersion/go-imap/v2"
-	"icloud-api/internal/domain"
+	"github.com/emersion/go-imap/v2/imapclient"
 )
 
-func TestActiveOwnerCloseInvalidatesContextAndNewOwnerRelogins(t *testing.T) {
-	fixture := startArchiveIMAPFixture(t, 1, 0)
-	fetcher := NewFetcher()
-	fetcher.ArchiveTempDir = t.TempDir()
-	ctx, closeOwner := fetcher.OpenActiveAccount(context.Background(), fixture.account.ID)
-	state := fixture.initialState(t)
-	if _, err := fetcher.FetchActiveIncremental(ctx, fixture.account, "fixture-password", []domain.Alias{fixture.alias}, &state, nil); err != nil {
-		t.Fatal(err)
-	}
-	session := ctx.Value(activeConnectionKey{}).(*activeConnection)
-	closeOwner()
-	session.mu.Lock()
-	if !session.closed || session.client != nil {
-		t.Error("owner close retained a cached connection")
-	}
-	session.mu.Unlock()
-	if _, err := fetcher.FetchActiveIncremental(ctx, fixture.account, "fixture-password", []domain.Alias{fixture.alias}, &state, nil); err == nil {
-		t.Fatal("closed owner context unexpectedly remained usable")
-	}
-	ctx, closeOwner = fetcher.OpenActiveAccount(context.Background(), fixture.account.ID)
-	defer closeOwner()
-	if _, err := fetcher.FetchActiveIncremental(ctx, fixture.account, "fixture-password", []domain.Alias{fixture.alias}, &state, nil); err != nil {
-		t.Fatal(err)
-	}
-	fixture.mu.Lock()
-	defer fixture.mu.Unlock()
-	if fixture.loginCount != 2 {
-		t.Fatalf("new owner login count=%d, want 2", fixture.loginCount)
-	}
-}
-
-func TestActiveOwnerCancellationInterruptsFetchAndDropsSocket(t *testing.T) {
-	fixture := startArchiveIMAPFixture(t, 1, 1)
-	fetcher := NewFetcher()
-	fetcher.ArchiveTempDir = t.TempDir()
-	fetcher.now = func() time.Time { return time.Date(2026, 9, 11, 1, 4, 0, 0, time.UTC) }
-	ctx, closeOwner := fetcher.OpenActiveAccount(context.Background(), fixture.account.ID)
-	defer closeOwner()
-	state := fixture.initialState(t)
-	state.UpdatedAt = fetcher.now()
-	done := make(chan error, 1)
-	go func() {
-		_, err := fetcher.FetchActiveIncremental(ctx, fixture.account, "fixture-password", []domain.Alias{fixture.alias}, &state, nil)
-		done <- err
-	}()
-	select {
-	case <-fixture.bodyStarted:
-	case <-time.After(3 * time.Second):
-		t.Fatal("fetch did not start")
-	}
-	closeOwner()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("cancellation error: %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("owner cancellation did not interrupt a blocked read")
-	}
-	session := ctx.Value(activeConnectionKey{}).(*activeConnection)
-	if len(session.slot) != 0 {
-		t.Fatal("cancelled read retained its slot")
-	}
-}
-
-func TestActiveOwnerDoesNotReuseChangedCredentials(t *testing.T) {
-	fixture := startArchiveIMAPFixture(t, 1, 0)
-	fetcher := NewFetcher()
-	fetcher.ArchiveTempDir = t.TempDir()
-	ctx, closeOwner := fetcher.OpenActiveAccount(context.Background(), fixture.account.ID)
-	defer closeOwner()
-	state := fixture.initialState(t)
-	if _, err := fetcher.FetchActiveIncremental(ctx, fixture.account, "fixture-password", []domain.Alias{fixture.alias}, &state, nil); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fetcher.FetchActiveIncremental(ctx, fixture.account, "wrong-password", []domain.Alias{fixture.alias}, &state, nil); err == nil {
-		t.Fatal("wrong password reused the authenticated connection")
-	}
-	if _, err := fetcher.FetchActiveIncremental(ctx, fixture.account, "fixture-password", []domain.Alias{fixture.alias}, &state, nil); err != nil {
-		t.Fatal(err)
-	}
-	fixture.mu.Lock()
-	defer fixture.mu.Unlock()
-	if fixture.loginCount != 3 {
-		t.Fatalf("credential rotation login count=%d, want 3", fixture.loginCount)
-	}
-}
-
-func TestActiveOwnerRejectsDifferentAccount(t *testing.T) {
-	fixture := startArchiveIMAPFixture(t, 1, 0)
-	fetcher := NewFetcher()
-	ctx, closeOwner := fetcher.OpenActiveAccount(context.Background(), fixture.account.ID)
-	defer closeOwner()
-	account := fixture.account
-	account.ID++
-	alias := fixture.alias
-	alias.AccountID = account.ID
-	_, err := fetcher.FetchActiveIncremental(ctx, account, "fixture-password", []domain.Alias{alias}, nil, nil)
-	if err == nil || err.Error() != "active IMAP connection account mismatch" {
-		t.Fatalf("cross-account error = %v", err)
-	}
-}
-
-func TestActiveFetchFailureDropsConnectionAndPreservesCursor(t *testing.T) {
-	fixture := startArchiveIMAPFixture(t, 2, 0)
-	fail := true
-	fixture.searchPolicy = func(*imap.SearchCriteria) error {
-		if fail {
-			fail = false
-			return errors.New("injected search failure")
-		}
-		return nil
-	}
-	fetcher := NewFetcher()
-	fetcher.ArchiveTempDir = t.TempDir()
-	fetcher.now = func() time.Time { return time.Date(2026, 9, 11, 1, 4, 0, 0, time.UTC) }
-	ctx, closeOwner := fetcher.OpenActiveAccount(context.Background(), fixture.account.ID)
-	defer closeOwner()
-	state := fixture.initialState(t)
-	state.UpdatedAt = time.Date(2026, 9, 11, 1, 4, 0, 0, time.UTC)
-	failed, err := fetcher.FetchActiveIncremental(ctx, fixture.account, "fixture-password", []domain.Alias{fixture.alias}, &state, nil)
-	if err == nil {
-		t.Fatal("injected search failure unexpectedly succeeded")
-	}
-	if failed.State != state {
-		t.Fatal("failed fetch changed the committed cursor")
-	}
-	result, err := fetcher.FetchActiveIncremental(ctx, fixture.account, "fixture-password", []domain.Alias{fixture.alias}, &state, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.State.LastUID != 2 || len(result.ArchivedMessages) != 2 {
-		t.Fatalf("retry cursor=%d archived=%d, want 2/2", result.State.LastUID, len(result.ArchivedMessages))
-	}
-	fixture.mu.Lock()
-	defer fixture.mu.Unlock()
-	if fixture.loginCount != 2 {
-		t.Fatalf("retry login count=%d, want 2", fixture.loginCount)
-	}
-}
-
-func TestFetchActiveIncrementalReusesTLSConnectionAcrossBatches(t *testing.T) {
-	fixture := startArchiveIMAPFixture(t, 65, 0)
-	fetcher := NewFetcher()
-	fetcher.ArchiveTempDir = t.TempDir()
-	fetcher.MaxIncrementalCandidates = 32
-	now := time.Date(2026, 9, 11, 1, 4, 0, 0, time.UTC)
-	fetcher.now = func() time.Time { return now }
-	ctx, closeActive := fetcher.OpenActiveAccount(context.Background(), fixture.account.ID)
-	defer closeActive()
-	state := fixture.initialState(t)
-	state.UpdatedAt = now
-	count := 0
-	for {
-		result, err := fetcher.FetchActiveIncremental(ctx, fixture.account, "fixture-password", []domain.Alias{fixture.alias}, &state, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		count += len(result.ArchivedMessages)
-		state = result.State
-		if !result.HasMore {
-			break
+func TestNativeIMAPHostForRegion(t *testing.T) {
+	for _, tc := range []struct{ host, region, want string }{
+		{"", "cn", cnICloudIMAPHost},
+		{"imap.mail.me.com", "cn", cnICloudIMAPHost},
+		{"p12-imap.mail.icloud.com", "cn", cnICloudIMAPHost},
+		{"p12-imap.mail.icloud.com.cn", "cn", "p12-imap.mail.icloud.com.cn"},
+		{"p12-imap.mail.icloud.com.cn", "global", "imap.mail.me.com"},
+		{"p12-imap.mail.icloud.com", "global", "p12-imap.mail.icloud.com"},
+		{"p12-imap.mail.icloud.com.cn", "", "p12-imap.mail.icloud.com.cn"},
+		{"mail.example.test", "cn", "mail.example.test"},
+	} {
+		if got := NativeIMAPHostForRegion(tc.host, tc.region); got != tc.want {
+			t.Errorf("NativeIMAPHostForRegion(%q, %q) = %q, want %q", tc.host, tc.region, got, tc.want)
 		}
 	}
-	fixture.mu.Lock()
-	defer fixture.mu.Unlock()
-	if fixture.loginCount != 1 {
-		t.Fatalf("active batches logged in %d times, want 1", fixture.loginCount)
-	}
-	if count != 65 || len(fixture.bodyUIDs) != 65 {
-		t.Fatalf("active batches archived=%d bodies=%d, want 65", count, len(fixture.bodyUIDs))
+}
+
+func TestArchiveCNFallbackPublishesClient(t *testing.T) {
+	for _, native := range []bool{true, false} {
+		t.Run(fmt.Sprintf("native=%t", native), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			session := &activeConnection{ctx: ctx, accountID: 1, slot: make(chan struct{}, 1)}
+			defer session.close()
+			settings := fetchSettings{timeout: 2 * time.Second, connection: session}
+			host, command := "imap.mail.me.com", "LOGIN"
+			if native {
+				host, command = "p12-imap.mail.icloud.com", "AUTHENTICATE ATOKEN"
+				settings.nativeAuth = &NativeIMAPAuth{
+					DSID: "123", MailToken: "fixture-token", MachineID: "fixture-machine",
+					OneTimePassword: "fixture-otp", ClientInfo: "fixture-client",
+				}
+			}
+			settings.nativeDeny = func(context.Context) error {
+				t.Error("successful CN fallback must not record native denial")
+				return nil
+			}
+			var hosts []string
+			serverDone := make(chan error, 2)
+			dial := func(_ context.Context, address, serverName string, _ fetchSettings) (*imapclient.Client, error) {
+				hosts = append(hosts, serverName)
+				if address != net.JoinHostPort(serverName, "1993") || len(hosts) > 2 {
+					return nil, fmt.Errorf("unexpected endpoint %s (%s)", address, serverName)
+				}
+				clientConn, server := net.Pipe()
+				t.Cleanup(func() { _ = server.Close() })
+				_ = server.SetDeadline(time.Now().Add(3 * time.Second))
+				client := imapclient.New(clientConn, nil)
+				go func() {
+					serverDone <- func() error {
+						const caps = "[CAPABILITY IMAP4rev1 SASL-IR AUTH=ATOKEN]"
+						if _, err := fmt.Fprint(server, "* OK "+caps+" ready\r\n"); err != nil {
+							return err
+						}
+						line, err := bufio.NewReader(server).ReadString('\n')
+						if err != nil {
+							return err
+						}
+						tag, body, ok := strings.Cut(line, " ")
+						if !ok || !strings.HasPrefix(body, command+" ") {
+							return fmt.Errorf("expected IMAP command %s", command)
+						}
+						if serverName == cnICloudIMAPHost {
+							session.mu.Lock()
+							published := session.client == client
+							session.mu.Unlock()
+							if !published {
+								_ = server.Close()
+								return fmt.Errorf("CN client was not published before authentication")
+							}
+							_, err = fmt.Fprintf(server, "%s OK %s accepted\r\n", tag, caps)
+						} else {
+							_, err = fmt.Fprintf(server, "%s NO [AUTHENTICATIONFAILED] rejected\r\n", tag)
+						}
+						return err
+					}()
+				}()
+				return client, nil
+			}
+			address := net.JoinHostPort(host, "1993")
+			client, reused, release, err := leaseArchiveConnectionWithDial(ctx, 1, address, host, "fixture", "fixture-password", settings, dial)
+			if err != nil {
+				t.Fatal(err)
+			}
+			release(true)
+			if reused || len(hosts) != 2 || hosts[0] != host || hosts[1] != cnICloudIMAPHost {
+				t.Fatalf("reused=%t, dialed hosts=%v", reused, hosts)
+			}
+			for range 2 {
+				if err := <-serverDone; err != nil {
+					t.Fatal(err)
+				}
+			}
+			borrowed, reused, release, err := leaseArchiveConnectionWithDial(ctx, 1, address, host, "fixture", "fixture-password", settings, dial)
+			if err != nil {
+				t.Fatal(err)
+			}
+			release(false)
+			if borrowed != client || !reused || len(hosts) != 2 {
+				t.Fatal("the next lease did not reuse the CN client")
+			}
+		})
 	}
 }

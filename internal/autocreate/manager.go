@@ -35,8 +35,13 @@ const (
 	// appleRateLimitCooldown is a conservative pause after explicit upstream throttling.
 	appleRateLimitCooldown = domain.AppleCreationRateLimitCooldown
 
-	defaultPollInterval                  = 5 * time.Second
+	// ScheduleCadenceVersion bumps whenever scheduling cadence semantics change
+	// so UpgradeCadence refreshes legacy plans once at startup.
+	ScheduleCadenceVersion = "23-per-hour-steady-v6"
+
+	defaultPollInterval                  = time.Second
 	defaultOverdueGrace                  = 2 * time.Minute
+	initialPlanLead                      = 30 * time.Second
 	terminalStatePersistTimeout          = 5 * time.Second
 	appleServiceCodeFingerprintHexLength = 16
 )
@@ -56,6 +61,9 @@ var (
 	// slot is recorded as failed and the opt-in is disabled to prevent further
 	// remote creation attempts.
 	ErrCapacityReached = errors.New("automatic alias capacity reached")
+	// ErrSelfHealIsolated tells the automatic creation worker to defer the
+	// current slot while the account is isolated by account_self_heal.
+	ErrSelfHealIsolated = errors.New("ACCOUNT_SELF_HEAL_ISOLATED")
 )
 
 // Repository is the persistence boundary for an automatic alias schedule.
@@ -70,6 +78,7 @@ type Repository interface {
 	ListDueAliasCreationSchedules(context.Context, time.Time) ([]domain.AliasCreationSchedule, error)
 	EnableAliasCreation(context.Context, int64, []time.Time, time.Time) error
 	DisableAliasCreation(context.Context, int64, time.Time) error
+	StopAliasCreationIfFull(context.Context, int64, time.Time) (bool, error)
 	RescheduleAliasCreation(context.Context, int64, time.Time, []time.Time, time.Time) (bool, error)
 	ClaimAliasCreation(context.Context, int64, time.Time, []time.Time, time.Time) (bool, error)
 	RecordAliasCreationSuccess(context.Context, int64, time.Time, string) error
@@ -83,6 +92,10 @@ type Creator func(context.Context, int64) (domain.Alias, error)
 // Availability reads local session state only; it must not probe Apple.
 type ChannelAvailability func(context.Context, int64) (domain.CreationChannelAvailability, error)
 
+// CreationGuard checks anti-ban panic stop, risk freeze, or egress breaker
+// state before claiming or executing an automatic alias creation slot.
+type CreationGuard func(context.Context, int64) error
+
 func WithChannelAvailability(read ChannelAvailability) Option {
 	return func(m *Manager) error {
 		if read == nil {
@@ -93,8 +106,28 @@ func WithChannelAvailability(read ChannelAvailability) Option {
 	}
 }
 
-// RandomSource is deliberately small so tests can provide a deterministic
-// source. It is used for scheduling only, not for credentials or security.
+func WithCreationGuard(guard CreationGuard) Option {
+	return func(m *Manager) error {
+		if guard == nil {
+			return errors.New("creation guard is required")
+		}
+		m.creationGuard = guard
+		return nil
+	}
+}
+
+func (m *Manager) SetCreationGuard(guard CreationGuard) {
+	if m == nil {
+		return
+	}
+	m.creationGuard = guard
+}
+
+func (m *Manager) SetEgressRouteResolver(resolve func(context.Context, int64) (string, error)) {
+	m.egressRoute = resolve
+}
+
+// RandomSource supplies randomness for scheduling only.
 type RandomSource interface {
 	IntN(int) int
 }
@@ -105,86 +138,6 @@ type WaitFunc func(context.Context, time.Duration) bool
 
 // Option configures a Manager.
 type Option func(*Manager) error
-
-// WithClock injects the source of UTC wall-clock time.
-func WithClock(clock func() time.Time) Option {
-	return func(manager *Manager) error {
-		if clock == nil {
-			return errors.New("clock is required")
-		}
-		manager.clock = clock
-		return nil
-	}
-}
-
-// WithRandom injects the scheduling random source.
-func WithRandom(source RandomSource) Option {
-	return func(manager *Manager) error {
-		if source == nil {
-			return errors.New("random source is required")
-		}
-		manager.random = source
-		return nil
-	}
-}
-
-// WithRandomFunc is a convenience adapter for tests and small integrations.
-func WithRandomFunc(source func(int) int) Option {
-	if source == nil {
-		return func(*Manager) error { return errors.New("random function is required") }
-	}
-	return WithRandom(randomFunc(source))
-}
-
-type randomFunc func(int) int
-
-func (f randomFunc) IntN(n int) int { return f(n) }
-
-// WithWait injects the wait primitive used by Run.
-func WithWait(wait WaitFunc) Option {
-	return func(manager *Manager) error {
-		if wait == nil {
-			return errors.New("wait function is required")
-		}
-		manager.wait = wait
-		return nil
-	}
-}
-
-// WithPollInterval changes how often Run asks the repository for due work.
-// A zero or negative interval is rejected because it would create a busy loop.
-func WithPollInterval(interval time.Duration) Option {
-	return func(manager *Manager) error {
-		if interval <= 0 {
-			return errors.New("poll interval must be positive")
-		}
-		manager.pollInterval = interval
-		return nil
-	}
-}
-
-// WithOverdueGrace controls how late a planned slot may be executed. A slot
-// later than this grace is skipped and a fresh cycle is anchored at now.
-func WithOverdueGrace(grace time.Duration) Option {
-	return func(manager *Manager) error {
-		if grace < 0 {
-			return errors.New("overdue grace must not be negative")
-		}
-		manager.overdueGrace = grace
-		return nil
-	}
-}
-
-// WithConcurrency limits accounts processed by one polling cycle.
-func WithConcurrency(n int) Option {
-	return func(m *Manager) error {
-		if n < 1 || n > 16 {
-			return errors.New("concurrency must be between 1 and 16")
-		}
-		m.concurrency = n
-		return nil
-	}
-}
 
 // Manager owns the in-process polling loop. Durability and cross-process
 // coordination are provided by Repository's compare-and-swap methods.
@@ -200,8 +153,17 @@ type Manager struct {
 	overdueGrace        time.Duration
 	concurrency         int
 	randomMu            sync.Mutex
+	inFlightMu          sync.Mutex
+	inFlight            map[int64]struct{}
+	workerSem           chan struct{}
+	workerWG            sync.WaitGroup
 	runSeq              atomic.Uint64
 	channelAvailability ChannelAvailability
+	creationGuard       CreationGuard
+	egressRoute         func(context.Context, int64) (string, error)
+	warmupMu            sync.RWMutex
+	warmupProvider      WarmupLimitProvider
+	warmupRecent        map[int64][]time.Time
 }
 
 type aliasCreationScheduleDiagnosticError struct {
@@ -239,6 +201,7 @@ func New(repo Repository, creator Creator, logger *slog.Logger, options ...Optio
 		pollInterval: defaultPollInterval,
 		overdueGrace: defaultOverdueGrace,
 		concurrency:  3,
+		inFlight:     make(map[int64]struct{}),
 	}
 	for _, option := range options {
 		if option == nil {
@@ -248,18 +211,21 @@ func New(repo Repository, creator Creator, logger *slog.Logger, options ...Optio
 			return nil, fmt.Errorf("configure alias creation manager: %w", err)
 		}
 	}
+	manager.workerSem = make(chan struct{}, max(1, manager.concurrency))
 	return manager, nil
 }
 
 // Run polls until ctx is canceled or the injected wait function returns false.
-// A poll handles each due schedule at most once; CAS in the repository makes
-// concurrent manager instances harmless.
+// Due schedules are dispatched asynchronously per account so one slow RPC never
+// stalls the polling cadence for other accounts; Run waits for active workers
+// before returning.
 func (m *Manager) Run(ctx context.Context) {
 	if m == nil || ctx == nil {
 		return
 	}
+	defer m.workerWG.Wait()
 	for ctx.Err() == nil {
-		m.runDue(ctx)
+		m.dispatchDue(ctx)
 		if ctx.Err() != nil || !m.wait(ctx, m.pollInterval) {
 			return
 		}
@@ -275,7 +241,7 @@ func (m *Manager) UpgradeCadence(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
-	return upgrader.UpgradeAliasCreationCadence(ctx, "23-per-hour-channel-19-4-v5", m.now(), m.newPlan)
+	return upgrader.UpgradeAliasCreationCadence(ctx, ScheduleCadenceVersion, m.now(), m.newInitialPlan)
 }
 
 // GetSchedule returns a persisted schedule. An absent row means the feature
@@ -310,6 +276,15 @@ func (m *Manager) SetEnabled(ctx context.Context, accountID int64, enabled bool)
 	}
 	current, err := m.repo.GetAliasCreationSchedule(ctx, accountID)
 	if err == nil && current.Enabled == enabled {
+		if enabled {
+			stopped, stopErr := m.repo.StopAliasCreationIfFull(ctx, accountID, m.now())
+			if stopErr != nil {
+				return domain.AliasCreationSchedule{}, stopErr
+			}
+			if stopped {
+				return domain.AliasCreationSchedule{}, ErrCapacityReached
+			}
+		}
 		return current, nil
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -317,7 +292,7 @@ func (m *Manager) SetEnabled(ctx context.Context, accountID int64, enabled bool)
 	}
 	now := m.now()
 	if enabled {
-		planned, planErr := m.newPlan(now)
+		planned, planErr := m.newInitialPlan(now)
 		if planErr != nil {
 			return domain.AliasCreationSchedule{}, planErr
 		}
@@ -330,7 +305,19 @@ func (m *Manager) SetEnabled(ctx context.Context, accountID int64, enabled bool)
 	return m.GetSchedule(ctx, accountID)
 }
 
-func (m *Manager) runDue(ctx context.Context) {
+func (m *Manager) ensureAsyncState() {
+	m.inFlightMu.Lock()
+	if m.inFlight == nil {
+		m.inFlight = make(map[int64]struct{})
+	}
+	if m.workerSem == nil {
+		m.workerSem = make(chan struct{}, max(1, m.concurrency))
+	}
+	m.inFlightMu.Unlock()
+}
+
+func (m *Manager) dispatchDue(ctx context.Context) {
+	m.ensureAsyncState()
 	now := m.now()
 	schedules, err := m.repo.ListDueAliasCreationSchedules(ctx, now)
 	if err != nil {
@@ -340,403 +327,48 @@ func (m *Manager) runDue(ctx context.Context) {
 		return
 	}
 	seen := make(map[int64]struct{}, len(schedules))
-	jobs := make(chan domain.AliasCreationSchedule)
-	workers := m.concurrency
-	if workers < 1 {
-		workers = 3
-	}
-	if workers > len(schedules) {
-		workers = len(schedules)
-	}
-	if workers == 0 {
-		return
-	}
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for i := 0; i < workers; i++ {
-		go func() {
-			defer wg.Done()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case s, ok := <-jobs:
-					if !ok {
-						return
-					}
-					m.processDue(ctx, s)
-				}
-			}
-		}()
-	}
 	for _, schedule := range schedules {
 		if ctx.Err() != nil {
-			break
+			return
 		}
 		if _, ok := seen[schedule.AccountID]; ok {
 			continue
 		}
 		seen[schedule.AccountID] = struct{}{}
+		m.inFlightMu.Lock()
+		if _, busy := m.inFlight[schedule.AccountID]; busy {
+			m.inFlightMu.Unlock()
+			continue
+		}
 		select {
-		case jobs <- schedule:
-		case <-ctx.Done():
-			break
-		}
-	}
-	close(jobs)
-	wg.Wait()
-}
-
-func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationSchedule) {
-	if !schedule.Enabled || schedule.AccountID < 1 || schedule.NextRunAt == nil {
-		return
-	}
-	expected := schedule.NextRunAt.UTC()
-	now := m.now()
-	if now.Before(expected) {
-		return
-	}
-	if now.Sub(expected) > m.overdueGrace {
-		planned, err := m.newPlan(now)
-		if err != nil {
-			m.logAutomaticScheduleError(ctx, schedule.AccountID, "build_overdue_schedule", domain.AliasCreationPhasePreparing, expected, err)
+		case m.workerSem <- struct{}{}:
+			m.inFlight[schedule.AccountID] = struct{}{}
+			m.workerWG.Add(1)
+		default:
+			m.inFlightMu.Unlock()
 			return
 		}
-		if _, err := m.repo.RescheduleAliasCreation(ctx, schedule.AccountID, expected, planned, now); err != nil {
-			if ctx.Err() != nil {
-				m.logAutomaticScheduleCancellation(ctx, schedule.AccountID, expected, now)
-			} else {
-				m.logAutomaticScheduleError(ctx, schedule.AccountID, "reschedule_overdue_schedule", domain.AliasCreationPhasePreparing, expected, err)
-			}
-		}
-		return
+		m.inFlightMu.Unlock()
+		go func(s domain.AliasCreationSchedule) {
+			defer func() {
+				m.inFlightMu.Lock()
+				delete(m.inFlight, s.AccountID)
+				m.inFlightMu.Unlock()
+				<-m.workerSem
+				m.workerWG.Done()
+			}()
+			m.processDue(ctx, s)
+		}(schedule)
 	}
-
-	if schedule.LastAttemptedAt != nil {
-		earliest := schedule.LastAttemptedAt.UTC().Add(MinimumInterval)
-		if now.Before(earliest) {
-			planned, err := m.shiftCurrentPlan(schedule, expected, earliest)
-			if err != nil {
-				m.logAutomaticScheduleError(ctx, schedule.AccountID, "build_minimum_interval_schedule", domain.AliasCreationPhasePreparing, expected, err)
-				return
-			}
-			if _, err := m.repo.RescheduleAliasCreation(ctx, schedule.AccountID, expected, planned, now); err != nil {
-				if ctx.Err() != nil {
-					m.logAutomaticScheduleCancellation(ctx, schedule.AccountID, expected, now)
-				} else {
-					m.logAutomaticScheduleError(ctx, schedule.AccountID, "reschedule_minimum_interval", domain.AliasCreationPhasePreparing, expected, err)
-				}
-			}
-			return
-		}
-	}
-
-	channels := domain.CreationChannelAvailability{AppleAccount: true, ICloudWeb: true}
-	if m.channelAvailability != nil {
-		var err error
-		channels, err = m.channelAvailability(ctx, schedule.AccountID)
-		if err != nil {
-			m.logAutomaticScheduleError(ctx, schedule.AccountID, "read_creation_channels", domain.AliasCreationPhasePreparing, expected, err)
-			return
-		}
-	}
-	slot := CreationsPerCycle - len(futurePlanIncludingCurrent(schedule.PlannedAt, expected))
-	claimAt := now
-	planned, err := m.planAfterClaim(schedule, expected, claimAt)
-	if err != nil {
-		m.logAutomaticScheduleError(ctx, schedule.AccountID, "build_next_schedule", domain.AliasCreationPhasePreparing, expected, err)
-		return
-	}
-	skipped := !channels.ICloudWeb || !channels.AppleAccount && !domain.WebOnlyCreationSlot(slot)
-	var claimed bool
-	if skipped {
-		claimed, err = m.repo.RescheduleAliasCreation(ctx, schedule.AccountID, expected, planned, claimAt)
-	} else {
-		claimed, err = m.repo.ClaimAliasCreation(ctx, schedule.AccountID, expected, planned, claimAt)
-	}
-	if err != nil {
-		if ctx.Err() == nil {
-			m.logAutomaticScheduleError(ctx, schedule.AccountID, "claim_schedule_slot", domain.AliasCreationPhasePreparing, expected, err)
-		} else {
-			m.logAutomaticScheduleCancellation(ctx, schedule.AccountID, expected, claimAt)
-		}
-		return
-	}
-	if !claimed {
-		return
-	}
-	// Creation needs the Web directory for identity validation and confirmation.
-	// Consume unused deadlines locally, keeping operator opt-in and slot order.
-	if skipped {
-		return
-	}
-	if gate, ok := m.repo.(interface {
-		PoolCreationAllowed(context.Context, int64) (bool, error)
-	}); ok {
-		allowed, err := gate.PoolCreationAllowed(ctx, schedule.AccountID)
-		if err != nil {
-			m.logAutomaticScheduleError(ctx, schedule.AccountID, "check_pool_inventory", domain.AliasCreationPhasePreparing, expected, err)
-			return
-		}
-		if !allowed {
-			return
-		}
-	}
-	// Claim time is persisted before the remote side effect. Re-read the clock
-	// after the CAS so database latency cannot leave the next deadline inside
-	// MinimumInterval of the post-claim start boundary.
-	attemptedAt := claimAt
-	actualAt := m.now()
-	flow := m.newAliasCreationFlow(actualAt)
-	var nextRunAt *time.Time
-	if len(planned) > 0 {
-		next := planned[0].UTC()
-		nextRunAt = &next
-	}
-	flow.markStarted()
-	startAttributes := aliasCreationTimingAttrs(expected, attemptedAt, nextRunAt)
-	startAttributes = append(startAttributes, slog.String("schedule_action", aliasCreationScheduleAction(false, nextRunAt)))
-	m.logAliasCreationFlow(
-		context.WithoutCancel(ctx),
-		slog.LevelDebug,
-		"自动创建隐私邮箱开始",
-		schedule.AccountID,
-		flow,
-		"run_started",
-		startAttributes...,
-	)
-	if ctx.Err() != nil {
-		m.logAliasCreationCancellationWithError(
-			context.WithoutCancel(ctx),
-			schedule.AccountID,
-			flow,
-			flow.currentStage(),
-			ctx.Err(),
-			expected,
-			attemptedAt,
-			nextRunAt,
-		)
-		return
-	}
-	if actualAt.After(attemptedAt) {
-		corrected, correctedPlan, correctionErr := m.correctPlanAfterClaim(ctx, schedule.AccountID, planned, actualAt)
-		if correctionErr != nil || !corrected {
-			if ctx.Err() != nil {
-				m.logAliasCreationCancellationWithError(
-					context.WithoutCancel(ctx),
-					schedule.AccountID,
-					flow,
-					flow.currentStage(),
-					ctx.Err(),
-					expected,
-					attemptedAt,
-					nextRunAt,
-				)
-				return
-			}
-			correctionCause := error(errAliasCreationPlanConflict)
-			if correctionErr != nil {
-				correctionCause = fmt.Errorf("%w: %w", errAliasCreationPlanCorrection, correctionErr)
-			}
-			failureRecorded := true
-			if recordErr := m.repo.RecordAliasCreationFailure(ctx, schedule.AccountID, actualAt, aliasCreationErrorReason("AUTO_CREATE_PLAN_CORRECTION_FAILED")); recordErr != nil {
-				failureRecorded = false
-				m.logAliasCreationStateError(
-					ctx,
-					"记录自动创建间隔修正失败状态失败",
-					schedule.AccountID,
-					flow,
-					"record_plan_correction_failure",
-					recordErr,
-				)
-			}
-			m.logAliasCreationFailureWithOperation(
-				context.WithoutCancel(ctx),
-				schedule.AccountID,
-				flow,
-				domain.AliasCreationPhasePreparing,
-				"correct_schedule_after_claim",
-				correctionCause,
-				expected,
-				attemptedAt,
-				nextRunAt,
-				failureRecorded,
-				false,
-			)
-			return
-		}
-		planned = correctedPlan
-		attemptedAt = actualAt
-	}
-
-	nextRunAt = nil
-	if len(planned) > 0 {
-		next := planned[0].UTC()
-		nextRunAt = &next
-	}
-	flow.startedAt = attemptedAt
-	creatorContext := domain.WithAliasCreationProgressReporter(ctx, func(update domain.AliasCreationProgressUpdate) {
-		m.logAliasCreationProgress(ctx, schedule.AccountID, &flow, update)
-	})
-	creatorContext = domain.WithScheduledCreationSlot(creatorContext, slot)
-	if !channels.AppleAccount {
-		creatorContext = domain.WithWebOnlyCreation(creatorContext)
-	}
-	alias, createErr := m.creator(creatorContext, schedule.AccountID)
-	address := strings.TrimSpace(alias.Address)
-	if createErr == nil && address == "" {
-		createErr = errEmptyAliasAddress
-	}
-	if createErr != nil {
-		failedStage := flow.currentStage()
-		if ctx.Err() != nil {
-			info := diagnoseAliasCreationError(createErr)
-			if info.code == "CONTEXT_CANCELED" || info.code == "CONTEXT_DEADLINE_EXCEEDED" {
-				m.logAliasCreationCancellationWithError(
-					context.WithoutCancel(ctx),
-					schedule.AccountID,
-					flow,
-					failedStage,
-					createErr,
-					expected,
-					attemptedAt,
-					nextRunAt,
-				)
-				return
-			}
-		}
-		logContext := context.WithoutCancel(ctx)
-		failureStateContext, cancelFailureStateContext := context.WithTimeout(logContext, terminalStatePersistTimeout)
-		failureRecorded := true
-		if recordErr := m.repo.RecordAliasCreationFailure(failureStateContext, schedule.AccountID, attemptedAt, failureMessage(createErr)); recordErr != nil {
-			failureRecorded = false
-			m.logAliasCreationStateError(
-				logContext,
-				"记录自动创建失败状态失败",
-				schedule.AccountID,
-				flow,
-				"record_creation_failure",
-				recordErr,
-			)
-		}
-		cancelFailureStateContext()
-		if aliasCreationRequiresRateLimitCooldown(createErr) && nextRunAt != nil {
-			// Start the cooldown at the observed failure time. The claim timestamp
-			// can precede Apple's response by several seconds, which would otherwise
-			// shorten the provider's rolling window.
-			delay := appleRateLimitCooldown
-			if diagnoseAliasCreationError(createErr).code == "APPLE_CREATION_BUDGET_WAIT" {
-				delay = max(MinimumInterval, localCreationBudgetRetryDelay(createErr))
-			} else if retryDelay := apple.RetryDelay(createErr); retryDelay > delay {
-				delay = retryDelay
-			}
-			cooldownPlan, cooldownPlanErr := m.newPlanStartingAt(m.now().Add(delay))
-			if cooldownPlanErr == nil {
-				expectedNext := nextRunAt.UTC()
-				cooldownContext, cancelCooldownContext := context.WithTimeout(logContext, terminalStatePersistTimeout)
-				var changed bool
-				changed, cooldownPlanErr = m.repo.RescheduleAliasCreation(
-					cooldownContext,
-					schedule.AccountID,
-					expectedNext,
-					cooldownPlan,
-					m.now(),
-				)
-				cancelCooldownContext()
-				if cooldownPlanErr == nil && !changed {
-					cooldownPlanErr = errAliasCreationPlanConflict
-				}
-			}
-			if cooldownPlanErr != nil {
-				m.logAliasCreationStateError(
-					logContext,
-					"Apple 限流后推迟自动创建计划失败",
-					schedule.AccountID,
-					flow,
-					"reschedule_rate_limit_cooldown",
-					cooldownPlanErr,
-				)
-			} else {
-				next := cooldownPlan[0].UTC()
-				nextRunAt = &next
-			}
-		}
-		creationDisabled := false
-		disableOperation := ""
-		disableMessage := ""
-		switch {
-		case errors.Is(createErr, ErrCapacityReached), errors.Is(createErr, apple.ErrAliasCapacity):
-			disableOperation = "disable_creation_schedule"
-			disableMessage = "达到容量上限后关闭自动创建失败"
-		case disableAliasCreationAfterError(createErr) && !(m.channelAvailability != nil && creationSessionError(createErr)):
-			disableOperation = "disable_creation_schedule_after_account_error"
-			disableMessage = "账户或会话异常后关闭自动创建失败"
-		case aliasCreationUntrackedRemoteSideEffect(createErr):
-			disableOperation = "pause_after_untracked_remote_side_effect"
-			disableMessage = "远端地址可能已创建但本地候选未保存，暂停自动创建失败"
-		}
-		if disableOperation != "" {
-			disableContext, cancelDisableContext := context.WithTimeout(logContext, terminalStatePersistTimeout)
-			disableErr := m.repo.DisableAliasCreation(disableContext, schedule.AccountID, m.now())
-			cancelDisableContext()
-			if disableErr != nil {
-				m.logAliasCreationStateError(
-					logContext,
-					disableMessage,
-					schedule.AccountID,
-					flow,
-					disableOperation,
-					disableErr,
-				)
-			} else {
-				creationDisabled = true
-				nextRunAt = nil
-			}
-		}
-		m.logAliasCreationFailure(
-			logContext,
-			schedule.AccountID,
-			flow,
-			failedStage,
-			createErr,
-			expected,
-			attemptedAt,
-			nextRunAt,
-			failureRecorded,
-			creationDisabled,
-		)
-		return
-	}
-	logContext := context.WithoutCancel(ctx)
-	stateContext, cancelStateContext := context.WithTimeout(logContext, terminalStatePersistTimeout)
-	defer cancelStateContext()
-	resultRecorded := true
-	if recordErr := m.repo.RecordAliasCreationSuccess(stateContext, schedule.AccountID, attemptedAt, address); recordErr != nil {
-		resultRecorded = false
-		m.logAliasCreationStateError(
-			logContext,
-			"记录自动创建成功状态失败",
-			schedule.AccountID,
-			flow,
-			"record_creation_success",
-			recordErr,
-		)
-	}
-	m.logAliasCreationCompleted(
-		logContext,
-		schedule.AccountID,
-		flow,
-		alias.ID,
-		expected,
-		attemptedAt,
-		nextRunAt,
-		resultRecorded,
-	)
 }
 
 func disableAliasCreationAfterError(err error) bool {
+	if isCreationRiskError(err) {
+		return false
+	}
 	switch diagnoseAliasCreationError(err).code {
 	case "APPLE_LOGIN_REQUIRED", "APPLE_SESSION_EXPIRED", "APPLE_ACCOUNT_LOGIN_REQUIRED",
+		"APPLE_CREATION_NOT_ALLOWED", "APPLE_ACCOUNT_TERMS_UPDATE_REQUIRED",
 		"APPLE_ACCOUNT_SESSION_EXPIRED", "APPLE_CREDENTIALS_INVALID",
 		"APPLE_VERIFICATION_INVALID", "APPLE_FLOW_EXPIRED", "APPLE_ACCOUNT_ACTION_REQUIRED", "APPLE_HME_AUTH_FAILED",
 		"APPLE_ACCOUNT_MISMATCH", "ACCOUNT_DISABLED", "ACCOUNT_CHANGED", "IMAP_AUTHENTICATION_PAUSED":
@@ -755,6 +387,23 @@ func creationSessionError(err error) bool {
 	}
 }
 
+func enforceMinIntervalInPlace(planned []time.Time, firstEarliest time.Time) {
+	if len(planned) == 0 {
+		return
+	}
+	if planned[0].Before(firstEarliest) {
+		planned[0] = firstEarliest.UTC()
+	}
+	for i := 1; i < len(planned); i++ {
+		minNext := planned[i-1].Add(MinimumInterval)
+		if planned[i].Before(minNext) {
+			planned[i] = minNext
+		} else {
+			break
+		}
+	}
+}
+
 func (m *Manager) correctPlanAfterClaim(
 	ctx context.Context,
 	accountID int64,
@@ -768,37 +417,73 @@ func (m *Manager) correctPlanAfterClaim(
 	if !planned[0].Before(earliest) {
 		return true, append([]time.Time(nil), planned...), nil
 	}
-	shifted := append([]time.Time(nil), planned...)
-	shift := earliest.Sub(shifted[0])
-	for index := range shifted {
-		shifted[index] = shifted[index].Add(shift)
-	}
-	changed, err := m.repo.RescheduleAliasCreation(ctx, accountID, planned[0], shifted, actualAt)
+	adjusted := append([]time.Time(nil), planned...)
+	enforceMinIntervalInPlace(adjusted, earliest)
+	changed, err := m.repo.RescheduleAliasCreation(ctx, accountID, planned[0], adjusted, actualAt)
 	if err != nil || !changed {
 		return changed, nil, err
 	}
-	return true, shifted, nil
+	return true, adjusted, nil
 }
 
-func (m *Manager) planAfterClaim(schedule domain.AliasCreationSchedule, expected, attemptedAt time.Time) ([]time.Time, error) {
+func (m *Manager) planAfterClaim(ctx context.Context, schedule domain.AliasCreationSchedule, expected, attemptedAt time.Time) ([]time.Time, error) {
 	remaining := futurePlan(schedule.PlannedAt, expected)
 	if len(remaining) > CreationsPerCycle-1 || !validPlan(remaining) {
 		remaining = nil
 	}
 	if len(remaining) == 0 {
+		// Anchor the next hourly cycle at expected (when not overdue) so clock
+		// jitter/RPC latency never accumulates positive drift across cycles.
 		anchor := expected
-		if attemptedAt.After(anchor) {
+		if attemptedAt.After(anchor) && attemptedAt.Sub(anchor) > m.overdueGrace {
 			anchor = attemptedAt
 		}
-		return m.newPlan(anchor)
-	}
-	earliest := attemptedAt.Add(MinimumInterval)
-	if remaining[0].Before(earliest) {
-		shift := earliest.Sub(remaining[0])
-		for index := range remaining {
-			remaining[index] = remaining[index].Add(shift)
+		planned, err := m.newPlan(anchor)
+		if err != nil {
+			return nil, err
 		}
+		enforceMinIntervalInPlace(planned, attemptedAt.Add(MinimumInterval))
+		m.applyWarmupToPlan(ctx, schedule.AccountID, planned, attemptedAt)
+		return planned, nil
 	}
+	baseGap := remaining[0].Sub(expected)
+	interval, _, err := m.pacingIntervalForBase(ctx, schedule.AccountID, baseGap, attemptedAt)
+	if err != nil {
+		return nil, err
+	}
+	if _, adaptive := m.repo.(pacingRepository); adaptive {
+		switch {
+		case interval > baseGap:
+			// Cautious/cooldown pacing explicitly widens the gap from attemptedAt.
+			earliest := attemptedAt.Add(interval)
+			if shift := earliest.Sub(remaining[0]); shift != 0 {
+				for index := range remaining {
+					remaining[index] = remaining[index].Add(shift)
+				}
+			}
+		case interval < baseGap:
+			// Accelerated pacing shortens the gap anchored on expected without
+			// violating MinimumInterval from attemptedAt.
+			target := expected.Add(interval)
+			if floor := attemptedAt.Add(MinimumInterval); target.Before(floor) {
+				target = floor
+			}
+			if shift := target.Sub(remaining[0]); shift != 0 {
+				for index := range remaining {
+					remaining[index] = remaining[index].Add(shift)
+				}
+			}
+		default:
+			// Standard 1.0x pacing keeps remaining slots anchored to their
+			// absolute cycle timestamps, only nudging slot 0 if needed to honor
+			// MinimumInterval from attemptedAt (zero cumulative forward drift).
+			enforceMinIntervalInPlace(remaining, attemptedAt.Add(MinimumInterval))
+		}
+		m.applyWarmupToPlan(ctx, schedule.AccountID, remaining, attemptedAt)
+		return remaining, nil
+	}
+	enforceMinIntervalInPlace(remaining, attemptedAt.Add(MinimumInterval))
+	m.applyWarmupToPlan(ctx, schedule.AccountID, remaining, attemptedAt)
 	return remaining, nil
 }
 
@@ -817,6 +502,22 @@ func (m *Manager) shiftCurrentPlan(schedule domain.AliasCreationSchedule, expect
 			planned[index] = planned[index].Add(shift)
 		}
 	}
+	return planned, nil
+}
+
+// deferCurrentSlotTo pushes the current unconsumed slot to earliest without
+// shifting later slots unless MinimumInterval requires it, preventing small
+// budget waits from accumulating drift across hourly cycles.
+func (m *Manager) deferCurrentSlotTo(schedule domain.AliasCreationSchedule, expected, earliest time.Time) ([]time.Time, error) {
+	planned := append([]time.Time(nil), schedule.PlannedAt...)
+	if len(planned) == 0 {
+		return m.newPlanStartingAt(earliest)
+	}
+	planned = futurePlanIncludingCurrent(planned, expected)
+	if len(planned) == 0 || len(planned) > CreationsPerCycle || !validPlan(planned) {
+		return m.newPlanStartingAt(earliest)
+	}
+	enforceMinIntervalInPlace(planned, earliest)
 	return planned, nil
 }
 
@@ -862,6 +563,27 @@ func (m *Manager) newPlan(anchor time.Time) ([]time.Time, error) {
 	return generatePlan(anchor, m.random)
 }
 
+// newInitialPlan seeds a fresh cycle whose first deadline runs ~30s earlier
+// (still strictly > MinimumInterval) so the 23rd slot completes ~30s before
+// the 60-minute boundary while every subsequent cycle spans a full 3600s.
+func (m *Manager) newInitialPlan(anchor time.Time) ([]time.Time, error) {
+	planned, err := m.newPlan(anchor)
+	if err != nil {
+		return nil, err
+	}
+	lead := initialPlanLead
+	minFirst := anchor.UTC().Add(MinimumInterval + 4*time.Second)
+	if maxLead := planned[0].Sub(minFirst); maxLead < lead {
+		lead = maxLead
+	}
+	if lead > 0 {
+		for i := range planned {
+			planned[i] = planned[i].Add(-lead)
+		}
+	}
+	return planned, nil
+}
+
 func (m *Manager) newPlanStartingAt(first time.Time) ([]time.Time, error) {
 	planned, err := m.newPlan(first)
 	if err != nil {
@@ -873,8 +595,10 @@ func (m *Manager) newPlanStartingAt(first time.Time) ([]time.Time, error) {
 	return planned, nil
 }
 
-// generatePlan spreads the configured deadlines across an hour. Randomized
-// gaps respect MinimumInterval and total exactly one hour.
+// generatePlan spreads the configured deadlines across an hour using
+// multi-round paired zero-sum random redistribution so consecutive intervals
+// follow a natural human-like wide distribution (~122s..230s for 23/h) while
+// strictly keeping every gap >= MinimumInterval and summing to CycleDuration.
 func generatePlan(anchor time.Time, random RandomSource) ([]time.Time, error) {
 	if random == nil {
 		return nil, errors.New("random source is required")
@@ -882,17 +606,52 @@ func generatePlan(anchor time.Time, random RandomSource) ([]time.Time, error) {
 	if CycleDuration < minimumCycleDuration {
 		return nil, errors.New("cycle duration is shorter than minimum intervals")
 	}
+	totalSeconds := int(CycleDuration / time.Second)
+	baseSeconds := totalSeconds / CreationsPerCycle
+	extraSeconds := totalSeconds - baseSeconds*CreationsPerCycle
 	gaps := [CreationsPerCycle]time.Duration{}
 	for index := range gaps {
-		gaps[index] = MinimumInterval
-	}
-	remaining := int((CycleDuration - minimumCycleDuration) / time.Second)
-	for index := 0; index < remaining; index++ {
-		bucket := random.IntN(CreationsPerCycle)
-		if bucket < 0 || bucket >= CreationsPerCycle {
-			return nil, fmt.Errorf("%w: %d", errInvalidRandom, bucket)
+		sec := baseSeconds
+		if index < extraSeconds {
+			sec++
 		}
-		gaps[bucket] += time.Second
+		gaps[index] = time.Duration(sec) * time.Second
+	}
+	minGap := MinimumInterval + 2*time.Second
+	maxGap := 230 * time.Second
+	if maxGap < time.Duration(baseSeconds+1)*time.Second {
+		maxGap = time.Duration(baseSeconds+1) * time.Second
+	}
+	if minGap <= time.Duration(baseSeconds)*time.Second && CreationsPerCycle > 1 {
+		const maxStepSeconds = 35
+		rounds := CreationsPerCycle * 4
+		for round := 0; round < rounds; round++ {
+			src := random.IntN(CreationsPerCycle)
+			if src < 0 || src >= CreationsPerCycle {
+				return nil, fmt.Errorf("%w: %d", errInvalidRandom, src)
+			}
+			dstPick := random.IntN(CreationsPerCycle - 1)
+			if dstPick < 0 || dstPick >= CreationsPerCycle-1 {
+				return nil, fmt.Errorf("%w: %d", errInvalidRandom, dstPick)
+			}
+			dst := dstPick
+			if dst >= src {
+				dst++
+			}
+			canGive := int((gaps[src] - minGap) / time.Second)
+			canTake := int((maxGap - gaps[dst]) / time.Second)
+			transferMax := min(canGive, canTake, maxStepSeconds)
+			if transferMax <= 0 {
+				continue
+			}
+			pick := random.IntN(transferMax)
+			if pick < 0 || pick >= transferMax {
+				return nil, fmt.Errorf("%w: %d", errInvalidRandom, pick)
+			}
+			delta := time.Duration(pick+1) * time.Second
+			gaps[src] -= delta
+			gaps[dst] += delta
+		}
 	}
 	planned := make([]time.Time, CreationsPerCycle)
 	next := anchor.UTC()
@@ -934,6 +693,12 @@ func failureMessage(err error) string {
 }
 
 func aliasCreationRequiresRateLimitCooldown(err error) bool {
+	code := diagnoseAliasCreationError(err).code
+	if code == "APPLE_CREATION_BUDGET_WAIT" {
+		// Even when wrapped in creationChannelWaitError (no available channel
+		// left), honor the exact rolling budget deadline instead of spinning.
+		return true
+	}
 	var scoped interface{ CreationChannelScoped() bool }
 	if errors.As(err, &scoped) && scoped.CreationChannelScoped() {
 		// The channel ledger owns this pause; keep the other channel's slots.
@@ -943,8 +708,7 @@ func aliasCreationRequiresRateLimitCooldown(err error) bool {
 	// classified error, but also inspect wrapped Apple causes. A reserve can
 	// return a rate-limit response while a session checkpoint fails, in which
 	// case hmesync joins the persistence error before APPLE_RATE_LIMITED.
-	code := diagnoseAliasCreationError(err).code
-	return code == "APPLE_RATE_LIMITED" || code == "APPLE_CREATION_BUDGET_WAIT" || apple.IsRateLimited(err)
+	return code == "APPLE_RATE_LIMITED" || apple.IsRateLimited(err)
 }
 
 func localCreationBudgetRetryDelay(err error) time.Duration {

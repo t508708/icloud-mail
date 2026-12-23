@@ -6,180 +6,139 @@
 
 # iCloud Mail
 
-**Manage iCloud Hide My Email addresses, receive mail, and retrieve verification codes through an API—all in one dashboard.**
+**Self-hosted Apple Hide My Email manager, auto OTP receiver, and Family Sharing dashboard**
 
-Self-hosted · Multiple primary accounts · Mailbox pools · On-demand mail retrieval · Light and dark themes
+Auto-create aliases · Auto-approve sign-ins · Family iCloud+ · Project mailbox pools · In-panel updater · Bilingual UI
 
-**Current version: v0.2.13**
+**Current version: v0.3.0-rc.4**
 
-[Downloads and release notes](https://github.com/t508708/icloud-mail/releases) · [Docker deployment](#docker-deployment) · [API documentation](docs/POOL.md) · [Changelog](CHANGELOG.md)
+[Releases](https://github.com/t508708/icloud-mail/releases) · [3-Step Setup](#quick-start) · [API Guide](docs/POOL.md) · [Changelog](CHANGELOG.md)
+
+**Official Community (Early Releases · Ready-to-Use API Scripts · Setup Help)**: [**QQ Group 1105888476**](https://qm.qq.com/q/6KWBNKKDEk) · [**Telegram Group**](https://t.me/+gvFwlbwqkCo2YWI1)
 
 </div>
 
-For users who want to manage iCloud Hide My Email addresses centrally, automatically replenish their address inventory, or integrate mail retrieval and verification-code APIs into their own tools. Use the web dashboard for everyday tasks, or the mailbox pool API to acquire, use, and retire addresses.
+---
 
-## Features
+`iCloud Mail` is a self-hosted tool for managing Apple **Hide My Email** addresses across multiple Apple accounts and Family Sharing groups. You can bulk-create aliases, receive verification codes automatically, assign mailboxes to different projects, and read messages from the built-in web inbox or any standard IMAP mail app.
 
-| Capability | What it offers |
-| --- | --- |
-| **Manage multiple primary accounts in one dashboard** | An Apple-style interface with an operations overview dashboard, archive quota management, Liquid Glass effects, and light/dark modes; JavaScript and CSS are served locally. |
-| **View recent 5 emails & read-only share links** | Dedicated **Inbox Viewer** page and quick-view drawer across tables, supporting address search, `+tag` sub-address resolution, sandboxed HTML/plain-text preview, one-click OTP copy, and revocable read-only share links. |
-| **Bulk management of Hide My Email addresses** | Sync addresses, search and filter, select across pages, use drag selection, create or delete addresses in batches, and download TXT credential bundles. |
-| **Automatic address replenishment** | Manual batch creation and scheduled **automatic creation plans** work together with immediate pool enrollment for newly created addresses. |
-| **Project mailbox pools** | Issue Pool Keys for different projects to acquire addresses, confirm use in batches, renew, release, and retire leases. View claimable counts for enabled primary accounts. |
-| **Isolated project-shared mailboxes** | Share HME addresses across multiple projects with per-project sender/subject filter rules (including 12 built-in service presets), isolated `icp_` tokens, independent rate buckets, and per-project revocation. |
-| **Verification codes via links and API** | Each mailbox has its own retrieval link, supporting optional `sender`, `keyword`, `tag`, `after`, and `wait_seconds` filters alongside multilingual OTP extraction. |
-| **On-demand mail retrieval** | Visiting a retrieval link or calling the API triggers incremental reads. Connections are reused within the same primary account to reduce duplicate requests and downloads of historical message bodies. |
-| **Per-account proxies** | Configure a dedicated HTTP, HTTPS, SOCKS5, or SOCKS5H proxy for each primary account, with an optional upstream hop for Apple sign-in, session maintenance, auto-login code pickup, and IMAP connections. |
-| **Separate credentials and connection recovery** | Each mailbox has its own rotatable API Key, IMAP password, and OAuth credentials. Apple Account and iCloud Web sign-in support trusted-device or SMS verification, plus optional automatic re-login with saved settings. |
+## What It Does
 
-**About credentials:** Separate IMAP/OAuth credentials are issued by this gateway for connecting to this service. Access to Apple's upstream mailbox still requires the corresponding primary account's mail retrieval credentials.
+- **Multi-Account Management & Auto Keep-Alive**: Keeps each Apple account signed in, renews sessions in the background, and approves sign-in prompts automatically. Disabled accounts stop background sync to avoid alert noise (disabled accounts with a linked virtual device still stay ready for verification codes).
+- **Family Sharing & iCloud+ in One Place**: Organizes 6-member family groups in a collapsible Organizer/Member tree with clear region and role badges. Redeem gift cards, activate iCloud+, invite members, and switch alias forwarding addresses from one panel.
+- **Bulk & Scheduled Alias Creation**: Create aliases on demand or let the scheduler replenish them automatically with smart rate control (up to ~23/hour per account when both device and web modes are ready, or ~5/hour in web-only mode). Newly trusted accounts ramp up automatically via warmup (manual creation is always exempt).
+- **Project Mailbox Pools & Auto OTP**: Group aliases by project so verification codes never mix. Fetch mailboxes and wait for new OTPs via simple HTTP APIs, with optional webhook notifications and cleanup after use.
+- **Built-in Web Inbox & Read-Only Sharing**: View recent emails right in the dashboard, generate login-free read-only share links (last 5 messages with auto-extracted codes), or connect via read-only IMAPS on port `1993`.
+- **Per-Account Proxies, Stability Guardrails & Local Security**: Assign dedicated 2-hop proxies (`Exit + optional Upstream`, `HTTP` / `HTTPS` / `SOCKS5` / `SOCKS5H`) with automatic 5D exit checkups while **leaving direct accounts unblocked by default**. Built-in virtual-device isolation, TLS profile adaptation, persisted cascade circuit breakers, and one-click Global Panic Stop keep multi-account setups resilient, with all credentials encrypted locally.
 
-### Per-account proxies
+## How It Works
 
-Enable **Primary Account Proxy** when adding or editing a primary account. Enter the exit proxy and optionally a preceding proxy for the route `server → upstream proxy → exit proxy → Apple / IMAP`. Use **Test Proxy** to check connectivity to iCloud through the configured chain. Disabling the switch restores direct connections for that account.
+```mermaid
+flowchart LR
+  User["Web Dashboard / Your App"] --> API["iCloud Mail Server"]
+  API --> Apple["Apple Accounts & Family\n(Dedicated proxy per account)"]
+  API --> Helper["Virtual Device Helper\n(Optional, for auto-approval)"]
+  API --> DB[("PostgreSQL Database\n& Local Mail Archive")]
+```
 
-Both entries support `hostname:port`, `hostname:port:username:password`, `username:password@hostname:port`, `hostname:port@username:password`, and URL forms such as `http://user:pass@host:port`, `https://user:pass@host:port`, `socks5://user:pass@host:port`, or `socks5h://user:pass@host:port`. Entries without a scheme use HTTP. Proxy credentials are encrypted; existing values can be kept by leaving inputs blank when editing, and the upstream proxy can be cleared independently. Connection checks identify the failing upstream or exit hop and distinguish authentication, TLS, connection and timeout errors. Each account has a separate Apple connection pool even when two accounts use the same proxy. Changing the proxy causes subsequent account connections to use the new route.
+## Quick Start
 
-Pool code waits now query the newest valid OTP directly instead of repeatedly loading a large history window.
+Requires **Docker, Docker Compose v2, and Git** (**2 CPU cores / 4 GB RAM** recommended; supports AMD64 and ARM64).
 
-## QQ Community
-
-Discuss your experience, report issues, suggest features, share deployment tips, and collaborate on the project: **1105888476** · [Join the QQ group](https://qm.qq.com/q/6KWBNKKDEk)
-
-## Recent Updates
-
-**v0.2.13: View recent 5 emails per mailbox, isolate multi-project OTP pickup, fix auto-enrollment, and boost concurrency.**
-
-- Added **Inbox Viewer** (`/inbox`), a quick-view mailbox drawer across admin tables, and no-login read-only share links (`/inbox/view`), supporting `+tag` resolution, sandboxed HTML/plain-text preview, and one-click OTP copy.
-- Added an **Operations Overview** dashboard (`/dashboard`) with mail archive storage quota tracking and one-click garbage collection, plus batch `.txt` credential downloads.
-- Upgraded multi-project shared mailboxes with per-project sender/subject filter rules (12 presets), isolated `icp_` project OTP tokens, independent rate-limit buckets, and instant per-project revocation on unlink.
-- Fixed auto-pool enrollment so directory-imported historical aliases are excluded from automatic enrollment, newly created/confirmed aliases enroll immediately, and manual batch enrollment filters out conflicts idempotently.
-- Split pool read/write locks, removed N+1 queries, reduced idle IMAPS polling overhead, prevented local DNS leaks for proxied auto-login code providers, and added `socks5h://` support.
-
-See [CHANGELOG.md](CHANGELOG.md) for full feature changes, fixes, and upgrade notes.
-
-## Related Open-Source Project
-
-- **[auto-team](https://github.com/DaiXuYQ/auto-team)**: A lightweight management dashboard for Team workspaces and Free account pools, for individual developers and small teams that need to manage Teams, accounts, automatic seat rotation, and Sub2API data centrally.
-
-## Docker Deployment
-
-Requires **Docker Engine, Docker Compose v2, and Git**. At least **2 CPU cores / 4 GB RAM** is recommended. Run a single application instance. Prebuilt images support **AMD64 / ARM64**. To use Hide My Email features, prepare an Apple account with access to that feature.
-
-### 1. Clone and Start
+### Step 1: Download and Start
 
 ```sh
 git clone --depth 1 https://github.com/t508708/icloud-mail.git
 cd icloud-mail
 cp -n .env.example .env
+chmod 600 .env
 
 docker compose pull
 docker compose up -d --wait
-docker compose ps
 ```
 
-By default, this pulls `ghcr.io/t508708/icloud-mail:latest` and the accompanying PostgreSQL image; no local compilation is required. `latest` follows image releases from the main branch. Formal releases and offline packages are available under [Releases](https://github.com/t508708/icloud-mail/releases).
+> To enable automatic virtual-device approvals and full alias creation speed, first run `bash scripts/stage-and-build-sidecar.sh`, set `ICLOUD_API_DEVICE_SIDECAR_TOKEN` in `.env`, then start with:
+> `docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait`
 
-### 2. Open the Dashboard
+### Step 2: Get Your Admin URL and Password
 
-With the example configuration, the dashboard is at **http://127.0.0.1:8788/admin/** and the username is `admin`. Retrieve the password generated on first startup:
+The server listens only on `127.0.0.1:8788` by default. On first boot it generates a random admin path and a password for user `admin`:
 
 ```sh
+docker compose exec -T icloud-api cat /app/keys/admin-path
 docker compose exec -T icloud-api cat /app/keys/admin-password
 ```
 
-For a remote server, establish an SSH tunnel from your own computer, then open the address above:
+On a remote server, access it safely via an SSH tunnel, or follow the [Public & HTTPS Guide](docs/PUBLIC.md) to bind a domain:
 
 ```sh
 ssh -N -L 127.0.0.1:8788:127.0.0.1:8788 USER@SERVER
 ```
 
-For a public domain, HTTPS, Cloudflare, or BaoTa deployment, see the [public deployment guide](docs/PUBLIC.md).
+### Step 3: Backup and Upgrade
 
-### 3. Connect Your Mailbox
-
-In the dashboard, **add a primary account → configure mail retrieval → connect to Apple → sync addresses**, then copy a retrieval link or add selected addresses to a mailbox pool. Enable automatic creation and automatic session maintenance as needed.
-
-Direct iCloud IMAP retrieval uses an **Apple app-specific password**, configured separately from the account password used to manage Hide My Email addresses and log in to Apple again.
-
-### Updates and Source Builds
-
-Before updating, back up the database, keys, and mail archives. Preserve `.env` and existing data volumes, then run:
+- **In-Panel Updates**: Open **Monitoring → System Version** in the dashboard to check for updates or set a custom HTTPS update URL (leave blank to use the default upstream).
+- **CLI Upgrade** (back up first):
 
 ```sh
+bash scripts/backup-local.sh
 git pull --ff-only
 docker compose pull
 docker compose up -d --wait
 ```
 
-To build from source:
+## Proxy Formats
 
-```sh
-docker compose -f compose.yaml -f compose.build.yaml up -d --build --wait
+Each account supports an exit proxy plus an optional upstream relay for 2-hop chaining (defaults to `http` if no scheme is given). Testing or saving a proxy runs an automatic 5D exit checkup (IP, country/city, timezone, ASN, IP type). Direct accounts without proxies are not blocked by default, while proxied accounts never leak the host server IP. See the [Anti-Ban & Stability Guide](docs/ANTI-BAN-GUIDE.en.md) for all guardrails and toggles.
+
+```text
+hostname:port
+hostname:port:username:password
+username:password@hostname:port
+http://username:password@hostname:port
+socks5h://username:password@hostname:port
 ```
 
-See [installation and upgrades](DELIVERY.md) for backups, migration, offline installation, and deployment of pinned versions.
+## Quick API Examples
 
-## API Integration
-
-### Project-Shared Mailboxes
-
-In **Mailbox Pool → Project-Shared Mailboxes (项目共用邮箱)**, select a project and an enabled iCloud account, then choose **Associate All HME (关联全部 HME)**. The same address can be associated with multiple projects. Browse associations with pagination, remove individual associations, or download every associated OTP link for the selected project and account. Each TXT line uses `address-----https://HOST/api/v1/otp?token=...`. Creating or removing shared associations preserves existing links; shared addresses are excluded from future exclusive claims. Deliberate mailbox credential rotation invalidates old links, so export them again afterward. Exclusive pool claims continue to use Pool Keys and leases. See the [shared mailbox documentation](docs/POOL.md#项目共用邮箱).
-
-### Individual Mailbox OTP
-
-Use the API Key for the relevant mailbox from the dashboard in your program to retrieve verification codes:
+### 1. Fetch the Latest Verification Code
 
 ```sh
+# Waits up to 10 seconds and returns immediately when a code arrives
 curl -H 'Authorization: Bearer MAILBOX_API_KEY' \
-  https://HOST/api/v1/otp
+  'https://HOST/api/v1/otp?wait_seconds=10'
 ```
 
-The example configuration returns the latest verification code by default. You can also use the retrieval link generated by the dashboard directly. `root+tag@domain` is routed to the root mailbox only when the corresponding root address is registered. Exact matches for the full address take precedence, and the domain remains unchanged.
+### 2. Claim a Mailbox from a Project Pool
 
-For project integration, see [mailbox pools and API](docs/POOL.md); full request definitions are in [OpenAPI](docs/openapi.yaml). The deployed `/docs/` endpoint also provides integration instructions for the running service version.
+```sh
+curl -X POST https://HOST/api/v1/pool/claim \
+  -H 'Authorization: Bearer POOL_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{"request_id":"task-001","count":1,"ttl_seconds":300}'
+```
 
-## Automatic Creation Limits
+Once running, open `https://HOST/docs/` for the built-in quick guide, or `/status` for service health.
 
-The following are **local limits on automatic attempts per primary account over a rolling hour**, not official Apple quotas or guarantees of successful creations.
+## Further Documentation
 
-| Connection status | Automatic plan |
+| Topic | Guides |
 | --- | --- |
-| Both new and legacy channels are healthy | **19 attempts** on the new channel + **4 attempts** on the legacy channel, totaling **23 attempts / hour**. |
-| New channel has expired; legacy channel and directory are healthy | Falls back to **5 attempts / hour** on the legacy channel. The dual-channel rules resume after re-login on the new channel. |
-| Legacy channel directory validation has failed | Keeps the plan but pauses creation until the required connections recover. |
+| Deployment, HTTPS, Backups & Security | [Deployment Guide](DELIVERY.md) · [Public & HTTPS](docs/PUBLIC.md) · [Configuration](docs/REFERENCE.md) · [Security & Privacy](docs/SECURITY-AND-PRIVACY.md) |
+| Proxy Isolation, Pacing & Stability | [Stability & Proxy Isolation Guide](docs/ANTI-BAN-GUIDE.en.md) · [Creation Limits & Warmup](docs/HME-LIMITS.md) · [Auto Keep-Alive](docs/AUTO_LOGIN.md) |
+| APIs, Pools & Mail Clients | [Pool API](docs/POOL.md) · [OpenAPI 3.1](docs/openapi.yaml) · [Webhooks](docs/WEBHOOK-SPEC.md) · [IMAP Matrix](docs/IMAP-SUPPORT-MATRIX.md) |
+| Family Sharing, Contributing & Security | [Family & iCloud+](docs/APPLE-FAMILY-INTEGRATION.md) · [Roadmap](docs/ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) |
 
-**Why not use the full 20 + 5?** Observations show that the new and legacy channels often hit limits around 20 and 5 attempts, respectively. The dual-channel plan therefore leaves one attempt of headroom on each channel and spreads attempts over time, reducing waits caused by overlapping rolling windows or actions from other clients. When Apple explicitly rate-limits a channel, its cooldown and any longer `Retry-After` are respected.
+## Community & Acknowledgments
 
-Failed attempts may also consume the attempt allowance. Manual creation and probes are not subject to these local automatic limits, but remain subject to Apple's actual limits. See [automatic creation and channel recovery](docs/AUTO_CREATION_CHANNELS.md) for more rules.
+- **QQ Group**: **1105888476** · [Join the QQ group](https://qm.qq.com/q/6KWBNKKDEk)
+- **Telegram Group**: [Join the Telegram group](https://t.me/+gvFwlbwqkCo2YWI1) (early releases, Python / Node.js scripts & setup help)
+- **Related Open-Source Project**: **[auto-team](https://github.com/DaiXuYQ/auto-team)** — Lightweight manager for Team workspaces and Free account pools.
+- **Acknowledgments**: **[LINUX DO](https://linux.do)** community for support and inspiration.
 
-## Before You Start
+## License & Notice
 
-- **The new channel may still expire after approximately 8 hours.** The current renewal mechanism has not been shown to resolve this behavior. Optional automatic session maintenance logs in again when needed, but still depends on the password, code retrieval service, and Apple account status. See [automatic session maintenance](docs/AUTO_LOGIN.md).
-- **Code retrieval speed depends on delivery and upstream connections.** On-demand incremental reads, connection reuse, and batch processing reduce duplicate work. Actual latency also depends on whether mail has arrived and the network between your server and the upstream service.
-- **Login and mail retrieval use separate connections.** A healthy Apple management connection does not mean the IMAP credentials are valid. The two can be maintained separately.
-- **Keep credentials and backups secure.** Login passwords and code retrieval URLs are stored encrypted and are not displayed back to users; the running service can decrypt them for use. Migration requires both the database and the original keys.
-- **Connects directly to Apple services by default.** Mail retrieval uses standard IMAP access supported by Apple. Hide My Email management adapts the interfaces used by Apple's websites; their behavior may change with website updates, account regions, and account status. This is an independently maintained, self-hosted tool with no affiliation with or endorsement by Apple.
-
-## Documentation
-
-Detailed documentation is currently in Chinese.
-
-| Topic | Resources |
-| --- | --- |
-| Installation, updates, backups, and migration | [Installation and upgrades](DELIVERY.md) · [Public access and HTTPS](docs/PUBLIC.md) |
-| Mailbox pools and programmatic integration | [Pool API](docs/POOL.md) · [OpenAPI](docs/openapi.yaml) |
-| Creation plans and login recovery | [Automatic creation](docs/AUTO_CREATION_CHANNELS.md) · [Automatic session maintenance](docs/AUTO_LOGIN.md) |
-| Mail retrieval and configuration details | [Mail reception](docs/MAIL-RECEPTION.md) · [Configuration reference](docs/REFERENCE.md) |
-
-## Acknowledgments
-
-- **[LINUX DO](https://linux.do)** — Community support and inspiration
-
-## Origin and Licensing
-
-The maintainer declares the custom **MIT-style + No Anthropic / No Claude** prohibitions for material the maintainer has authority to license across all historical, current, and future versions, regardless of publication date ([LICENSE](LICENSE)):
+Independently maintained source-available self-hosted software, not affiliated with or endorsed by Apple Inc. The maintainer declares the custom **MIT-style + No Anthropic / No Claude** prohibitions for material the maintainer has authority to license across all historical, current, and future versions, regardless of publication date ([LICENSE](LICENSE)):
 
 - Anthropic and anyone acting on its behalf may not use the material to train, pretrain, fine-tune, or distill Claude.
 - No person or entity may provide the material to Claude, Claude Code, or their third-party integrations for reading, analysis, review, or modification.
@@ -188,5 +147,5 @@ The maintainer declares the custom **MIT-style + No Anthropic / No Claude** proh
 This is a source-available license with use restrictions, not standard MIT or an OSI-approved open-source license. The declaration includes historical commits, tags, releases, source archives, distributed copies, container images, and derivatives. Previously granted rights that remain effective are not automatically revoked or restricted by this declaration. See [NOTICE.md](NOTICE.md#english) for existing grants, upstream attribution, and third-party licensing.
 
 <p align="right">
-  <sub>Thanks to the original author, <a href="https://github.com/mangobubu">mangobubu</a>. Developed from <a href="https://github.com/mangobubu/icloud-api">icloud-api</a>, with upstream attribution and Git history preserved.</sub>
+  <sub>Thanks to the original author, <a href="https://github.com/mangobubu">mangobubu</a>. Evolved from <a href="https://github.com/mangobubu/icloud-api">icloud-api</a> with upstream attribution and Git history preserved.</sub>
 </p>

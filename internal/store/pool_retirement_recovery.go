@@ -153,11 +153,15 @@ func (s *Store) RecoverPoolAliasRetirementSnapshot(ctx context.Context, input Po
 	if err := requireAffected(result, "recovered orphan retirement lease"); err != nil {
 		return PoolAliasRetirementJob{}, false, ErrPoolRetirementConflict
 	}
+	if err := s.recordPoolConsumedAddressTx(ctx, tx, lease.Address, lease.ID, timestamp(now)); err != nil {
+		return PoolAliasRetirementJob{}, false, err
+	}
 	if _, err := s.createAuditLogTx(ctx, tx, domain.AuditLog{Username: "offline-operator", Action: poolAliasRetirementRecoveryAction, ResourceType: "pool_retirement_operation", ResourceID: input.OperationID, Result: "review", Detail: digest, CreatedAt: now}); err != nil {
 		return PoolAliasRetirementJob{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return PoolAliasRetirementJob{}, false, err
 	}
+	s.PublishOperationalEvent("audit", "info", 0, now)
 	return job, true, nil
 }

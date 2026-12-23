@@ -56,13 +56,13 @@ func (s *Server) adminAPIRequestChannelCode(c *gin.Context, accountChannel bool)
 	var send func(context.Context, int64, int64, string, string, int64) (hmesync.AuthResult, error)
 	action, channel := "apple_auth_code", "icloud_web"
 	if accountChannel {
-		if service, ok := s.hmeSync.(interface {
+		if service, ok := s.hmeSyncSnapshot().(interface {
 			RequestAccountAuthCode(context.Context, int64, int64, string, string, int64) (hmesync.AuthResult, error)
 		}); ok {
 			send = service.RequestAccountAuthCode
 		}
 		action, channel = "apple_account_auth_code", "apple_account"
-	} else if service, ok := s.hmeSync.(interface {
+	} else if service, ok := s.hmeSyncSnapshot().(interface {
 		RequestAuthCode(context.Context, int64, int64, string, string, int64) (hmesync.AuthResult, error)
 	}); ok {
 		send = service.RequestAuthCode

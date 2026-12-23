@@ -24,12 +24,13 @@ const accountWidget = "af1139274f266b22b68c2a3e7ad932cb3c0bbe854e13a79af78dcc731
 const accountPortal = "https://account.apple.com"
 const accountManage = "https://appleid.apple.com"
 const accountAuth = "https://idmsa.apple.com/appleauth/auth"
-const accountUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
+const accountUserAgent = userAgent
 
 type AccountSession struct {
 	Verification         *WebVerification   `json:"verification,omitempty"`
 	AppleID              string             `json:"apple_id"`
 	Region               Region             `json:"region"`
+	CountryCode          string             `json:"country_code,omitempty"`
 	SCNT                 string             `json:"scnt,omitempty"`
 	APIKey               string             `json:"api_key,omitempty"`
 	SessionToken         string             `json:"session_token,omitempty"`
@@ -89,17 +90,12 @@ func accountHeaders(s AccountSession, auth bool) http.Header {
 	h.Set("Accept", "application/json, text/plain, */*")
 	h.Set("Content-Type", "application/json")
 	h.Set("User-Agent", accountUserAgent)
-	h.Set("Accept-Language", "zh,en;q=0.9")
-	h.Set("Sec-CH-UA", `"Google Chrome";v="149", "Chromium";v="149", "Not)A;Brand";v="24"`)
-	h.Set("Sec-CH-UA-Mobile", "?0")
-	h.Set("Sec-CH-UA-Platform", `"macOS"`)
 	h.Set("Sec-Fetch-Dest", "empty")
 	h.Set("Sec-Fetch-Mode", "cors")
 	h.Set("Sec-Fetch-Site", "same-origin")
 	h.Set("Origin", accountPortal)
 	h.Set("Referer", accountPortal+"/")
-	fd, _ := json.Marshal(map[string]string{"U": accountUserAgent, "L": "zh", "Z": "GMT+08:00", "V": "1.1", "F": accountFingerprint(time.Now())})
-	h.Set("X-Apple-I-FD-Client-Info", string(fd))
+	h.Set("X-Apple-I-FD-Client-Info", "{}")
 	if s.SCNT != "" {
 		h.Set("scnt", s.SCNT)
 	}
@@ -131,11 +127,12 @@ func accountHeaders(s AccountSession, auth bool) http.Header {
 		}
 	} else {
 		h.Set("X-Apple-I-Request-Context", "ca")
-		h.Set("X-Apple-I-TimeZone", "Asia/Shanghai")
+		h.Set("X-Apple-I-TimeZone", "UTC")
 		if s.APIKey != "" {
 			h.Set("X-Apple-Api-Key", s.APIKey)
 		}
 	}
+	applyAccountPersonaHeaders(h, defaultAccountPersonaForSession(s.Region, s.CountryCode), time.Now())
 	return h
 }
 
@@ -151,35 +148,56 @@ func (c *Client) accountLoginCall(ctx context.Context, s *AccountSession, path s
 	return c.accountCallPolicy(ctx, s, http.MethodPost, accountAuth+path, payload, headers, allowConflict, true)
 }
 
+func isApprovedAccountHost(host string) bool {
+	switch host {
+	case "idmsa.apple.com", "appleid.apple.com", "appleid.apple.com.cn", "account.apple.com", "account.apple.com.cn":
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Client) accountCallPolicy(ctx context.Context, s *AccountSession, method, rawURL string, payload any, headers http.Header, allowConflict, allowRepair bool) (responseData, error) {
 	u, err := url.Parse(rawURL)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || (u.Host != "idmsa.apple.com" && u.Host != "appleid.apple.com" && u.Host != "account.apple.com") {
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || !isApprovedAccountHost(u.Host) {
 		return responseData{}, operationError("account URL", ErrInvalidConfig, 0, nil)
 	}
 	jar, err := NewPersistentJar(s.Cookies)
 	if err != nil {
 		return responseData{}, err
 	}
-	var body io.Reader
+	var rawBody []byte
 	if payload != nil {
 		b, e := json.Marshal(payload)
 		if e != nil {
 			return responseData{}, e
 		}
-		body = bytes.NewReader(b)
+		rawBody = b
 	}
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
-	if err != nil {
-		return responseData{}, err
-	}
-	req.Header = headers.Clone()
 	transport, err := c.requestTransport(ctx)
 	if err != nil {
 		return responseData{}, err
 	}
 	client := &http.Client{Transport: transport, Timeout: c.timeout, Jar: jar, CheckRedirect: checkRepairWidgetRedirect}
-	resp, err := client.Do(req)
+	idempotent := method == http.MethodGet || method == http.MethodHead || u.Path == "/account/manage/security/account"
+	buildReq := func() (*http.Request, error) {
+		var body io.Reader
+		if rawBody != nil {
+			body = bytes.NewReader(rawBody)
+		}
+		req, reqErr := http.NewRequestWithContext(ctx, method, u.String(), body)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header = headers.Clone()
+		applyAccountPersonaHeaders(req.Header, accountPersonaFromContextForSession(ctx, s.Region, s.CountryCode), time.Now())
+		return req, nil
+	}
+	resp, err := doAppleWithTransientRetry(ctx, client, idempotent, buildReq)
 	if err != nil {
+		if errors.Is(err, errAppleRequestBuild) {
+			return responseData{}, err
+		}
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
@@ -215,14 +233,19 @@ func (c *Client) accountCallPolicy(ctx context.Context, s *AccountSession, metho
 	accepted := r.status >= 200 && r.status < 300 || allowConflict && r.status == 409 || repair
 	if !accepted {
 		kind := ErrService
-		if r.status == 419 || r.status == 401 || r.status == 403 {
+		if r.status == 419 || r.status == 401 || r.status == 403 || r.status == http.StatusMisdirectedRequest {
 			kind = ErrInvalidSession
 		}
 		if r.status == 412 {
-			kind = ErrTermsRequired
+			isVerifyCodePath := u.Path == "/appleauth/auth/verify/trusteddevice/securitycode" || u.Path == "/appleauth/auth/verify/phone/securitycode"
+			if isVerifyCodePath && repairCodeWasRejected(r) {
+				kind = ErrTwoFactorCode
+			} else {
+				kind = ErrTermsRequired
+			}
 		}
 		failure := accountResponseError(r, kind)
-		if allowRepair && r.status == http.StatusPreconditionFailed {
+		if allowRepair && r.status == http.StatusPreconditionFailed && kind != ErrTwoFactorCode {
 			failure.Op = loginRepairDiagnostic(r, headers.Get("X-Apple-Widget-Key"))
 		}
 		return r, failure
@@ -242,6 +265,21 @@ func (c *Client) accountCallPolicy(ctx context.Context, s *AccountSession, metho
 	}
 	s.Cookies = jar.Export()
 	s.UpdatedAt = time.Now().UTC()
+	country := r.header.Get("X-Apple-ID-Account-Country")
+	if country == "" {
+		country = responseCountry(r.body)
+	}
+	if country != "" {
+		s.CountryCode = country
+		// X-Apple-ID-Account-Country identifies the Apple ID registration country
+		// (e.g. CHN), not the iCloud service partition: CHN accounts can be hosted
+		// on global icloud.com. Never overwrite an explicit partition with it.
+		if s.Region == "" {
+			if region, known := RegionForCountry(country); known {
+				s.Region = region
+			}
+		}
+	}
 	for key, target := range map[string]*string{"scnt": &s.SCNT, "X-Apple-ID-Session-Id": &s.SessionID, "X-Apple-Session-Token": &s.SessionToken, "X-Apple-Auth-Attributes": &s.AuthAttributes, "X-Apple-TwoSV-Trust-Token": &s.TrustToken} {
 		if value := r.header.Get(key); value != "" {
 			*target = value
@@ -253,27 +291,9 @@ func (c *Client) accountCallPolicy(ctx context.Context, s *AccountSession, metho
 func accountResponseError(r responseData, kind error) *Error {
 	e := r.operationError("account API", kind, nil)
 	var envelope struct {
-		ErrorCode           json.RawMessage `json:"errorCode"`
-		Code                json.RawMessage `json:"code"`
-		ErrorMessage        string          `json:"errorMessage"`
-		IneligibilityReason string          `json:"ineligibilityReason"`
-		ServiceErrors       []struct {
-			Code    json.RawMessage `json:"code"`
-			Message string          `json:"message"`
-		} `json:"serviceErrors"`
+		IneligibilityReason string `json:"ineligibilityReason"`
 	}
 	if json.Unmarshal(r.body, &envelope) == nil {
-		code := envelope.ErrorCode
-		if len(code) == 0 {
-			code = envelope.Code
-		}
-		if len(code) == 0 && len(envelope.ServiceErrors) > 0 {
-			code = envelope.ServiceErrors[0].Code
-		}
-		value := strings.Trim(string(code), `"`)
-		if _, err := strconv.ParseInt(value, 10, 64); err == nil {
-			e.ServiceCode = value
-		}
 		if strings.EqualFold(strings.TrimSpace(envelope.IneligibilityReason), "rate_limit_exceeded") {
 			// This explicit settings response is a throttle, including on HTTP
 			// 412. Do not expose it as an account-terms action to service callers.
@@ -400,6 +420,46 @@ func randomRenewalJitterSeconds() int {
 }
 
 func (c *Client) SignInAccount(ctx context.Context, appleID, password string, region Region, previous *AccountSession) (AccountSession, bool, error) {
+	defer func() {
+		password = ""
+	}()
+	s, pending, err := c.signInAccountAttempt(ctx, appleID, password, region, previous)
+	if err != nil && ctx.Err() == nil && previous != nil && (len(previous.Cookies) > 0 || strings.TrimSpace(previous.TrustToken) != "") {
+		var appleErr *Error
+		if errors.As(err, &appleErr) && appleErr.StatusCode == http.StatusBadRequest && !errors.Is(err, ErrSignInRestricted) && !errors.Is(err, ErrAccountLocked) {
+			hasTrust := strings.TrimSpace(previous.TrustToken) != ""
+			// When stale cookies caused HTTP 400, first retry with cookies/SCNT
+			// cleared while preserving TrustToken to avoid unnecessary 2FA prompts.
+			if len(previous.Cookies) > 0 && hasTrust {
+				cleanWithTrust := &AccountSession{
+					AppleID:     previous.AppleID,
+					Region:      previous.Region,
+					CountryCode: previous.CountryCode,
+					TrustToken:  previous.TrustToken,
+				}
+				s, pending, err = c.signInAccountAttempt(ctx, appleID, password, region, cleanWithTrust)
+				if err == nil || ctx.Err() != nil {
+					return s, pending, err
+				}
+				var retryErr *Error
+				if !(errors.As(err, &retryErr) && retryErr.StatusCode == http.StatusBadRequest && !errors.Is(err, ErrSignInRestricted) && !errors.Is(err, ErrAccountLocked)) {
+					return s, pending, err
+				}
+			}
+			// Fallback without TrustToken only if retrying with TrustToken still
+			// returned HTTP 400 (or no TrustToken was present initially).
+			cleanPrev := &AccountSession{
+				AppleID:     previous.AppleID,
+				Region:      previous.Region,
+				CountryCode: previous.CountryCode,
+			}
+			return c.signInAccountAttempt(ctx, appleID, password, region, cleanPrev)
+		}
+	}
+	return s, pending, err
+}
+
+func (c *Client) signInAccountAttempt(ctx context.Context, appleID, password string, region Region, previous *AccountSession) (AccountSession, bool, error) {
 	if region == "" {
 		region = RegionGlobal
 	}
@@ -411,9 +471,18 @@ func (c *Client) SignInAccount(ctx context.Context, appleID, password string, re
 		return s, false, ErrInvalidConfig
 	}
 	// The reference uses global account management for both mail regions.
-	if previous != nil && strings.EqualFold(previous.AppleID, s.AppleID) && previous.Region == region {
+	if previous != nil && strings.EqualFold(previous.AppleID, s.AppleID) {
 		s.Cookies = append([]PersistentCookie(nil), previous.Cookies...)
 		s.TrustToken = previous.TrustToken
+		s.CountryCode = previous.CountryCode
+		if s.Region == "" && (previous.Region == RegionGlobal || previous.Region == RegionChina) {
+			s.Region = previous.Region
+		}
+	}
+	if s.Region == "" {
+		if actual, known := RegionForCountry(s.CountryCode); known {
+			s.Region = actual
+		}
 	}
 	frame, err := c.newUUID()
 	if err != nil {
@@ -492,9 +561,11 @@ func (c *Client) SignInAccount(ctx context.Context, appleID, password string, re
 	if err = srp.processChallenge([]byte(s.AppleID), key, salt, server); err != nil {
 		return s, false, err
 	}
-	if bits == 0 {
-		bits, _ = strconv.Atoi(r.header.Get("X-Apple-HC-Bits"))
-		challenge = r.header.Get("X-Apple-HC-Challenge")
+	if initBits, convErr := strconv.Atoi(r.header.Get("X-Apple-HC-Bits")); convErr == nil && initBits > 0 {
+		bits = initBits
+	}
+	if initChallenge := strings.TrimSpace(r.header.Get("X-Apple-HC-Challenge")); initChallenge != "" {
+		challenge = initChallenge
 	}
 	hc, err := accountHashcash(ctx, bits, challenge)
 	if err != nil {
@@ -507,6 +578,9 @@ func (c *Client) SignInAccount(ctx context.Context, appleID, password string, re
 		trustTokens = append(trustTokens, s.TrustToken)
 	}
 	r, err = c.accountLoginCall(ctx, &s, "/signin/complete?isRememberMeEnabled=true", map[string]any{"accountName": s.AppleID, "m1": base64.StdEncoding.EncodeToString(srp.m1), "m2": base64.StdEncoding.EncodeToString(srp.m2), "c": init.C, "rememberMe": true, "trustTokens": trustTokens}, h, true)
+	if securityQuestionsRequired(r.status, r.body) {
+		return s, false, ErrSecurityQuestionsPaused
+	}
 	if err != nil {
 		if r.status == 401 || r.status == 403 {
 			return s, false, accountResponseError(r, ErrAuthentication)
@@ -514,15 +588,28 @@ func (c *Client) SignInAccount(ctx context.Context, appleID, password string, re
 		return s, false, err
 	}
 	if r.status == 409 {
+		var initial *WebVerification
+		if len(r.body) > 0 {
+			initial = decodeWebVerification(r.body)
+		}
 		h = accountHeaders(s, true)
 		h.Set("Accept", "text/html")
 		h.Del("Origin")
 		h.Del("Content-Type")
 		options, readErr := c.accountCall(ctx, &s, http.MethodGet, accountAuth, nil, h, false)
 		s.Verification = decodeWebVerification(options.body)
+		mergeTrustedDeviceMeta(s.Verification, initial)
+		mergeTrustedPhones(s.Verification, initial)
 		s.Verification.DiscoveryStatus = options.status
-		if s.Verification.SelectedPhonePresent {
+		if trustedDeviceVerification(ctx) {
+			s.Verification = trustedDeviceVerificationState(s.Verification)
+		} else if s.Verification.selectedPhoneImpliesSMS() {
 			s.Verification.Method = "sms"
+			s.Verification.VerificationOwner = "sms"
+		} else if s.Verification.Method == "sms" {
+			s.Verification.VerificationOwner = "sms"
+		} else if !s.Verification.NoTrustedDevices && s.Verification.Method == "device" {
+			s.Verification.VerificationOwner = "external_device"
 		}
 		if readErr != nil {
 			s.Verification.DeliveryFailed = true
@@ -546,6 +633,9 @@ func (c *Client) SignInAccount(ctx context.Context, appleID, password string, re
 }
 
 func (c *Client) VerifyAccountCode(ctx context.Context, s AccountSession, code string) (AccountSession, error) {
+	if trustedDeviceVerification(ctx) {
+		s.Verification = trustedDeviceVerificationState(s.Verification)
+	}
 	if !validSecurityCode(code) {
 		return s, ErrTwoFactorCode
 	}

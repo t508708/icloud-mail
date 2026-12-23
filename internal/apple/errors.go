@@ -21,14 +21,17 @@ var (
 	ErrHMEUnavailable     = errors.New("Hide My Email service is not available for this session")
 	ErrHMEAuthentication  = errors.New("Hide My Email directory did not accept the web session")
 	ErrAuthentication     = errors.New("Apple authentication failed")
+	ErrAccountLocked      = errors.New("Apple account locked or disabled")
+	ErrSignInRestricted   = errors.New("Apple sign in temporarily restricted")
 	ErrTwoFactorCode      = errors.New("invalid Apple two-factor code")
 	ErrTermsRequired      = errors.New("Apple account action required")
 	ErrRateLimited        = errors.New("Apple request rate limited")
 	ErrAliasCapacity      = errors.New("Apple alias capacity reached")
 	ErrCreationNotAllowed = errors.New("Apple alias creation precondition not met")
-	ErrResponseTooLarge   = errors.New("Apple response exceeds configured limit")
-	ErrInvalidResponse    = errors.New("invalid Apple response")
-	ErrService            = errors.New("Apple service returned an error")
+	ErrResponseTooLarge          = errors.New("Apple response exceeds configured limit")
+	ErrInvalidResponse           = errors.New("invalid Apple response")
+	ErrService                   = errors.New("Apple service returned an error")
+	ErrMailActivationUnconfirmed = errors.New("Apple iCloud mail activation unconfirmed")
 )
 
 // Error is the typed error returned for transport, HTTP, protocol and service
@@ -46,6 +49,12 @@ type Error struct {
 	Err            error
 	WebSession     *WebSessionDiagnostics
 	AccountFailure *AccountFailureDiagnostics
+	AccountAction  *AccountActionDiagnostics
+}
+
+// AccountActionDiagnostics describes the account step required by Setup.
+type AccountActionDiagnostics struct {
+	Reason string `json:"reason"`
 }
 
 // WebSessionDiagnostics contains presence flags only, never cookie values,
@@ -105,6 +114,15 @@ func operationError(op string, kind error, status int, cause error) *Error {
 
 func retryableStatus(status int) bool {
 	return status == http.StatusTooManyRequests || status >= 500
+}
+
+func isAccountLockedServiceCode(code string) bool {
+	switch strings.TrimSpace(code) {
+	case "-20209", "-20210", "-20755":
+		return true
+	default:
+		return false
+	}
 }
 
 // RetryDelay returns the largest non-negative RetryAfter hint in err, including

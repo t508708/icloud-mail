@@ -32,10 +32,12 @@ type ActiveReceiver struct {
 
 type activeReceiverWorker struct {
 	account    domain.Account
+	identity   [32]byte
 	ctx        context.Context
 	cancel     context.CancelFunc
 	wake       chan struct{}
 	changed    chan struct{}
+	done       chan struct{}
 	lastAccess time.Time
 	lastSync   time.Time
 	generation uint64
@@ -85,11 +87,23 @@ func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 	if err != nil {
 		return err
 	}
-	if transport == store.MailTransportWebmail {
+	if transport == store.MailTransportWebmail || r.manager.NativeMailFallback(ctx, account) {
 		return r.manager.SyncAliasOnDemand(ctx, aliasID)
 	}
-	if domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
+	if r.manager.isSelfHealIsolated(ctx, account.ID) {
+		r.stopIsolatedAccount(account.ID)
+		return ErrAccountQuarantined
+	}
+	if err := r.manager.allowSelfHealSync(ctx, account.ID); err != nil {
+		r.stopIsolatedAccount(account.ID)
+		return err
+	}
+	if !r.manager.selfHealManaged() && domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
 		return domain.ErrIMAPAuthenticationPaused
+	}
+	identity, err := nativeMailIdentity(ctx, r.manager.repo, r.manager.cipher, account)
+	if err != nil {
+		return err
 	}
 	r.mu.Lock()
 	if r.closed || r.ctx.Err() != nil {
@@ -97,10 +111,30 @@ func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 		return context.Canceled
 	}
 	w := r.workers[account.ID]
-	if w != nil && mailboxWatchIdentity(w.account) != mailboxWatchIdentity(account) {
+	if w != nil && w.identity != identity {
 		w.cancel()
+		// The old owner's close callback targets the account. Let it finish
+		// before another worker opens a connection for the same account.
 		r.mu.Unlock()
-		return ErrSyncDeferred
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-w.done:
+		}
+		r.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			r.mu.Unlock()
+			return err
+		}
+		if r.closed || r.ctx.Err() != nil {
+			r.mu.Unlock()
+			return context.Canceled
+		}
+		w = r.workers[account.ID]
+		if w != nil && w.identity != identity {
+			r.mu.Unlock()
+			return ErrSyncDeferred
+		}
 	}
 	if w == nil {
 		if len(r.workers) >= r.maxWorkers {
@@ -108,8 +142,8 @@ func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 			return ErrSyncDeferred
 		}
 		workerCtx, cancel := context.WithCancel(r.ctx)
-		w = &activeReceiverWorker{account: account, ctx: workerCtx, cancel: cancel,
-			wake: make(chan struct{}, 1), changed: make(chan struct{}), generation: 1}
+		w = &activeReceiverWorker{account: account, identity: identity, ctx: workerCtx, cancel: cancel,
+			wake: make(chan struct{}, 1), changed: make(chan struct{}), done: make(chan struct{}), generation: 1}
 		r.workers[account.ID] = w
 		r.wg.Add(1)
 		go r.run(w)
@@ -130,14 +164,17 @@ func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 	default:
 	}
 	for {
-		if w.closed {
-			r.mu.Unlock()
-			return ErrSyncDeferred
-		}
-		if w.err != nil && time.Now().Before(w.nextTry) {
+		if w.err != nil && (errors.Is(w.err, ErrAccountQuarantined) || w.closed || time.Now().Before(w.nextTry)) {
 			err := w.err
 			r.mu.Unlock()
 			return err
+		}
+		if w.closed {
+			r.mu.Unlock()
+			if r.manager.isSelfHealIsolated(ctx, account.ID) {
+				return ErrAccountQuarantined
+			}
+			return ErrSyncDeferred
 		}
 		if w.err == nil && w.committed >= required && !w.lastSync.IsZero() {
 			r.mu.Unlock()
@@ -149,6 +186,9 @@ func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-w.ctx.Done():
+			if r.manager.isSelfHealIsolated(ctx, account.ID) {
+				return ErrAccountQuarantined
+			}
 			return ErrSyncDeferred
 		case <-changed:
 		}
@@ -156,10 +196,22 @@ func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 	}
 }
 
+func (r *ActiveReceiver) stopIsolatedAccount(accountID int64) {
+	r.mu.Lock()
+	w := r.workers[accountID]
+	if w != nil {
+		w.cancel()
+	}
+	r.mu.Unlock()
+	if w == nil {
+		r.manager.evictMailConnection(accountID)
+	}
+}
+
 func (r *ActiveReceiver) notify(w *activeReceiverWorker, connected bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if w.closed {
+	if w.closed || w.ctx.Err() != nil || r.workers[w.account.ID] != w {
 		return
 	}
 	w.connected = connected
@@ -171,23 +223,62 @@ func (r *ActiveReceiver) notify(w *activeReceiverWorker, connected bool) {
 }
 
 func (r *ActiveReceiver) watchAccount(w *activeReceiverWorker) {
-	if r.watch == nil {
+	if r.watch == nil || !isIMAPReceiveMode(w.account.ReceiveMode) {
 		return
+	}
+	if r.manager.isSelfHealIsolated(w.ctx, w.account.ID) {
+		w.cancel()
+		return
+	}
+	if domain.NormalizeReceiveMode(w.account.ReceiveMode) == domain.ReceiveModeNative {
+		// Let the first receive discover ATOKEN support before opening IDLE.
+		r.mu.Lock()
+		for w.committed == 0 && !w.closed {
+			changed := w.changed
+			r.mu.Unlock()
+			select {
+			case <-w.ctx.Done():
+				return
+			case <-changed:
+			}
+			r.mu.Lock()
+		}
+		closed := w.closed
+		r.mu.Unlock()
+		if closed {
+			return
+		}
 	}
 	retry := 30 * time.Second
 	for w.ctx.Err() == nil {
-		password, err := r.manager.cipher.Decrypt(w.account.PasswordCiphertext)
+		if r.manager.isSelfHealIsolated(w.ctx, w.account.ID) {
+			w.cancel()
+			return
+		}
+		if r.manager.NativeMailFallback(w.ctx, w.account) {
+			return
+		}
+		transport, err := accountMailTransport(w.ctx, r.manager.repo, w.account.ID)
+		if err != nil || transport != store.MailTransportIMAP && transport != store.MailTransportNative {
+			return
+		}
+		password, err := r.manager.decryptAccountPassword(w.account)
 		if err != nil {
 			return
 		}
 		started := time.Now()
-		err = r.watch(w.ctx, w.account, password, func() { r.notify(w, true) })
+		watchCtx := withNativeRoute(w.ctx, r.manager.repo, r.manager.cipher, w.account, nil)
+		err = r.watch(mailfetch.WithActiveMailboxWatch(watchCtx), w.account, password, func() { r.notify(w, true) })
 		password = ""
 		if w.ctx.Err() != nil {
 			return
 		}
 		r.notify(w, false)
-		if err != nil && (errors.Is(err, mailfetch.ErrIdleUnsupported) || domain.IsIMAPAuthenticationFailure(err.Error())) {
+		if errors.Is(err, ErrAccountQuarantined) || r.manager.isSelfHealIsolated(w.ctx, w.account.ID) {
+			w.cancel()
+			return
+		}
+		if err != nil && (errors.Is(err, domain.ErrNativeMailUnavailable) || errors.Is(err, mailfetch.ErrIdleUnsupported) || !r.manager.selfHealManaged() && domain.IsIMAPAuthenticationFailure(err.Error())) {
 			return
 		}
 		r.manager.logger.Warn("活跃主号通知连接中断，将退避重连", "account_id", w.account.ID,
@@ -205,6 +296,16 @@ func (r *ActiveReceiver) watchAccount(w *activeReceiverWorker) {
 
 func (r *ActiveReceiver) run(w *activeReceiverWorker) {
 	defer r.wg.Done()
+	defer func() {
+		r.mu.Lock()
+		w.closed = true
+		if r.workers[w.account.ID] == w {
+			delete(r.workers, w.account.ID)
+		}
+		close(w.changed)
+		close(w.done)
+		r.mu.Unlock()
+	}()
 	receiveCtx := w.ctx
 	if owner, ok := r.manager.fetcher.(interface {
 		OpenActiveAccount(context.Context, int64) (context.Context, func())
@@ -212,24 +313,19 @@ func (r *ActiveReceiver) run(w *activeReceiverWorker) {
 		var closeConnection func()
 		receiveCtx, closeConnection = owner.OpenActiveAccount(w.ctx, w.account.ID)
 		defer closeConnection()
+	} else {
+		defer r.manager.evictMailConnection(w.account.ID)
 	}
 	watchDone := make(chan struct{})
 	go func() { defer close(watchDone); r.watchAccount(w) }()
 	defer func() {
 		w.cancel()
 		<-watchDone
-		r.mu.Lock()
-		w.closed = true
-		delete(r.workers, w.account.ID)
-		close(w.changed)
-		r.mu.Unlock()
-		r.manager.logger.Info("活跃主号收件已休眠", "account_id", w.account.ID, "operation", "active_mail_sleep")
 	}()
-	r.manager.logger.Info("取件唤醒主号共享收件", "account_id", w.account.ID, "operation", "active_mail_wake")
 	tick := time.NewTicker(min(15*time.Second, r.idleTTL/2))
 	defer tick.Stop()
 	failures := 0
-	for {
+	for w.ctx.Err() == nil {
 		r.mu.Lock()
 		if time.Since(w.lastAccess) >= r.idleTTL {
 			r.mu.Unlock()
@@ -244,6 +340,8 @@ func (r *ActiveReceiver) run(w *activeReceiverWorker) {
 			ctx, cancel := context.WithTimeout(receiveCtx, r.manager.syncTimeout)
 			err := r.syncAccount(ctx, w.account.ID)
 			cancel()
+			isolated := err != nil && !errors.Is(err, ErrSyncPending) && w.ctx.Err() == nil &&
+				(errors.Is(err, ErrAccountQuarantined) || r.manager.isSelfHealIsolated(w.ctx, w.account.ID))
 			r.mu.Lock()
 			if err == nil {
 				w.err = nil
@@ -264,10 +362,17 @@ func (r *ActiveReceiver) run(w *activeReceiverWorker) {
 				w.err = err
 				failures++
 				backoff := min(r.retryMinimum*time.Duration(1<<min(failures-1, 4)), 30*time.Second)
-				if domain.IsIMAPAuthenticationFailure(err.Error()) {
+				if domain.IsIMAPAuthenticationFailure(err.Error()) || errors.Is(err, ErrAccountQuarantined) {
 					backoff = r.idleTTL
 				}
 				w.nextTry = time.Now().Add(backoff + time.Duration(rand.Int64N(int64(backoff/4)+1)))
+				close(w.changed)
+				w.changed = make(chan struct{})
+				r.mu.Unlock()
+				if isolated {
+					return
+				}
+				continue
 			}
 			close(w.changed)
 			w.changed = make(chan struct{})
@@ -285,15 +390,26 @@ func (r *ActiveReceiver) run(w *activeReceiverWorker) {
 		case <-w.wake:
 		case <-timer.C:
 		case <-tick.C:
+			if r.manager.isSelfHealIsolated(w.ctx, w.account.ID) {
+				timer.Stop()
+				return
+			}
 			account, err := r.manager.repo.GetAccount(w.ctx, w.account.ID)
 			if errors.Is(err, store.ErrNotFound) {
 				timer.Stop()
 				return
 			}
 			if err == nil {
+				if r.manager.NativeMailFallback(w.ctx, account) {
+					timer.Stop()
+					return
+				}
 				transport, transportErr := accountMailTransport(w.ctx, r.manager.repo, account.ID)
+				identity, identityErr := nativeMailIdentity(w.ctx, r.manager.repo, r.manager.cipher, account)
 				if !account.Enabled || mailboxWatchIdentity(account) != mailboxWatchIdentity(w.account) ||
-					domain.IsIMAPAuthenticationFailure(account.LastSyncError) || transportErr == nil && transport == store.MailTransportWebmail {
+					identityErr == nil && identity != w.identity ||
+					!r.manager.selfHealManaged() && domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(account.LastSyncError) || errors.Is(transportErr, ErrReceiveModeUnconfigured) ||
+					transportErr == nil && transport != store.MailTransportIMAP && transport != store.MailTransportNative {
 					timer.Stop()
 					return
 				}
@@ -315,6 +431,12 @@ func (m *Manager) SyncActiveAccount(ctx context.Context, accountID int64) error 
 		err := m.SyncAccountFromNotification(ctx, accountID)
 		if !errors.Is(err, ErrSyncPending) {
 			return err
+		}
+		if account, loadErr := m.repo.GetAccount(ctx, accountID); loadErr == nil && m.NativeMailFallback(ctx, account) {
+			// Managed Webmail gateway reads are head-first HTTP fetches; release active
+			// readers immediately once the newest batch is archived instead of chaining
+			// 8 sequential back-history HTTP pages.
+			return nil
 		}
 	}
 	return ErrSyncPending

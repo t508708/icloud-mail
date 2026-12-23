@@ -1,0 +1,61 @@
+services:
+  icloud-api:
+    pull_policy: if_not_present
+    depends_on:
+      device-sidecar:
+        condition: service_healthy
+      anisette:
+        condition: service_started
+    environment:
+      ICLOUD_API_DEVICE_SIDECAR_URL: ${ICLOUD_API_DEVICE_SIDECAR_URL:-http://device-sidecar:7979}
+      ICLOUD_API_ANISETTE_SERVERS: ${ICLOUD_API_ANISETTE_SERVERS:-http://anisette:6969}
+  apple-device-runtime:
+    pull_policy: if_not_present
+    environment:
+      ICLOUD_API_DEVICE_SIDECAR_URL: ${ICLOUD_API_DEVICE_SIDECAR_URL:-http://device-sidecar:7979}
+      ICLOUD_API_ANISETTE_SERVERS: ${ICLOUD_API_ANISETTE_SERVERS:-http://anisette:6969}
+  postgres:
+    pull_policy: if_not_present
+  device-sidecar:
+    image: ${ICLOUD_API_DEVICE_SIDECAR_IMAGE:-apple-device-sidecar:local}
+    pull_policy: never
+    restart: unless-stopped
+    stop_grace_period: 2m
+    environment:
+      SIDECAR_DATA_DIR: /data/profiles
+      SIDECAR_LISTEN_ADDR: 0.0.0.0:7979
+      SIDECAR_TOKEN: ${ICLOUD_API_DEVICE_SIDECAR_TOKEN:?ICLOUD_API_DEVICE_SIDECAR_TOKEN is required}
+      SIDECAR_MAX_ADI_WORKERS: ${SIDECAR_MAX_ADI_WORKERS:-16}
+      SIDECAR_MAX_PROVISION_CONCURRENCY: ${SIDECAR_MAX_PROVISION_CONCURRENCY:-2}
+      SIDECAR_IDLE_TTL_SECONDS: ${SIDECAR_IDLE_TTL_SECONDS:-900}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - device_sidecar_data:/data/profiles
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, python3, -c, 'import json, urllib.request; state = json.load(urllib.request.urlopen("http://127.0.0.1:7979/healthz", timeout=3)); assert state.get("token_configured") is True']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+    logging: &sidecar-logging
+      driver: json-file
+      options:
+        max-size: ${ICLOUD_API_LOG_MAX_SIZE:-20m}
+        max-file: ${ICLOUD_API_LOG_MAX_FILES:-5}
+  anisette:
+    image: ${ICLOUD_API_ANISETTE_IMAGE:-dadoum/anisette-v3-server:latest}
+    pull_policy: never
+    restart: unless-stopped
+    volumes:
+      - anisette_data:/home/Alcoholic/.config/anisette-v3
+    logging: *sidecar-logging
+volumes:
+  device_sidecar_data:
+  anisette_data:
+networks:
+  default:
+    driver: bridge
+    driver_opts:
+      com.docker.network.driver.mtu: ${ICLOUD_API_DOCKER_MTU:-1410}

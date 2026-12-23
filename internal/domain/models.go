@@ -1,6 +1,11 @@
 package domain
 
-import "time"
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+)
 
 const (
 	SyncStatusPending = "pending"
@@ -22,9 +27,55 @@ const (
 	// Hide My Email workflow remains unchanged.
 	MailboxTypeICloud = "icloud"
 	MailboxTypeCustom = "custom"
+
+	ReceiveModeNone    = "none"
+	ReceiveModeIMAP    = "imap"
+	ReceiveModeWebmail = "webmail"
+	ReceiveModeNative  = "apple_native"
+
+	AccountRolePrimary = "primary"
+	AccountRoleMember  = "member"
 )
 
+func NormalizeAccountRole(role string) string {
+	switch role {
+	case "", AccountRolePrimary:
+		return AccountRolePrimary
+	case AccountRoleMember:
+		return AccountRoleMember
+	default:
+		return ""
+	}
+}
+
+func ValidAccountRole(role string) bool {
+	return NormalizeAccountRole(role) != ""
+}
+
+var ErrReceiveModeUnconfigured = errors.New("receive mode is unconfigured")
+var ErrNativeMailUnavailable = errors.New("native mail is unavailable")
+var ErrNativeAuthRequired = errors.New("NATIVE_AUTH_REQUIRED")
+
+// NormalizeReceiveMode keeps legacy in-memory accounts on IMAP.
+func NormalizeReceiveMode(mode string) string {
+	switch mode {
+	case "", ReceiveModeIMAP:
+		return ReceiveModeIMAP
+	case ReceiveModeNone, ReceiveModeWebmail, ReceiveModeNative:
+		return mode
+	default:
+		return ""
+	}
+}
+
+func ValidReceiveMode(mode string) bool {
+	return mode != "" && NormalizeReceiveMode(mode) != ""
+}
+
 type Admin struct {
+	RoleTemplate    string
+	Disabled        bool
+	PoolClientID    string
 	ID              int64
 	Username        string
 	PasswordHash    string
@@ -41,9 +92,21 @@ type Session struct {
 }
 
 type Account struct {
-	ID                 int64
-	Name               string
-	Email              string
+	ID               int64
+	ReceiverID       *int64 `json:"receiver_id"`
+	ReceiverMigrated bool   `json:"receiver_migrated"`
+	Name             string
+	Email            string
+	AccountRole      string `json:"account_role"`
+	// AppleLoginID is the optional native Apple authentication identity.
+	// An empty value uses Email.
+	AppleLoginID string `json:"-"`
+	// DirectDeliveryEmails holds Apple-verified iCloud mailbox addresses
+	// belonging to this account (for example, a native @icloud.com mailbox
+	// created under a third-party Apple ID). Used only by direct iCloud
+	// recipient classification.
+	DirectDeliveryEmails []string `json:"-"`
+	ReceiveMode          string
 	IMAPHost           string
 	IMAPPort           int
 	IMAPUsername       string
@@ -54,7 +117,8 @@ type Account struct {
 	LastSyncedAt       *time.Time
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
-	AliasCount         int
+	AliasCount         int `json:"alias_count"`
+	DisabledAliasCount int `json:"disabled_alias_count,omitempty"`
 	// MailboxType is the account's mailbox integration mode. Empty values on
 	// in-memory legacy records are treated as MailboxTypeICloud by stores and
 	// API boundaries.
@@ -68,11 +132,61 @@ type Account struct {
 	MailTransportVersion int64                   `json:"-"`
 	AutoLogin            *AccountAutoLoginConfig `json:"-"`
 	Proxy                *AccountProxyConfig     `json:"-"`
+
+	// Directory freshness is projected separately from mail consumption.
+	HMEDirectorySynced   bool
+	HMEDirectorySyncedAt *time.Time
+}
+
+// MailReceiver owns the encrypted connection settings projected onto accounts.
+type MailReceiver struct {
+	Shared             bool      `json:"shared"`
+	ID                 int64     `json:"id"`
+	Name               string    `json:"name"`
+	Email              string    `json:"email"`
+	ReceiverType       string    `json:"receiver_type"`
+	ReceiveMode        string    `json:"-"`
+	SourceVersion      int64     `json:"source_version"`
+	OwnerAccountID     *int64    `json:"owner_account_id"`
+	HealthStatus       string    `json:"health_status"`
+	LastErrorMessage   string    `json:"last_error_message"`
+	BoundAccountCount  int       `json:"bound_account_count"`
+	IMAPHost           string    `json:"imap_host"`
+	IMAPPort           int       `json:"imap_port"`
+	IMAPUsername       string    `json:"imap_username"`
+	PasswordCiphertext string    `json:"-"`
+	Enabled            bool      `json:"enabled"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+// ForwardRoute selects one receiver for an account; only one route is active.
+type ForwardRoute struct {
+	ID                  int64      `json:"id"`
+	AccountID           int64      `json:"account_id"`
+	TargetEmail         string     `json:"target_email"`
+	State               string     `json:"state"`
+	PreviousTargetEmail string     `json:"previous_target_email"`
+	ReceiverID          *int64     `json:"receiver_id"`
+	VerifiedAt          *time.Time `json:"verified_at"`
+	ActivatedAt         *time.Time `json:"activated_at"`
+	DrainUntil          *time.Time `json:"drain_until"`
+	LastError           string     `json:"last_error_message"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
+}
+
+func (a Account) LoginID() string {
+	if login := strings.TrimSpace(a.AppleLoginID); login != "" {
+		return NormalizeEmail(login)
+	}
+	return NormalizeEmail(a.Email)
 }
 
 // AccountProxyConfig contains encrypted proxy endpoints for one primary account.
 // An empty endpoint may be retained while the feature is disabled.
 type AccountProxyConfig struct {
+	AccountID          int64 `json:"-"`
 	Enabled            bool
 	EndpointCiphertext string
 	UpstreamCiphertext string
@@ -82,14 +196,17 @@ type AccountProxyConfig struct {
 // AppleWebSession stores the encrypted Apple web session associated with an
 // account. Ciphertext is opaque to the persistence layer.
 type AppleWebSession struct {
-	AccountID       int64
-	Ciphertext      string
-	AppleID         string
-	Region          string
-	Authenticated   bool
-	LastValidatedAt *time.Time
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	AccountID                 int64
+	Ciphertext                string
+	AppleID                   string
+	Region                    string
+	Authenticated             bool
+	LastValidatedAt           *time.Time
+	CreatedAt                 time.Time
+	UpdatedAt                 time.Time
+	NextRefreshAt             *time.Time
+	RefreshState              string
+	ProjectionSourceUpdatedAt time.Time
 }
 
 // AliasCreationSchedule is the persisted per-account plan used by the
@@ -158,6 +275,9 @@ type Alias struct {
 	UpdatedAt            time.Time
 	LatestReceivedAt     *time.Time
 	ReceiveRevision      int64 `json:"-"`
+
+	AccountReceiveMode string
+	AccountReceiverID  *int64
 }
 
 // MailGroup is an administrator-defined collection of privacy mailboxes.
@@ -234,28 +354,33 @@ type AliasImportCredential struct {
 type MailAddress struct {
 	Name  string `json:"name,omitempty"`
 	Email string `json:"email"`
+	// DisplayEmail is presentation metadata; sender rules use Email.
+	DisplayEmail string `json:"display_email,omitempty"`
 }
 
 type Attachment struct {
 	Filename    string `json:"filename"`
 	ContentType string `json:"content_type"`
 	Size        int64  `json:"size"`
+	Inline      bool   `json:"-"`
 }
 
 type ArchivedMessage struct {
-	AccountID    int64
-	UIDValidity  uint32
-	UID          uint32
-	MessageID    string
-	InternalDate time.Time
-	HeaderDate   *time.Time
-	From         []MailAddress
-	To           []MailAddress
-	CC           []MailAddress
-	Subject      string
-	TextBody     string
-	HTMLBody     string
-	Attachments  []Attachment
+	ReceiverID    int64 `json:"-"`
+	SourceVersion int64 `json:"-"`
+	AccountID     int64
+	UIDValidity   uint32
+	UID           uint32
+	MessageID     string
+	InternalDate  time.Time
+	HeaderDate    *time.Time
+	From          []MailAddress
+	To            []MailAddress
+	CC            []MailAddress
+	Subject       string
+	TextBody      string
+	HTMLBody      string
+	Attachments   []Attachment
 	// RawMIME is retained for small in-process fixtures. Production sync writes
 	// the literal to RawMIMEPath and never buffers a large message in memory.
 	RawMIME       []byte
@@ -267,6 +392,7 @@ type ArchivedMessage struct {
 	AliasIDs      []int64
 	SyncedAt      time.Time
 	BodyTruncated bool
+	ParseError    string
 	// UpstreamSeen is an in-process observation from the IMAP FETCH FLAGS
 	// response. It is deliberately not persisted: v2 retains every archived
 	// message, while the legacy latest-message projection only accepts messages
@@ -300,12 +426,14 @@ type ArchivedMailboxMessage struct {
 	ContentState  string
 	OTP           string
 	BodyTruncated bool
+	ParseError    string `json:"parse_error,omitempty"`
 	ArchivedAt    time.Time
 }
 
 type OTPRecord struct {
-	OTP  string
-	Time time.Time
+	OTP       string
+	Time      time.Time
+	MessageID int64 `json:"-"`
 }
 
 // IsSixDigitOTP reports whether value is exactly six ASCII digits.
@@ -391,6 +519,8 @@ type MailboxSnapshotPosition struct {
 // MailboxSyncResult contains the newly archived messages and committed cursor
 // for one bounded account-level sync batch.
 type MailboxSyncResult struct {
+	// AfterPublish advances an upstream cursor only after archive persistence.
+	AfterPublish func(context.Context) error `json:"-"`
 	// Transient timing evidence; never persisted as mailbox data or credentials.
 	ConnectionReused        bool
 	ConnectionSetupDuration time.Duration

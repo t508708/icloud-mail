@@ -364,10 +364,10 @@ case "${1:-}" in
 		restore_archive=""
 		restore_toc=""
 		restore_sql=""
-		restore_batch=""
+		post_validation_sql=""
 		cleanup_restore_files() {
 			for restore_temporary in \
-				"$restore_archive" "$restore_toc" "$restore_sql" "$restore_batch"; do
+				"$restore_archive" "$restore_toc" "$restore_sql" "$post_validation_sql"; do
 				[ -z "$restore_temporary" ] || rm -f "$restore_temporary"
 			done
 		}
@@ -379,7 +379,7 @@ case "${1:-}" in
 			die "创建恢复目录临时文件失败"
 		restore_sql="$(mktemp "${TMPDIR:-/tmp}/icloud-api-restore-sql.XXXXXX")" || \
 			die "创建恢复 SQL 临时文件失败"
-		restore_batch="$(mktemp "${TMPDIR:-/tmp}/icloud-api-restore-batch.XXXXXX")" || \
+		post_validation_sql="$(mktemp "${TMPDIR:-/tmp}/icloud-api-restore-validation.XXXXXX")" || \
 			die "创建恢复事务临时文件失败"
 
 		if [ "$#" -eq 0 ] || [ "$1" = "-" ]; then
@@ -498,9 +498,27 @@ case "${1:-}" in
 						;;
 					2:2:1)
 						optional_required_tables="alias_creation_schedules pending_alias_api_keys consumed_messages imap_seen_tasks archived_messages alias_messages"
-						optional_required_constraints="alias_creation_schedules:alias_creation_schedules_pkey pending_alias_api_keys:pending_alias_api_keys_pkey consumed_messages:consumed_messages_pkey imap_seen_tasks:imap_seen_tasks_pkey archived_messages:archived_messages_pkey archived_messages:archived_messages_account_id_uid_validity_upstream_uid_key alias_messages:alias_messages_pkey alias_messages:alias_messages_alias_id_mailbox_uid_key"
+						optional_required_constraints="alias_creation_schedules:alias_creation_schedules_pkey pending_alias_api_keys:pending_alias_api_keys_pkey consumed_messages:consumed_messages_pkey imap_seen_tasks:imap_seen_tasks_pkey archived_messages:archived_messages_pkey alias_messages:alias_messages_pkey alias_messages:alias_messages_alias_id_mailbox_uid_key"
 						optional_required_foreign_keys="alias_creation_schedules:alias_creation_schedules_account_id_fkey pending_alias_api_keys:pending_alias_api_keys_alias_id_fkey consumed_messages:consumed_messages_alias_id_fkey imap_seen_tasks:imap_seen_tasks_account_id_fkey archived_messages:archived_messages_account_id_fkey alias_messages:alias_messages_alias_id_fkey alias_messages:alias_messages_message_id_fkey"
 						optional_required_indexes="alias_creation_schedules_due_idx imap_seen_tasks_account_created_idx aliases_oauth_client_id_idx aliases_imap_password_hash_idx archived_messages_retention_idx alias_messages_alias_uid_idx alias_messages_alias_otp_idx"
+						if awk '
+							$1 ~ /^[0-9]+;$/ && $4 == "CONSTRAINT" && $5 == "public" && \
+								$6 == "archived_messages" && \
+								$7 == "archived_messages_account_id_uid_validity_upstream_uid_key" { found = 1 }
+							END { exit(found ? 0 : 1) }
+						' "$restore_toc"; then
+							optional_required_constraints="$optional_required_constraints archived_messages:archived_messages_account_id_uid_validity_upstream_uid_key"
+						elif [ -n "$mailbox_required_tables" ] && awk '
+							$1 ~ /^[0-9]+;$/ && $4 == "TABLE" && $5 == "public" && \
+								$6 == "mail_receivers" { found_receivers = 1 }
+							$1 ~ /^[0-9]+;$/ && $4 == "INDEX" && $5 == "public" && \
+								$6 == "archived_messages_source_identity" { found_index = 1 }
+							END { exit(found_receivers && found_index ? 0 : 1) }
+						' "$restore_toc"; then
+							optional_required_indexes="$optional_required_indexes archived_messages_source_identity"
+						else
+							die "恢复归档缺少项目必需主键或唯一约束：public.archived_messages_account_id_uid_validity_upstream_uid_key"
+						fi
 						;;
 					*) die "恢复归档中的 v7 兼容 schema 组合不完整" ;;
 				esac
@@ -600,13 +618,7 @@ case "${1:-}" in
 			die "展开 PostgreSQL 恢复归档失败"
 		fi
 		[ -s "$restore_sql" ] || die "恢复归档没有生成 SQL"
-		{
-			printf '%s\n' \
-				'DROP SCHEMA IF EXISTS public CASCADE;' \
-				'CREATE SCHEMA public AUTHORIZATION CURRENT_USER;' \
-				'REVOKE CREATE ON SCHEMA public FROM PUBLIC;'
-			cat "$restore_sql"
-			cat <<'SQL'
+		cat > "$post_validation_sql" <<'SQL' || die "生成 PostgreSQL 恢复后置检查失败"
 DO $icloud_api_restore_validation$
 DECLARE
 	missing_object TEXT;
@@ -700,7 +712,6 @@ BEGIN
 		('all', 'aliases', 'aliases_api_key_hash_key', 'u'),
 		('legacy', 'latest_messages', 'latest_messages_pkey', 'p'),
 		('v7', 'archived_messages', 'archived_messages_pkey', 'p'),
-		('v7', 'archived_messages', 'archived_messages_account_id_uid_validity_upstream_uid_key', 'u'),
 		('v7', 'alias_messages', 'alias_messages_pkey', 'p'),
 		('v7', 'alias_messages', 'alias_messages_alias_id_mailbox_uid_key', 'u'),
 		('v8', 'account_mailbox_settings', 'account_mailbox_settings_pkey', 'p'),
@@ -743,6 +754,77 @@ BEGIN
 	LIMIT 1;
 	IF missing_object IS NOT NULL THEN
 		RAISE EXCEPTION 'restored schema is missing required constraint %', missing_object;
+	END IF;
+
+	IF restored_schema_version IN (7, 8) AND NOT (
+		EXISTS (
+			SELECT 1
+			FROM pg_catalog.pg_constraint AS constraint_state
+			JOIN pg_catalog.pg_class AS table_state
+				ON table_state.oid = constraint_state.conrelid
+			JOIN pg_catalog.pg_namespace AS schema_state
+				ON schema_state.oid = table_state.relnamespace
+			WHERE schema_state.nspname = 'public'
+				AND table_state.relname = 'archived_messages'
+				AND constraint_state.conname = 'archived_messages_account_id_uid_validity_upstream_uid_key'
+				AND constraint_state.contype = 'u'
+				AND constraint_state.convalidated
+				AND (
+					SELECT array_agg(attribute_state.attname::TEXT ORDER BY key_column.ordinality)
+					FROM unnest(constraint_state.conkey) WITH ORDINALITY
+						AS key_column(attnum, ordinality)
+					JOIN pg_catalog.pg_attribute AS attribute_state
+						ON attribute_state.attrelid = constraint_state.conrelid
+						AND attribute_state.attnum = key_column.attnum
+				) = ARRAY['account_id', 'uid_validity', 'upstream_uid']::TEXT[]
+		) OR (
+			restored_schema_version = 8
+			AND pg_catalog.to_regclass('public.mail_receivers') IS NOT NULL
+			AND (
+				SELECT count(*)
+				FROM pg_catalog.pg_attribute AS source_column
+				WHERE source_column.attrelid = pg_catalog.to_regclass('public.archived_messages')
+					AND source_column.attnum > 0
+					AND NOT source_column.attisdropped
+					AND source_column.attname IN ('source_receiver_id', 'source_version')
+					AND source_column.atttypid = 'bigint'::pg_catalog.regtype
+					AND source_column.attnotnull
+			) = 2
+			AND EXISTS (
+				SELECT 1
+				FROM pg_catalog.pg_class AS index_state
+				JOIN pg_catalog.pg_namespace AS schema_state
+					ON schema_state.oid = index_state.relnamespace
+				JOIN pg_catalog.pg_index AS index_metadata
+					ON index_metadata.indexrelid = index_state.oid
+				JOIN pg_catalog.pg_class AS table_state
+					ON table_state.oid = index_metadata.indrelid
+				JOIN pg_catalog.pg_am AS access_method
+					ON access_method.oid = index_state.relam
+				WHERE schema_state.nspname = 'public'
+					AND table_state.relname = 'archived_messages'
+					AND index_state.relname = 'archived_messages_source_identity'
+					AND index_state.relkind IN ('i', 'I')
+					AND access_method.amname = 'btree'
+					AND index_metadata.indisvalid
+					AND index_metadata.indisready
+					AND index_metadata.indisunique
+					AND index_metadata.indnkeyatts = 5
+					AND index_metadata.indnatts = 5
+					AND index_metadata.indpred IS NULL
+					AND index_metadata.indexprs IS NULL
+					AND (
+						SELECT array_agg(attribute_state.attname::TEXT ORDER BY key_column.ordinality)
+						FROM unnest(index_metadata.indkey::SMALLINT[]) WITH ORDINALITY
+							AS key_column(attnum, ordinality)
+						JOIN pg_catalog.pg_attribute AS attribute_state
+							ON attribute_state.attrelid = index_metadata.indrelid
+							AND attribute_state.attnum = key_column.attnum
+					) = ARRAY['account_id', 'source_receiver_id', 'source_version', 'uid_validity', 'upstream_uid']::TEXT[]
+			)
+		)
+	) THEN
+		RAISE EXCEPTION 'restored schema is missing required constraint archived_messages.archived_messages_account_id_uid_validity_upstream_uid_key';
 	END IF;
 
 	SELECT required.table_name || '.' || required.index_name
@@ -973,12 +1055,9 @@ BEGIN
 END
 $icloud_api_restore_validation$;
 SQL
-			printf '%s\n' 'REVOKE CREATE ON SCHEMA public FROM PUBLIC;'
-		} > "$restore_batch" || die "组装 PostgreSQL 恢复事务失败"
-
-		if psql -h /var/run/postgresql -U "$LOADED_USER" -d "$LOADED_DATABASE" \
-			--no-psqlrc --set=ON_ERROR_STOP=1 --single-transaction \
-			--file="$restore_batch"; then
+		if "${ICLOUD_API_RESTORE_STREAM:-/usr/local/bin/icloud-api-postgres-restore-stream}" \
+			"$restore_sql" "$post_validation_sql" \
+			-h /var/run/postgresql -U "$LOADED_USER" -d "$LOADED_DATABASE"; then
 			exit 0
 		else
 			exit "$?"

@@ -9,6 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"icloud-api/internal/applog"
+	"icloud-api/internal/events"
 )
 
 const (
@@ -29,9 +30,14 @@ type ApplicationLogSource interface {
 // administrators. It should be configured before Router starts serving.
 func (s *Server) SetApplicationLogSource(source ApplicationLogSource) {
 	s.applicationLogs = source
+	if producer, ok := source.(interface{ SetEventBus(*events.Bus) }); ok {
+		producer.SetEventBus(s.operationalEvents)
+	}
 }
 
 type adminAPIApplicationLogDTO struct {
+	Category        string            `json:"category"`
+	IsSlow          bool              `json:"is_slow"`
 	ID              uint64            `json:"id"`
 	CreatedAt       string            `json:"created_at"`
 	Level           string            `json:"level"`
@@ -42,14 +48,21 @@ type adminAPIApplicationLogDTO struct {
 	SyncRunID       string            `json:"sync_run_id,omitempty"`
 	AutoCreateRunID string            `json:"auto_create_run_id,omitempty"`
 	Attributes      map[string]string `json:"attributes"`
+	Summary         string            `json:"summary"`
+	SummaryEN       string            `json:"summary_en"`
 }
 
 func (s *Server) adminAPIListApplicationLogs(c *gin.Context) {
+	spec, ok := adminListSort(c, "logs")
+	if !ok {
+		return
+	}
 	filter, ok := adminAPIApplicationLogFilter(c)
 	if !ok {
 		return
 	}
 
+	filter.Less = applicationLogLess(spec)
 	page := applog.Page{Items: []applog.Entry{}}
 	if s.applicationLogs != nil {
 		page = s.applicationLogs.List(filter)
@@ -60,9 +73,11 @@ func (s *Server) adminAPIListApplicationLogs(c *gin.Context) {
 		items = append(items, adminAPIApplicationLogFromEntry(entry))
 	}
 	writeAdminAPIData(c, http.StatusOK, gin.H{
-		"items":          items,
-		"has_more":       page.HasMore,
-		"next_before_id": page.NextBeforeID,
+		"buffer_capacity":     page.BufferCapacity,
+		"is_ring_buffer_full": page.IsRingBufferFull,
+		"items":               items,
+		"has_more":            page.HasMore,
+		"next_before_id":      page.NextBeforeID,
 		"pagination": gin.H{
 			"limit":    filter.Limit,
 			"offset":   filter.Offset,
@@ -73,6 +88,13 @@ func (s *Server) adminAPIListApplicationLogs(c *gin.Context) {
 }
 
 func adminAPIApplicationLogFilter(c *gin.Context) (applog.Filter, bool) {
+	category := strings.ToLower(strings.TrimSpace(c.Query("category")))
+	switch category {
+	case "", "sync", "runtime":
+	default:
+		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "category 参数无效")
+		return applog.Filter{}, false
+	}
 	level := strings.ToLower(strings.TrimSpace(c.Query("level")))
 	switch level {
 	case "", "debug", "info", "warn", "error":
@@ -118,8 +140,10 @@ func adminAPIApplicationLogFilter(c *gin.Context) (applog.Filter, bool) {
 		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "offset 与 before_id 不能同时使用")
 		return applog.Filter{}, false
 	}
+	includeProbes := strings.EqualFold(strings.TrimSpace(c.Query("include_probes")), "true") || c.Query("include_probes") == "1"
 
 	return applog.Filter{
+		Category:        category,
 		Level:           level,
 		Query:           query,
 		AccountID:       accountID,
@@ -128,6 +152,7 @@ func adminAPIApplicationLogFilter(c *gin.Context) (applog.Filter, bool) {
 		BeforeID:        beforeID,
 		Offset:          offset,
 		Limit:           limit,
+		IncludeProbes:   includeProbes,
 	}, true
 }
 
@@ -185,7 +210,14 @@ func adminAPIOptionalUint64(c *gin.Context, name string) (uint64, bool) {
 func adminAPIApplicationLogFromEntry(entry applog.Entry) adminAPIApplicationLogDTO {
 	attributes := make(map[string]string, len(entry.Fields))
 	for key, value := range entry.Fields {
-		attributes[key] = value
+		clean := applog.RedactLocalPaths(value)
+		// Raw JSON diagnostic payloads frequently contain implementation field
+		// names and protocol codes.  The curated bilingual summary remains the
+		// user-facing detail while this marker keeps the list readable.
+		if strings.HasPrefix(strings.TrimSpace(clean), "{") || strings.HasPrefix(strings.TrimSpace(clean), "[") {
+			clean = "已整理到操作摘要"
+		}
+		attributes[key] = clean
 	}
 	var accountID *int64
 	if value, err := strconv.ParseInt(strings.TrimSpace(adminAPIApplicationLogAttribute(entry.Fields, "account_id")), 10, 64); err == nil && value > 0 {
@@ -195,17 +227,20 @@ func adminAPIApplicationLogFromEntry(entry applog.Entry) adminAPIApplicationLogD
 	if !entry.Time.IsZero() {
 		createdAt = entry.Time.UTC().Format(time.RFC3339Nano)
 	}
+	summary, summaryEN := applog.EntrySummary(entry)
 	return adminAPIApplicationLogDTO{
+		Category:        applog.EntryCategory(entry),
+		IsSlow:          applicationLogIsSlow(entry.Fields),
 		ID:              entry.ID,
 		CreatedAt:       createdAt,
 		Level:           strings.ToLower(entry.Level.String()),
-		Message:         entry.Message,
-		Source:          entry.Source,
+		Message:         applog.RedactLocalPaths(entry.Message),
+		Source:          adminAPIApplicationLogSource(entry.Source),
 		AccountID:       accountID,
 		RequestID:       adminAPIApplicationLogAttribute(entry.Fields, "request_id"),
 		SyncRunID:       adminAPIApplicationLogAttribute(entry.Fields, "sync_run_id"),
 		AutoCreateRunID: adminAPIApplicationLogAttribute(entry.Fields, "auto_create_run_id"),
-		Attributes:      attributes,
+		Attributes:      attributes, Summary: summary, SummaryEN: summaryEN,
 	}
 }
 

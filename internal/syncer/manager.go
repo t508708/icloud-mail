@@ -4,16 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"icloud-api/internal/domain"
-	"icloud-api/internal/store"
+	mailfetch "icloud-api/internal/mail"
 )
 
 type Repository interface {
@@ -34,10 +32,71 @@ type MailFetcher interface {
 	FetchIncremental(context.Context, domain.Account, string, []domain.Alias, *domain.IMAPSyncState, map[int64]domain.MailboxSnapshotPosition) (domain.MailboxSyncResult, error)
 }
 
+func withNativeRoute(ctx context.Context, repo, cipher any, account domain.Account, receiver *domain.MailReceiver) context.Context {
+	var receiverID int64
+	ownerID := account.ID
+	if receiver != nil && receiver.Shared {
+		if receiver.ReceiverType != domain.ReceiveModeNative || receiver.OwnerAccountID == nil {
+			return ctx
+		}
+		receiverID, ownerID = receiver.ID, *receiver.OwnerAccountID
+	} else if account.ReceiveMode != domain.ReceiveModeNative {
+		return ctx
+	}
+	sessions, ok := repo.(interface {
+		GetNativeSession(context.Context, int64) (domain.NativeSession, error)
+	})
+	decryptor, canDecrypt := cipher.(interface {
+		DecryptNativeSession(int64, string, ...string) (domain.NativeSessionSecrets, error)
+	})
+	var region string
+	if ok && canDecrypt {
+		row, err := sessions.GetNativeSession(ctx, ownerID)
+		if err == nil && row.Status == "authenticated" && row.AccountID == ownerID && row.AppleID != "" {
+			secrets, err := decryptor.DecryptNativeSession(ownerID, row.SessionCiphertext, row.AppleID)
+			if err == nil {
+				region = secrets.AuthoritativeRegion()
+				if secrets.GSAAppSession != nil {
+					secrets.GSAAppSession.Clear()
+				}
+				clear(secrets.GSTokens)
+				clear(secrets.ServiceDataURLs)
+			}
+		}
+	}
+	return mailfetch.WithNativeRoute(ctx, ownerID, receiverID, region)
+}
+
+func (m *Manager) archiveFetchContext(ctx context.Context, account domain.Account) context.Context {
+	ctx = m.nativeMailAttempt(ctx, account)
+	ctx = withNativeRoute(ctx, m.repo, m.cipher, account, nil)
+	if repo, ok := m.repo.(interface {
+		ApplyAccountWebMailboxSync(context.Context, domain.Account, []domain.Alias, domain.MailboxSyncResult, time.Time) error
+	}); ok {
+		ctx = mailfetch.WithJunkArchive(ctx, repo.ApplyAccountWebMailboxSync)
+	}
+	return ctx
+}
+
 // ErrSyncPending means one bounded batch committed successfully, while later
 // mailbox UIDs remain for a subsequent sync. It is a continuation state, not a
 // failed mailbox sync.
 var ErrSyncPending = errors.New("mailbox sync batch committed; more messages remain")
+
+// Limit the time one reader can occupy an account and a global receive slot.
+const maxReceiveBatches = 4
+
+func runReceiveBatches(ctx context.Context, batch func() error) error {
+	for range maxReceiveBatches {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := batch(); !errors.Is(err, ErrSyncPending) {
+			return err
+		}
+	}
+	return ErrSyncPending
+}
 
 // ErrSyncDeferred means this run should stop without treating the sync as
 // caught up or retrying immediately.
@@ -89,24 +148,35 @@ type syncFlowSnapshot struct {
 }
 
 type Manager struct {
-	repo                 Repository
-	cipher               CredentialCipher
-	fetcher              MailFetcher
-	webMailFetcher       WebMailFetcher
-	logger               *slog.Logger
-	interval             time.Duration
-	syncTimeout          time.Duration
-	syncSlots            chan struct{}
-	withTimeout          func(context.Context, time.Duration) (context.Context, context.CancelFunc)
-	waitInterval         func(context.Context, time.Duration) bool
-	retryDelays          []time.Duration
-	retryBudget          time.Duration
-	minimumFetchInterval time.Duration
-	fetchTimesMu         sync.Mutex
-	fetchTimes           map[int64]time.Time
-	onDemandOnly         bool
-	demandMu             sync.Mutex
-	demandFlights        map[int64]*aliasDemandFlight
+	repo   Repository
+	cipher CredentialCipher
+	// DecryptAccountPassword optionally binds account IMAP password decryption to accountID.
+	DecryptAccountPassword func(accountID int64, ct string) (string, error)
+	// DecryptReceiverPassword optionally binds mail_receivers IMAP password decryption to receiverID.
+	DecryptReceiverPassword    func(receiverID int64, ct string) (string, error)
+	fetcher                    MailFetcher
+	webMailFetcher             WebMailFetcher
+	accountWebMailFetcher      AccountWebMailFetcher
+	nativeMailMu               sync.Mutex
+	nativeMailUnavailable      map[int64][32]byte
+	forwardDrainWebMailFetcher ForwardDrainWebMailFetcher
+	sharedWebMailFetcher       SharedWebMailFetcher
+	logger                     *slog.Logger
+	interval                   time.Duration
+	syncTimeout                time.Duration
+	syncSlots                  chan struct{}
+	withTimeout                func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+	waitInterval               func(context.Context, time.Duration) bool
+	retryDelays                []time.Duration
+	retryBudget                time.Duration
+	minimumFetchInterval       time.Duration
+	fetchTimesMu               sync.Mutex
+	fetchTimes                 map[int64]time.Time
+	onDemandOnly               bool
+	demandMu                   sync.Mutex
+	demandFlights              map[int64]*aliasDemandFlight
+	demandSlots                chan struct{}
+	demandJobs                 sync.WaitGroup
 
 	locksMu   sync.Mutex
 	locks     map[int64]*accountLock
@@ -145,6 +215,7 @@ func New(repo Repository, cipher CredentialCipher, fetcher MailFetcher, logger *
 		manualDone:   make(chan struct{}),
 		progress:     make(map[int64]activeMailboxSync),
 		fetchTimes:   make(map[int64]time.Time),
+		demandSlots:  make(chan struct{}, min(max(concurrency*2, 1), 128)),
 	}
 }
 
@@ -190,6 +261,19 @@ func (m *Manager) waitForFetchInterval(ctx context.Context, accountID int64) err
 		return err
 	}
 	m.fetchTimesMu.Lock()
+	if len(m.fetchTimes) >= 4096 {
+		for id, at := range m.fetchTimes {
+			if time.Since(at) >= max(m.minimumFetchInterval, time.Minute) {
+				delete(m.fetchTimes, id)
+			}
+		}
+		if len(m.fetchTimes) >= 4096 {
+			for id := range m.fetchTimes {
+				delete(m.fetchTimes, id)
+				break
+			}
+		}
+	}
 	m.fetchTimes[accountID] = time.Now()
 	m.fetchTimesMu.Unlock()
 	return nil
@@ -202,9 +286,11 @@ func (m *Manager) BeginShutdown() {
 	m.stopping.Store(true)
 	m.closeManualDoneLocked()
 	m.manualMu.Unlock()
+	m.stopDemandFlights()
 }
 
 func (m *Manager) Run(ctx context.Context) {
+	defer m.stopDemandFlights()
 	defer m.waitForManualJobs()
 	defer m.clearProgress(domain.MailboxSyncTriggerAutomatic)
 	if m.onDemandOnly {
@@ -282,7 +368,7 @@ func (m *Manager) Run(ctx context.Context) {
 		}
 
 		clearRetryCycle()
-		if !m.waitInterval(ctx, m.interval) {
+		if !m.waitInterval(ctx, m.backgroundPollInterval()) {
 			if cancelRetry != nil {
 				cancelRetry()
 			}
@@ -547,953 +633,6 @@ func normalizedActivePercent(percent int) int {
 	return percent
 }
 
-// syncAll runs one bounded batch for every account that can acquire its
-// account lock and reports whether any account committed a pending batch.
-func (m *Manager) syncAll(ctx context.Context) bool {
-	return len(m.syncAllRound(ctx, nil)) > 0
-}
-
-type accountIDSet map[int64]struct{}
-
-type syncAllRoundResult struct {
-	pending   accountIDSet
-	retryable accountIDSet
-}
-
-func mergeAccountIDSets(destination, source accountIDSet) accountIDSet {
-	if len(source) == 0 {
-		return destination
-	}
-	if destination == nil {
-		destination = make(accountIDSet, len(source))
-	}
-	for accountID := range source {
-		destination[accountID] = struct{}{}
-	}
-	return destination
-}
-
-func retryWindowExpired(queueCtx context.Context, err error) bool {
-	return queueCtx.Err() == nil && errors.Is(err, errRetryWindowElapsed)
-}
-
-func resourceWaitExpired(queueCtx context.Context, err error) bool {
-	return queueCtx.Err() == nil && errors.Is(err, context.DeadlineExceeded)
-}
-
-func retryWindowExpiredFromQueue(queueCtx, workCtx context.Context) bool {
-	return queueCtx.Err() == nil && workCtx != nil &&
-		errors.Is(context.Cause(workCtx), errRetryWindowElapsed)
-}
-
-func retryWindowExpiredFromContext(ctx context.Context) bool {
-	return ctx != nil && errors.Is(context.Cause(ctx), errRetryWindowElapsed)
-}
-
-func retryWindowInterrupted(ctx context.Context, err error) bool {
-	if !retryWindowExpiredFromContext(ctx) {
-		return false
-	}
-	return errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, context.Canceled) ||
-		errors.Is(err, errRetryWindowElapsed)
-}
-
-// syncAllRound processes at most one batch per eligible account. A previous
-// continuation waits for its account lock with a bounded budget so manual and
-// seen work neither lose the continuation nor cause a busy retry loop.
-func (m *Manager) syncAllRound(ctx context.Context, continuations accountIDSet) accountIDSet {
-	return m.syncAllRoundDetailed(ctx, continuations).pending
-}
-
-func (m *Manager) syncAllRoundDetailed(ctx context.Context, continuations accountIDSet) syncAllRoundResult {
-	return m.syncAllRoundDetailedWithContexts(ctx, ctx, nil, continuations)
-}
-
-// syncAllRoundDetailedWithContexts keeps resource queueing separate from the
-// context that bounds mailbox work. retryCtx is also used as an early-stop
-// signal for a fast retry that is still waiting for a resource; that attempt
-// is deferred to the normal poll instead of being reported as a sync failure.
-func (m *Manager) syncAllRoundDetailedWithContexts(
-	queueCtx context.Context,
-	workCtx context.Context,
-	retryCtx context.Context,
-	continuations accountIDSet,
-) syncAllRoundResult {
-	result := syncAllRoundResult{
-		pending:   make(accountIDSet),
-		retryable: make(accountIDSet),
-	}
-	accounts, err := m.repo.ListEnabledAccounts(workCtx)
-	if err != nil {
-		if queueCtx.Err() == nil && retryWindowInterrupted(workCtx, err) {
-			m.deferContinuations(queueCtx, continuations, "list_enabled_accounts")
-			return result
-		}
-		m.logger.Error("读取待同步主号失败", "error", err)
-		for accountID := range continuations {
-			if flow, ok := m.currentSyncFlow(accountID, domain.MailboxSyncTriggerAutomatic); ok {
-				m.logSyncFailure(
-					queueCtx,
-					accountID,
-					domain.MailboxSyncTriggerAutomatic,
-					flow,
-					"list_enabled_accounts",
-					err,
-				)
-			}
-			m.finishProgress(accountID, domain.MailboxSyncTriggerAutomatic)
-		}
-		return result
-	}
-	ctx := queueCtx
-	if continuations != nil {
-		enabled := make(accountIDSet, len(accounts))
-		for _, account := range accounts {
-			enabled[account.ID] = struct{}{}
-		}
-		for accountID := range continuations {
-			if _, ok := enabled[accountID]; !ok {
-				if flow, active := m.currentSyncFlow(accountID, domain.MailboxSyncTriggerAutomatic); active {
-					m.logSyncCancellation(
-						ctx,
-						accountID,
-						domain.MailboxSyncTriggerAutomatic,
-						flow,
-						flow.stage,
-						"account_no_longer_enabled",
-						"账号已停用或已从自动同步列表移除",
-					)
-				}
-				m.finishProgress(accountID, domain.MailboxSyncTriggerAutomatic)
-			}
-		}
-	}
-	var statusMu sync.Mutex
-	markResult := func(accountID int64, syncErr error) {
-		statusMu.Lock()
-		defer statusMu.Unlock()
-		switch {
-		case errors.Is(syncErr, ErrSyncPending):
-			result.pending[accountID] = struct{}{}
-		case isTransientIMAPSyncFailure(syncErr):
-			result.retryable[accountID] = struct{}{}
-		}
-	}
-	var wg sync.WaitGroup
-	for _, account := range accounts {
-		account := account
-		if domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
-			if _, continuing := continuations[account.ID]; continuing {
-				m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-			}
-			continue
-		}
-		_, continuing := continuations[account.ID]
-		if continuations != nil && !continuing {
-			continue
-		}
-		if continuations == nil {
-			continuing = account.LastSyncStatus == domain.SyncStatusPending
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-
-			seed := m.newSyncFlowSeed()
-			if active, ok := m.currentSyncFlow(account.ID, domain.MailboxSyncTriggerAutomatic); ok {
-				seed = syncFlowSeed{runID: active.runID, startedAt: active.startedAt}
-			}
-			var release func()
-			if continuing {
-				waiting := m.ensureProgress(
-					account.ID,
-					domain.MailboxSyncTriggerAutomatic,
-					domain.MailboxSyncPhaseWaiting,
-					2,
-					seed,
-				)
-				m.logSyncFlow(
-					ctx,
-					slog.LevelDebug,
-					"邮件同步正在等待账号锁",
-					account.ID,
-					domain.MailboxSyncTriggerAutomatic,
-					"waiting",
-					waiting,
-					slog.String("wait_for", "account_lock"),
-				)
-				lockCtx, cancelLock := m.withTimeout(queueCtx, m.syncTimeout)
-				var err error
-				release, err = m.acquireIMAPAccountUntil(lockCtx, retryCtx, account.ID)
-				if err == nil {
-					err = lockCtx.Err()
-				}
-				cancelLock()
-				if err != nil {
-					if release != nil {
-						release()
-					}
-					if retryWindowExpired(queueCtx, err) {
-						m.logSyncDeferred(
-							ctx,
-							account.ID,
-							domain.MailboxSyncTriggerAutomatic,
-							waiting,
-							"wait_account_lock",
-						)
-						m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-						return
-					}
-					if resourceWaitExpired(queueCtx, err) {
-						m.logSyncDeferredWithReason(
-							ctx,
-							account.ID,
-							domain.MailboxSyncTriggerAutomatic,
-							waiting,
-							"wait_account_lock",
-							"resource_wait_timeout",
-						)
-						m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-						return
-					}
-					m.logSyncFailure(
-						ctx,
-						account.ID,
-						domain.MailboxSyncTriggerAutomatic,
-						waiting,
-						"wait_account_lock",
-						err,
-					)
-					m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-					return
-				}
-			} else {
-				var acquired bool
-				release, acquired = m.tryAcquireIMAPAccount(account.ID)
-				if !acquired {
-					return
-				}
-			}
-			defer release()
-			waiting := m.ensureProgress(
-				account.ID,
-				domain.MailboxSyncTriggerAutomatic,
-				domain.MailboxSyncPhaseWaiting,
-				2,
-				seed,
-			)
-			m.logSyncFlow(
-				ctx,
-				slog.LevelDebug,
-				"邮件同步正在等待全局连接名额",
-				account.ID,
-				domain.MailboxSyncTriggerAutomatic,
-				"waiting",
-				waiting,
-				slog.String("wait_for", "global_imap_slot"),
-			)
-
-			waitCtx, cancelWait := m.withTimeout(queueCtx, m.syncTimeout)
-			defer cancelWait()
-			releaseSlot, err := m.acquireSyncSlotUntil(waitCtx, retryCtx)
-			if err != nil {
-				if retryWindowExpired(queueCtx, err) {
-					m.logSyncDeferred(
-						ctx,
-						account.ID,
-						domain.MailboxSyncTriggerAutomatic,
-						waiting,
-						"wait_global_imap_slot",
-					)
-					m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-					return
-				}
-				if resourceWaitExpired(queueCtx, err) {
-					m.logSyncDeferredWithReason(
-						ctx,
-						account.ID,
-						domain.MailboxSyncTriggerAutomatic,
-						waiting,
-						"wait_global_imap_slot",
-						"resource_wait_timeout",
-					)
-					m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-					return
-				}
-				m.logSyncFailure(
-					ctx,
-					account.ID,
-					domain.MailboxSyncTriggerAutomatic,
-					waiting,
-					"wait_global_imap_slot",
-					err,
-				)
-				m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-				markResult(account.ID, err)
-				return
-			}
-			defer releaseSlot()
-			if err := waitCtx.Err(); err != nil {
-				if resourceWaitExpired(queueCtx, err) {
-					m.logSyncDeferredWithReason(
-						ctx,
-						account.ID,
-						domain.MailboxSyncTriggerAutomatic,
-						waiting,
-						"wait_global_imap_slot",
-						"resource_wait_timeout",
-					)
-					m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-					return
-				}
-				m.logSyncFailure(
-					ctx,
-					account.ID,
-					domain.MailboxSyncTriggerAutomatic,
-					waiting,
-					"wait_global_imap_slot",
-					err,
-				)
-				m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-				markResult(account.ID, err)
-				return
-			}
-			cancelWait()
-			if err := workCtx.Err(); err != nil {
-				if retryWindowExpiredFromQueue(queueCtx, workCtx) {
-					m.logSyncDeferred(
-						ctx,
-						account.ID,
-						domain.MailboxSyncTriggerAutomatic,
-						waiting,
-						"start_retry_sync",
-					)
-					m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-					return
-				}
-				m.logSyncFailure(
-					ctx,
-					account.ID,
-					domain.MailboxSyncTriggerAutomatic,
-					waiting,
-					"start_sync",
-					err,
-				)
-				m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-				markResult(account.ID, err)
-				return
-			}
-
-			flow := m.beginProgress(
-				account.ID,
-				domain.MailboxSyncTriggerAutomatic,
-				domain.MailboxSyncPhasePreparing,
-				3,
-				seed,
-			)
-			m.logSyncBatchStarted(ctx, account.ID, domain.MailboxSyncTriggerAutomatic, flow)
-			syncCtx, cancelSync := m.withTimeout(workCtx, m.syncTimeout)
-			defer cancelSync()
-			syncErr := m.syncAccountLocked(syncCtx, account.ID, domain.MailboxSyncTriggerAutomatic, flow)
-			markResult(account.ID, syncErr)
-			if !errors.Is(syncErr, ErrSyncPending) {
-				m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-			}
-		}()
-	}
-	wg.Wait()
-	return result
-}
-
-// SyncAccountWithTimeout bounds queueing and mailbox work separately so a busy
-// account or IMAP slot does not consume the mailbox operation's full budget.
-func (m *Manager) SyncAccountWithTimeout(ctx context.Context, accountID int64) error {
-	return m.syncAccountWithTrigger(ctx, accountID, domain.MailboxSyncTriggerManual)
-}
-
-func (m *Manager) SyncAccountFromNotification(ctx context.Context, accountID int64) error {
-	return m.syncAccountWithTrigger(ctx, accountID, domain.MailboxSyncTriggerNotification)
-}
-
-func (m *Manager) syncAccountWithTrigger(ctx context.Context, accountID int64, trigger domain.MailboxSyncTrigger) error {
-	seed := m.newSyncFlowSeed()
-	waiting := m.ensureProgress(
-		accountID,
-		trigger,
-		domain.MailboxSyncPhaseWaiting,
-		2,
-		seed,
-	)
-	m.logSyncFlow(
-		ctx,
-		slog.LevelDebug,
-		"邮件同步正在等待执行资源",
-		accountID,
-		trigger,
-		"waiting",
-		waiting,
-		slog.String("wait_for", "account_lock_and_global_imap_slot"),
-	)
-	defer m.finishProgress(accountID, trigger)
-	waitCtx, cancelWait := m.withTimeout(ctx, m.syncTimeout)
-	defer cancelWait()
-	started := false
-	err := m.WithAccountIMAPSlot(waitCtx, accountID, func() error {
-		cancelWait()
-		flow := m.beginProgress(
-			accountID,
-			trigger,
-			domain.MailboxSyncPhasePreparing,
-			3,
-			seed,
-		)
-		started = true
-		m.logSyncBatchStarted(ctx, accountID, trigger, flow)
-		syncCtx, cancelSync := m.withTimeout(ctx, m.syncTimeout)
-		defer cancelSync()
-		return m.syncAccountLocked(syncCtx, accountID, trigger, flow)
-	})
-	if err != nil && !started {
-		m.logSyncFailure(ctx, accountID, trigger, waiting, "wait_sync_resources", err)
-	}
-	return err
-}
-
-// QueueAccountSync starts a deduplicated manual sync outside the HTTP request
-// lifetime. Pending batches continue until the account catches up or the
-// worker context ends.
-func (m *Manager) QueueAccountSync(ctx context.Context, accountID int64) error {
-	if ctx == nil {
-		return errors.New("manual sync context must not be nil")
-	}
-	if accountID < 1 {
-		return errors.New("manual sync account ID must be positive")
-	}
-
-	m.manualMu.Lock()
-	if m.stopping.Load() {
-		m.manualMu.Unlock()
-		return context.Canceled
-	}
-	if _, exists := m.manualJobs[accountID]; exists {
-		m.manualMu.Unlock()
-		return ErrSyncQueued
-	}
-	if err := ctx.Err(); err != nil {
-		m.manualMu.Unlock()
-		return err
-	}
-	seed := m.newSyncFlowSeed()
-	m.manualJobs[accountID] = seed
-	m.manualMu.Unlock()
-	queued := m.ensureProgress(
-		accountID,
-		domain.MailboxSyncTriggerManual,
-		domain.MailboxSyncPhaseQueued,
-		0,
-		seed,
-	)
-	m.logSyncFlow(
-		ctx,
-		slog.LevelInfo,
-		"邮件同步已排队",
-		accountID,
-		domain.MailboxSyncTriggerManual,
-		"run_queued",
-		queued,
-	)
-
-	go m.runQueuedAccountSync(ctx, accountID, seed)
-	return ErrSyncQueued
-}
-
-func (m *Manager) runQueuedAccountSync(ctx context.Context, accountID int64, seed syncFlowSeed) {
-	defer m.finishManualJob(accountID)
-	defer m.finishProgress(accountID, domain.MailboxSyncTriggerManual)
-	batches := 0
-	for {
-		syncErr := m.syncQueuedAccount(ctx, accountID, seed)
-		if errors.Is(syncErr, ErrSyncPending) {
-			batches++
-			if batches >= 128 {
-				if flow, active := m.currentSyncFlow(accountID, domain.MailboxSyncTriggerManual); active {
-					m.logSyncDeferred(ctx, accountID, domain.MailboxSyncTriggerManual, flow, "continue_batch_limit")
-				}
-				return
-			}
-			continue
-		}
-		return
-	}
-}
-
-// syncQueuedAccount waits for the account and global IMAP slot until the
-// worker context is canceled. Once both resources are held, mailbox work gets
-// its own bounded timeout so a slow server cannot block shutdown forever.
-func (m *Manager) syncQueuedAccount(ctx context.Context, accountID int64, seed syncFlowSeed) error {
-	waiting := m.ensureProgress(
-		accountID,
-		domain.MailboxSyncTriggerManual,
-		domain.MailboxSyncPhaseWaiting,
-		2,
-		seed,
-	)
-	m.logSyncFlow(
-		ctx,
-		slog.LevelDebug,
-		"邮件同步正在等待执行资源",
-		accountID,
-		domain.MailboxSyncTriggerManual,
-		"waiting",
-		waiting,
-		slog.String("wait_for", "account_lock_and_global_imap_slot"),
-	)
-	started := false
-	err := m.WithAccountIMAPSlot(ctx, accountID, func() error {
-		flow := m.beginProgress(
-			accountID,
-			domain.MailboxSyncTriggerManual,
-			domain.MailboxSyncPhasePreparing,
-			3,
-			seed,
-		)
-		started = true
-		m.logSyncBatchStarted(ctx, accountID, domain.MailboxSyncTriggerManual, flow)
-		syncCtx, cancelSync := m.withTimeout(ctx, m.syncTimeout)
-		defer cancelSync()
-		return m.syncAccountLocked(syncCtx, accountID, domain.MailboxSyncTriggerManual, flow)
-	})
-	if err != nil && !started {
-		m.logSyncFailure(ctx, accountID, domain.MailboxSyncTriggerManual, waiting, "wait_sync_resources", err)
-	}
-	return err
-}
-
-func (m *Manager) finishManualJob(accountID int64) {
-	m.manualMu.Lock()
-	delete(m.manualJobs, accountID)
-	m.closeManualDoneLocked()
-	m.manualMu.Unlock()
-}
-
-func (m *Manager) closeManualDoneLocked() {
-	if !m.stopping.Load() || len(m.manualJobs) != 0 || m.manualDoneClosed {
-		return
-	}
-	close(m.manualDone)
-	m.manualDoneClosed = true
-}
-
-func (m *Manager) waitForManualJobs() {
-	m.manualMu.Lock()
-	if !m.stopping.Load() {
-		m.manualMu.Unlock()
-		return
-	}
-	done := m.manualDone
-	m.manualMu.Unlock()
-	<-done
-}
-
-func (m *Manager) SyncAccount(ctx context.Context, accountID int64) error {
-	seed := m.newSyncFlowSeed()
-	waiting := m.ensureProgress(
-		accountID,
-		domain.MailboxSyncTriggerManual,
-		domain.MailboxSyncPhaseWaiting,
-		2,
-		seed,
-	)
-	m.logSyncFlow(
-		ctx,
-		slog.LevelDebug,
-		"邮件同步正在等待执行资源",
-		accountID,
-		domain.MailboxSyncTriggerManual,
-		"waiting",
-		waiting,
-		slog.String("wait_for", "account_lock_and_global_imap_slot"),
-	)
-	defer m.finishProgress(accountID, domain.MailboxSyncTriggerManual)
-	started := false
-	err := m.WithAccountIMAPSlot(ctx, accountID, func() error {
-		flow := m.beginProgress(
-			accountID,
-			domain.MailboxSyncTriggerManual,
-			domain.MailboxSyncPhasePreparing,
-			3,
-			seed,
-		)
-		started = true
-		m.logSyncBatchStarted(ctx, accountID, domain.MailboxSyncTriggerManual, flow)
-		return m.syncAccountLocked(ctx, accountID, domain.MailboxSyncTriggerManual, flow)
-	})
-	if err != nil && !started {
-		m.logSyncFailure(ctx, accountID, domain.MailboxSyncTriggerManual, waiting, "wait_sync_resources", err)
-	}
-	return err
-}
-
-// WithAccountIMAPSlot serializes work for one account and includes it in the
-// global IMAP connection limit. Keeping this acquisition order prevents a
-// worker holding a global slot while it waits for another operation on the
-// same account.
-func (m *Manager) WithAccountIMAPSlot(ctx context.Context, accountID int64, operation func() error) error {
-	if operation == nil {
-		return errors.New("account IMAP operation must not be nil")
-	}
-	release, err := m.acquireIMAPAccountUntil(ctx, nil, accountID)
-	if err != nil {
-		return err
-	}
-	defer release()
-	releaseSlot, err := m.acquireSyncSlot(ctx)
-	if err != nil {
-		return err
-	}
-	defer releaseSlot()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return operation()
-}
-
-func (m *Manager) syncAccountLocked(
-	ctx context.Context,
-	accountID int64,
-	trigger domain.MailboxSyncTrigger,
-	flow syncFlowSnapshot,
-) (syncErr error) {
-	transport, err := accountMailTransport(ctx, m.repo, accountID)
-	if err != nil {
-		return err
-	}
-	if transport == "webmail" {
-		return ErrSyncDeferred
-	}
-	failedOperation := "check_context"
-	sensitiveValues := make([]string, 0, 4)
-	defer func() {
-		if errors.Is(syncErr, ErrSyncDeferred) {
-			m.logSyncDeferred(ctx, accountID, trigger, flow, failedOperation)
-			return
-		}
-		if syncErr != nil && !errors.Is(syncErr, ErrSyncPending) && !errors.Is(syncErr, ErrSyncDeferred) &&
-			retryWindowInterrupted(ctx, syncErr) {
-			m.logSyncDeferred(ctx, accountID, trigger, flow, failedOperation)
-			return
-		}
-		m.logSyncFailure(ctx, accountID, trigger, flow, failedOperation, syncErr, sensitiveValues...)
-	}()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	failedOperation = "load_account"
-	account, err := m.repo.GetAccount(ctx, accountID)
-	if err != nil {
-		return err
-	}
-	sensitiveValues = append(sensitiveValues, account.Email, account.PasswordCiphertext)
-	failedOperation = "validate_account_enabled"
-	if !account.Enabled {
-		return store.ErrAccountDisabled
-	}
-	if domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
-		return domain.ErrIMAPAuthenticationPaused
-	}
-	m.logSyncFlow(
-		ctx,
-		slog.LevelDebug,
-		"已读取邮件同步账号配置",
-		accountID,
-		trigger,
-		"account_loaded",
-		flow,
-	)
-	failures := newFailureRecorder(m, ctx, accountID, account.UpdatedAt)
-	failures.account = &account
-	defer failures.close()
-	defer func() {
-		if syncErr != nil && !errors.Is(syncErr, ErrSyncPending) && !errors.Is(syncErr, ErrSyncDeferred) &&
-			!retryWindowInterrupted(ctx, syncErr) {
-			failures.record(syncErr)
-		}
-	}()
-
-	failedOperation = "load_enabled_aliases"
-	enabled, err := m.repo.ListEnabledAliasesByAccount(ctx, accountID)
-	if err != nil {
-		return err
-	}
-	for _, alias := range enabled {
-		sensitiveValues = append(sensitiveValues, alias.Address)
-	}
-	failedOperation = "load_legacy_snapshot_positions"
-	snapshotPositions, err := m.repo.ListMailboxSnapshotPositions(ctx, accountID)
-	if err != nil {
-		return fmt.Errorf("读取旧版邮件快照位置: %w", err)
-	}
-	failedOperation = "load_incremental_cursor"
-	state, err := m.repo.GetIMAPSyncState(ctx, accountID)
-	var previousState *domain.IMAPSyncState
-	switch {
-	case err == nil:
-		previousState = &state
-	case errors.Is(err, store.ErrNotFound):
-		// A missing state is the expected first-sync path.
-	default:
-		return fmt.Errorf("读取 IMAP 增量游标: %w", err)
-	}
-	preparedAttrs := []slog.Attr{
-		slog.Int("enabled_alias_count", len(enabled)),
-		slog.Bool("has_previous_cursor", previousState != nil),
-	}
-	if previousState != nil {
-		preparedAttrs = append(
-			preparedAttrs,
-			slog.Uint64("uid_validity", uint64(previousState.UIDValidity)),
-			slog.Uint64("cursor_uid", uint64(previousState.LastUID)),
-		)
-	}
-	m.logSyncFlow(
-		ctx,
-		slog.LevelDebug,
-		"邮件同步范围准备完成",
-		accountID,
-		trigger,
-		"prepared",
-		flow,
-		preparedAttrs...,
-	)
-
-	failedOperation = "decrypt_credentials"
-	password, err := m.cipher.Decrypt(account.PasswordCiphertext)
-	if err != nil {
-		return fmt.Errorf("解密 IMAP 凭据: %w", err)
-	}
-	sensitiveValues = append(sensitiveValues, password)
-	fetchCtx := domain.WithMailboxSyncProgressReporter(ctx, func(update domain.MailboxSyncProgressUpdate) {
-		m.reportProgress(accountID, trigger, update)
-	})
-	if err := m.waitForFetchInterval(fetchCtx, accountID); err != nil {
-		return err
-	}
-	failedOperation = "fetch_incremental"
-	fetch := m.fetcher.FetchIncremental
-	active, _ := ctx.Value(activeReceiveContextKey{}).(bool)
-	if active {
-		bounded, ok := m.fetcher.(activeAccountFetcher)
-		if !ok {
-			return errors.New("active account fetcher unavailable")
-		}
-		fetch = bounded.FetchActiveIncremental
-	}
-	result, err := fetch(fetchCtx, account, password, enabled, previousState, snapshotPositions)
-	password = ""
-	if err != nil {
-		wrapped := fmt.Errorf("fetch IMAP mailbox increment: %w", err)
-		if isTransientIMAPTransportError(err) {
-			return &transientIMAPSyncError{cause: wrapped}
-		}
-		return wrapped
-	}
-	saving, ok := m.reportCursorProgress(accountID, trigger, previousState, result)
-	if !ok {
-		saving = flow
-		saving.stage = domain.MailboxSyncPhaseSaving
-	}
-	m.logSyncFlow(
-		ctx,
-		slog.LevelDebug,
-		"正在保存同步结果",
-		accountID,
-		trigger,
-		"stage_started",
-		saving,
-		slog.Int("result_count", len(result.ArchivedMessages)),
-		slog.Uint64("cursor_uid", uint64(result.State.LastUID)),
-		slog.Uint64("target_uid", uint64(result.TargetUID)),
-		slog.Bool("has_more", result.HasMore),
-		slog.Bool("cursor_reset", result.Reset),
-	)
-	failedOperation = "save_result"
-	now := time.Now().UTC()
-	var publishErr error
-	if repo, ok := m.repo.(interface {
-		ApplyObservedMailboxSync(context.Context, domain.Account, []domain.Alias, domain.MailboxSyncResult, time.Time) error
-	}); ok {
-		publishErr = repo.ApplyObservedMailboxSync(ctx, account, enabled, result, now)
-	} else {
-		publishErr = m.repo.ApplyMailboxSync(ctx, accountID, account.UpdatedAt, enabled, result, now)
-	}
-	if errors.Is(publishErr, store.ErrAliasMailboxSyncStale) {
-		return ErrSyncDeferred
-	}
-	if err := publishErr; err != nil {
-		return fmt.Errorf("批量保存 IMAP 同步结果: %w", err)
-	}
-	if active {
-		// A concurrent credential/alias edit can discard publication. Never mark
-		// that observation fresh merely because the compatibility store returned nil.
-		committed, err := m.repo.GetIMAPSyncState(ctx, accountID)
-		if err != nil {
-			return err
-		}
-		if committed.UIDValidity != result.State.UIDValidity || committed.LastUID < result.State.LastUID || committed.UpdatedAt.Before(result.State.UpdatedAt) {
-			return ErrSyncDeferred
-		}
-		m.logger.Info("主号共享增量收件完成", "operation", "active_mail_sync", "account_id", accountID,
-			"message_count", len(result.ArchivedMessages), "cursor_uid", result.State.LastUID,
-			"has_more", result.HasMore, "recovery_boundary_uid", result.RecoveryBoundaryUID,
-			"connection_reused", result.ConnectionReused,
-			"connection_setup_ms", result.ConnectionSetupDuration.Milliseconds(),
-			"mailbox_read_ms", result.MailboxReadDuration.Milliseconds())
-	}
-	m.logSyncFlow(
-		ctx,
-		slog.LevelDebug,
-		"邮件同步批次已保存",
-		accountID,
-		trigger,
-		"batch_saved",
-		saving,
-		slog.Int("result_count", len(result.ArchivedMessages)),
-		slog.Uint64("cursor_uid", uint64(result.State.LastUID)),
-		slog.Uint64("target_uid", uint64(result.TargetUID)),
-		slog.Bool("has_more", result.HasMore),
-	)
-	if result.HasMore {
-		if previousState != nil && previousState.UIDValidity == result.State.UIDValidity && result.State.LastUID <= previousState.LastUID {
-			m.logSyncFlow(
-				ctx,
-				slog.LevelWarn,
-				"邮件同步批次未推进 UID 游标，暂停本轮续跑",
-				accountID,
-				trigger,
-				"batch_no_progress",
-				saving,
-				slog.Uint64("uid_validity", uint64(result.State.UIDValidity)),
-				slog.Uint64("cursor_uid", uint64(result.State.LastUID)),
-			)
-			return ErrSyncDeferred
-		}
-		m.logSyncFlow(
-			ctx,
-			slog.LevelInfo,
-			"邮件同步批次完成，仍有邮件等待后续批次",
-			accountID,
-			trigger,
-			"batch_completed",
-			saving,
-			slog.Int("next_batch", saving.batch+1),
-			slog.Uint64("cursor_uid", uint64(result.State.LastUID)),
-			slog.Uint64("target_uid", uint64(result.TargetUID)),
-		)
-		return ErrSyncPending
-	}
-	failedOperation = "complete_run"
-	m.reportProgress(accountID, trigger, domain.MailboxSyncProgressUpdate{
-		Phase:   domain.MailboxSyncPhaseSaving,
-		Percent: 100,
-	})
-	completed, ok := m.currentSyncFlow(accountID, trigger)
-	if !ok {
-		completed = saving
-		completed.percent = 100
-	}
-	completed.stage = domain.MailboxSyncPhase("completed")
-	m.logSyncFlow(
-		ctx,
-		slog.LevelInfo,
-		"邮件同步完成",
-		accountID,
-		trigger,
-		"run_completed",
-		completed,
-		slog.Int("result_count", len(result.ArchivedMessages)),
-		slog.Uint64("cursor_uid", uint64(result.State.LastUID)),
-		slog.Uint64("target_uid", uint64(result.TargetUID)),
-	)
-	return nil
-}
-
-type transientIMAPSyncError struct {
-	cause error
-}
-
-func (e *transientIMAPSyncError) Error() string { return e.cause.Error() }
-
-func (e *transientIMAPSyncError) Unwrap() error { return e.cause }
-
-func isTransientIMAPSyncFailure(err error) bool {
-	var transient *transientIMAPSyncError
-	return errors.As(err, &transient)
-}
-
-func isTransientIMAPTransportError(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) {
-		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, io.EOF) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, net.ErrClosed) {
-		return true
-	}
-	var networkError net.Error
-	if errors.As(err, &networkError) && (networkError.Timeout() || networkError.Temporary()) {
-		return true
-	}
-	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
-		message := strings.ToLower(strings.TrimSpace(cause.Error()))
-		switch message {
-		case "imap: connection closed", "imap: connection closed during command execution":
-			return true
-		}
-		if strings.Contains(message, "imap: connection closed") ||
-			strings.Contains(message, "unexpected eof") ||
-			strings.Contains(message, "i/o timeout") ||
-			strings.Contains(message, "connection timed out") ||
-			strings.Contains(message, "operation timed out") ||
-			strings.Contains(message, "connection reset") ||
-			strings.Contains(message, "broken pipe") ||
-			strings.Contains(message, "forcibly closed") ||
-			strings.Contains(message, "connection was aborted") ||
-			strings.Contains(message, "wsasend") ||
-			strings.Contains(message, "wsarecv") {
-			return true
-		}
-	}
-	return false
-}
-
-// WithAccountLock serializes configuration and Apple management operations.
-// IMAP network work uses a separate keyed lock; its publication rechecks source
-// configuration and recipient identities in a short database transaction.
-func (m *Manager) WithAccountLock(ctx context.Context, accountID int64, operation func() error) error {
-	if operation == nil {
-		return errors.New("主号操作不能为空")
-	}
-	release, err := m.acquireAccount(ctx, accountID)
-	if err != nil {
-		return err
-	}
-	defer release()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return operation()
-}
-
-// AcquireAccountLock exposes the keyed account boundary to operations that
-// must keep configuration changes from racing an irreversible remote request.
-// Callers must invoke the returned release function exactly once.
-func (m *Manager) AcquireAccountLock(ctx context.Context, accountID int64) (func(), error) {
-	return m.acquireAccount(ctx, accountID)
-}
-
 type failureRecorder struct {
 	manager   *Manager
 	parent    context.Context
@@ -1553,132 +692,5 @@ func (r *failureRecorder) record(syncErr error) {
 		return r.manager.repo.RecordMailboxSyncFailure(ctx, r.accountID, r.version, message, now)
 	}); err != nil {
 		r.manager.logger.Error("记录批量同步失败状态失败", "account_id", r.accountID, "error", err)
-	}
-}
-
-func (m *Manager) acquireAccount(ctx context.Context, accountID int64) (func(), error) {
-	return m.acquireAccountUntil(ctx, nil, accountID)
-}
-
-func (m *Manager) acquireAccountUntil(ctx, stopCtx context.Context, accountID int64) (func(), error) {
-	return m.acquireKeyedAccountUntil(ctx, stopCtx, accountID, false)
-}
-
-func (m *Manager) acquireIMAPAccountUntil(ctx, stopCtx context.Context, accountID int64) (func(), error) {
-	return m.acquireKeyedAccountUntil(ctx, stopCtx, accountID, true)
-}
-
-func (m *Manager) acquireKeyedAccountUntil(ctx, stopCtx context.Context, accountID int64, imap bool) (func(), error) {
-	m.locksMu.Lock()
-	locks := m.locks
-	if imap {
-		locks = m.imapLocks
-	}
-	lock, ok := locks[accountID]
-	if !ok {
-		lock = &accountLock{token: make(chan struct{}, 1)}
-		locks[accountID] = lock
-	}
-	lock.refs++
-	m.locksMu.Unlock()
-	var stopDone <-chan struct{}
-	if stopCtx != nil {
-		stopDone = stopCtx.Done()
-	}
-	select {
-	case lock.token <- struct{}{}:
-		return m.accountLockRelease(accountID, lock, imap), nil
-	case <-ctx.Done():
-		m.releaseAccountLock(accountID, lock, imap)
-		return nil, contextTerminationError(ctx)
-	case <-stopDone:
-		m.releaseAccountLock(accountID, lock, imap)
-		if ctx.Err() != nil {
-			return nil, contextTerminationError(ctx)
-		}
-		return nil, contextTerminationError(stopCtx)
-	}
-}
-
-// tryAcquireAccount lets scheduled work coalesce with an already-running
-// manual or scheduled sync instead of waiting while it occupies global
-// concurrency capacity.
-func (m *Manager) tryAcquireAccount(accountID int64) (func(), bool) {
-	return m.tryAcquireKeyedAccount(accountID, false)
-}
-
-func (m *Manager) tryAcquireIMAPAccount(accountID int64) (func(), bool) {
-	return m.tryAcquireKeyedAccount(accountID, true)
-}
-
-func (m *Manager) tryAcquireKeyedAccount(accountID int64, imap bool) (func(), bool) {
-	m.locksMu.Lock()
-	locks := m.locks
-	if imap {
-		locks = m.imapLocks
-	}
-	if _, busy := locks[accountID]; busy {
-		m.locksMu.Unlock()
-		return nil, false
-	}
-	lock := &accountLock{token: make(chan struct{}, 1), refs: 1}
-	lock.token <- struct{}{}
-	locks[accountID] = lock
-	m.locksMu.Unlock()
-	return m.accountLockRelease(accountID, lock, imap), true
-}
-
-func (m *Manager) accountLockRelease(accountID int64, lock *accountLock, imap bool) func() {
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			<-lock.token
-			m.releaseAccountLock(accountID, lock, imap)
-		})
-	}
-}
-
-func (m *Manager) acquireSyncSlot(ctx context.Context) (func(), error) {
-	return m.acquireSyncSlotUntil(ctx, nil)
-}
-
-func (m *Manager) acquireSyncSlotUntil(ctx, stopCtx context.Context) (func(), error) {
-	var stopDone <-chan struct{}
-	if stopCtx != nil {
-		stopDone = stopCtx.Done()
-	}
-	select {
-	case m.syncSlots <- struct{}{}:
-		var once sync.Once
-		return func() {
-			once.Do(func() { <-m.syncSlots })
-		}, nil
-	case <-ctx.Done():
-		return nil, contextTerminationError(ctx)
-	case <-stopDone:
-		if ctx.Err() != nil {
-			return nil, contextTerminationError(ctx)
-		}
-		return nil, contextTerminationError(stopCtx)
-	}
-}
-
-func contextTerminationError(ctx context.Context) error {
-	if errors.Is(context.Cause(ctx), errRetryWindowElapsed) {
-		return errRetryWindowElapsed
-	}
-	return ctx.Err()
-}
-
-func (m *Manager) releaseAccountLock(accountID int64, lock *accountLock, imap bool) {
-	m.locksMu.Lock()
-	defer m.locksMu.Unlock()
-	lock.refs--
-	locks := m.locks
-	if imap {
-		locks = m.imapLocks
-	}
-	if lock.refs == 0 && locks[accountID] == lock {
-		delete(locks, accountID)
 	}
 }

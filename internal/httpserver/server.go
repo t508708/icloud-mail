@@ -11,42 +11,71 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"icloud-api/internal/applefamily"
 	"icloud-api/internal/config"
 	"icloud-api/internal/domain"
+	"icloud-api/internal/events"
 	"icloud-api/internal/secure"
 	"icloud-api/internal/store"
 	"icloud-api/internal/syncer"
+	"icloud-api/internal/webhook"
 )
 
 //go:embed docs.html
 var publicDocsAssets embed.FS
 
 type Server struct {
+	shutdown            chan struct{}
+	shutdownOnce        sync.Once
 	store               *store.Store
+	resourceGovernance  resourceGovernanceStore
 	cipher              *secure.Cipher
 	cfg                 config.Config
 	logger              *slog.Logger
 	applicationLogs     ApplicationLogSource
+	operationalEvents   *events.Bus
 	now                 func() time.Time
+	startedAt           time.Time
+	publicStatusMu      sync.Mutex
+	publicStatusCache   publicServiceStatus
+	publicStatusUntil   time.Time
+	systemMaintenance   systemMaintenanceState
+	challengeCounts     challengeCountCache
+	statusPageHandler   http.Handler
 	sync                func(int64) error
+	selfHealProbe       func(context.Context, int64) error
 	syncProgress        func(int64) (domain.MailboxSyncProgress, bool)
+	mailSyncObserver    MailSyncObserver
 	mailboxWatchHealthy func(int64) bool
 	hmeSync             HMESyncService
+	hmeSyncMu           sync.RWMutex
+	familyService       *applefamily.Service
 	autoCreate          AliasAutoCreationService
 	lockAccount         func(context.Context, int64, func() error) error
+	accountRuntimeEvict func(context.Context, int64) error
 	seenNotify          func()
 	ready               func() bool
 	adminSPA            *adminSPA
 
-	mailSyncWakeMu          sync.Mutex
-	mailSyncWake            map[int64]time.Time
-	credentialRotationMu    sync.RWMutex
-	poolMu                  sync.RWMutex
+	mailSyncWakeMu       sync.Mutex
+	mailSyncWake         map[int64]time.Time
+	credentialRotationMu ctxRWMutex
+	eventPublicationMu   ctxRWMutex
+	eventAuthRevision    uint64 // guarded by eventPublicationMu
+	publicationDrainMu   sync.RWMutex
+	publicationDrains    map[string]int
+
+	poolRefreshMu           sync.Mutex
+	poolRefresh             poolRefreshHealth
 	manualAliasMu           sync.Mutex
+	batchMu                 sync.Mutex
+	batchWakeOnce           sync.Once
+	batchWake               chan struct{}
 	manualAliasesRunning    map[int64]bool
 	manualProbesRunning     map[int64]bool
 	demandAliasSync         func(context.Context, int64) error
@@ -60,25 +89,47 @@ type Server struct {
 	aliasCreationJobs       aliasCreationJobRuntime
 	aliasDeletionJobs       aliasDeletionJobRuntime
 	poolAliasRetirementJobs poolAliasRetirementJobRuntime
-	// beforeCredentialRotationLock is a deterministic test seam. Production
-	// leaves it nil.
-	beforeCredentialRotationLock func()
-	// beforeCredentialRotationReadLock is a deterministic test seam.
-	// Production leaves it nil.
-	beforeCredentialRotationReadLock func()
 
-	loginLimiter              *windowLimiter
-	loginRequestLimiter       *windowLimiter
-	credentialRotationLimiter *windowLimiter
-	externalAPILimiter        *windowLimiter
+	loginLimiter                *windowLimiter
+	loginUserLimiter            *windowLimiter
+	loginRequestLimiter         *windowLimiter
+	credentialRotationLimiter   *windowLimiter
+	credentialExportLimiter     *windowLimiter
+	credentialExportPageLimiter *windowLimiter
+	externalAPILimiter          *windowLimiter
+	publicRates               publicRateLimiter
+	poolClientRateMu          sync.Mutex
+	poolClientRates           map[string]poolClientRateWindow
+	capReconcileWatermarks    sync.Map
+	capReconcileMu            sync.Mutex
+	capReconcileNext          time.Time
+	webhookDispatcher         *webhook.Dispatcher
+	allowInsecureWebhookTest  bool
 	oauthTokenHash            []byte
 	oauthTokenConfigured      bool
+	communityInfo             verifiedCommunityInfo
+	communityOK               atomic.Bool
 }
 
 // SetHMESyncService configures Apple Hide My Email authentication and
 // directory synchronization. It must be called before Router starts serving.
 func (s *Server) SetHMESyncService(service HMESyncService) {
+	s.hmeSyncMu.Lock()
+	defer s.hmeSyncMu.Unlock()
 	s.hmeSync = service
+}
+
+func (s *Server) hmeSyncSnapshot() HMESyncService {
+	s.hmeSyncMu.RLock()
+	defer s.hmeSyncMu.RUnlock()
+	return s.hmeSync
+}
+
+func (s *Server) SetAppleFamilyService(service *applefamily.Service) {
+	s.familyService = service
+	if service != nil {
+		service.SetAutomaticLoginNotifier(s.notifyAutomaticLogin)
+	}
 }
 
 // AliasAutoCreationService supplies the durable per-account scheduler to the
@@ -112,6 +163,24 @@ func (s *Server) SetAccountLocker(locker func(context.Context, int64, func() err
 	s.lockAccount = locker
 }
 
+// SetAccountRuntimeEvictor 在开始接收请求前设置账号变更后的设备交接操作。
+func (s *Server) SetAccountRuntimeEvictor(evictor func(context.Context, int64) error) {
+	s.accountRuntimeEvict = evictor
+}
+
+func (s *Server) evictAccountRuntime(ctx context.Context, accountID int64) error {
+	if s.mailSyncObserver != nil {
+		s.mailSyncObserver.EvictAccountConnection(accountID)
+	}
+	if s.accountRuntimeEvict == nil {
+		return nil
+	}
+	// 账号已经保存，客户端断开后仍等待设备进程确认停止旧连接。
+	evictCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
+	defer cancel()
+	return s.accountRuntimeEvict(evictCtx, accountID)
+}
+
 // SetSeenNotifier wakes the durable IMAP flag worker after a legacy direct
 // link consumes a message. It is optional for embedders without that worker.
 func (s *Server) SetSeenNotifier(notify func()) {
@@ -129,6 +198,18 @@ func (s *Server) SetSyncProgressProvider(provider func(int64) (domain.MailboxSyn
 // IMAPS listener, to /healthz. It must be configured before Router is served.
 func (s *Server) SetReadinessChecker(checker func() bool) {
 	s.ready = checker
+}
+
+// SetWebhookDispatcher wires the asynchronous outbox sender so test/live events wake immediately.
+func (s *Server) SetWebhookDispatcher(dispatcher *webhook.Dispatcher) {
+	s.webhookDispatcher = dispatcher
+}
+
+// WakeWebhookDispatcher triggers a non-blocking outbox delivery pass when configured.
+func (s *Server) WakeWebhookDispatcher() {
+	if s.webhookDispatcher != nil {
+		s.webhookDispatcher.Wake()
+	}
 }
 
 func (s *Server) withAccountLock(ctx context.Context, accountID int64, operation func() error) error {
@@ -207,6 +288,9 @@ func (s *Server) recovery() gin.HandlerFunc {
 }
 
 func New(st *store.Store, cipher *secure.Cipher, cfg config.Config, logger *slog.Logger, syncFn func(int64) error) (*Server, error) {
+	if err := config.NormalizePublicRateLimit(&cfg); err != nil {
+		return nil, err
+	}
 	if st == nil {
 		return nil, fmt.Errorf("数据存储未配置")
 	}
@@ -232,18 +316,26 @@ func New(st *store.Store, cipher *secure.Cipher, cfg config.Config, logger *slog
 	oauthTokenConfigured := strings.TrimSpace(cfg.OAuthToken) != ""
 	oauthTokenHash := secure.HashToken(cfg.OAuthToken)
 	cfg.OAuthToken = ""
+	eventBus := events.New()
+	st.SetEventBus(eventBus)
 	return &Server{
+		shutdown:                  make(chan struct{}),
 		store:                     st,
 		cipher:                    cipher,
 		cfg:                       cfg,
 		logger:                    logger,
+		operationalEvents:         eventBus,
 		now:                       time.Now,
+		startedAt:                 time.Now(),
 		sync:                      syncFn,
 		adminSPA:                  spa,
-		loginLimiter:              newWindowLimiter(8, 10*time.Minute),
-		loginRequestLimiter:       newWindowLimiter(60, time.Minute),
-		credentialRotationLimiter: newWindowLimiter(5, 15*time.Minute),
-		externalAPILimiter:        newWindowLimiter(300, time.Minute),
+		loginLimiter:                newWindowLimiter(8, 10*time.Minute),
+		loginUserLimiter:            newWindowLimiter(20, 10*time.Minute),
+		loginRequestLimiter:         newWindowLimiter(60, time.Minute),
+		credentialRotationLimiter:   newWindowLimiter(5, 15*time.Minute),
+		credentialExportLimiter:     newWindowLimiter(10, 10*time.Minute),
+		credentialExportPageLimiter: newWindowLimiter(300, time.Minute),
+		externalAPILimiter:          newWindowLimiter(300, time.Minute),
 		oauthTokenHash:            oauthTokenHash,
 		oauthTokenConfigured:      oauthTokenConfigured,
 	}, nil
@@ -283,14 +375,24 @@ func loadAdminSPA(webRoot string) (*adminSPA, error) {
 }
 
 func (s *Server) Router() (*gin.Engine, error) {
+	if err := s.initCommunityGuard(); err != nil {
+		return nil, fmt.Errorf("服务完整性校验失败: %w", err)
+	}
 	gin.SetMode(s.cfg.GinMode)
 	router := gin.New()
 	if err := router.SetTrustedProxies(s.cfg.TrustedProxies); err != nil {
 		return nil, fmt.Errorf("配置受信代理: %w", err)
 	}
-	router.Use(s.requestContext(), s.securityHeaders(), s.recovery(), s.pickupAdmission())
+	router.Use(s.requestContext(), s.securityHeaders(), s.communityMiddleware(), s.recovery(), s.pickupAdmission())
 
 	router.GET("/healthz", s.health)
+	router.GET("/metrics", s.publicRateLimit("metrics"), s.metrics)
+	router.GET("/api/v1/status", s.publicRateLimit("status"), s.publicServiceStatus)
+	for _, path := range []string{"/status", "/status/status.js", "/status/changelog.xml"} {
+		router.GET(path, s.publicStatusAsset)
+	}
+	router.GET("/api/v1/pool/quota", s.publicRateLimit("pool_quota"), s.credentialRotationReadGuard(), s.poolAuth(), s.poolQuota)
+	router.POST("/api/v1/pool/sandbox/simulate", s.publicRateLimit("pool_sandbox"), s.credentialRotationReadGuard(), s.poolAuth(), s.poolSandboxSimulate)
 	rootRedirect := func(c *gin.Context) { c.Redirect(http.StatusFound, "/docs/") }
 	router.GET("/", rootRedirect)
 	router.HEAD("/", rootRedirect)
@@ -300,27 +402,33 @@ func (s *Server) Router() (*gin.Engine, error) {
 	router.HEAD("/docs/", s.publicDocs)
 
 	publicCredentialGuard := s.credentialRotationReadGuard()
-	router.GET("/api/v1/otp", publicCredentialGuard, s.otpHistory)
-	router.GET("/api/v1/inbox", publicCredentialGuard, s.publicInboxMessages)
-	router.GET("/inbox/view", publicCredentialGuard, s.publicInboxViewPage)
-	router.HEAD("/inbox/view", publicCredentialGuard, s.publicInboxViewPage)
-	router.GET("/inbox/view.js", s.publicInboxViewScript)
-	router.HEAD("/inbox/view.js", s.publicInboxViewScript)
-	s.registerPoolRoutes(router.Group("/api/v1/pool", publicCredentialGuard))
+	router.GET("/api/v1/otp", s.publicRateLimit("otp"), publicCredentialGuard, s.otpHistory)
+	router.GET("/api/v1/inbox", s.publicRateLimit("inbox"), publicCredentialGuard, s.publicInboxMessages)
+	router.GET("/inbox/view", s.publicRateLimit("inbox"), publicCredentialGuard, s.publicInboxViewPage)
+	router.HEAD("/inbox/view", s.publicRateLimit("inbox"), publicCredentialGuard, s.publicInboxViewPage)
+	router.GET("/inbox/view.js", s.publicRateLimit("inbox"), s.publicInboxViewScript)
+	router.HEAD("/inbox/view.js", s.publicRateLimit("inbox"), s.publicInboxViewScript)
+	s.registerPublicWebmailAssets(router)
+	s.registerPoolRoutes(router.Group("/api/v1/pool"))
 	legacyAPI := router.Group("/api/v1")
-	legacyAPI.GET("/mail/latest", publicCredentialGuard, s.apiKeyAuth(), s.latestMail)
+	legacyAPI.GET("/mail/latest", s.publicRateLimit("latest_mail"), publicCredentialGuard, s.apiKeyAuth(), s.latestMail)
 	recentAuth := s.apiKeyQueryAuth()
-	legacyAPI.GET("/mail/recent", publicCredentialGuard, recentAuth, s.recentMail)
-	legacyAPI.GET("/mail/recent/", publicCredentialGuard, recentAuth, s.recentMail)
+	legacyAPI.GET("/mail/recent", s.publicRateLimit("recent_mail"), publicCredentialGuard, recentAuth, s.recentMail)
+	legacyAPI.GET("/mail/recent/", s.publicRateLimit("recent_mail"), publicCredentialGuard, recentAuth, s.recentMail)
 	externalAuth := s.oauthTokenAuth()
 	legacyAPI.POST("/aliases", publicCredentialGuard, externalAuth, s.createExternalAlias)
 	legacyAPI.POST("/aliases/", publicCredentialGuard, externalAuth, s.createExternalAlias)
-	router.POST("/oauth2/v2.0/token", publicCredentialGuard, s.issueIMAPAccessToken)
+	router.POST("/oauth2/v2.0/token", s.publicRateLimit("oauth_token"), publicCredentialGuard, s.issueIMAPAccessToken)
 
 	adminAPI := router.Group(s.cfg.AdminPath + "/api/v1")
 	s.registerAdminAPIRoutes(adminAPI)
-	if adminAPI.BasePath() != legacyAdminAPIBasePath {
-		s.registerAdminAPIRoutes(router.Group(legacyAdminAPIBasePath))
+	s.registerAdminEvents(adminAPI)
+	s.registerAdminAppPasswordRoutes(adminAPI)
+	if s.cfg.EnableLegacyAdminAPICompat && adminAPI.BasePath() != legacyAdminAPIBasePath {
+		legacyAdminAPI := router.Group(legacyAdminAPIBasePath)
+		s.registerAdminAPIRoutes(legacyAdminAPI)
+		s.registerAdminEvents(legacyAdminAPI)
+		s.registerAdminAppPasswordRoutes(legacyAdminAPI)
 	}
 
 	if s.adminSPA != nil {
@@ -356,7 +464,7 @@ func (s *Server) serveAdminIndex(c *gin.Context) {
 	}
 	baseElement := `<base href="` + s.cfg.AdminPath + `/">`
 	index := strings.Replace(string(s.adminSPA.index), `<base href="./">`, baseElement, 1)
-	if hints := s.adminSPA.preloads[adminViewForPath(strings.TrimPrefix(c.Request.URL.Path, s.cfg.AdminPath))]; hints != "" {
+	if hints := s.adminSPA.preloads[adminViewForPathAndQuery(strings.TrimPrefix(c.Request.URL.Path, s.cfg.AdminPath), c.Request.URL.Query())]; hints != "" {
 		index = strings.Replace(index, "</head>", hints+"</head>", 1)
 	}
 	if bootstrap := s.adminSessionBootstrap(c); bootstrap != "" {
@@ -369,6 +477,12 @@ func (s *Server) serveAdminAsset(c *gin.Context) {
 	name := strings.TrimPrefix(c.Param("filepath"), "/")
 	if name == "" || !fs.ValidPath(name) {
 		s.pageNotFound(c)
+		return
+	}
+	// Liquid Glass lens maps are generated on demand (see lens_map.go);
+	// they are a pure function of the lens geometry in the file name.
+	if strings.HasPrefix(name, "lens/") {
+		s.serveLensMap(c, strings.TrimPrefix(name, "lens/"))
 		return
 	}
 	info, err := fs.Stat(s.adminSPA.assets, name)
@@ -439,7 +553,7 @@ func (s *Server) pageNotFound(c *gin.Context) {
 
 func (s *Server) health(c *gin.Context) {
 	ctx := c.Request.Context()
-	if err := s.store.DB().PingContext(ctx); err != nil {
+	if err := s.store.PingContext(ctx); err != nil {
 		s.writeAPIError(c, http.StatusServiceUnavailable, "DATABASE_UNAVAILABLE", "数据库不可用")
 		return
 	}

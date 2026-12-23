@@ -171,7 +171,7 @@ func (s *Server) adminAPICreateRandomAliases(basePath string) gin.HandlerFunc {
 				created = make([]adminAPIAppleCreatedAliasDTO, 0, len(result.Created))
 				flatAliases = make([]adminAPIAliasDTO, 0, len(result.Created))
 				for _, alias := range result.Created {
-					dto, dtoErr := s.adminAPIAliasFromDomain(alias)
+					dto, dtoErr := s.adminAPIAliasFromDomain(alias, c)
 					if dtoErr != nil {
 						return dtoErr
 					}

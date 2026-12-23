@@ -12,6 +12,7 @@ import (
 // stream for inbox previewing.
 type PreviewMessage struct {
 	MessageID     string
+	InReplyTo     string
 	HeaderDate    *time.Time
 	From          []domain.MailAddress
 	To            []domain.MailAddress
@@ -38,6 +39,7 @@ func ParseMIMEPreview(reader io.Reader, rawSize, maxBodyBytes int64) (PreviewMes
 	otp := ExtractOTP(parsed.subject, parsed.textBody, parsed.htmlBody)
 	return PreviewMessage{
 		MessageID:     parsed.messageID,
+		InReplyTo:     parsed.inReplyTo,
 		HeaderDate:    parsed.headerDate,
 		From:          parsed.from,
 		To:            parsed.to,
@@ -49,6 +51,13 @@ func ParseMIMEPreview(reader io.Reader, rawSize, maxBodyBytes int64) (PreviewMes
 		Attachments:   parsed.attachments,
 		BodyTruncated: parsed.bodyTruncated,
 	}, nil
+}
+
+func boundedReplyID(value string) string {
+	if len(value) > defaultMaxMessageIDBytes {
+		return ""
+	}
+	return strings.TrimSpace(value)
 }
 
 // ExtractPlusTags returns normalized +tag suffixes addressed to rootAddress

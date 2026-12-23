@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 官方 QQ 交流群 (1105888476) / Official QQ Group
+    url: https://qm.qq.com/q/6KWBNKKDEk
+    about: 部署交流、使用问答、更新动态与对接脚本分享
+  - name: 官方 Telegram 交流群 / Official Telegram Group
+    url: https://t.me/+gvFwlbwqkCo2YWI1
+    about: Early releases, Python / Node.js scripts & community setup help
+  - name: 安全漏洞私密披露 / Private Security Disclosure
+    url: https://github.com/t508708/icloud-mail/security/advisories/new
+    about: 请勿公开提交安全漏洞，点此通过 GitHub Security Advisories 私密上报

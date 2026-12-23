@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 
 	"icloud-api/internal/domain"
 )
@@ -30,7 +31,7 @@ func (s *Store) LinkPoolProjectAccountAliases(ctx context.Context, clientID stri
 	}
 	defer tx.Rollback()
 	var enabled bool
-	if err := s.txQueryRowContext(ctx, tx, `SELECT enabled FROM pool_clients WHERE id=?`, clientID).Scan(&enabled); errors.Is(err, sql.ErrNoRows) {
+	if err := s.txQueryRowContext(ctx, tx, `SELECT enabled FROM pool_clients WHERE id=? AND deleted_at=0 FOR SHARE`, clientID).Scan(&enabled); errors.Is(err, sql.ErrNoRows) {
 		return 0, 0, ErrNotFound
 	} else if err != nil {
 		return 0, 0, err
@@ -58,9 +59,13 @@ func (s *Store) LinkPoolProjectAccountAliases(ctx context.Context, clientID stri
 	if err := s.txQueryRowContext(ctx, tx, `SELECT COUNT(*) FROM aliases al WHERE `+eligible, accountID).Scan(&linked); err != nil {
 		return 0, 0, err
 	}
-	result, err := s.txExecContext(ctx, tx, `INSERT INTO pool_project_aliases(client_id,alias_id,created_at)
-		SELECT ?,al.id,? FROM aliases al WHERE `+eligible+`
-		ON CONFLICT(client_id,alias_id) DO NOTHING`, clientID, timestamp(s.now()), accountID)
+	var revision int64
+	if err := s.txQueryRowContext(ctx, tx, `UPDATE pool_binding_sequence SET revision=revision+1 WHERE id=1 RETURNING revision`).Scan(&revision); err != nil {
+		return 0, 0, err
+	}
+	result, err := s.txExecContext(ctx, tx, `INSERT INTO pool_project_aliases(client_id,alias_id,created_at,binding_revision)
+		SELECT ?,al.id,?,? FROM aliases al WHERE `+eligible+`
+		ON CONFLICT(client_id,alias_id) DO NOTHING`, clientID, timestamp(s.now()), revision, accountID)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -82,7 +87,7 @@ func (s *Store) ListPoolProjectAliases(ctx context.Context, clientID string, acc
 		return page, ErrPoolInput
 	}
 	var projectID string
-	if err := s.queryRowContext(ctx, `SELECT id FROM pool_clients WHERE id=?`, clientID).Scan(&projectID); errors.Is(err, sql.ErrNoRows) {
+	if err := s.queryRowContext(ctx, `SELECT id FROM pool_clients WHERE id=? AND deleted_at=0`, clientID).Scan(&projectID); errors.Is(err, sql.ErrNoRows) {
 		return page, ErrNotFound
 	} else if err != nil {
 		return page, err
@@ -93,7 +98,7 @@ func (s *Store) ListPoolProjectAliases(ctx context.Context, clientID string, acc
 		AND al.credential_version>0 AND al.credential_ciphertext<>''
 		AND COALESCE(al.last_sync_error,'')<>'APPLE_ALIAS_CONFIRMATION_PENDING'
 		AND COALESCE(ms.mailbox_type,'icloud')='icloud'
-		AND (?=0 OR a.id=?)
+		AND (CAST(? AS BIGINT)=0 OR a.id=?)
 		AND NOT EXISTS (SELECT 1 FROM pool_leases retiring WHERE retiring.alias_id=al.id AND retiring.state='retiring')
 		AND (EXISTS (SELECT 1 FROM pool_project_aliases shared WHERE shared.client_id=? AND shared.alias_id=al.id)
 		OR EXISTS (SELECT 1 FROM pool_leases used WHERE used.client_id=? AND used.alias_id=al.id AND used.state='used'))`
@@ -103,7 +108,7 @@ func (s *Store) ListPoolProjectAliases(ctx context.Context, clientID string, acc
 	}
 	rows, err := s.queryContext(ctx, `SELECT al.id,al.account_id,al.address,
 		CASE WHEN EXISTS (SELECT 1 FROM pool_leases used WHERE used.client_id=? AND used.alias_id=al.id AND used.state='used')
-		THEN 'claimed' ELSE 'shared' END, al.api_key_hash`+where+` ORDER BY al.account_id,al.id LIMIT ? OFFSET ?`,
+		THEN 'claimed' ELSE 'shared' END, al.api_key_hash`+where+` ORDER BY `+listOrderBy(ctx, "pool/mailboxes", "al.account_id,al.id")+` LIMIT ? OFFSET ?`,
 		append(append([]any{clientID}, args...), limit, offset)...)
 	if err != nil {
 		return page, err
@@ -129,12 +134,55 @@ func (s *Store) UnlinkPoolProjectAlias(ctx context.Context, clientID string, ali
 		return err
 	}
 	defer tx.Rollback()
+	alias, err := s.getAliasByIDTx(ctx, tx, aliasID)
+	if err != nil {
+		return err
+	}
+	if _, err := s.lockAccountVersionForUpdate(ctx, tx, alias.AccountID); err != nil {
+		return err
+	}
 	result, err := s.txExecContext(ctx, tx, `DELETE FROM pool_project_aliases WHERE client_id=? AND alias_id=?`, clientID, aliasID)
 	if err != nil {
 		return err
 	}
 	if err := requireAffected(result, "shared project alias"); err != nil {
 		return err
+	}
+	rotated := false
+	for _, table := range []string{"pool_members", "pool_suspended_members"} {
+		var restore bool
+		if err := s.txQueryRowContext(ctx, tx, `SELECT EXISTS(SELECT 1 FROM `+table+` m
+			JOIN aliases al ON al.id=m.alias_id WHERE m.alias_id=? AND m.state='paused'
+			AND m.paused_reason='shared_lease' AND m.paused_reason_updated_at=m.updated_at
+			AND al.enabled=TRUE AND al.credential_mode='v2' AND al.credential_version>0
+			AND COALESCE(al.last_sync_error,'')<>'APPLE_ALIAS_CONFIRMATION_PENDING'
+			AND `+poolUnsharedAliasSQL+` AND `+poolUnconsumedAliasSQL+`
+			AND NOT EXISTS(SELECT 1 FROM pool_leases active WHERE
+			(active.alias_id=al.id OR lower(trim(active.address))=lower(trim(al.address)))
+			AND active.state IN ('leased','used','retiring')))`, aliasID).Scan(&restore); err != nil {
+			return err
+		}
+		if !restore {
+			continue
+		}
+		if !rotated {
+			if err := s.lockPublishScopesTx(ctx, tx, []string{"alias:" + strconv.FormatInt(alias.ID, 10), "client:" + clientID}, true); err != nil {
+				return err
+			}
+			if activePub, pubErr := s.hasActiveAliasPublicationLeaseTx(ctx, tx, alias.ID, clientID); pubErr != nil {
+				return pubErr
+			} else if activePub {
+				return &PoolAliasPublishBusyError{AliasID: alias.ID}
+			}
+			if err := s.rotatePoolAliasTx(ctx, tx, alias); err != nil {
+				return err
+			}
+			rotated = true
+		}
+		if _, err := s.txExecContext(ctx, tx, `UPDATE `+table+` SET state='available',updated_at=?,paused_reason='',paused_reason_updated_at=0
+			WHERE alias_id=? AND state='paused' AND paused_reason='shared_lease' AND paused_reason_updated_at=updated_at`, timestamp(s.now()), aliasID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

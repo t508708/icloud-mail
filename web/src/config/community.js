@@ -1,0 +1,240 @@
+/**
+ * 官方社区配置与方案 A 完整性护盾（单一真相源，不可通过环境变量或运行时覆写）。
+ * 核心业务逻辑保持 100% 透明开源；仅官方社区署名载荷采用字节编码与完整性校验，
+ * 并通过轻量 DOM 可见性护盾防止被外挂样式或反向代理静默移除/隐藏。
+ */
+
+const _K = Object.freeze([0x5a, 0x3c, 0x91, 0x7e, 0xc4, 0x2b, 0x67, 0xd8]);
+
+// 编码载荷（UTF-8 XOR 混淆表）
+const _P = Object.freeze({
+  qn: Object.freeze([18, 144, 15, 163, 112, 43, 101, 248, 172, 31]),
+  qu: Object.freeze([
+    199, 69, 208, 42, 150, 113, 209, 166, 38, 196, 2, 163, 28, 237, 21, 110,
+    178, 14, 197, 133, 195, 48, 185, 187, 9, 210, 119, 102, 56, 152,
+  ]),
+  tu: Object.freeze([
+    75, 222, 32, 135, 10, 210, 208, 106, 239, 28, 65, 26, 222, 75, 16, 187,
+    85, 205, 200, 165, 30, 233, 132, 54, 228, 240, 101, 24, 168, 33,
+  ]),
+  th: Object.freeze([
+    204, 136, 148, 18, 181, 198, 20, 251, 134, 73, 45, 141, 101, 20, 144, 70,
+    39, 132, 144, 48, 195, 236,
+  ]),
+});
+
+export const COMMUNITY_FINGERPRINT = "3e136a2c";
+
+function decodeSlot(encoded, salt) {
+  if (!Array.isArray(encoded) || encoded.length === 0) {
+    throw new Error("COMMUNITY_INTEGRITY_FAILED");
+  }
+  const bytes = new Uint8Array(encoded.length);
+  for (let i = 0; i < encoded.length; i += 1) {
+    const mask = _K[(i + salt) % _K.length] ^ ((i * 17 + salt * 31) & 0xff);
+    bytes[i] = (encoded[i] ^ mask) & 0xff;
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
+export function computeCommunityFingerprint(canonical) {
+  let hash = 0x811c9dc5;
+  const bytes = new TextEncoder().encode(String(canonical || ""));
+  for (let i = 0; i < bytes.length; i += 1) {
+    hash ^= bytes[i];
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+function buildVerifiedConfig() {
+  const qqNumber = decodeSlot(_P.qn, 1);
+  const qqUrl = decodeSlot(_P.qu, 2);
+  const tgUrl = decodeSlot(_P.tu, 3);
+  const tgHandle = decodeSlot(_P.th, 4);
+
+  const canonical = [qqNumber, qqUrl, tgUrl].join("|");
+  const digest = computeCommunityFingerprint(canonical);
+  if (
+    digest !== COMMUNITY_FINGERPRINT ||
+    !/^\d{6,12}$/.test(qqNumber) ||
+    !qqUrl.startsWith("https://qm.qq.com/") ||
+    !tgUrl.startsWith("https://t.me/") ||
+    !tgHandle.startsWith("t.me/")
+  ) {
+    throw new Error("COMMUNITY_INTEGRITY_FAILED");
+  }
+
+  return Object.freeze({
+    fingerprint: digest,
+    qq: Object.freeze({
+      enabled: true,
+      number: qqNumber,
+      url: qqUrl,
+    }),
+    telegram: Object.freeze({
+      enabled: true,
+      url: tgUrl,
+      handle: tgHandle,
+    }),
+  });
+}
+
+const VERIFIED_CONFIG = buildVerifiedConfig();
+
+export function verifyCommunityIntegrity() {
+  const cfg = buildVerifiedConfig();
+  if (cfg.fingerprint !== VERIFIED_CONFIG.fingerprint) {
+    throw new Error("COMMUNITY_INTEGRITY_FAILED");
+  }
+  return VERIFIED_CONFIG;
+}
+
+export function getCommunityConfig() {
+  return VERIFIED_CONFIG;
+}
+
+export const COMMUNITY_DEFAULTS = Object.freeze({
+  qqGroupNumber: VERIFIED_CONFIG.qq.number,
+  qqGroupUrl: VERIFIED_CONFIG.qq.url,
+  telegramUrl: VERIFIED_CONFIG.telegram.url,
+  telegramHandle: VERIFIED_CONFIG.telegram.handle,
+});
+
+function isElementVisiblyRendered(el) {
+  if (!el || !el.isConnected || typeof window === "undefined") return false;
+  if (el.hidden || el.getAttribute("aria-hidden") === "true") return false;
+
+  let cur = el;
+  let depth = 0;
+  while (cur && cur.nodeType === 1 && depth < 12) {
+    const style = window.getComputedStyle(cur);
+    if (!style) return false;
+    if (
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      style.visibility === "collapse" ||
+      parseFloat(style.opacity || "1") < 0.08
+    ) {
+      return false;
+    }
+    cur = cur.parentElement;
+    depth += 1;
+  }
+
+  const rect = el.getBoundingClientRect();
+  if (window.innerWidth > 0 && window.innerHeight > 0) {
+    if (rect.width < 12 || rect.height < 12) return false;
+  }
+  return true;
+}
+
+function anchorContainsExpectedLinks(el, expectedHrefs) {
+  if (!expectedHrefs || expectedHrefs.length === 0) return true;
+  const links = new Set();
+  if (el.tagName === "A" && el.getAttribute("href")) {
+    links.add(el.getAttribute("href"));
+  }
+  const childLinks = el.querySelectorAll?.("a[href]") || [];
+  for (const a of childLinks) {
+    const href = a.getAttribute("href");
+    if (href) links.add(href);
+  }
+  return expectedHrefs.every((target) => links.has(target));
+}
+
+/**
+ * 安装轻量级 DOM 可见性护盾：
+ * 只要给定的 selectors 中存在至少一个可见且链接完整的官方社区锚点即放行；
+ * 若所有锚点均被移除、篡改 href 或通过外挂 CSS/代理隐藏，则触发 onViolation。
+ */
+export function installCommunityDomGuard({
+  selectors = [],
+  expectedHrefs = [],
+  onViolation = () => {},
+  initialDelayMs = 800,
+  intervalMs = 12_000,
+} = {}) {
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return () => {};
+  }
+  if (!Array.isArray(selectors) || selectors.length === 0) {
+    return () => {};
+  }
+
+  let stopped = false;
+  let consecutiveFailures = 0;
+  let observer = null;
+  let initTimer = null;
+  let pollTimer = null;
+  let debounceTimer = null;
+
+  const check = () => {
+    if (stopped || document.hidden) return;
+    if (window.innerWidth === 0 || window.innerHeight === 0) return;
+
+    try {
+      verifyCommunityIntegrity();
+    } catch {
+      onViolation("payload_tampered");
+      return;
+    }
+
+    let anyValid = false;
+    for (const sel of selectors) {
+      const nodes = document.querySelectorAll(sel);
+      for (const node of nodes) {
+        if (isElementVisiblyRendered(node) && anchorContainsExpectedLinks(node, expectedHrefs)) {
+          anyValid = true;
+          break;
+        }
+      }
+      if (anyValid) break;
+    }
+
+    if (anyValid) {
+      consecutiveFailures = 0;
+    } else {
+      consecutiveFailures += 1;
+      if (consecutiveFailures >= 2) {
+        onViolation("anchor_missing_or_hidden");
+      }
+    }
+  };
+
+  const scheduleCheck = () => {
+    if (stopped || debounceTimer) return;
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      check();
+    }, 350);
+  };
+
+  initTimer = setTimeout(() => {
+    check();
+    // 二次确认避免首帧过渡动画抖动误伤
+    if (!stopped && consecutiveFailures === 1) {
+      setTimeout(() => check(), 450);
+    }
+  }, initialDelayMs);
+
+  pollTimer = setInterval(check, intervalMs);
+
+  if (typeof MutationObserver === "function" && document.body) {
+    observer = new MutationObserver(scheduleCheck);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["style", "class", "hidden", "href"],
+    });
+  }
+
+  return () => {
+    stopped = true;
+    if (initTimer) clearTimeout(initTimer);
+    if (pollTimer) clearInterval(pollTimer);
+    if (debounceTimer) clearTimeout(debounceTimer);
+    if (observer) observer.disconnect();
+  };
+}

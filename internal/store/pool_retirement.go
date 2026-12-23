@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 
@@ -265,7 +266,8 @@ func (s *Store) StartPoolAliasRetirement(ctx context.Context, clientID, operatio
 	if err != nil {
 		return PoolAliasRetirementJob{}, false, err
 	}
-	tx, err := s.poolTx(ctx)
+	var tx *sql.Tx
+	tx, err = s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return PoolAliasRetirementJob{}, false, err
 	}
@@ -289,13 +291,79 @@ func (s *Store) StartPoolAliasRetirement(ctx context.Context, clientID, operatio
 		return PoolAliasRetirementJob{}, false, existingErr
 	}
 
+	accountByAlias := make(map[int64]int64, len(items))
+	accountSet := make(map[int64]struct{}, len(items))
+	accountOrder := make([]int64, 0, len(items))
+	aliasOrder := make([]int64, 0, len(items))
+	for _, input := range items {
+		lease, err := scanPoolLease(s.txQueryRowContext(ctx, tx, poolLeaseSelect+` WHERE l.id=?`, strings.TrimSpace(input.LeaseID)))
+		if errors.Is(err, sql.ErrNoRows) {
+			return PoolAliasRetirementJob{}, false, ErrPoolRetirementLeaseNotFound
+		}
+		if err != nil {
+			return PoolAliasRetirementJob{}, false, err
+		}
+		if lease.ClientID != clientID {
+			return PoolAliasRetirementJob{}, false, ErrPoolRetirementProject
+		}
+		if lease.AliasID != input.AliasID {
+			return PoolAliasRetirementJob{}, false, ErrPoolRetirementAlias
+		}
+		var accountID int64
+		if err := s.txQueryRowContext(ctx, tx, `SELECT account_id FROM aliases WHERE id=?`, input.AliasID).Scan(&accountID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return PoolAliasRetirementJob{}, false, ErrPoolRetirementAlias
+			}
+			return PoolAliasRetirementJob{}, false, err
+		}
+		accountByAlias[input.AliasID] = accountID
+		aliasOrder = append(aliasOrder, input.AliasID)
+		if _, exists := accountSet[accountID]; !exists {
+			accountSet[accountID] = struct{}{}
+			accountOrder = append(accountOrder, accountID)
+		}
+	}
+	sort.Slice(accountOrder, func(i, j int) bool { return accountOrder[i] < accountOrder[j] })
+	for _, accountID := range accountOrder {
+		if _, err := s.lockAccountVersionForUpdate(ctx, tx, accountID); err != nil {
+			return PoolAliasRetirementJob{}, false, err
+		}
+	}
+
 	var project string
 	var active bool
-	if err := s.txQueryRowContext(ctx, tx, `SELECT project,enabled FROM pool_clients WHERE id=?`, clientID).Scan(&project, &active); err != nil {
+	clientQuery := `SELECT project,enabled FROM pool_clients WHERE id=?`
+	clientQuery += ` FOR UPDATE`
+	if err := s.txQueryRowContext(ctx, tx, clientQuery, clientID).Scan(&project, &active); err != nil {
 		return PoolAliasRetirementJob{}, false, err
+	}
+	// A concurrent request may have published this operation while accounts waited.
+	existing, existingErr = s.poolAliasRetirementJobTx(ctx, tx, operationID)
+	if existingErr == nil {
+		var existingFingerprint string
+		if err := s.txQueryRowContext(ctx, tx, `SELECT fingerprint FROM pool_alias_retirement_jobs WHERE operation_id=?`, operationID).Scan(&existingFingerprint); err != nil {
+			return PoolAliasRetirementJob{}, false, err
+		}
+		if existing.ClientID != clientID || existingFingerprint != fingerprint {
+			return PoolAliasRetirementJob{}, false, ErrPoolRequestConflict
+		}
+		return existing, false, tx.Commit()
+	}
+	if !errors.Is(existingErr, ErrNotFound) {
+		return PoolAliasRetirementJob{}, false, existingErr
 	}
 	if !active {
 		return PoolAliasRetirementJob{}, false, ErrPoolClosed
+	}
+	sort.Slice(aliasOrder, func(i, j int) bool { return aliasOrder[i] < aliasOrder[j] })
+	for _, aliasID := range aliasOrder {
+		var state string
+		if err := s.txQueryRowContext(ctx, tx, `SELECT state FROM pool_members WHERE alias_id=? FOR UPDATE`, aliasID).Scan(&state); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return PoolAliasRetirementJob{}, false, ErrPoolRetirementNotLive
+			}
+			return PoolAliasRetirementJob{}, false, err
+		}
 	}
 
 	job := PoolAliasRetirementJob{OperationID: operationID, ClientID: clientID, Project: project, Status: PoolAliasRetirementJobQueued, RequestID: requestID, Items: make([]PoolAliasRetirementJobItem, 0, len(items))}
@@ -337,6 +405,9 @@ func (s *Store) StartPoolAliasRetirement(ctx context.Context, clientID, operatio
 		if err != nil {
 			return PoolAliasRetirementJob{}, false, err
 		}
+		if alias.AccountID != accountByAlias[input.AliasID] || domain.NormalizeEmail(alias.Address) != domain.NormalizeEmail(lease.Address) {
+			return PoolAliasRetirementJob{}, false, ErrPoolRetirementAlias
+		}
 		if !alias.Enabled && strings.TrimSpace(alias.LastSyncError) == domain.AppleAliasConfirmationPending {
 			return PoolAliasRetirementJob{}, false, ErrPoolRetirementPending
 		}
@@ -362,9 +433,6 @@ func (s *Store) StartPoolAliasRetirement(ctx context.Context, clientID, operatio
 			}
 			return PoolAliasRetirementJob{}, false, ErrPoolRetirementNotLive
 		}
-		if _, err := s.lockAccountVersionForUpdate(ctx, tx, alias.AccountID); err != nil {
-			return PoolAliasRetirementJob{}, false, err
-		}
 		job.Items = append(job.Items, PoolAliasRetirementJobItem{Ordinal: ordinal, AliasID: input.AliasID, LeaseID: lease.ID, AccountID: alias.AccountID, Address: alias.Address, State: "retiring"})
 	}
 
@@ -388,6 +456,9 @@ func (s *Store) StartPoolAliasRetirement(ctx context.Context, clientID, operatio
 		}
 		if err := requireAffected(result, "used pool lease"); err != nil {
 			return PoolAliasRetirementJob{}, false, ErrPoolRetirementConflict
+		}
+		if err := s.recordPoolConsumedAddressTx(ctx, tx, item.Address, item.LeaseID, timestamp(now)); err != nil {
+			return PoolAliasRetirementJob{}, false, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -466,6 +537,9 @@ func (s *Store) FinalizePoolAliasRetirement(ctx context.Context, operationID str
 	}
 	if err := requireAffected(result, "retiring pool lease"); err != nil {
 		return ErrPoolRetirementConflict
+	}
+	if err := s.recordPoolConsumedAddressTx(ctx, tx, lease.Address, lease.ID, timestamp(now)); err != nil {
+		return err
 	}
 	if _, err = s.txExecContext(ctx, tx, `UPDATE pool_alias_retirement_job_items SET state='retired',result_code='',result_message='',updated_at=?
 		WHERE operation_id=? AND ordinal=?`, timestamp(now), operationID, ordinal); err != nil {
@@ -567,11 +641,18 @@ func (s *Store) SetPoolAliasRetirementJobStatus(ctx context.Context, operationID
 	default:
 		return ErrPoolInput
 	}
-	result, err := s.execContext(ctx, `UPDATE pool_alias_retirement_jobs SET status=?,updated_at=? WHERE operation_id=? AND client_id=?`, status, timestamp(s.now()), operationID, clientID)
+	result, err := s.execContext(ctx, `UPDATE pool_alias_retirement_jobs SET status=?,updated_at=? WHERE operation_id=? AND client_id=? AND status IN ('queued','running')`, status, timestamp(s.now()), operationID, clientID)
 	if err != nil {
 		return err
 	}
-	return requireAffected(result, "pool alias retirement job")
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed == 0 {
+		return ErrPoolRetirementConflict
+	}
+	return nil
 }
 
 // InterruptPoolAliasRetirementJobs is called once during process startup.

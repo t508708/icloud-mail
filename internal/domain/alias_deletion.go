@@ -19,6 +19,7 @@ type AliasDeletionJob struct {
 	Status    string                 `json:"status"`
 	Items     []AliasDeletionJobItem `json:"items"`
 	CreatedAt time.Time              `json:"created_at"`
+	StartedAt *time.Time             `json:"started_at,omitempty"`
 	UpdatedAt time.Time              `json:"updated_at"`
 }
 

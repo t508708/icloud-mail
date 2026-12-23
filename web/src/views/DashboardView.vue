@@ -1,329 +1,374 @@
 <template>
-  <section class="page-stack dashboard-page" aria-labelledby="dashboard-section-title">
-    <SectionHeader
-      id="dashboard-section-title"
-      title="运行概览"
-      description="实时掌握主号收件健康、Apple 双通道连接、邮箱池水位与邮件归档存储配额。"
+  <section class="page-stack cockpit-page" aria-labelledby="cockpit-section-title">
+    <div class="cockpit-ambient" aria-hidden="true" />
+
+    <header
+      v-liquid-specular
+      v-liquid-lens="{ preset: 'nav', scale: 64, bezel: 28, specular: 0.44 }"
+      :data-tone="posture.tone === 'lg-badge--err' ? 'err' : posture.tone === 'lg-badge--warn' ? 'warn' : posture.tone === 'lg-badge--ok' ? 'ok' : 'info'"
+      class="lg-surface lg-tier-1 lg-sdf-lens lg-conic-rim lg-crystal-bar cockpit-masthead"
     >
-      <template #actions>
-        <el-button :icon="Message" @click="goTo({ name: 'inbox' })">
-          收件查看
+      <div class="cockpit-masthead__status">
+        <h2 id="cockpit-section-title" class="cockpit-masthead__title">{{ t("dashboard.title") }}</h2>
+        <button
+          type="button"
+          class="lg-badge lg-motion-state lg-motion-press cockpit-posture-badge"
+          :class="[posture.tone, { 'is-loading': initialLoading }]"
+          :disabled="initialLoading || !summary"
+          :aria-label="tt('点击查看服务与连接状态自检明细', 'Inspect service & connection health details')"
+          @click="openHealthOverviewDrilldown"
+        >
+          <span v-if="summary && posture.ok" class="lg-pulse-dot" aria-hidden="true" />{{ initialLoading ? t("common.loading") : posture.text }}
+        </button>
+        <span v-if="summary" class="cockpit-masthead__clock lg-tabular">
+          {{ updatedClockText }} · {{ streamSyncModeLabel }}
+        </span>
+      </div>
+      <div class="cockpit-masthead__actions">
+        <button
+          v-if="summary && totalActionableCount > 0"
+          type="button"
+          class="cockpit-todo-pill cockpit-todo-pill--warn lg-tabular lg-motion-press"
+          :aria-label="actionableAriaLabel"
+          @click="jumpToPrioritySection"
+        >
+          <span aria-hidden="true">⚡</span>
+          <span>{{ actionableButtonLabel }}</span>
+        </button>
+        <span
+          v-else-if="summary && posture.ok && !matrixHealth.standbyDegradedChannelCount"
+          class="cockpit-todo-pill cockpit-todo-pill--ok"
+          role="status"
+        >
+          <span class="lg-pulse-dot" aria-hidden="true" />
+          <span>{{ mastheadSteadyPillLabel }}</span>
+        </span>
+        <el-button v-if="canManageGlobalAccount" size="small" type="primary" :icon="Plus" @click="goTo({ name: 'account-new' })">
+          {{ t("nav.newAccount") }}
         </el-button>
-        <el-button type="primary" :icon="Plus" @click="goTo({ name: 'account-new' })">
-          添加主号
-        </el-button>
-        <el-tooltip content="刷新运行概览" placement="bottom">
-          <el-button
-            :icon="Refresh"
-            circle
-            :loading="loading"
-            aria-label="刷新运行概览"
-            @click="loadSummary()"
-          />
+        <el-tooltip :content="t('dashboard.refreshNow')" placement="bottom">
+          <el-button size="small" :icon="Refresh" circle :loading="loading" :aria-label="t('dashboard.refreshNow')" @click="handleManualRefresh()" />
         </el-tooltip>
-      </template>
-    </SectionHeader>
+      </div>
+    </header>
 
-    <div v-if="loading && !summary" class="data-panel loading-panel">
-      <el-skeleton :rows="6" animated role="status" aria-label="正在加载运行概览" />
+    <div v-if="initialLoading" class="cockpit-skeleton">
+      <GlassSkeleton variant="kpi-grid" :count="3" :label="t('common.loading')" />
     </div>
-
-    <div v-else-if="loadError && !summary" class="load-failed">
+    <div v-else-if="loadError && !summary" class="lg-surface lg-crystal-panel cockpit-error">
       <RequestAlert :error="loadError" />
-      <el-button :icon="Refresh" @click="loadSummary()">重新加载</el-button>
+      <el-button :icon="Refresh" @click="handleManualRefresh()">{{ t("common.refresh") }}</el-button>
     </div>
 
     <template v-else-if="summary">
-      <RequestAlert
-        v-if="loadError"
-        :error="loadError"
-        closable
-        @close="loadError = null"
+      <RequestAlert v-if="loadError" :error="loadError" closable @close="loadError = null" />
+      <div
+        v-if="antiBanAlertSummary.visible"
+        class="lg-crystal-panel lg-conic-rim cockpit-antiban-banner"
+        :class="antiBanAlertSummary.panicStop ? 'cockpit-antiban-banner--err' : 'cockpit-antiban-banner--warn'"
+        role="alert"
+      >
+        <div class="cockpit-antiban-banner__content">
+          <strong>
+            {{ antiBanAlertSummary.panicStop ? t("securitySec.antiBan.bannerTitlePanic") : t("securitySec.antiBan.bannerTitleAlert") }}
+          </strong>
+          <span class="cockpit-antiban-banner__meta lg-tabular">
+            <template v-if="antiBanAlertSummary.panicStop">{{ t("securitySec.antiBan.bannerDescPanic") }} · </template>
+            {{ t("securitySec.antiBan.bannerStats", { frozen: antiBanAlertSummary.frozenCount, breakers: antiBanAlertSummary.breakerCount }) }}
+          </span>
+        </div>
+        <div class="cockpit-antiban-banner__actions">
+          <el-button size="small" :type="antiBanAlertSummary.panicStop ? 'danger' : 'warning'" plain @click="goTo({ name: 'security', query: { tab: 'antiban' } })">
+            {{ t("securitySec.antiBan.bannerGoAntiBan") }}
+          </el-button>
+          <el-button v-if="antiBanAlertSummary.frozenCount > 0 || antiBanAlertSummary.breakerCount > 0" size="small" plain @click="goTo({ name: 'observability', query: { tab: 'egress' } })">
+            {{ t("securitySec.antiBan.bannerGoEgress") }}
+          </el-button>
+        </div>
+      </div>
+      <CockpitKpiPlatters
+        :accounts="accounts"
+        :aliases="aliases"
+        :pool="pool"
+        :archive="archive"
+        :gc-loading="gcLoading"
+        :can-manage-account="canManageGlobalAccount"
+        :format-bytes="formatBytes"
+        :stagger-index="1"
+        @run-gc="runArchiveGc"
       />
-
-      <div class="dashboard-kpi-grid" aria-label="核心运行指标">
-        <router-link :to="{ name: 'accounts' }" class="overview-card overview-card--link">
-          <div class="overview-card__head">
-            <span class="overview-card__icon overview-card__icon--primary" aria-hidden="true">
-              <el-icon><Connection /></el-icon>
-            </span>
-            <h2>主号与连接健康</h2>
-            <span class="overview-card__cta">
-              查看 <el-icon aria-hidden="true"><ArrowRight /></el-icon>
-            </span>
+      <aside
+        v-if="showCommunityBanner"
+        class="lg-crystal-panel lg-conic-rim cockpit-community-strip"
+        :aria-label="t('community.dashboardTitle')"
+      >
+        <div class="cockpit-community-strip__copy">
+          <span class="lg-badge lg-badge--info">{{ t("community.loginCardBadge") }}</span>
+          <div class="cockpit-community-strip__text">
+            <strong>{{ t("community.dashboardTitle") }}</strong>
+            <span>{{ t("community.dashboardDesc") }}</span>
           </div>
-
-          <div class="overview-card__metric">
-            <strong>{{ accounts.enabled }}</strong>
-            <span class="overview-card__denominator">/ {{ accounts.total }}</span>
-            <span class="overview-card__unit">启用主号</span>
-          </div>
-
-          <div class="overview-badge-list">
-            <span class="overview-pill overview-pill--success">
-              IMAP 正常 {{ accounts.imap_healthy }}
-            </span>
-            <span
-              class="overview-pill"
-              :class="accounts.imap_auth_paused > 0 ? 'overview-pill--danger' : 'overview-pill--muted'"
-            >
-              认证异常 {{ accounts.imap_auth_paused }}
-            </span>
-            <span class="overview-pill">
-              Web 目录已连 {{ accounts.apple_web_connected }}
-            </span>
-            <span class="overview-pill">
-              Account 新通道已连 {{ accounts.apple_account_connected }}
-            </span>
-            <span class="overview-pill">
-              独立代理启用 {{ accounts.proxy_enabled }}
-            </span>
-          </div>
-        </router-link>
-
-        <router-link :to="{ name: 'aliases' }" class="overview-card overview-card--link">
-          <div class="overview-card__head">
-            <span class="overview-card__icon overview-card__icon--primary" aria-hidden="true">
-              <el-icon><Message /></el-icon>
-            </span>
-            <h2>隐藏邮箱与产出实绩</h2>
-            <span class="overview-card__cta">
-              查看 <el-icon aria-hidden="true"><ArrowRight /></el-icon>
-            </span>
-          </div>
-
-          <div class="overview-card__metric">
-            <strong>{{ aliases.enabled }}</strong>
-            <span class="overview-card__denominator">/ {{ aliases.total }}</span>
-            <span class="overview-card__unit">启用邮箱</span>
-          </div>
-
-          <dl class="overview-mini-stats">
-            <div class="overview-mini-stats__highlight">
-              <dt>近 1 小时新建</dt>
-              <dd>{{ aliases.created_last_hour }}</dd>
-            </div>
-            <div class="overview-mini-stats__highlight">
-              <dt>今日新建</dt>
-              <dd>{{ aliases.created_today }}</dd>
-            </div>
-            <div>
-              <dt>已收件活跃邮箱</dt>
-              <dd>{{ aliases.with_mail }}</dd>
-            </div>
-          </dl>
-        </router-link>
-
-        <router-link :to="{ name: 'pool' }" class="overview-card overview-card--link">
-          <div class="overview-card__head">
-            <span class="overview-card__icon overview-card__icon--purple" aria-hidden="true">
-              <el-icon><Tickets /></el-icon>
-            </span>
-            <h2>项目邮箱池水位</h2>
-            <span class="overview-card__cta">
-              查看 <el-icon aria-hidden="true"><ArrowRight /></el-icon>
-            </span>
-          </div>
-
-          <div class="overview-card__metric">
-            <strong>{{ pool.available }}</strong>
-            <span class="overview-card__unit">空闲可领</span>
-          </div>
-
-          <dl class="overview-mini-stats overview-mini-stats--two">
-            <div>
-              <dt>租用待确认</dt>
-              <dd>{{ pool.leased }}</dd>
-            </div>
-            <div>
-              <dt>独占已用</dt>
-              <dd>{{ pool.used }}</dd>
-            </div>
-            <div>
-              <dt>多项目共享关联</dt>
-              <dd>{{ pool.shared_links }}</dd>
-            </div>
-            <div>
-              <dt>启用项目数</dt>
-              <dd>{{ pool.projects_enabled }} / {{ pool.projects_total }}</dd>
-            </div>
-          </dl>
-        </router-link>
-
-        <article class="overview-card">
-          <div class="overview-card__head">
-            <span class="overview-card__icon overview-card__icon--success" aria-hidden="true">
-              <el-icon><FolderOpened /></el-icon>
-            </span>
-            <h2>邮件归档存储配额</h2>
-            <el-tag size="small" :type="archiveTagType" effect="light">
-              {{ archivePercentText }}
-            </el-tag>
-          </div>
-
-          <div class="overview-card__metric overview-card__metric--compact">
-            <strong>{{ formatBytes(archive.content_bytes) }}</strong>
-            <span class="overview-card__denominator">
-              / {{ archive.content_limit > 0 ? formatBytes(archive.content_limit) : "未限制" }}
-            </span>
-          </div>
-
-          <el-progress
-            :percentage="archivePercent"
-            :stroke-width="8"
-            :show-text="false"
-            :color="archiveProgressColor"
-            :aria-label="`归档存储占用 ${archivePercentText}`"
-          />
-
-          <dl class="overview-mini-stats overview-mini-stats--two">
-            <div>
-              <dt>归档邮件总数</dt>
-              <dd>{{ archive.message_count }}</dd>
-            </div>
-            <div>
-              <dt>已淘汰旧正文数</dt>
-              <dd>{{ archive.evicted_count }}</dd>
-            </div>
-          </dl>
-
-          <div class="overview-card__footer">
-            <el-button
-              size="small"
-              :loading="gcLoading"
-              :disabled="gcLoading"
-              @click="runArchiveGc"
-            >
-              整理归档与缓存
-            </el-button>
-          </div>
-        </article>
+        </div>
+        <div class="cockpit-community-strip__actions">
+          <a
+            class="cockpit-community-pill cockpit-community-pill--qq lg-motion-press"
+            :href="community.qq.url"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <span class="lg-tabular">QQ {{ community.qq.number }}</span>
+            <span aria-hidden="true">↗</span>
+          </a>
+          <a
+            class="cockpit-community-pill cockpit-community-pill--tg lg-motion-press"
+            :href="community.telegram.url"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <span>Telegram</span>
+            <span aria-hidden="true">↗</span>
+          </a>
+          <button
+            type="button"
+            class="cockpit-community-pill cockpit-community-pill--ghost lg-motion-press"
+            @click="openCommunityDialog({ source: 'dashboard' })"
+          >
+            {{ t("community.loginScanBtn") }}
+          </button>
+          <button
+            v-if="accounts.total > 0"
+            type="button"
+            class="cockpit-community-strip__close"
+            :title="t('community.dashboardDismiss')"
+            :aria-label="t('community.dashboardDismiss')"
+            @click="dismissCommunityBanner"
+          >
+            ×
+          </button>
+        </div>
+      </aside>
+      <div
+        id="cockpit-priority-section"
+        ref="prioritySectionRef"
+        class="cockpit-priority-anchor"
+        tabindex="-1"
+      >
+        <CockpitPriorityStack
+          :attention-accounts="attentionAccounts"
+          :abnormal-capabilities="abnormalCapabilityTargets"
+          :pending-challenges="pendingChallengesList"
+          :unattributed-messages="unattributedMessagesList"
+          :pending-challenges-count="countsState.challengesCount"
+          :pending-challenges-text="countsState.challengesText"
+          :unattributed-count="countsState.unattributedCount"
+          :unattributed-text="countsState.unattributedText"
+          :total-actionable-count="totalActionableCount"
+          :total-badge-text="countsState.totalBadgeText"
+          :degraded-notice="countsState.degradedNotice"
+          :standby-sleep-channels="matrixHealth.standbyChannelCount || 0"
+          :scheduled-jobs-count="scheduledJobsCount"
+          @navigate="goTo"
+        />
       </div>
 
-      <section class="section-block radar-panel" aria-labelledby="radar-panel-title">
-        <template v-if="attentionAccounts.length > 0">
-          <div class="radar-panel__header">
-            <div class="radar-panel__title-group">
-              <span class="radar-panel__alert-icon" aria-hidden="true">
-                <el-icon><WarningFilled /></el-icon>
-              </span>
-              <div>
-                <div class="radar-panel__title-row">
-                  <h3 id="radar-panel-title">待处理异常主号</h3>
-                  <el-tag type="danger" effect="light" size="small">
-                    {{ attentionAccounts.length }} 项待处理
-                  </el-tag>
-                </div>
-                <p>检测到以下主号需要人工介入或凭据更新，请优先处理以免影响自动收件。</p>
-              </div>
-            </div>
-            <span class="radar-panel__timestamp">更新于 {{ formattedGeneratedAt }}</span>
-          </div>
-
-          <ul class="attention-list">
-            <li v-for="item in attentionAccounts" :key="item.id" class="attention-item">
-              <div class="attention-item__main">
-                <div class="attention-item__identity">
-                  <strong>{{ item.name || "未填写备注" }}</strong>
-                  <code class="key-prefix">{{ item.email }}</code>
-                  <el-tag :type="reasonMeta(item.reason).type" size="small" effect="light">
-                    {{ reasonMeta(item.reason).label }}
-                  </el-tag>
-                </div>
-                <p class="attention-item__detail">
-                  {{ item.detail || "请检查主号连接或认证状态" }}
-                </p>
-              </div>
-              <div class="attention-item__action">
-                <el-button
-                  type="primary"
-                  plain
-                  size="small"
-                  @click="goTo({ name: 'account-detail', params: { id: item.id } })"
-                >
-                  前往修复
-                </el-button>
-              </div>
-            </li>
-          </ul>
-        </template>
-
-        <template v-else>
-          <div class="health-banner" role="status">
-            <div class="health-banner__content">
-              <span class="health-banner__icon" aria-hidden="true">
-                <el-icon><CircleCheckFilled /></el-icon>
-              </span>
-              <div>
-                <h3 id="radar-panel-title">所有启用主号收件与连接状态正常</h3>
-                <p>
-                  未发现 IMAP 认证暂停、Apple 会话失效或同步阻断，最近更新于 {{ formattedGeneratedAt }}。
-                </p>
-              </div>
-            </div>
-          </div>
-
-          <div class="workflow-grid" aria-label="常用工作流快捷入口">
-            <router-link
-              v-for="entry in workflowEntries"
-              :key="entry.title"
-              :to="entry.to"
-              class="workflow-card"
+      <div class="cockpit-workbench">
+        <div class="cockpit-workbench__left">
+          <div
+            v-if="abnormalCapabilityTargets.length > 0"
+            class="lg-crystal-panel cockpit-capability-drillbar"
+            role="region"
+            :aria-label="tt('问题快速定位', 'Quick jump')"
+          >
+            <span class="cockpit-capability-drillbar__label">{{ tt("待查看项：", "Check items:") }}</span>
+            <button
+              v-for="target in abnormalCapabilityTargets"
+              :key="target.key"
+              type="button"
+              class="cockpit-capability-chip lg-motion-press"
+              :class="target.severity === 'err' ? 'cockpit-capability-chip--err' : 'cockpit-capability-chip--warn'"
+              @click="openCapabilityDrilldown(target.tile)"
             >
-              <span class="workflow-card__icon" :class="entry.iconClass" aria-hidden="true">
-                <el-icon><component :is="entry.icon" /></el-icon>
-              </span>
-              <div class="workflow-card__copy">
-                <strong>{{ entry.title }}</strong>
-                <small>{{ entry.description }}</small>
-              </div>
-              <el-icon class="workflow-card__arrow" aria-hidden="true"><ArrowRight /></el-icon>
-            </router-link>
+              <span>{{ target.text }}</span>
+              <span aria-hidden="true">↗</span>
+            </button>
           </div>
-        </template>
-      </section>
+          <CockpitCapabilityMatrix
+            :metrics="metrics"
+            :self-check="selfCheck"
+            :self-check-state="selfCheckState"
+            :attention-count="attentionAccounts.length"
+            :degraded-notice="matrixNotice"
+            :stagger-index="2"
+            @inspect-tile="openCapabilityDrilldown"
+            @inspect-health="openHealthOverviewDrilldown"
+            @inspect-telemetry="openTelemetryDrilldown"
+          />
+        </div>
+        <CockpitEventRiver
+          :events="activeStreamItems"
+          :event-groups="eventGroups"
+          :paused="activeStreamPaused"
+          :buffered-count="activeStreamBufferedCount"
+          :fresh-uids="activeStreamFreshUids"
+          :connection-state="activeStreamConnectionState"
+          :throughput="calibratedThroughput"
+          :degraded-notice="cockpitStream.degradedNotice.value"
+          :stagger-index="3"
+          @toggle-pause="cockpitStream.togglePause()"
+        >
+          <template #pulse>
+            <CockpitThroughputPulse
+              :throughput="calibratedThroughput"
+              :connection-state="activeStreamConnectionState"
+            />
+          </template>
+        </CockpitEventRiver>
+      </div>
+      <CockpitServiceDrilldownDrawer
+        v-model="drilldownOpen"
+        :target="drilldownTarget"
+        :metrics="metrics"
+        :self-check="selfCheck"
+        :self-check-state="selfCheckState"
+        :tiles="capabilityTiles"
+        :attention-accounts="attentionAccounts"
+        @navigate="goTo"
+        @refresh-cockpit="loadCockpit({ silent: true })"
+      />
     </template>
   </section>
 </template>
 
 <script setup>
-import {
-  ArrowRight,
-  CircleCheckFilled,
-  Connection,
-  FolderOpened,
-  Lock,
-  Message,
-  Plus,
-  Refresh,
-  Setting,
-  Tickets,
-  WarningFilled,
-} from "@element-plus/icons-vue";
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { Plus, Refresh } from "@element-plus/icons-vue";
+import { computed, inject, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from "vue";
 import { useRouter } from "vue-router";
 
-import { apiRequest } from "../api/client.js";
+import { getAntiBanOverview, getDashboardSummary, getSystemMetrics, getSystemSelfCheck, listAuthChallenges, listUnattributedMessages, runArchiveGC } from "../api/admin.js";
+import { onSwrRevalidate } from "../api/client.js";
+import CockpitCapabilityMatrix from "../components/cockpit/CockpitCapabilityMatrix.vue";
+import CockpitEventRiver from "../components/cockpit/CockpitEventRiver.vue";
+import CockpitKpiPlatters from "../components/cockpit/CockpitKpiPlatters.vue";
+import CockpitPriorityStack from "../components/cockpit/CockpitPriorityStack.vue";
+import CockpitServiceDrilldownDrawer from "../components/cockpit/CockpitServiceDrilldownDrawer.vue";
+import CockpitThroughputPulse from "../components/cockpit/CockpitThroughputPulse.vue";
+import GlassSkeleton from "../components/common/GlassSkeleton.vue";
 import RequestAlert from "../components/RequestAlert.vue";
-import SectionHeader from "../components/SectionHeader.vue";
+import { reportIslandActivity } from "../stores/activityIsland.js";
+import { setPendingApprovalNotificationCount } from "../stores/notifications.js";
+import { COCKPIT_STREAM_STATES, useRealtimeCockpitStream } from "../composables/cockpit/useRealtimeCockpitStream.js";
+import { useApprovalViewAutoRefresh } from "../composables/useApprovalRealtimeSync.js";
+import { useCommunityDialog } from "../composables/useCommunityDialog.js";
+import { buildCapabilityHeatmap, vLiquidSpecular } from "../composables/useLiquidMotion.js";
+import { getCommunityConfig } from "../config/community.js";
+import { useI18n } from "../i18n/index.js";
 import { useAuth } from "../stores/auth.js";
 import { createActionLock, createLatestRequestGate } from "../utils/asyncState.js";
+import { CAPABILITY_META, resolveCapabilityTileRoute } from "../utils/capabilityNavigation.js";
+import {
+  calibrateThroughputWithAlerts,
+  partitionCockpitEvents,
+  resolveConsistentCockpitCounts,
+  resolveConsistentCockpitPosture,
+  summarizeCapabilityMatrixHealth,
+} from "../utils/cockpitAlertSemantics.js";
 import { showRequestError, successMessage } from "../utils/feedback.js";
 import { formatTime } from "../utils/format.js";
 import { createLiveRefresh } from "../utils/liveRefresh.js";
 
+defineOptions({ name: "DashboardView" });
+
+const PAGE_PROBE_LIMIT = 8;
 const router = useRouter();
 const auth = useAuth();
+const { locale, t, tt } = useI18n();
+const { openCommunityDialog } = useCommunityDialog();
+const community = getCommunityConfig();
+const COMMUNITY_MUTE_KEY = "icloud_community_banner_mute_until";
+function isCommunityBannerMuted() {
+  try {
+    const until = Number(globalThis.localStorage?.getItem(COMMUNITY_MUTE_KEY) || 0);
+    return Number.isFinite(until) && until > Date.now();
+  } catch {
+    return false;
+  }
+}
+const communityBannerMuted = ref(isCommunityBannerMuted());
+const showCommunityBanner = computed(() => accounts.value.total === 0 || !communityBannerMuted.value);
+function dismissCommunityBanner() {
+  communityBannerMuted.value = true;
+  try {
+    globalThis.localStorage?.setItem(COMMUNITY_MUTE_KEY, String(Date.now() + 14 * 86_400_000));
+  } catch {
+    // ignore storage errors
+  }
+}
+const canManageGlobalAccount = computed(() => auth.canAccount(0, "manage_account"));
 
-const summary = ref(null);
-const loading = ref(false);
+const summary = shallowRef(null);
+const metrics = shallowRef(null), selfCheck = shallowRef(null), selfCheckState = ref("loading"), countsState = shallowRef(resolveConsistentCockpitCounts());
+const pendingChallengesList = shallowRef([]), unattributedMessagesList = shallowRef([]);
+const antiBanOverview = shallowRef(null);
+const antiBanAlertSummary = computed(() => {
+  const data = antiBanOverview.value;
+  if (!data || typeof data !== "object") {
+    return { visible: false, panicStop: false, frozenCount: 0, breakerCount: 0 };
+  }
+  const panicStop = Boolean(data.panic_stop ?? data.policy?.panic_stop);
+  const frozenList = Array.isArray(data.frozen_accounts) ? data.frozen_accounts : [];
+  const breakers = Array.isArray(data.active_breakers) ? data.active_breakers : (Array.isArray(data.egress_breakers) ? data.egress_breakers : []);
+  const riskOrOpenBreakers = breakers.filter((b) => Boolean(b?.tripped_by_risk || (b?.state && b.state !== "closed")));
+  const visible = panicStop || frozenList.length > 0 || riskOrOpenBreakers.length > 0;
+  return { visible, panicStop, frozenCount: frozenList.length, breakerCount: riskOrOpenBreakers.length };
+});
+const matrixNotice = ref("");
+const loading = ref(true);
+const hasLoadedOnce = ref(false);
 const gcLoading = ref(false);
 const loadError = ref(null);
+const prioritySectionRef = ref(null);
+const drilldownOpen = ref(false), drilldownTarget = ref(null);
+const initialLoading = computed(() => !summary.value && !loadError.value && (loading.value || !hasLoadedOnce.value));
 
+const injectedCockpitStream = inject("sharedCockpitStream", null);
+const ownsCockpitStream = !injectedCockpitStream;
+const cockpitStream = injectedCockpitStream || useRealtimeCockpitStream({ maxItems: 36, windowMinutes: 15, pollIntervalMs: 30_000 });
+const isViewActive = ref(true);
+const streamItemsSnapshot = shallowRef(cockpitStream.items.value);
+const streamFreshUidsSnapshot = shallowRef(cockpitStream.freshUids.value);
+const streamBufferedCountSnapshot = ref(cockpitStream.bufferedCount.value);
+const streamPausedSnapshot = ref(cockpitStream.paused.value);
+const streamConnectionStateSnapshot = ref(cockpitStream.connectionState.value);
+const streamThroughputSnapshot = shallowRef(cockpitStream.throughput.value);
+const activeStreamItems = computed(() => isViewActive.value ? cockpitStream.items.value : streamItemsSnapshot.value);
+const activeStreamFreshUids = computed(() => isViewActive.value ? cockpitStream.freshUids.value : streamFreshUidsSnapshot.value);
+const activeStreamBufferedCount = computed(() => isViewActive.value ? cockpitStream.bufferedCount.value : streamBufferedCountSnapshot.value);
+const activeStreamPaused = computed(() => isViewActive.value ? cockpitStream.paused.value : streamPausedSnapshot.value);
+const activeStreamConnectionState = computed(() => isViewActive.value ? cockpitStream.connectionState.value : streamConnectionStateSnapshot.value);
+const activeStreamThroughput = computed(() => isViewActive.value ? cockpitStream.throughput.value : streamThroughputSnapshot.value);
+const syncStreamSnapshot = () => {
+  streamItemsSnapshot.value = cockpitStream.items.value;
+  streamFreshUidsSnapshot.value = cockpitStream.freshUids.value;
+  streamBufferedCountSnapshot.value = cockpitStream.bufferedCount.value;
+  streamPausedSnapshot.value = cockpitStream.paused.value;
+  streamConnectionStateSnapshot.value = cockpitStream.connectionState.value;
+  streamThroughputSnapshot.value = cockpitStream.throughput.value;
+};
+watch([cockpitStream.items, cockpitStream.freshUids, cockpitStream.bufferedCount, cockpitStream.paused, cockpitStream.connectionState, cockpitStream.throughput], () => {
+  if (isViewActive.value) syncStreamSnapshot();
+});
+const eventGroups = computed(() => {
+  void locale.value;
+  return partitionCockpitEvents(activeStreamItems.value);
+});
+const calibratedThroughput = computed(() =>
+  calibrateThroughputWithAlerts(activeStreamThroughput.value),
+);
 const loadGate = createLatestRequestGate();
 const actionLock = createActionLock();
 let summaryAbortController = null;
 let viewActive = true;
+let wasDeactivated = false;
 
 function toNonNegInt(value) {
   const num = Number(value);
@@ -332,9 +377,7 @@ function toNonNegInt(value) {
 
 function formatBytes(value) {
   const bytes = Number(value);
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return "0 B";
-  }
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
   let size = bytes;
   let unitIndex = 0;
@@ -342,23 +385,41 @@ function formatBytes(value) {
     size /= 1024;
     unitIndex += 1;
   }
-  if (unitIndex === 0) {
-    return `${Math.trunc(size)} B`;
-  }
+  if (unitIndex === 0) return `${Math.trunc(size)} B`;
   const decimals = unitIndex >= 3 ? 2 : 1;
   return `${size.toFixed(decimals).replace(/\.0+$/, "")} ${units[unitIndex]}`;
 }
 
 const accounts = computed(() => {
   const raw = summary.value?.accounts || {};
+  const webConnected = toNonNegInt(raw.apple_web_connected);
+  const sc = selfCheckState.value !== "unavailable" ? selfCheck.value : null;
+  const hasSelfCheckKeepalive =
+    sc && sc.web_keepalive_active_count != null && sc.web_keepalive_total_count != null;
+  const hasSummaryKeepalive =
+    (raw.web_keepalive_active != null || raw.web_keepalive_ready != null) &&
+    (raw.web_keepalive_total != null || raw.web_keepalive_enabled != null);
+  const keepaliveReady = hasSelfCheckKeepalive
+    ? toNonNegInt(sc.web_keepalive_active_count)
+    : hasSummaryKeepalive
+      ? toNonNegInt(raw.web_keepalive_active ?? raw.web_keepalive_ready)
+      : null;
+  const keepaliveTotal = hasSelfCheckKeepalive
+    ? toNonNegInt(sc.web_keepalive_total_count)
+    : hasSummaryKeepalive
+      ? toNonNegInt(raw.web_keepalive_total ?? raw.web_keepalive_enabled)
+      : null;
   return {
     total: toNonNegInt(raw.total),
     enabled: toNonNegInt(raw.enabled),
     disabled: toNonNegInt(raw.disabled),
     imap_healthy: toNonNegInt(raw.imap_healthy),
     imap_auth_paused: toNonNegInt(raw.imap_auth_paused),
-    apple_web_connected: toNonNegInt(raw.apple_web_connected),
+    apple_web_connected: webConnected,
     apple_account_connected: toNonNegInt(raw.apple_account_connected),
+    web_keepalive_ready: keepaliveReady,
+    web_keepalive_total: keepaliveTotal,
+    web_keepalive_enabled: keepaliveTotal,
     auto_create_enabled: toNonNegInt(raw.auto_create_enabled),
     proxy_enabled: toNonNegInt(raw.proxy_enabled),
   };
@@ -370,6 +431,7 @@ const aliases = computed(() => {
     total: toNonNegInt(raw.total),
     enabled: toNonNegInt(raw.enabled),
     with_mail: toNonNegInt(raw.with_mail),
+    with_mail_24h: toNonNegInt(raw.with_mail_24h),
     created_last_hour: toNonNegInt(raw.created_last_hour),
     created_today: toNonNegInt(raw.created_today),
   };
@@ -382,6 +444,7 @@ const pool = computed(() => {
     leased: toNonNegInt(raw.leased),
     used: toNonNegInt(raw.used),
     paused: toNonNegInt(raw.paused),
+    excluded_or_unpooled: toNonNegInt(raw.excluded_or_unpooled),
     shared_links: toNonNegInt(raw.shared_links),
     projects_total: toNonNegInt(raw.projects_total),
     projects_enabled: toNonNegInt(raw.projects_enabled),
@@ -398,680 +461,534 @@ const archive = computed(() => {
   };
 });
 
-const archivePercent = computed(() => {
-  const limit = archive.value.content_limit;
-  if (limit <= 0) {
-    return 0;
-  }
-  const ratio = (archive.value.content_bytes / limit) * 100;
-  return Math.min(100, Math.max(0, Math.round(ratio * 10) / 10));
-});
-
-const archivePercentText = computed(() => {
-  if (archive.value.content_limit <= 0) {
-    return "无上限";
-  }
-  return `${archivePercent.value}%`;
-});
-
-const archiveProgressColor = computed(() => {
-  if (archivePercent.value >= 90) {
-    return "var(--danger)";
-  }
-  if (archivePercent.value >= 75) {
-    return "var(--warning)";
-  }
-  return "var(--primary)";
-});
-
-const archiveTagType = computed(() => {
-  if (archivePercent.value >= 90) {
-    return "danger";
-  }
-  if (archivePercent.value >= 75) {
-    return "warning";
-  }
-  return "primary";
-});
-
 const attentionAccounts = computed(() => {
   const items = summary.value?.attention_accounts;
-  return Array.isArray(items) ? items : [];
+  return (Array.isArray(items) ? items : []).filter((item) => item && item.enabled !== false && item.enabled !== 0);
 });
 
-const formattedGeneratedAt = computed(() => {
-  return formatTime(summary.value?.generated_at, { seconds: true });
+const formattedGeneratedAt = computed(() => formatTime(summary.value?.generated_at, { seconds: true }));
+const updatedClockText = computed(() =>
+  locale.value === "en-US" ? `Updated ${formattedGeneratedAt.value}` : `更新于 ${formattedGeneratedAt.value}`,
+);
+const streamSyncModeLabel = computed(() =>
+  activeStreamConnectionState.value === COCKPIT_STREAM_STATES.LIVE_SSE
+    ? t("dashboard.liveConnected")
+    : t("dashboard.livePolling"),
+);
+
+const totalActionableCount = computed(() => countsState.value.totalCount);
+const actionablePillCountText = computed(() =>
+  countsState.value.anyCapped ? `${totalActionableCount.value}+` : String(totalActionableCount.value),
+);
+const actionableButtonLabel = computed(() =>
+  tt(`${actionablePillCountText.value} 项待处理 · 查看`, `${actionablePillCountText.value} action items · View`),
+);
+const actionableAriaLabel = computed(() =>
+  tt(
+    `${actionablePillCountText.value} 项待处理，点击查看待办处置区`,
+    `${actionablePillCountText.value} action items, jump to action section`,
+  ),
+);
+
+const matrixHealth = computed(() => {
+  void locale.value;
+  return summarizeCapabilityMatrixHealth({
+    metrics: metrics.value,
+    selfCheck: selfCheck.value,
+    selfCheckState: selfCheckState.value,
+    attentionCount: attentionAccounts.value.length,
+  });
+});
+const scheduledJobsCount = computed(() => {
+  const jobs = metrics.value?.jobs;
+  if (!jobs || typeof jobs !== "object") return 0;
+  if (jobs.scheduled_periodic != null) return toNonNegInt(jobs.scheduled_periodic);
+  if (jobs.scheduled != null) return toNonNegInt(jobs.scheduled);
+  return Math.max(0, toNonNegInt(jobs.pending) - toNonNegInt(jobs.queued_due ?? jobs.due_pending));
+});
+const posture = computed(() => {
+  void locale.value;
+  return resolveConsistentCockpitPosture({
+    attentionCount: attentionAccounts.value.length,
+    counts: countsState.value,
+    matrixHealth: matrixHealth.value,
+    selfCheck: selfCheck.value,
+    selfCheckState: selfCheckState.value,
+  });
+});
+const hasStandbyOrIdleChannels = computed(
+  () =>
+    (matrixHealth.value.standbyChannelCount || 0) > 0 ||
+    Boolean(matrixHealth.value.standbyOnly) ||
+    matrixHealth.value.allChannelsActive === false,
+);
+const mastheadSteadyPillLabel = computed(() =>
+  hasStandbyOrIdleChannels.value ? tt("核心正常", "Core Healthy") : tt("运行平稳", "All Clear"),
+);
+
+function resolveAttentionFocusQuery(reason) {
+  const code = String(reason || "").trim();
+  if (code === "apple_auth_required") return { section: "mail", focus: "web" };
+  if (code === "auto_login_action") return { section: "aps", focus: "aps" };
+  if (code === "apple_store_login" || code === "store_auth_required") return { section: "icloud-plus", focus: "store" };
+  if (code === "capability_action_required") return { section: "mail", focus: "web" };
+  return { section: "mail", focus: "connection" };
+}
+
+const capabilityTiles = computed(() => {
+  void locale.value;
+  return metrics.value?.capabilities ? buildCapabilityHeatmap(metrics.value, selfCheck.value) : [];
 });
 
-const workflowEntries = [
-  {
-    title: "收件查看最近 5 封邮件",
-    description: "按收件箱或验证码快速检索最新转发邮件",
-    to: { name: "inbox" },
-    icon: Message,
-    iconClass: "workflow-card__icon--primary",
-  },
-  {
-    title: "配置分项目接码规则",
-    description: "管理项目发件人与主题过滤及邮箱池接入",
-    to: { name: "pool" },
-    icon: Setting,
-    iconClass: "workflow-card__icon--purple",
-  },
-  {
-    title: "查看全部运行日志",
-    description: "排查主号同步、代理与接口调用链路",
-    to: { name: "logs" },
-    icon: Tickets,
-    iconClass: "workflow-card__icon--primary",
-  },
-  {
-    title: "安全设置",
-    description: "管理当前管理员账号与登录凭据",
-    to: { name: "security" },
-    icon: Lock,
-    iconClass: "workflow-card__icon--success",
-  },
-];
+const abnormalCapabilityTargets = computed(() => {
+  void locale.value;
+  if (!capabilityTiles.value.length) return [];
+  const singleAccount = attentionAccounts.value.length === 1 ? attentionAccounts.value[0] : null;
+  return capabilityTiles.value
+    .filter((tile) => tile.broken > 0 || tile.recovering > 0 || tile.standbyDegraded || tile.companionStandbyDegraded)
+    .map((tile) => {
+      const meta = CAPABILITY_META[tile.key];
+      const affectedCount = tile.broken + tile.recovering;
+      const countKnown = !tile.roleCountsAmbiguous && tile.brokenCountKnown !== false && tile.recoveringCountKnown !== false;
+      if (singleAccount && !tile.standby && countKnown && !tile.companionStandbyDegraded && affectedCount === 1 && tile.key !== "device_aps") {
+        return {
+          key: tile.key,
+          severity: tile.severity,
+          standby: false,
+          tile,
+          text: `${tile.label} · ${singleAccount.email}`,
+          to: { name: "account-detail", params: { id: singleAccount.id }, query: { section: meta?.detailSection || "mail", focus: meta?.detailFocus || tile.key } },
+        };
+      }
+      const alertSummary = tile.secondaryStatusLabel ? `${tile.statusLabel} · ${tile.secondaryStatusLabel}` : tile.statusLabel;
+      return {
+        key: tile.key,
+        severity: tile.standby ? "warn" : tile.severity,
+        standby: Boolean(tile.standby),
+        tile,
+        text: `${tile.label} (${alertSummary})`,
+        to: resolveCapabilityTileRoute(tile),
+      };
+    });
+});
 
-function reasonMeta(reason) {
-  switch (String(reason || "")) {
-    case "imap_auth_paused":
-      return { label: "IMAP 认证暂停", type: "danger" };
-    case "apple_auth_required":
-      return { label: "Apple 会话需重新认证", type: "warning" };
-    case "auto_login_action":
-      return { label: "自动登录需处理", type: "warning" };
-    case "sync_error":
-      return { label: "同步异常", type: "danger" };
-    default:
-      return { label: reason || "状态异常", type: "warning" };
-  }
+function openCapabilityDrilldown(tile) {
+  if (!tile) return;
+  drilldownTarget.value = { mode: "capability", tile };
+  drilldownOpen.value = true;
+}
+function openHealthOverviewDrilldown() {
+  if (initialLoading.value || !summary.value) return;
+  drilldownTarget.value = { mode: "health_overview" };
+  drilldownOpen.value = true;
+}
+function openTelemetryDrilldown(kind) {
+  const mode = kind === "aps" ? "telemetry_aps" : kind === "jobs" ? "telemetry_jobs" : "telemetry_nodes";
+  drilldownTarget.value = { mode };
+  drilldownOpen.value = true;
+}
+
+function enrichAccountDrilldownLocation(location) {
+  if (!location || typeof location !== "object" || location.name !== "account-detail") return location;
+  if (location.query?.focus) return location;
+  const targetId = String(location.params?.id || "");
+  const matched = attentionAccounts.value.find((item) => String(item?.id) === targetId);
+  if (!matched) return location;
+  return {
+    ...location,
+    query: { ...resolveAttentionFocusQuery(matched.reason), ...(location.query || {}) },
+  };
 }
 
 function goTo(location) {
-  void router.push(location);
+  void router.push(enrichAccountDrilldownLocation(location));
 }
 
-async function loadSummary({ silent = false } = {}) {
-  const ticket = loadGate.begin("dashboard-summary");
+function jumpToPrioritySection() {
+  const hasChallenges = countsState.value.challengesCount > 0;
+  const hasUnattributed = countsState.value.unattributedCount > 0;
+  const attCount = attentionAccounts.value.length;
+  if (hasChallenges && !hasUnattributed && attCount === 0) {
+    goTo({ name: "approvals", query: { status: "pending" } });
+    return;
+  }
+  if (hasUnattributed && !hasChallenges && attCount === 0) {
+    goTo({ name: "inbox", query: { tab: "unattributed" } });
+    return;
+  }
+  if (attCount === 1 && !hasChallenges && !hasUnattributed) {
+    const only = attentionAccounts.value[0];
+    goTo({
+      name: "account-detail",
+      params: { id: only.id },
+      query: { action: "connect_all", ...resolveAttentionFocusQuery(only.reason) },
+    });
+    return;
+  }
+  const coreTargets = abnormalCapabilityTargets.value.filter((item) => !item.standby);
+  if (attCount === 0 && !hasChallenges && !hasUnattributed && coreTargets.length === 1) {
+    openCapabilityDrilldown(coreTargets[0].tile);
+    return;
+  }
+  const el = prioritySectionRef.value;
+  if (el && typeof el.scrollIntoView === "function") {
+    const prefersReduced =
+      typeof globalThis.matchMedia === "function" &&
+      globalThis.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    el.scrollIntoView({ behavior: prefersReduced ? "auto" : "smooth", block: "start" });
+    el.focus?.({ preventScroll: true });
+    return;
+  }
+  if (hasChallenges) goTo({ name: "approvals", query: { status: "pending" } });
+  else if (hasUnattributed) goTo({ name: "inbox", query: { tab: "unattributed" } });
+  else if (attCount > 0) goTo({ name: "account-detail", params: { id: attentionAccounts.value[0].id } });
+}
+
+function handleManualRefresh() {
+  void loadCockpit();
+  void cockpitStream.refresh();
+}
+
+async function loadCockpit({ silent = false } = {}) {
+  const ticket = loadGate.begin("cockpit-load");
   summaryAbortController?.abort();
   const abortController = new AbortController();
   summaryAbortController = abortController;
-
-  if (!silent) {
-    loading.value = true;
-    loadError.value = null;
-  }
+  const signal = abortController.signal;
+  if (!silent) { loading.value = true; loadError.value = null; }
 
   try {
-    const data = await apiRequest("/dashboard/summary", {
-      signal: abortController.signal,
-    });
-    if (!viewActive || !loadGate.isCurrent(ticket, "dashboard-summary")) {
+    const probeLimit = PAGE_PROBE_LIMIT + 1;
+    const [summaryRes, metricsRes, selfCheckRes, challengesRes, unattributedRes, antiBanRes] = await Promise.allSettled([
+      getDashboardSummary({ signal, bypassCache: true }), getSystemMetrics({ signal, bypassCache: true }), getSystemSelfCheck({ signal, bypassCache: true }),
+      listAuthChallenges({ status: "pending", limit: probeLimit }, { signal, bypassCache: true }),
+      listUnattributedMessages({ status: "pending", limit: probeLimit }, { signal, bypassCache: true }),
+      getAntiBanOverview({ signal, bypassCache: true }),
+    ]);
+
+    if (!viewActive || !loadGate.isCurrent(ticket, "cockpit-load")) return false;
+    if (summaryRes.status === "rejected") {
+      if (summaryRes.reason?.name !== "AbortError" && !silent) {
+        loadError.value = summaryRes.reason;
+        hasLoadedOnce.value = true;
+      }
       return false;
     }
-    summary.value = data || {};
+
+    const nextSummary = summaryRes.value || {};
+    const nextAttentionList = Array.isArray(nextSummary.attention_accounts) ? nextSummary.attention_accounts : [];
+    const metricsOk = metricsRes.status === "fulfilled";
+    const selfCheckOk = selfCheckRes.status === "fulfilled";
+
+    // Pair metrics & selfCheck atomically so standby/channel counts never flip between mismatched snapshots (#9)
+    let nextMetrics = metrics.value;
+    let nextSelfCheck = selfCheck.value;
+    let nextSelfCheckState = selfCheckState.value;
+    let nextMatrixNotice = "";
+
+    if (metricsOk && selfCheckOk) {
+      nextMetrics = metricsRes.value || {};
+      nextSelfCheck = selfCheckRes.value || {};
+      nextSelfCheckState = "ok";
+    } else if (metricsOk && !nextMetrics) {
+      nextMetrics = metricsRes.value || {};
+      nextSelfCheckState = nextSelfCheck ? "stale" : "unavailable";
+    } else if (selfCheckOk && !nextSelfCheck) {
+      nextSelfCheck = selfCheckRes.value || {};
+      nextSelfCheckState = "ok";
+    } else {
+      if (!selfCheckOk && selfCheckRes.reason?.name !== "AbortError") {
+        nextSelfCheckState = nextSelfCheck ? "stale" : "unavailable";
+      }
+      if (!metricsOk && metricsRes.reason?.name !== "AbortError") {
+        nextMatrixNotice = nextMetrics
+          ? tt("指标刷新受限，当前展示最近快照。", "Metrics refresh limited; showing latest snapshot.")
+          : tt("暂未开放底层指标采集。", "Underlying metrics unavailable for current role.");
+      }
+    }
+
+    const challengesValue = challengesRes.status === "fulfilled" ? challengesRes.value : null;
+    const unattributedValue = unattributedRes.status === "fulfilled" ? unattributedRes.value : null;
+    const nextChallengesList =
+      challengesRes.status === "fulfilled"
+        ? (Array.isArray(challengesValue?.items) ? challengesValue.items.slice(0, PAGE_PROBE_LIMIT) : [])
+        : pendingChallengesList.value;
+    const nextUnattributedList =
+      unattributedRes.status === "fulfilled"
+        ? (Array.isArray(unattributedValue) ? unattributedValue.slice(0, PAGE_PROBE_LIMIT) : [])
+        : unattributedMessagesList.value;
+
+    const nextCounts = resolveConsistentCockpitCounts({
+      attentionCount: nextAttentionList.length,
+      metrics: nextMetrics,
+      metricsOk: Boolean(nextMetrics),
+      selfCheck: nextSelfCheck,
+      challengesRes: challengesValue,
+      challengesOk: challengesRes.status === "fulfilled",
+      unattributedRes: unattributedValue,
+      unattributedOk: unattributedRes.status === "fulfilled",
+      pageLimit: PAGE_PROBE_LIMIT,
+    });
+
+    // Atomic state commit
+    summary.value = nextSummary;
+    metrics.value = nextMetrics;
+    selfCheck.value = nextSelfCheck;
+    selfCheckState.value = nextSelfCheckState;
+    matrixNotice.value = nextMatrixNotice;
+    pendingChallengesList.value = nextChallengesList;
+    unattributedMessagesList.value = nextUnattributedList;
+    if (antiBanRes.status === "fulfilled" && antiBanRes.value) {
+      antiBanOverview.value = antiBanRes.value;
+    } else if (antiBanRes.status === "rejected" && antiBanRes.reason?.status === 403) {
+      antiBanOverview.value = null;
+    }
+    countsState.value = nextCounts;
+    setPendingApprovalNotificationCount(nextCounts.challengesCount);
+    hasLoadedOnce.value = true;
     loadError.value = null;
     return true;
-  } catch (error) {
-    if (error?.name === "AbortError") {
-      return false;
-    }
-    if (viewActive && loadGate.isCurrent(ticket, "dashboard-summary") && !silent) {
-      loadError.value = error;
-    }
-    return false;
   } finally {
-    if (
-      summaryAbortController === abortController &&
-      loadGate.isCurrent(ticket, "dashboard-summary")
-    ) {
+    if (summaryAbortController === abortController && loadGate.isCurrent(ticket, "cockpit-load")) {
       loading.value = false;
+      hasLoadedOnce.value = true;
     }
-    if (summaryAbortController === abortController) {
-      summaryAbortController = null;
-    }
+    if (summaryAbortController === abortController) summaryAbortController = null;
   }
 }
 
 async function runArchiveGc() {
-  if (!actionLock.acquire("archive-gc")) {
-    return;
-  }
+  if (!canManageGlobalAccount.value || !actionLock.acquire("archive-gc")) return;
   gcLoading.value = true;
+  reportIslandActivity({
+    id: "cockpit-archive-gc",
+    kind: "sync",
+    status: "running",
+    label: tt("正在清理邮件归档缓存…", "Cleaning archive cache…"),
+    progressPct: 35,
+  });
   try {
-    const result = await apiRequest("/archive/gc", {
-      method: "POST",
-      csrfToken: auth.state.csrfToken,
-      body: {},
-    });
-    if (!viewActive) {
-      return;
-    }
-    if (result?.archive && summary.value) {
-      summary.value = {
-        ...summary.value,
-        archive: result.archive,
-      };
-    }
-    const tempFiles = toNonNegInt(result?.cleaned_temp_files);
-    const sessions = toNonNegInt(result?.cleaned_sessions);
+    const result = await runArchiveGC(auth.state.csrfToken);
+    if (!viewActive) return;
+    if (result?.archive && summary.value) summary.value = { ...summary.value, archive: result.archive };
+    const tempFiles = toNonNegInt(result?.cleaned_temp_files), sessions = toNonNegInt(result?.cleaned_sessions);
     const currentBytes = formatBytes(result?.archive?.content_bytes ?? archive.value.content_bytes);
+    reportIslandActivity({
+      id: "cockpit-archive-gc",
+      kind: "sync",
+      status: "done",
+      label: tt("归档清理已完成", "Archive cleanup done"),
+      progressPct: 100,
+    });
     successMessage(
-      `整理完成：清理临时文件 ${tempFiles} 个、过期会话 ${sessions} 个，当前归档占用 ${currentBytes}。`,
+      tt(
+        `已清理 ${tempFiles} 个临时文件、${sessions} 个过期会话，当前归档 ${currentBytes}。`,
+        `Cleaned ${tempFiles} temp files and ${sessions} expired sessions. Archive: ${currentBytes}.`,
+      ),
       3600,
     );
-    void loadSummary({ silent: true });
+    void loadCockpit({ silent: true });
+    void cockpitStream.refresh();
   } catch (error) {
-    if (viewActive) {
-      showRequestError(error, "整理归档与缓存失败，请稍后重试。");
-    }
+    reportIslandActivity({ id: "cockpit-archive-gc", status: "failed" });
+    if (viewActive) showRequestError(error, tt("清理缓存失败，请稍后重试。", "Failed to clean cache. Please try again."));
   } finally {
     actionLock.release("archive-gc");
-    if (viewActive) {
-      gcLoading.value = false;
-    }
+    if (viewActive) gcLoading.value = false;
   }
 }
 
-const liveRefresh = createLiveRefresh(() => loadSummary({ silent: true }), {
-  intervalMs: 30_000,
-});
+function handleLocaleChange() {
+  if (!viewActive) return;
+  void loadCockpit({ silent: true });
+  void cockpitStream.refresh();
+}
 
+const liveRefresh = createLiveRefresh(() => loadCockpit({ silent: true }), { intervalMs: 30_000 });
+useApprovalViewAutoRefresh(() => { if (viewActive) return loadCockpit({ silent: true }); }, { ignoreSources: ["cockpit"] });
+let stopSwrRevalidate = null;
+function handleSwrRevalidate(payload) {
+  if (!viewActive) return;
+  if (/\/(?:dashboard|system|challenges|accounts|observability)(?:\/|\?|$)/i.test(String(payload?.path || ""))) {
+    void loadCockpit({ silent: true });
+  }
+}
 onMounted(() => {
-  void loadSummary();
+  viewActive = true;
+  isViewActive.value = true;
+  stopSwrRevalidate = onSwrRevalidate(handleSwrRevalidate);
+  if (typeof window !== "undefined") window.addEventListener("icloud:locale-change", handleLocaleChange);
+  void loadCockpit();
+  void cockpitStream.start();
   liveRefresh.start({ immediate: false });
 });
-
+onActivated(() => {
+  viewActive = true;
+  isViewActive.value = true;
+  syncStreamSnapshot();
+  if (!wasDeactivated) return;
+  wasDeactivated = false;
+  void loadCockpit({ silent: Boolean(summary.value) });
+  void cockpitStream.start();
+  liveRefresh.start({ immediate: false });
+});
+onDeactivated(() => {
+  viewActive = false;
+  syncStreamSnapshot();
+  isViewActive.value = false;
+  wasDeactivated = true;
+  loadGate.invalidate();
+  summaryAbortController?.abort();
+  if (ownsCockpitStream) cockpitStream.stop();
+  liveRefresh.stop();
+});
 onBeforeUnmount(() => {
   viewActive = false;
+  isViewActive.value = false;
+  stopSwrRevalidate?.();
+  stopSwrRevalidate = null;
+  if (typeof window !== "undefined") window.removeEventListener("icloud:locale-change", handleLocaleChange);
   loadGate.deactivate();
   summaryAbortController?.abort();
+  if (ownsCockpitStream) cockpitStream.stop();
   liveRefresh.stop();
 });
 </script>
 
 <style scoped>
-.dashboard-kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 16px;
-}
-
-.overview-card {
+.cockpit-page { position: relative; gap: 16px; }
+.cockpit-ambient { position: fixed; inset: -80px; z-index: -1; pointer-events: none; background: none; opacity: 0; }
+.cockpit-masthead { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px; padding: 12px 18px; border-radius: var(--lg-radius-lg, 16px); }
+.cockpit-masthead__status { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; min-width: 0; }
+.cockpit-masthead__title { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 8px; background: var(--lg-chip-glass-bg); border: 1px solid var(--lg-chip-glass-rim); font-size: 12.5px; font-weight: 660; color: var(--lg-text-strong); }
+.cockpit-posture-badge { min-width: 88px; justify-content: center; cursor: pointer; font-family: inherit; }
+.cockpit-posture-badge:disabled { cursor: default; }
+.cockpit-posture-badge.is-loading { border-style: dashed; animation: cockpit-badge-pulse 1.5s ease-in-out infinite; }
+@keyframes cockpit-badge-pulse { 0%, 100% { opacity: 0.92; } 50% { opacity: 0.55; } }
+.cockpit-masthead__clock { font-size: 12px; font-weight: 540; color: var(--lg-text-body); }
+.cockpit-masthead__actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.cockpit-todo-pill { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 3px 10px; border-radius: 10px; font-size: 12px; font-weight: 650; white-space: nowrap; }
+.cockpit-todo-pill--warn { border: 1px solid var(--lg-warn-rim); background: var(--lg-warn-bg); color: var(--lg-warn-fg); cursor: pointer; }
+.cockpit-todo-pill--ok { border: 1px solid var(--lg-ok-rim); background: var(--lg-ok-bg); color: var(--lg-ok-fg); }
+.cockpit-priority-anchor { scroll-margin-top: 84px; outline: none; }
+.cockpit-skeleton, .cockpit-error { padding: 20px; border-radius: var(--lg-radius-lg, 16px); }
+.cockpit-workbench { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 16px; align-items: start; }
+.cockpit-workbench__left { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.cockpit-capability-drillbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 14px; border-radius: 12px; }
+.cockpit-capability-drillbar__label { font-size: 12px; font-weight: 650; color: var(--lg-text-body); }
+.cockpit-capability-chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 8px; font-size: 12px; font-weight: 650; cursor: pointer; }
+.cockpit-capability-chip--err { border: 1px solid var(--lg-err-rim); background: var(--lg-err-bg); color: var(--lg-err-fg); }
+.cockpit-capability-chip--warn { border: 1px solid var(--lg-warn-rim); background: var(--lg-warn-bg); color: var(--lg-warn-fg); }
+.cockpit-antiban-banner {
   display: flex;
-  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 12px 16px;
+  border-radius: 14px;
+}
+.cockpit-antiban-banner--err {
+  border: 1px solid var(--lg-err-rim);
+  background: var(--lg-err-bg);
+  color: var(--lg-err-fg);
+}
+.cockpit-antiban-banner--warn {
+  border: 1px solid var(--lg-warn-rim);
+  background: var(--lg-warn-bg);
+  color: var(--lg-warn-fg);
+}
+.cockpit-antiban-banner__content {
+  display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: 18px;
-  color: var(--text);
-  background: var(--glass-bg);
-  border: 1px solid var(--glass-border);
-  border-radius: 20px;
-  box-shadow: var(--glass-shadow);
-  -webkit-backdrop-filter: blur(20px) saturate(150%);
-  backdrop-filter: blur(20px) saturate(150%);
-  transition:
-    transform 150ms ease,
-    border-color 150ms ease,
-    background-color 150ms ease,
-    box-shadow 150ms ease;
-}
-
-.overview-card--link {
-  text-decoration: none;
-  cursor: pointer;
-}
-
-.overview-card--link:hover {
-  transform: translateY(-2px);
-  background: var(--active-glass);
-  border-color: var(--border-strong);
-}
-
-.overview-card--link:active {
-  transform: scale(0.99);
-}
-
-.overview-card__head {
-  display: flex;
+  gap: 2px;
   min-width: 0;
-  align-items: center;
-  gap: 10px;
 }
-
-.overview-card__head h2 {
-  flex: 1 1 auto;
+.cockpit-antiban-banner__content strong { font-size: 13.5px; font-weight: 700; }
+.cockpit-antiban-banner__meta { font-size: 12.5px; opacity: 0.92; }
+.cockpit-antiban-banner__actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.cockpit-community-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 12px 16px;
+  border-radius: 14px;
+}
+.cockpit-community-strip__copy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   min-width: 0;
-  font-size: 14px;
-  font-weight: 650;
-  color: var(--text);
-  overflow-wrap: anywhere;
+  flex: 1 1 320px;
 }
-
-.overview-card__icon {
-  display: inline-grid;
-  flex: 0 0 32px;
-  width: 32px;
-  height: 32px;
-  place-items: center;
-  border-radius: 10px;
-  font-size: 16px;
+.cockpit-community-strip__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
 }
-
-.overview-card__icon--primary {
-  color: var(--primary);
-  background: var(--primary-soft);
+.cockpit-community-strip__text strong {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--lg-text-strong, var(--text));
 }
-
-.overview-card__icon--purple {
-  color: var(--purple);
-  background: var(--purple-soft);
+.cockpit-community-strip__text span {
+  font-size: 12.5px;
+  color: var(--lg-text-subtle, var(--text-secondary));
 }
-
-.overview-card__icon--success {
-  color: var(--success);
-  background: var(--success-soft);
-}
-
-.overview-card__cta {
-  display: inline-flex;
-  flex: 0 0 auto;
+.cockpit-community-strip__actions {
+  display: flex;
   align-items: center;
-  gap: 3px;
-  color: var(--text-muted);
-  font-size: 12px;
-  font-weight: 560;
-}
-
-.overview-card--link:hover .overview-card__cta {
-  color: var(--primary);
-}
-
-.overview-card__metric {
-  display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 6px;
+  gap: 8px;
 }
-
-.overview-card__metric strong {
-  font-size: 30px;
-  font-weight: 750;
-  line-height: 1.1;
-  color: var(--text);
-  font-variant-numeric: tabular-nums;
-}
-
-.overview-card__metric--compact strong {
-  font-size: 24px;
-}
-
-.overview-card__denominator {
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--text-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.overview-card__unit {
-  margin-left: 2px;
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.overview-badge-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: auto;
-}
-
-.overview-pill {
+.cockpit-community-pill {
   display: inline-flex;
   align-items: center;
-  padding: 4px 9px;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 11px;
   border-radius: 999px;
   font-size: 12px;
-  font-weight: 560;
-  line-height: 1.3;
-  color: var(--text-secondary);
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-}
-
-.overview-pill--success {
-  color: var(--success);
-  background: var(--success-soft);
-  border-color: transparent;
-}
-
-.overview-pill--danger {
-  color: var(--danger);
-  background: var(--danger-soft);
-  border-color: var(--danger-border);
   font-weight: 650;
-}
-
-.overview-pill--muted {
-  color: var(--text-muted);
-}
-
-.overview-mini-stats {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  margin-top: auto;
-}
-
-.overview-mini-stats--two {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
-.overview-mini-stats > div {
-  min-width: 0;
-  padding: 9px 10px;
-  border-radius: 12px;
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-}
-
-.overview-mini-stats dt {
-  color: var(--text-muted);
-  font-size: 11px;
-  line-height: 1.35;
-}
-
-.overview-mini-stats dd {
-  margin-top: 4px;
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--text);
-  font-variant-numeric: tabular-nums;
-}
-
-.overview-mini-stats__highlight {
-  background: var(--primary-soft) !important;
-  border-color: transparent !important;
-}
-
-.overview-mini-stats__highlight dt {
-  color: var(--primary);
-}
-
-.overview-mini-stats__highlight dd {
-  color: var(--primary-dark);
-}
-
-.overview-card__footer {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: auto;
-  padding-top: 2px;
-}
-
-.radar-panel {
-  background: var(--glass-bg);
-  border: 1px solid var(--glass-border);
-  border-radius: 20px;
-  box-shadow: var(--glass-shadow);
-  -webkit-backdrop-filter: blur(20px) saturate(150%);
-  backdrop-filter: blur(20px) saturate(150%);
-}
-
-.radar-panel__header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px 18px;
-}
-
-.radar-panel__title-group {
-  display: flex;
-  min-width: 0;
-  align-items: flex-start;
-  gap: 12px;
-}
-
-.radar-panel__alert-icon {
-  display: inline-grid;
-  flex: 0 0 36px;
-  width: 36px;
-  height: 36px;
-  place-items: center;
-  border-radius: 12px;
-  color: var(--danger);
-  background: var(--danger-soft);
-  font-size: 18px;
-}
-
-.radar-panel__title-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.radar-panel__title-row h3 {
-  font-size: 16px;
-  font-weight: 700;
-  color: var(--text);
-}
-
-.radar-panel__title-group p {
-  margin-top: 4px;
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--text-secondary);
-}
-
-.radar-panel__timestamp {
-  flex: 0 0 auto;
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.attention-list {
-  display: grid;
-  gap: 10px;
-  padding: 0;
-  margin: 0;
-  list-style: none;
-}
-
-.attention-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 14px 16px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-}
-
-.attention-item__main {
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
-.attention-item__identity {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.attention-item__identity strong {
-  font-size: 14px;
-  font-weight: 650;
-  color: var(--text);
-}
-
-.attention-item__detail {
-  margin-top: 6px;
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--text-secondary);
-  overflow-wrap: anywhere;
-}
-
-.attention-item__action {
-  flex: 0 0 auto;
-}
-
-.health-banner {
-  padding: 14px 16px;
-  border-radius: 14px;
-  background: var(--success-soft);
-  border: 1px solid color-mix(in srgb, var(--success) 24%, transparent);
-}
-
-.health-banner__content {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-}
-
-.health-banner__icon {
-  display: inline-grid;
-  flex: 0 0 32px;
-  width: 32px;
-  height: 32px;
-  place-items: center;
-  border-radius: 10px;
-  color: var(--success);
-  background: var(--surface);
-  font-size: 18px;
-}
-
-.health-banner h3 {
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--success);
-}
-
-.health-banner p {
-  margin-top: 4px;
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--text-secondary);
-}
-
-.workflow-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.workflow-card {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 12px;
-  padding: 14px;
-  color: var(--text);
   text-decoration: none;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  transition:
-    transform 150ms ease,
-    border-color 150ms ease,
-    background-color 150ms ease;
+  white-space: nowrap;
+  cursor: pointer;
+  border: 1px solid transparent;
 }
-
-.workflow-card:hover {
-  transform: translateY(-1px);
-  background: var(--row-hover);
-  border-color: var(--border-strong);
+.cockpit-community-pill--qq {
+  background: linear-gradient(135deg, #007aff 0%, #0284c7 100%);
+  color: #ffffff;
 }
-
-.workflow-card__icon {
-  display: inline-grid;
-  flex: 0 0 36px;
-  width: 36px;
-  height: 36px;
-  place-items: center;
-  border-radius: 10px;
-  font-size: 17px;
+.cockpit-community-pill--tg {
+  background: linear-gradient(135deg, #229ed9 0%, #0ea5e9 100%);
+  color: #ffffff;
 }
-
-.workflow-card__icon--primary {
-  color: var(--primary);
-  background: var(--primary-soft);
+.cockpit-community-pill--ghost {
+  background: var(--lg-chip-glass-bg, var(--lg-row-bg));
+  border-color: var(--lg-chip-glass-rim, var(--lg-row-border));
+  color: var(--lg-text-strong, var(--text));
 }
-
-.workflow-card__icon--purple {
-  color: var(--purple);
-  background: var(--purple-soft);
+.cockpit-community-pill:hover { filter: brightness(1.06); }
+.cockpit-community-strip__close {
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  border: 1px solid var(--lg-row-border, var(--border));
+  background: transparent;
+  color: var(--lg-text-subtle, var(--text-secondary));
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
 }
-
-.workflow-card__icon--success {
-  color: var(--success);
-  background: var(--success-soft);
+.cockpit-community-strip__close:hover {
+  color: var(--lg-text-strong, var(--text));
+  background: var(--lg-row-bg);
 }
-
-.workflow-card__copy {
-  display: flex;
-  min-width: 0;
-  flex: 1 1 auto;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.workflow-card__copy strong {
-  font-size: 13px;
-  font-weight: 650;
-  color: var(--text);
-}
-
-.workflow-card__copy small {
-  font-size: 12px;
-  line-height: 1.4;
-  color: var(--text-secondary);
-}
-
-.workflow-card__arrow {
-  flex: 0 0 auto;
-  color: var(--text-muted);
-}
-
-.workflow-card:hover .workflow-card__arrow {
-  color: var(--primary);
-}
-
-@media (max-width: 1024px) {
-  .dashboard-kpi-grid,
-  .workflow-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 640px) {
-  .dashboard-kpi-grid,
-  .workflow-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .overview-card {
-    padding: 15px;
-    border-radius: 16px;
-  }
-
-  .overview-mini-stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .attention-item {
-    align-items: stretch;
-    flex-direction: column;
-  }
-
-  .attention-item__action .el-button {
-    width: 100%;
-  }
-}
+@media (max-width: 1240px) { .cockpit-workbench { grid-template-columns: minmax(0, 1fr); } }
+@media screen and (max-width: 1100px) { .cockpit-ambient { display: none !important; background: none !important; } }
+@media (max-width: 680px) { .cockpit-masthead { padding: 12px 16px; } }
 </style>

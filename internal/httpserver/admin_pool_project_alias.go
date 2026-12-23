@@ -1,6 +1,7 @@
 package httpserver
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -10,6 +11,9 @@ import (
 )
 
 func (s *Server) adminPoolProjectMailboxes(c *gin.Context) {
+	if _, ok := adminListSort(c, "pool/mailboxes"); !ok {
+		return
+	}
 	accountID, err := strconv.ParseInt(c.DefaultQuery("account_id", "0"), 10, 64)
 	if err != nil || accountID < 0 {
 		s.poolError(c, store.ErrPoolInput)
@@ -28,11 +32,17 @@ func (s *Server) adminPoolProjectMailboxes(c *gin.Context) {
 		s.poolError(c, err)
 		return
 	}
+	if err := s.rememberAdminProjectPublication(c, clientID, page.Items); err != nil {
+		if errors.Is(err, store.ErrPublicationDraining) || errors.Is(err, store.ErrNotFound) {
+			s.rejectCredentialPublication(c, true)
+		} else {
+			s.poolError(c, err)
+		}
+		return
+	}
 	type projectMailboxDTO struct {
 		store.PoolProjectAlias
-		OTPURLPath        string `json:"otp_url_path"`
 		ProjectOTPURLPath string `json:"project_otp_url_path,omitempty"`
-		InboxSharePath    string `json:"inbox_share_path,omitempty"`
 	}
 	items := make([]projectMailboxDTO, 0, len(page.Items))
 	for _, link := range page.Items {
@@ -45,25 +55,15 @@ func (s *Server) adminPoolProjectMailboxes(c *gin.Context) {
 			}
 			apiKeyHash = alias.APIKeyHash
 		}
-		token, err := s.cipher.OTPToken(link.AliasID, apiKeyHash)
+		token, err := s.cipher.ProjectOTPToken(link.AliasID, apiKeyHash, clientID)
 		if err != nil {
 			s.writeAdminAPIInternalError(c, err)
 			return
 		}
-		path := (&url.URL{Path: "/api/v1/otp", RawQuery: (url.Values{"token": {token}}).Encode()}).String()
-		projectPath := ""
-		if projectToken, projErr := s.cipher.ProjectOTPToken(link.AliasID, apiKeyHash, clientID); projErr == nil {
-			projectPath = (&url.URL{Path: "/api/v1/otp", RawQuery: (url.Values{"token": {projectToken}}).Encode()}).String()
-		}
-		inboxPath := ""
-		if inboxToken, inboxErr := s.cipher.InboxToken(link.AliasID, apiKeyHash); inboxErr == nil {
-			inboxPath = (&url.URL{Path: "/inbox/view", RawQuery: (url.Values{"token": {inboxToken}}).Encode()}).String()
-		}
+		projectPath := (&url.URL{Path: "/api/v1/otp", RawQuery: (url.Values{"token": {token}}).Encode()}).String()
 		items = append(items, projectMailboxDTO{
 			PoolProjectAlias:  link,
-			OTPURLPath:        path,
 			ProjectOTPURLPath: projectPath,
-			InboxSharePath:    inboxPath,
 		})
 	}
 	c.Header("Cache-Control", "no-store")
@@ -82,20 +82,30 @@ func (s *Server) adminLinkPoolProjectMailboxes(c *gin.Context) {
 		s.poolError(c, err)
 		return
 	}
-	s.audit(c, nil, "admin", "pool_project_share", "account", strconv.FormatInt(input.AccountID, 10), "success", strconv.Itoa(added))
+	session := mustSession(c)
+	s.audit(c, &session.AdminID, session.Username, "pool_project_share", "account", strconv.FormatInt(input.AccountID, 10), "success", strconv.Itoa(added))
 	writeAdminAPIData(c, http.StatusOK, gin.H{"linked": linked, "added": added})
 }
 
 func (s *Server) adminUnlinkPoolProjectMailbox(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	aliasID, err := strconv.ParseInt(c.Param("aliasID"), 10, 64)
 	if err != nil || aliasID <= 0 {
 		s.poolError(c, store.ErrPoolInput)
 		return
 	}
-	if err := s.store.UnlinkPoolProjectAlias(c.Request.Context(), c.Param("clientID"), aliasID); err != nil {
+	clientID := c.Param("clientID")
+	finishDrain, drained := s.drainCredentialPublicationScopes(c, true, "client:"+clientID, "alias:"+strconv.FormatInt(aliasID, 10))
+	if !drained {
+		return
+	}
+	defer finishDrain()
+	if err := s.store.UnlinkPoolProjectAlias(c.Request.Context(), clientID, aliasID); err != nil {
 		s.poolError(c, err)
 		return
 	}
-	s.audit(c, nil, "admin", "pool_project_unshare", "alias", strconv.FormatInt(aliasID, 10), "success", "")
+	session := mustSession(c)
+	s.audit(c, &session.AdminID, session.Username, "pool_project_unshare", "alias", strconv.FormatInt(aliasID, 10), "success", "")
+	c.Set(publicationCommittedKey, true)
 	writeAdminAPIData(c, http.StatusOK, gin.H{"saved": true})
 }

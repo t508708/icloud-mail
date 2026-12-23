@@ -10,11 +10,15 @@ import (
 	"log/slog"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"icloud-api/internal/events"
 )
 
 const (
@@ -52,11 +56,14 @@ type Entry struct {
 	Fields  map[string]string `json:"fields,omitempty"`
 }
 
-// Filter selects entries from newest to oldest. BeforeID is exclusive; zero
+// Filter selects newest entries first unless Less is set. BeforeID is exclusive; zero
 // starts at the newest retained entry. Offset skips matching entries after the
 // cursor is applied. Level is empty for all levels or a slog level name such as
 // INFO, WARN, or ERROR.
 type Filter struct {
+	Category        string
+	IncludeProbes   bool
+	Less            func(Entry, Entry) bool
 	Level           string
 	Query           string
 	AccountID       *int64
@@ -67,13 +74,15 @@ type Filter struct {
 	Limit           int
 }
 
-// Page is one reverse-chronological page. Total counts all retained entries
+// Page is one ordered page. Total counts all retained entries
 // matching the non-pagination filters, independent of BeforeID and Offset.
 type Page struct {
-	Items        []Entry
-	HasMore      bool
-	NextBeforeID uint64
-	Total        int
+	BufferCapacity   int
+	IsRingBufferFull bool
+	Items            []Entry
+	HasMore          bool
+	NextBeforeID     uint64
+	Total            int
 }
 
 type limits struct {
@@ -104,6 +113,7 @@ type storedEntry struct {
 }
 
 type ring struct {
+	events     atomic.Pointer[events.Bus]
 	mu         sync.RWMutex
 	entries    []storedEntry
 	head       int
@@ -193,6 +203,7 @@ func (h *Handler) Handle(_ context.Context, record slog.Record) error {
 
 	entry, size := buildEntry(record, collector.values, h.ring.limits)
 	h.ring.append(entry, size)
+	h.publishOperationalEvent(entry)
 	return nil
 }
 
@@ -230,7 +241,7 @@ func (h *Handler) WithGroup(name string) slog.Handler {
 	}
 }
 
-// List returns a reverse-chronological page. Invalid level names match no
+// List sorts matching entries before pagination. Invalid level names match no
 // entries; HTTP callers should reject them as invalid query parameters.
 func (h *Handler) List(filter Filter) Page {
 	page := Page{Items: make([]Entry, 0)}
@@ -258,10 +269,18 @@ func (h *Handler) List(filter Filter) Page {
 
 	h.ring.mu.RLock()
 	defer h.ring.mu.RUnlock()
-	eligible := 0
+	page.BufferCapacity = len(h.ring.entries)
+	page.IsRingBufferFull = h.ring.count == len(h.ring.entries)
+	candidates := make([]Entry, 0, h.ring.count)
 	for ringOffset := 0; ringOffset < h.ring.count; ringOffset++ {
 		index := (h.ring.head + h.ring.count - 1 - ringOffset) % len(h.ring.entries)
 		candidate := h.ring.entries[index].entry
+		if filter.Category != "" && EntryCategory(candidate) != filter.Category {
+			continue
+		}
+		if !filter.IncludeProbes && IsProbe(candidate) {
+			continue
+		}
 		if levelSet && !matchesLevel(candidate.Level, level) {
 			continue
 		}
@@ -282,15 +301,13 @@ func (h *Handler) List(filter Filter) Page {
 		if filter.BeforeID != 0 && candidate.ID >= filter.BeforeID {
 			continue
 		}
-		if eligible < offset {
-			eligible++
-			continue
-		}
-		eligible++
-		if len(page.Items) >= limit {
-			page.HasMore = true
-			continue
-		}
+		candidates = append(candidates, candidate)
+	}
+	if filter.Less != nil {
+		sort.SliceStable(candidates, func(i, j int) bool { return filter.Less(candidates[i], candidates[j]) })
+	}
+	page.HasMore = len(candidates) > offset+limit
+	for _, candidate := range candidates[min(offset, len(candidates)):min(offset+limit, len(candidates))] {
 		page.Items = append(page.Items, cloneEntry(candidate))
 	}
 	if page.HasMore && len(page.Items) > 0 {
@@ -561,7 +578,7 @@ func buildEntry(record slog.Record, values []fieldValue, configured limits) (Ent
 		Fields: make(map[string]string),
 	}
 	remaining := configured.entryBytes - entryOverhead
-	entry.Message, remaining = fitText(record.Message, configured.messageBytes, remaining)
+	entry.Message, remaining = fitText(RedactLocalPaths(record.Message), configured.messageBytes, remaining)
 	entry.Source, remaining = fitText(sourceLocation(record.PC), configured.sourceBytes, remaining)
 
 	retained := 0
@@ -575,7 +592,7 @@ func buildEntry(record slog.Record, values []fieldValue, configured limits) (Ent
 			break
 		}
 		valueBudget := min(configured.fieldValueBytes, remaining-need)
-		value := truncateUTF8(field.value, valueBudget)
+		value := truncateUTF8(RedactLocalPaths(field.value), valueBudget)
 		entry.Fields[key] = value
 		remaining -= need + len(value)
 		retained++
@@ -688,4 +705,103 @@ func (h *teeHandler) WithGroup(name string) slog.Handler {
 		children[index] = handler.WithGroup(name)
 	}
 	return &teeHandler{handlers: children}
+}
+
+// WrapRedactingHandler sanitizes sensitive slog attributes recursively before
+// forwarding records and bound attributes to next (e.g. a stdout JSONHandler).
+func WrapRedactingHandler(next slog.Handler) slog.Handler {
+	if next == nil {
+		return nil
+	}
+	if _, ok := next.(*redactingHandler); ok {
+		return next
+	}
+	return &redactingHandler{next: next}
+}
+
+type redactingHandler struct {
+	next           slog.Handler
+	redactAllGroup bool
+}
+
+func (h *redactingHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h != nil && h.next != nil && h.next.Enabled(ctx, level)
+}
+
+func (h *redactingHandler) Handle(ctx context.Context, record slog.Record) error {
+	if !h.Enabled(ctx, record.Level) {
+		return nil
+	}
+	sanitized := slog.NewRecord(record.Time, record.Level, record.Message, record.PC)
+	if record.NumAttrs() > 0 {
+		attrs := make([]slog.Attr, 0, record.NumAttrs())
+		record.Attrs(func(attr slog.Attr) bool {
+			if out, keep := redactAttr(attr, h.redactAllGroup); keep {
+				attrs = append(attrs, out)
+			}
+			return true
+		})
+		sanitized.AddAttrs(attrs...)
+	}
+	return h.next.Handle(ctx, sanitized)
+}
+
+func (h *redactingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	if h == nil || h.next == nil {
+		return h
+	}
+	if len(attrs) == 0 {
+		return h
+	}
+	sanitized := make([]slog.Attr, 0, len(attrs))
+	for _, attr := range attrs {
+		if out, keep := redactAttr(attr, h.redactAllGroup); keep {
+			sanitized = append(sanitized, out)
+		}
+	}
+	return &redactingHandler{
+		next:           h.next.WithAttrs(sanitized),
+		redactAllGroup: h.redactAllGroup,
+	}
+}
+
+func (h *redactingHandler) WithGroup(name string) slog.Handler {
+	if h == nil || h.next == nil || name == "" {
+		return h
+	}
+	return &redactingHandler{
+		next:           h.next.WithGroup(name),
+		redactAllGroup: h.redactAllGroup || sensitiveKey(name),
+	}
+}
+
+func redactAttr(attr slog.Attr, forceRedact bool) (slog.Attr, bool) {
+	if attr.Equal(slog.Attr{}) {
+		return slog.Attr{}, false
+	}
+	redact := forceRedact || (attr.Key != "" && sensitiveKey(attr.Key))
+	if attr.Value.Kind() != slog.KindGroup && redact {
+		return slog.String(attr.Key, redactedValue), true
+	}
+	if attr.Value.Kind() == slog.KindGroup && attr.Key != "" && redact {
+		return slog.String(attr.Key, redactedValue), true
+	}
+	value := attr.Value.Resolve()
+	if value.Kind() == slog.KindGroup {
+		if attr.Key != "" && redact {
+			return slog.String(attr.Key, redactedValue), true
+		}
+		group := value.Group()
+		nested := make([]slog.Attr, 0, len(group))
+		for _, child := range group {
+			if out, keep := redactAttr(child, redact); keep {
+				nested = append(nested, out)
+			}
+		}
+		return slog.Attr{Key: attr.Key, Value: slog.GroupValue(nested...)}, true
+	}
+	if redact {
+		return slog.String(attr.Key, redactedValue), true
+	}
+	return slog.Attr{Key: attr.Key, Value: value}, true
 }

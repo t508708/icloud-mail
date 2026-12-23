@@ -44,6 +44,20 @@ func adminAPIAccountProxyFromDomain(account domain.Account) adminAPIProxyDTO {
 	}
 }
 
+func (s *Server) encryptAccountProxyField(accountID int64, field, plaintext string) (string, error) {
+	if accountID > 0 {
+		return s.cipher.EncryptAccountProxyValue(accountID, field, plaintext)
+	}
+	return s.cipher.Encrypt(plaintext)
+}
+
+func (s *Server) decryptAccountProxyField(accountID int64, field, ciphertext string) (string, error) {
+	if accountID > 0 {
+		return s.cipher.DecryptAccountProxyValue(accountID, field, ciphertext)
+	}
+	return s.cipher.Decrypt(ciphertext)
+}
+
 func (s *Server) prepareAccountProxy(input *adminAPIProxyInput, previous domain.Account) (*domain.AccountProxyConfig, string, error) {
 	if input == nil {
 		return nil, "", nil
@@ -51,6 +65,13 @@ func (s *Server) prepareAccountProxy(input *adminAPIProxyInput, previous domain.
 	config := domain.AccountProxyConfig{}
 	if previous.Proxy != nil {
 		config = *previous.Proxy
+	}
+	accountID := previous.ID
+	if accountID <= 0 {
+		accountID = config.AccountID
+	}
+	if accountID > 0 {
+		config.AccountID = accountID
 	}
 	config.Enabled = input.Enabled
 	if input.ClearUpstream && strings.TrimSpace(input.Upstream) != "" {
@@ -60,7 +81,10 @@ func (s *Server) prepareAccountProxy(input *adminAPIProxyInput, previous domain.
 		if _, err := netproxy.Parse(endpoint); err != nil {
 			return nil, "落地代理地址或端口格式有误", nil
 		}
-		ciphertext, err := s.cipher.Encrypt(endpoint)
+		if err := netproxy.DefaultPolicy().CheckEndpoint(endpoint); err != nil {
+			return nil, proxyBlockedMessage("落地代理"), nil
+		}
+		ciphertext, err := s.encryptAccountProxyField(accountID, "endpoint", endpoint)
 		if err != nil {
 			return nil, "", err
 		}
@@ -72,7 +96,10 @@ func (s *Server) prepareAccountProxy(input *adminAPIProxyInput, previous domain.
 		if _, err := netproxy.Parse(upstream); err != nil {
 			return nil, "前置代理地址或端口格式有误", nil
 		}
-		ciphertext, err := s.cipher.Encrypt(upstream)
+		if err := netproxy.DefaultPolicy().CheckEndpoint(upstream); err != nil {
+			return nil, proxyBlockedMessage("前置代理"), nil
+		}
+		ciphertext, err := s.encryptAccountProxyField(accountID, "upstream", upstream)
 		if err != nil {
 			return nil, "", err
 		}
@@ -82,7 +109,7 @@ func (s *Server) prepareAccountProxy(input *adminAPIProxyInput, previous domain.
 		if config.EndpointCiphertext == "" {
 			return nil, "开启代理后请填写落地代理地址", nil
 		}
-		if _, err := s.cipher.Decrypt(config.EndpointCiphertext); err != nil {
+		if _, err := s.decryptAccountProxyField(accountID, "endpoint", config.EndpointCiphertext); err != nil {
 			return nil, "", err
 		}
 	}
@@ -96,6 +123,13 @@ func (s *Server) adminAPITestAccountProxy(c *gin.Context) {
 	}
 	if input.AccountID < 0 {
 		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "主号 ID 无效")
+		return
+	}
+	if input.AccountID > 0 {
+		if !s.adminAPIRequireAccountPermission(c, input.AccountID, adminPermissionManageAccount) {
+			return
+		}
+	} else if !s.adminAPIRequireAccountPermission(c, 0, adminPermissionManageAccount) {
 		return
 	}
 	var existing domain.Account
@@ -127,14 +161,21 @@ func (s *Server) adminAPITestAccountProxy(c *gin.Context) {
 		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "请先开启并填写落地代理")
 		return
 	}
-	endpoint, err := s.cipher.Decrypt(config.EndpointCiphertext)
+	ownerID := config.AccountID
+	if ownerID <= 0 {
+		ownerID = existing.ID
+	}
+	if ownerID <= 0 {
+		ownerID = input.AccountID
+	}
+	endpoint, err := s.decryptAccountProxyField(ownerID, "endpoint", config.EndpointCiphertext)
 	if err != nil {
 		s.writeAdminAPIInternalError(c, err)
 		return
 	}
 	upstream := ""
 	if config.UpstreamCiphertext != "" {
-		upstream, err = s.cipher.Decrypt(config.UpstreamCiphertext)
+		upstream, err = s.decryptAccountProxyField(ownerID, "upstream", config.UpstreamCiphertext)
 		if err != nil {
 			s.writeAdminAPIInternalError(c, err)
 			return
@@ -164,7 +205,30 @@ func (s *Server) adminAPITestAccountProxy(c *gin.Context) {
 		return
 	}
 	defer response.Body.Close()
-	writeAdminAPIData(c, http.StatusOK, gin.H{"ok": true, "duration_ms": time.Since(start).Milliseconds(), "status_code": response.StatusCode})
+	payload := gin.H{
+		"ok":          true,
+		"duration_ms": time.Since(start).Milliseconds(),
+		"status_code": response.StatusCode,
+	}
+	if s.familyService != nil {
+		probeCtx, probeCancel := context.WithTimeout(c.Request.Context(), 6*time.Second)
+		profile, probeErr := s.familyService.ProbeProxyEgressProfile(probeCtx, existing, proxy)
+		probeCancel()
+		if probeErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("主号代理出口 GeoIP 画像探测失败", "account_id", existing.ID, "error", probeErr, "request_id", requestID(c))
+			}
+		} else {
+			payload["egress_profile"] = profile
+		}
+	}
+	writeAdminAPIData(c, http.StatusOK, payload)
+}
+
+// proxyBlockedMessage deliberately names the policy rather than the address so
+// the response cannot be used to enumerate internal hosts.
+func proxyBlockedMessage(name string) string {
+	return name + "地址被安全策略拦截（禁止环回、链路本地或云元数据地址；如确需使用，请在服务端配置 ICLOUD_API_PROXY_ALLOW_CIDRS）"
 }
 
 func describeProxyTestFailure(err error) (message, hop, stage string) {
@@ -178,6 +242,14 @@ func describeProxyTestFailure(err error) (message, hop, stage string) {
 	name := "落地代理"
 	if connectErr.Hop == "upstream" {
 		name = "前置代理"
+	}
+	if errors.Is(err, netproxy.ErrBlockedAddress) {
+		return proxyBlockedMessage(name), connectErr.Hop, "blocked"
+	}
+	if connectErr.Internal {
+		// Non-public hops get one uniform answer: timeouts, refusals and
+		// protocol errors must not reveal what listens on an internal address.
+		return name + "连接失败，请检查代理地址、端口、协议及访问权限", connectErr.Hop, "internal"
 	}
 	var netErr net.Error
 	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &netErr) && netErr.Timeout() {

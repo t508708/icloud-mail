@@ -5,7 +5,19 @@ project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$project_dir"
 
 if [ "$#" -eq 0 ]; then
-  set -- compose.yaml compose.public.yaml
+  set -- compose.yaml compose.public.yaml compose.sidecar.yaml
+else
+  has_sidecar=false
+  for arg in "$@"; do
+    if [ "${arg##*/}" = "compose.sidecar.yaml" ]; then
+      has_sidecar=true
+      break
+    fi
+  done
+  if [ "$has_sidecar" = false ]; then
+    # Every rendered deployment includes the managed sidecar services.
+    set -- "$@" compose.sidecar.yaml
+  fi
 fi
 compose_args=()
 for compose_file in "$@"; do

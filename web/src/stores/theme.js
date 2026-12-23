@@ -1,12 +1,37 @@
 import { computed, ref } from "vue";
 
 export const THEME_STORAGE_KEY = "icloud-admin-theme";
+export const THEME_SESSION_KEY = "icloud-admin-theme-session";
 export const THEME_CHOICES = ["light", "dark", "system"];
 
 const preference = ref("system");
 const systemDark = ref(false);
+let tabLockedPreference = "";
 let initialized = false;
+let applyingDomTheme = false;
+let domSyncObserver = null;
 let mediaQuery;
+
+function readSessionPreference() {
+  try {
+    const value = window.sessionStorage?.getItem?.(THEME_SESSION_KEY);
+    return value === "light" || value === "dark" ? value : "";
+  } catch {
+    return "";
+  }
+}
+
+function writeSessionPreference(value) {
+  try {
+    if (value === "light" || value === "dark") {
+      window.sessionStorage?.setItem?.(THEME_SESSION_KEY, value);
+    } else {
+      window.sessionStorage?.removeItem?.(THEME_SESSION_KEY);
+    }
+  } catch {
+    // sessionStorage is optional
+  }
+}
 
 function readStoredPreference() {
   try {
@@ -18,42 +43,202 @@ function readStoredPreference() {
 }
 
 function applyTheme() {
-  if (typeof document === "undefined") return;
+  if (typeof document === "undefined" || !document.documentElement) return;
   const dark = resolvedTheme.value === "dark";
-  document.documentElement.dataset.theme = resolvedTheme.value;
-  document.documentElement.classList.toggle("dark", dark);
-  document.documentElement.style.colorScheme = resolvedTheme.value;
-  document.documentElement.style.backgroundColor = "";
+  const nextTheme = dark ? "dark" : "light";
+  const root = document.documentElement;
+  applyingDomTheme = true;
+  try {
+    if (root.dataset && root.dataset.theme !== nextTheme) {
+      root.dataset.theme = nextTheme;
+    }
+    const cl = root.classList;
+    if (cl && typeof cl.toggle === "function") {
+      const hasContains = typeof cl.contains === "function";
+      if (!hasContains || cl.contains("dark") !== dark) {
+        cl.toggle("dark", dark);
+      }
+    }
+    if (root.style) {
+      root.style.colorScheme = nextTheme;
+      root.style.backgroundColor = "";
+    }
+  } finally {
+    applyingDomTheme = false;
+  }
 }
 
 const resolvedTheme = computed(() =>
   preference.value === "system" ? (systemDark.value ? "dark" : "light") : preference.value,
 );
 
-export function setTheme(value) {
+function prefersReducedMotion() {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    : false;
+}
+
+function resolveRippleOrigin(originEvent) {
+  if (typeof window === "undefined") return null;
+  if (originEvent && typeof originEvent.clientX === "number" && typeof originEvent.clientY === "number" && (originEvent.clientX > 0 || originEvent.clientY > 0)) {
+    return { x: originEvent.clientX, y: originEvent.clientY };
+  }
+  const target = originEvent?.currentTarget || originEvent?.target;
+  if (target && typeof target.getBoundingClientRect === "function") {
+    const rect = target.getBoundingClientRect();
+    if (rect.width > 0 || rect.height > 0) {
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    }
+  }
+  return { x: window.innerWidth - 64, y: 28 };
+}
+
+function applyThemeWithRipple(prevResolved, nextResolved, originEvent) {
+  const canAnimate =
+    Boolean(originEvent) &&
+    prevResolved !== nextResolved &&
+    typeof document !== "undefined" &&
+    typeof document.startViewTransition === "function" &&
+    typeof document.documentElement?.animate === "function" &&
+    !prefersReducedMotion();
+
+  if (!canAnimate) {
+    applyTheme();
+    return;
+  }
+
+  const origin = resolveRippleOrigin(originEvent);
+  try {
+    const transition = document.startViewTransition(() => {
+      applyTheme();
+    });
+    if (transition && transition.ready && typeof transition.ready.then === "function") {
+      transition.ready
+        .then(() => {
+          const x = origin?.x ?? window.innerWidth / 2;
+          const y = origin?.y ?? window.innerHeight / 2;
+          const maxRadius = Math.hypot(
+            Math.max(x, window.innerWidth - x),
+            Math.max(y, window.innerHeight - y),
+          );
+          document.documentElement.animate(
+            {
+              clipPath: [
+                `circle(0px at ${x}px ${y}px)`,
+                `circle(${Math.ceil(maxRadius)}px at ${x}px ${y}px)`,
+              ],
+            },
+            {
+              duration: 420,
+              easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+              pseudoElement: "::view-transition-new(root)",
+            },
+          );
+        })
+        .catch(() => {
+          // 静默降级：View Transition 被取消时不抛错
+        });
+    }
+  } catch {
+    applyTheme();
+  }
+}
+
+function observeTheme() {
+  if (
+    typeof MutationObserver === "function" &&
+    typeof document !== "undefined" &&
+    document.documentElement &&
+    !domSyncObserver
+  ) {
+    domSyncObserver = new MutationObserver((records) => {
+      if (applyingDomTheme || !document.documentElement) return;
+      const root = document.documentElement;
+      for (const rec of records) {
+        if (rec.attributeName === "class" && typeof root.classList?.contains === "function") {
+          const domHasDark = root.classList.contains("dark");
+          const expectedDark = resolvedTheme.value === "dark";
+          if (domHasDark !== expectedDark) {
+            preference.value = domHasDark ? "dark" : "light";
+            tabLockedPreference = preference.value;
+            writeSessionPreference(tabLockedPreference);
+            applyTheme();
+            return;
+          }
+        } else if (rec.attributeName === "data-theme") {
+          const attr = typeof root.getAttribute === "function" ? root.getAttribute("data-theme") : root.dataset?.theme;
+          if ((attr === "light" || attr === "dark") && attr !== resolvedTheme.value) {
+            preference.value = attr;
+            tabLockedPreference = attr;
+            writeSessionPreference(tabLockedPreference);
+            applyTheme();
+            return;
+          }
+        }
+      }
+    });
+    domSyncObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class", "data-theme"],
+    });
+  }
+}
+
+export function setTheme(value, originEvent = null) {
   if (!THEME_CHOICES.includes(value)) return;
+  const prevResolved = resolvedTheme.value;
   preference.value = value;
+  const nextResolved = resolvedTheme.value;
+  tabLockedPreference = value === "light" || value === "dark" ? value : "";
+  writeSessionPreference(tabLockedPreference);
   try { window.localStorage.setItem(THEME_STORAGE_KEY, value); } catch { /* storage is optional */ }
+  applyThemeWithRipple(prevResolved, nextResolved, originEvent);
+  observeTheme();
+}
+
+function onSystemThemeChange(event) {
+  systemDark.value = Boolean(event.matches);
+  if (preference.value === "system") applyTheme();
+}
+
+function onThemeStorage(event) {
+  if (event?.storageArea && window.sessionStorage && event.storageArea === window.sessionStorage) return;
+  if (event.key !== null && event.key !== THEME_STORAGE_KEY) return;
+  if (tabLockedPreference === "light" || tabLockedPreference === "dark") return;
+  preference.value = THEME_CHOICES.includes(event.newValue) ? event.newValue : "system";
   applyTheme();
 }
 
+export function disposeTheme() {
+  domSyncObserver?.disconnect();
+  domSyncObserver = null;
+  mediaQuery?.removeEventListener?.("change", onSystemThemeChange);
+  mediaQuery = null;
+  if (initialized) window.removeEventListener?.("storage", onThemeStorage);
+  initialized = false;
+}
+
+if (import.meta.hot) import.meta.hot.dispose(disposeTheme);
+
 export function initializeTheme() {
-  if (initialized) return;
+  if (initialized || typeof window === "undefined") return;
   initialized = true;
-  if (typeof window === "undefined") return;
-  preference.value = readStoredPreference();
+  const sessionPref = readSessionPreference();
+  if (sessionPref) {
+    preference.value = sessionPref;
+    tabLockedPreference = sessionPref;
+  } else {
+    const stored = readStoredPreference();
+    preference.value = stored;
+    tabLockedPreference = stored === "light" || stored === "dark" ? stored : "";
+    if (tabLockedPreference) writeSessionPreference(tabLockedPreference);
+  }
   mediaQuery = window.matchMedia?.("(prefers-color-scheme: dark)");
   systemDark.value = Boolean(mediaQuery?.matches);
-  mediaQuery?.addEventListener?.("change", (event) => {
-    systemDark.value = Boolean(event.matches);
-    if (preference.value === "system") applyTheme();
-  });
-  window.addEventListener("storage", (event) => {
-    if (event.key !== null && event.key !== THEME_STORAGE_KEY) return;
-    preference.value = THEME_CHOICES.includes(event.newValue) ? event.newValue : "system";
-    applyTheme();
-  });
+  mediaQuery?.addEventListener?.("change", onSystemThemeChange);
+  window.addEventListener("storage", onThemeStorage);
   applyTheme();
+  observeTheme();
 }
 
 export function useTheme() {

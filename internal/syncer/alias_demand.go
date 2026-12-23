@@ -24,28 +24,35 @@ type aliasDemandFlight struct {
 	done     chan struct{}
 	err      error
 	finished time.Time
+	cancel   context.CancelFunc
+	waiters  int
 }
 
 const aliasDemandSyncReuseInterval = 2 * time.Second
 
-// SyncAliasOnDemand runs at most one bounded batch for an authenticated read.
-// Concurrent readers share the result, and repeated refreshes within 2 seconds
-// read the cache. No continuation or retry is scheduled after this returns.
+// SyncAliasOnDemand shares a bounded receive run between concurrent readers.
+// Only a caught-up result may be reused for the next two seconds.
 func (m *Manager) SyncAliasOnDemand(ctx context.Context, aliasID int64) error {
 	if aliasID < 1 || ctx == nil {
 		return errors.New("alias demand requires an ID and context")
 	}
-	if m.stopping.Load() {
-		return context.Canceled
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	m.demandMu.Lock()
-	if flight := m.demandFlights[aliasID]; flight != nil && (flight.finished.IsZero() || time.Since(flight.finished) < aliasDemandSyncReuseInterval) {
+	if m.stopping.Load() {
 		m.demandMu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-flight.done:
-			return flight.err
+		return context.Canceled
+	}
+	var cached time.Time
+	if flight := m.demandFlights[aliasID]; flight != nil {
+		if flight.finished.IsZero() {
+			flight.waiters++
+			m.demandMu.Unlock()
+			return m.waitAliasDemand(ctx, aliasID, flight)
+		}
+		if time.Since(flight.finished) < aliasDemandSyncReuseInterval {
+			cached = flight.finished
 		}
 	}
 	if m.demandFlights == nil {
@@ -58,31 +65,113 @@ func (m *Manager) SyncAliasOnDemand(ctx context.Context, aliasID int64) error {
 			}
 		}
 	}
-	if len(m.demandFlights) >= 4096 {
+	if len(m.demandFlights) >= 4096 && m.demandFlights[aliasID] == nil {
 		m.demandMu.Unlock()
 		return ErrSyncDeferred
 	}
-	flight := &aliasDemandFlight{done: make(chan struct{})}
+	// Reserve capacity before starting a goroutine, including time spent waiting
+	// for the account or the global fetch slot.
+	select {
+	case m.demandSlots <- struct{}{}:
+	default:
+		m.demandMu.Unlock()
+		return ErrSyncDeferred
+	}
+	sharedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.syncTimeout)
+	flight := &aliasDemandFlight{done: make(chan struct{}), cancel: cancel, waiters: 1}
 	m.demandFlights[aliasID] = flight
+	m.demandJobs.Add(1)
 	m.demandMu.Unlock()
 
-	// Decouple shared upstream work from the first HTTP reader's disconnect so
-	// concurrent readers of the same alias do not fail with context.Canceled.
-	sharedCtx := context.WithoutCancel(ctx)
-	err := m.syncAliasDemand(sharedCtx, aliasID)
-	m.demandMu.Lock()
-	flight.err = err
-	if err == nil {
-		flight.finished = time.Now()
-	} else {
-		delete(m.demandFlights, aliasID)
-	}
-	close(flight.done)
-	m.demandMu.Unlock()
-	if ctx.Err() != nil {
+	go func() {
+		defer m.demandJobs.Done()
+		defer cancel()
+		err := errors.New("alias demand worker interrupted")
+		defer func() {
+			if recover() != nil {
+				err = errors.New("alias demand worker interrupted")
+			}
+			m.demandMu.Lock()
+			flight.err = err
+			flight.cancel = nil
+			if err == nil && sharedCtx.Err() == nil {
+				flight.finished = cached
+				if cached.IsZero() {
+					flight.finished = time.Now()
+				}
+			} else if m.demandFlights[aliasID] == flight {
+				delete(m.demandFlights, aliasID)
+			}
+			// Readers can use the committed pages. Leave no freshness entry
+			// so the next request continues immediately from the saved cursor.
+			if errors.Is(err, ErrSyncPending) {
+				flight.err = nil
+			}
+			<-m.demandSlots
+			close(flight.done)
+			m.demandMu.Unlock()
+		}()
+		if cached.IsZero() {
+			err = m.syncAliasDemand(sharedCtx, aliasID)
+		} else {
+			err = m.checkCachedAliasDemand(sharedCtx, aliasID)
+		}
+	}()
+	return m.waitAliasDemand(ctx, aliasID, flight)
+}
+
+func (m *Manager) waitAliasDemand(ctx context.Context, aliasID int64, flight *aliasDemandFlight) error {
+	select {
+	case <-ctx.Done():
+		m.demandMu.Lock()
+		flight.waiters--
+		if flight.waiters == 0 && flight.cancel != nil {
+			delete(m.demandFlights, aliasID)
+			flight.cancel()
+		}
+		m.demandMu.Unlock()
 		return ctx.Err()
+	case <-flight.done:
+		return flight.err
 	}
-	return err
+}
+
+// A cached fetch must still respect a disabled receiver or a new isolation.
+func (m *Manager) checkCachedAliasDemand(ctx context.Context, aliasID int64) error {
+	repo, ok := m.repo.(aliasDemandRepository)
+	if !ok {
+		return errors.New("alias demand persistence unavailable")
+	}
+	alias, err := repo.GetAlias(ctx, aliasID)
+	if err != nil {
+		return err
+	}
+	if !alias.Enabled {
+		return store.ErrAccountDisabled
+	}
+	account, err := m.repo.GetAccount(ctx, alias.AccountID)
+	if err != nil {
+		return err
+	}
+	if !account.Enabled {
+		return store.ErrAccountDisabled
+	}
+	if _, err := accountMailTransport(ctx, m.repo, alias.AccountID); err != nil {
+		return err
+	}
+	return m.allowSelfHealSync(ctx, alias.AccountID)
+}
+
+func (m *Manager) stopDemandFlights() {
+	m.demandMu.Lock()
+	m.stopping.Store(true)
+	for _, flight := range m.demandFlights {
+		if flight.cancel != nil {
+			flight.cancel()
+		}
+	}
+	m.demandMu.Unlock()
+	m.demandJobs.Wait()
 }
 
 func (m *Manager) syncAliasDemand(ctx context.Context, aliasID int64) (retErr error) {
@@ -91,7 +180,7 @@ func (m *Manager) syncAliasDemand(ctx context.Context, aliasID int64) (retErr er
 	var transport string
 	var sensitive []string
 	defer func() {
-		if retErr == nil || m == nil || m.logger == nil {
+		if retErr == nil || m == nil || m.logger == nil || errors.Is(retErr, context.Canceled) || errors.Is(retErr, ErrSyncPending) {
 			return
 		}
 		m.logger.Warn("单邮箱按需获取失败", "account_id", accountID, "alias_id", aliasID, "transport", transport,
@@ -102,10 +191,6 @@ func (m *Manager) syncAliasDemand(ctx context.Context, aliasID int64) (retErr er
 	repo, ok := m.repo.(aliasDemandRepository)
 	if !ok {
 		return errors.New("alias demand persistence unavailable")
-	}
-	fetcher, ok := m.fetcher.(aliasDemandFetcher)
-	if !ok {
-		return errors.New("alias demand fetcher unavailable")
 	}
 	alias, err := repo.GetAlias(ctx, aliasID)
 	if err != nil {
@@ -119,7 +204,9 @@ func (m *Manager) syncAliasDemand(ctx context.Context, aliasID int64) (retErr er
 	failedOperation = "wait_for_account"
 	ctx, cancel := context.WithTimeout(ctx, m.syncTimeout)
 	defer cancel()
-	return m.WithAccountIMAPSlot(ctx, alias.AccountID, func() error {
+	drained := false
+	oldPending := false
+	batch := func() error {
 		failedOperation = "load_account"
 		account, err := m.repo.GetAccount(ctx, alias.AccountID)
 		if err != nil {
@@ -133,12 +220,28 @@ func (m *Manager) syncAliasDemand(ctx context.Context, aliasID int64) (retErr er
 		if !account.Enabled || !current.Enabled || current.AccountID != account.ID {
 			return store.ErrAccountDisabled
 		}
+		if err := m.allowSelfHealSync(ctx, account.ID); err != nil {
+			return err
+		}
+		if !drained {
+			oldPending = m.drainBeforeReceiveLocked(ctx, account.ID)
+			drained = true
+		}
 		transport, err = accountMailTransport(ctx, m.repo, account.ID)
 		if err != nil {
 			return err
 		}
-		useWebMail := transport == store.MailTransportWebmail
-		if !useWebMail && domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
+		if sharedRepo, ok := m.repo.(sharedReceiverRepository); ok && account.ReceiverID != nil {
+			receiver, err := sharedRepo.GetMailReceiver(ctx, *account.ReceiverID)
+			if err != nil {
+				return err
+			}
+			if receiver.Shared {
+				return m.syncSharedReceiver(withNativeRoute(ctx, m.repo, m.cipher, account, &receiver), account, receiver)
+			}
+		}
+		useWebMail := transport == store.MailTransportWebmail || m.NativeMailFallback(ctx, account)
+		if !useWebMail && domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
 			return domain.ErrIMAPAuthenticationPaused
 		}
 		failedOperation = "wait_for_fetch_interval"
@@ -165,7 +268,6 @@ func (m *Manager) syncAliasDemand(ctx context.Context, aliasID int64) (retErr er
 		if err != nil {
 			return err
 		}
-		m.logger.Debug("取件请求触发单邮箱获取", "account_id", account.ID, "alias_id", aliasID, "operation", "alias_demand_sync", "transport", transport)
 		var result domain.MailboxSyncResult
 		failedOperation = "fetch"
 		if useWebMail {
@@ -174,18 +276,27 @@ func (m *Manager) syncAliasDemand(ctx context.Context, aliasID int64) (retErr er
 			}
 			result, err = m.webMailFetcher(ctx, account, current, knownAliases)
 		} else {
+			fetcher, ok := m.fetcher.(aliasDemandFetcher)
+			if !ok {
+				return errors.New("alias demand fetcher unavailable")
+			}
 			failedOperation = "decrypt_credentials"
-			password, decryptErr := m.cipher.Decrypt(account.PasswordCiphertext)
+			password, decryptErr := m.decryptAccountPassword(account)
 			if decryptErr != nil {
 				return fmt.Errorf("decrypt demand mailbox credentials: %w", decryptErr)
 			}
 			sensitive = append(sensitive, password)
 			failedOperation = "fetch"
-			result, err = fetcher.FetchAliasIncremental(ctx, account, password, current, knownAliases, previous, positions)
+			fetchCtx := m.archiveFetchContext(ctx, account)
+			result, err = fetcher.FetchAliasIncremental(fetchCtx, account, password, current, knownAliases, previous, positions)
 			password = ""
+			if err != nil && m.useNativeMailFallback(fetchCtx, account, err) {
+				useWebMail = true
+				result, err = m.fetchNativeGatewayAlias(ctx, account, current, knownAliases)
+			}
 		}
 		if err != nil {
-			if useWebMail || domain.IsIMAPAuthenticationFailure(err.Error()) {
+			if useWebMail || domain.IsIMAPAuthenticationFailure(err.Error()) || store.SelfHealErrorCode(err.Error()) != "" {
 				failures := newFailureRecorder(m, ctx, account.ID, account.UpdatedAt)
 				failures.account = &account
 				defer failures.close()
@@ -213,7 +324,26 @@ func (m *Manager) syncAliasDemand(ctx context.Context, aliasID int64) (retErr er
 			}
 			return err
 		}
-		m.logger.Debug("单邮箱按需获取完成", "account_id", account.ID, "alias_id", aliasID, "operation", "alias_demand_sync", "transport", transport, "message_count", len(result.ArchivedMessages), "has_more", result.HasMore)
+		if result.AfterPublish != nil {
+			if err := result.AfterPublish(ctx); err != nil {
+				return err
+			}
+		}
+		if len(result.ArchivedMessages) > 0 {
+			m.logger.Debug("单邮箱按需获取完成", "account_id", account.ID, "alias_id", aliasID, "operation", "alias_demand_sync", "transport", transport, "message_count", len(result.ArchivedMessages), "has_more", result.HasMore)
+		}
+		if result.HasMore {
+			return ErrSyncPending
+		}
+		return nil
+	}
+	return m.WithAccountIMAPSlot(ctx, alias.AccountID, func() error {
+		if err := runReceiveBatches(ctx, batch); err != nil {
+			return err
+		}
+		if oldPending {
+			return ErrSyncPending
+		}
 		return nil
 	})
 }

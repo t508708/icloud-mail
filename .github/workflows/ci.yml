@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go vet & test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run go test
+        run: go test -count=1 ./...
+
+  web:
+    name: Web tests & build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        working-directory: web
+        run: npm ci --no-audit --no-fund
+
+      - name: Run unit tests
+        run: node --test web/src/utils/*.test.js
+
+      - name: Build production bundle
+        working-directory: web
+        run: npm run build
+
+  compose-and-hygiene:
+    name: Compose & release archive hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Validate Compose files
+        run: |
+          docker compose --env-file .env.example -f compose.yaml config -q
+          docker compose --env-file .env.example -f compose.yaml -f compose.build.yaml config -q
+          docker compose --env-file .env.example -f compose.yaml -f compose.offline.yaml config -q
+
+      - name: Verify exportable source archive hygiene
+        run: |
+          staging="$(mktemp -d)"
+          trap 'rm -rf -- "$staging"' EXIT
+          git archive --format=tar HEAD | tar -xf - -C "$staging"
+          node --input-type=module - "$staging" <<'JS'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          const root = process.argv[2];
+          const blockedNames = new Set(['.local', '.git', '.env', 'node_modules', 'access.json']);
+          const violations = [];
+          function walk(directory) {
+            for (const entry of fs.readdirSync(directory, {withFileTypes: true})) {
+              const full = path.join(directory, entry.name);
+              const relative = path.relative(root, full);
+              if (blockedNames.has(entry.name) || entry.isSymbolicLink() || /\.(?:db|sqlite|sqlite3|pem|crt|key|p12|pfx)$/i.test(entry.name)) {
+                violations.push(relative);
+              } else if (entry.isDirectory()) {
+                walk(full);
+              } else {
+                const text = fs.readFileSync(full, 'utf8');
+                if (/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----\r?\n[A-Za-z0-9+/=\r\n]{32,}-----END|cfut_[A-Za-z0-9]{20,}/.test(text)) {
+                  violations.push(relative);
+                }
+              }
+            }
+          }
+          walk(root);
+          if (violations.length) {
+            console.error(JSON.stringify({archive_check: 'failed', paths: violations}));
+            process.exit(1);
+          }
+          console.log(JSON.stringify({archive_check: 'passed'}));
+          JS

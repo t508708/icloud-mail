@@ -90,7 +90,7 @@ func (s *Store) ClaimAppleChannelCreationAttempt(ctx context.Context, accountID 
 		return errors.New("claim Apple channel creation attempt: invalid account or channel")
 	}
 	now = now.UTC()
-	tx, err := s.beginAddressNamespaceTx(ctx)
+	tx, err := s.beginAppleCreationBudgetTx(ctx)
 	if err != nil {
 		return fmt.Errorf("begin Apple channel budget claim: %w", err)
 	}
@@ -110,8 +110,9 @@ func (s *Store) ClaimAppleChannelCreationAttempt(ctx context.Context, accountID 
 	if err != nil && err != sql.ErrNoRows {
 		return fmt.Errorf("read Apple channel cooldown: %w", err)
 	}
+	hourWindow := appleCreationHourWindow
 	var count int
-	if err := s.txQueryRowContext(ctx, tx, `SELECT COUNT(*), MIN(attempted_at) FROM (SELECT attempted_at FROM apple_creation_channel_attempts WHERE account_id = ? AND channel = ? AND attempted_at > ? ORDER BY attempted_at DESC LIMIT ?) q`, accountID, channel, timestamp(now.Add(-time.Hour)), limit).Scan(&count, &oldest); err != nil {
+	if err := s.txQueryRowContext(ctx, tx, `SELECT COUNT(*), MIN(attempted_at) FROM (SELECT attempted_at FROM apple_creation_channel_attempts WHERE account_id = ? AND channel = ? AND attempted_at > ? ORDER BY attempted_at DESC LIMIT ?) q`, accountID, channel, timestamp(now.Add(-hourWindow)), limit).Scan(&count, &oldest); err != nil {
 		return fmt.Errorf("count Apple channel attempts: %w", err)
 	}
 	var wait time.Time
@@ -119,7 +120,7 @@ func (s *Store) ClaimAppleChannelCreationAttempt(ctx context.Context, accountID 
 		wait = timeFromTimestamp(cooldown.Int64)
 	}
 	if count >= limit && oldest.Valid {
-		wait = laterTime(wait, timeFromTimestamp(oldest.Int64).Add(time.Hour))
+		wait = laterTime(wait, timeFromTimestamp(oldest.Int64).Add(hourWindow))
 	}
 	if wait.After(now) {
 		if err := tx.Commit(); err != nil {
@@ -127,7 +128,7 @@ func (s *Store) ClaimAppleChannelCreationAttempt(ctx context.Context, accountID 
 		}
 		return &AppleCreationBudgetError{Until: wait, Now: now}
 	}
-	if _, err := s.txExecContext(ctx, tx, `DELETE FROM apple_creation_channel_attempts WHERE account_id = ? AND channel = ? AND attempted_at <= ?`, accountID, channel, timestamp(now.Add(-time.Hour))); err != nil {
+	if _, err := s.txExecContext(ctx, tx, `DELETE FROM apple_creation_channel_attempts WHERE account_id = ? AND channel = ? AND attempted_at <= ?`, accountID, channel, timestamp(now.Add(-hourWindow))); err != nil {
 		return err
 	}
 	if _, err := s.txExecContext(ctx, tx, `INSERT INTO apple_creation_channel_attempts(account_id, channel, attempted_at) VALUES (?, ?, ?)`, accountID, channel, timestamp(now)); err != nil {
@@ -144,7 +145,7 @@ func (s *Store) PauseAppleChannelCreation(ctx context.Context, accountID int64, 
 	if _, ok := appleCreationChannelLimit(channel); !ok {
 		return errors.New("pause Apple channel creation: invalid channel")
 	}
-	tx, err := s.beginAddressNamespaceTx(ctx)
+	tx, err := s.beginAppleCreationBudgetTx(ctx)
 	if err != nil {
 		return err
 	}
@@ -152,7 +153,10 @@ func (s *Store) PauseAppleChannelCreation(ctx context.Context, accountID int64, 
 	if _, err := s.lockAccountVersionForUpdate(ctx, tx, accountID); err != nil {
 		return err
 	}
-	if _, err := s.txExecContext(ctx, tx, `INSERT INTO apple_creation_channel_cooldowns(account_id, channel, until_at) VALUES (?, ?, ?) ON CONFLICT (account_id, channel) DO UPDATE SET until_at = CASE WHEN excluded.until_at > apple_creation_channel_cooldowns.until_at THEN excluded.until_at ELSE apple_creation_channel_cooldowns.until_at END`, accountID, channel, timestamp(until.UTC())); err != nil {
+	if _, err := s.txExecContext(ctx, tx, `INSERT INTO apple_creation_channel_cooldowns(account_id, channel, until_at, throttle_count, last_throttled_at) VALUES (?, ?, ?, 1, ?) ON CONFLICT (account_id, channel) DO UPDATE SET until_at = CASE WHEN excluded.until_at > apple_creation_channel_cooldowns.until_at THEN excluded.until_at ELSE apple_creation_channel_cooldowns.until_at END, throttle_count = apple_creation_channel_cooldowns.throttle_count + 1, last_throttled_at = excluded.last_throttled_at`, accountID, channel, timestamp(until.UTC()), timestamp(s.now().UTC())); err != nil {
+		return err
+	}
+	if err := s.recordPacingEventTx(ctx, tx, accountID, "throttle", s.now()); err != nil {
 		return err
 	}
 	return tx.Commit()

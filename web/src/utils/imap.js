@@ -1,3 +1,5 @@
+import { tt } from "../i18n/index.js";
+
 export const DEFAULT_IMAP_HOST = "imap.mail.me.com";
 export const DEFAULT_IMAP_PORT = 993;
 export const MIN_IMAP_PORT = 1;
@@ -132,6 +134,14 @@ export function normalizeIMAPEndpoint(host, port) {
 // third-party IMAP source that receives iCloud's forwarding. Keep this
 // inference in one place so the form and detail views describe the same rule
 // used by the server's mailbox classifier.
+export function isDirectICloudIMAPHost(host) {
+  const normalized = String(host || "").trim().toLowerCase();
+  return (
+    normalized === DEFAULT_IMAP_HOST ||
+    /^p\d+-imap\.mail\.me\.com$/.test(normalized)
+  );
+}
+
 export function isForwardedICloudIMAP(input = {}) {
   const mailboxType = String(
     input.mailboxType ?? input.mailbox_type ?? input.provider ?? "icloud",
@@ -139,12 +149,18 @@ export function isForwardedICloudIMAP(input = {}) {
     .trim()
     .toLowerCase();
   if (mailboxType === "custom") return false;
+  const receiveMode = String(
+    input.receiveMode ?? input.receive_mode ?? "",
+  )
+    .trim()
+    .toLowerCase();
+  if (receiveMode === "apple_native" || receiveMode === "none") return false;
   const endpoint = normalizeIMAPEndpoint(
     input.imapHost ?? input.imap_host,
     input.imapPort ?? input.imap_port,
   );
   if (
-    endpoint.host !== DEFAULT_IMAP_HOST ||
+    !isDirectICloudIMAPHost(endpoint.host) ||
     endpoint.port !== DEFAULT_IMAP_PORT
   ) {
     return true;
@@ -168,15 +184,15 @@ export function mailboxReceiveRule(input = {}) {
   return isForwardedICloudIMAP(input) ? "icloud-forwarded" : "icloud-direct";
 }
 
-/** Return a Chinese validation message, or null when the host is valid. */
+/** Return a localized validation message, or null when the host is valid. */
 export function validateIMAPHost(value) {
   const normalized = normalizedString(value);
-  if (!normalized) return "请填写 IMAP 主机";
-  if (!canonicalHost(normalized)) return "IMAP 主机格式不正确";
+  if (!normalized) return tt("请填写 IMAP 主机", "Enter an IMAP host");
+  if (!canonicalHost(normalized)) return tt("IMAP 主机格式不正确", "Invalid IMAP host");
   return null;
 }
 
-/** Return a Chinese validation message, or null when the port is valid. */
+/** Return a localized validation message, or null when the port is valid. */
 export function validateIMAPPort(value) {
   const number = numericPort(value);
   if (
@@ -184,7 +200,11 @@ export function validateIMAPPort(value) {
     number < MIN_IMAP_PORT ||
     number > MAX_IMAP_PORT
   ) {
-    return `IMAP 端口应为 ${MIN_IMAP_PORT}-${MAX_IMAP_PORT} 的整数`;
+    return tt(
+      "IMAP 端口应为 {min}-{max} 的整数",
+      "IMAP port must be an integer between {min} and {max}",
+      { min: MIN_IMAP_PORT, max: MAX_IMAP_PORT },
+    );
   }
   return null;
 }

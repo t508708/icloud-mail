@@ -6,7 +6,7 @@
 
 外观：浅色、深色、跟随系统，后台与登录页右上角切换，本地持久化并同步浏览器标签页。颜色集中于 `web/src/styles/theme.css`；组件使用语义 token。玻璃用于导航、顶栏、工具条和弹窗，数据表使用不透明底色。背景仅静态 CSS 色场，短时 hover、按压和切换反馈，不使用持续动画、Canvas 或大面积跟随鼠标的滤镜。
 
-字体优先系统 UI 字体；JS、CSS、图标均随应用本地打包，不调用外部 CDN。主题初始化使用同源 `assets/theme-init-v1.js`，在主包执行前应用偏好，兼容现有 CSP。该文件长期缓存，修改时须递增文件名版本。间距以 4 / 8 / 12 / 16 / 24 为主。
+字体优先系统 UI 字体；JS、CSS、图标均随应用本地打包，不调用外部 CDN。主题初始化使用同源 `assets/theme-init-v2.js`，在主包执行前应用偏好，兼容现有 CSP。该文件长期缓存，修改时须递增文件名版本。间距以 4 / 8 / 12 / 16 / 24 为主。
 
 应用响应使用 `Cache-Control: no-store, no-transform`，避免 Cloudflare 自动注入外部统计脚本；静态资源仍长期缓存。依据 [Cloudflare 自动注入说明](https://developers.cloudflare.com/web-analytics/get-started/#sites-proxied-through-cloudflare)，发布验收须在真实浏览器中确认请求来源，源码扫描不足以发现代理层注入。
 

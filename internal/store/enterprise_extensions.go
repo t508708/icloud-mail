@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,33 +25,44 @@ type OTPQueryFilter struct {
 }
 
 type DashboardAccountStats struct {
-	Total                 int `json:"total"`
-	Enabled               int `json:"enabled"`
-	Disabled              int `json:"disabled"`
-	IMAPHealthy           int `json:"imap_healthy"`
-	IMAPAuthPaused        int `json:"imap_auth_paused"`
-	AppleWebConnected     int `json:"apple_web_connected"`
-	AppleAccountConnected int `json:"apple_account_connected"`
-	AutoCreateEnabled     int `json:"auto_create_enabled"`
-	ProxyEnabled          int `json:"proxy_enabled"`
+	Total                 int   `json:"total"`
+	Enabled               int   `json:"enabled"`
+	Disabled              int   `json:"disabled"`
+	IMAPHealthy           int   `json:"imap_healthy"`
+	IMAPAuthPaused        int   `json:"imap_auth_paused"`
+	AppleWebConnected     int   `json:"apple_web_connected"`
+	WebKeepaliveActive    int64 `json:"web_keepalive_active"`
+	WebKeepaliveTotal     int64 `json:"web_keepalive_total"`
+	AppleAccountConnected int   `json:"apple_account_connected"`
+	AutoCreateEnabled     int   `json:"auto_create_enabled"`
+	ProxyEnabled          int   `json:"proxy_enabled"`
 }
 
 type DashboardAliasStats struct {
 	Total           int `json:"total"`
 	Enabled         int `json:"enabled"`
+	Disabled        int `json:"disabled"`
 	WithMail        int `json:"with_mail"`
+	WithMail24h     int `json:"with_mail_24h"`
 	CreatedLastHour int `json:"created_last_hour"`
 	CreatedToday    int `json:"created_today"`
 }
 
 type DashboardPoolStats struct {
-	Available       int `json:"available"`
-	Leased          int `json:"leased"`
-	Used            int `json:"used"`
-	Paused          int `json:"paused"`
-	SharedLinks     int `json:"shared_links"`
-	ProjectsTotal   int `json:"projects_total"`
-	ProjectsEnabled int `json:"projects_enabled"`
+	ExcludedOrUnpooled   int     `json:"excluded_or_unpooled"`
+	UtilizationPct       float64 `json:"utilization_pct"`
+	Available            int     `json:"available"`
+	Leased               int     `json:"leased"`
+	Used                 int     `json:"used"`
+	Paused               int     `json:"paused"`
+	Suspended            int     `json:"suspended"`
+	SharedLinks          int     `json:"shared_links"`
+	ProjectsTotal        int     `json:"projects_total"`
+	ProjectsEnabled      int     `json:"projects_enabled"`
+	PoolTotalAliases     int     `json:"pool_total_aliases"`
+	PoolUsedAliases      int     `json:"pool_used_aliases"`
+	PoolAvailableAliases int     `json:"pool_available_aliases"`
+	PoolUtilizationPct   float64 `json:"pool_utilization_pct"`
 }
 
 type DashboardArchiveStats struct {
@@ -79,25 +90,13 @@ type DashboardSummary struct {
 }
 
 func (s *Store) migrateEnterpriseExtensions(ctx context.Context, tx *sql.Tx) error {
-	if s.dialect == dialectPostgres {
-		for _, stmt := range []string{
-			`ALTER TABLE pool_clients ADD COLUMN IF NOT EXISTS sender_filter TEXT NOT NULL DEFAULT ''`,
-			`ALTER TABLE pool_clients ADD COLUMN IF NOT EXISTS subject_filter TEXT NOT NULL DEFAULT ''`,
-			`ALTER TABLE aliases ADD COLUMN IF NOT EXISTS auto_enroll_eligible BOOLEAN NOT NULL DEFAULT TRUE`,
-		} {
-			if _, err := s.txExecContext(ctx, tx, stmt); err != nil {
-				return fmt.Errorf("migrate postgres enterprise columns: %w", err)
-			}
-		}
-	} else {
-		if err := s.ensureSQLiteColumn(ctx, tx, "pool_clients", "sender_filter", "TEXT NOT NULL DEFAULT ''"); err != nil {
-			return err
-		}
-		if err := s.ensureSQLiteColumn(ctx, tx, "pool_clients", "subject_filter", "TEXT NOT NULL DEFAULT ''"); err != nil {
-			return err
-		}
-		if err := s.ensureSQLiteColumn(ctx, tx, "aliases", "auto_enroll_eligible", "INTEGER NOT NULL DEFAULT 1"); err != nil {
-			return err
+	for _, stmt := range []string{
+		`ALTER TABLE pool_clients ADD COLUMN IF NOT EXISTS sender_filter TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE pool_clients ADD COLUMN IF NOT EXISTS subject_filter TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE aliases ADD COLUMN IF NOT EXISTS auto_enroll_eligible BOOLEAN NOT NULL DEFAULT TRUE`,
+	} {
+		if _, err := s.txExecContext(ctx, tx, stmt); err != nil {
+			return fmt.Errorf("migrate postgres enterprise columns: %w", err)
 		}
 	}
 
@@ -111,36 +110,6 @@ func (s *Store) migrateEnterpriseExtensions(ctx context.Context, tx *sql.Tx) err
 		if _, err := s.txExecContext(ctx, tx, idx); err != nil {
 			return fmt.Errorf("create enterprise index: %w", err)
 		}
-	}
-	return nil
-}
-
-func (s *Store) ensureSQLiteColumn(ctx context.Context, tx *sql.Tx, table, column, definition string) error {
-	rows, err := s.txQueryContext(ctx, tx, fmt.Sprintf("PRAGMA table_info(%s)", table))
-	if err != nil {
-		return fmt.Errorf("inspect sqlite table %s: %w", table, err)
-	}
-	found := false
-	for rows.Next() {
-		var cid, notNull, pk int
-		var name, colType string
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		if strings.EqualFold(name, column) {
-			found = true
-		}
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if found {
-		return nil
-	}
-	if _, err := s.txExecContext(ctx, tx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition)); err != nil {
-		return fmt.Errorf("add sqlite column %s.%s: %w", table, column, err)
 	}
 	return nil
 }
@@ -235,17 +204,7 @@ func (s *Store) autoEnrollAliasTx(ctx context.Context, tx *sql.Tx, accountID, al
 
 // GetPoolClient returns a single pool client by ID.
 func (s *Store) GetPoolClient(ctx context.Context, id string) (PoolClient, error) {
-	var v PoolClient
-	var at int64
-	err := s.queryRowContext(ctx, `
-		SELECT id, project, enabled, sender_filter, subject_filter, created_at
-		FROM pool_clients WHERE id = ?`, strings.TrimSpace(id),
-	).Scan(&v.ID, &v.Project, &v.Enabled, &v.SenderFilter, &v.SubjectFilter, &at)
-	if err != nil {
-		return PoolClient{}, err
-	}
-	v.CreatedAt = time.Unix(0, at).UTC()
-	return v, nil
+	return scanPoolClientRow(s.queryRowContext(ctx, `SELECT `+poolClientSelectCols+` FROM pool_clients WHERE id = ? AND deleted_at=0`, strings.TrimSpace(id)))
 }
 
 // VerifyPoolProjectOTPAccess checks that clientID is enabled and currently has
@@ -295,10 +254,7 @@ func (s *Store) ListAliasOTPsFiltered(
 	if limit < 1 || limit > maxOTPHistory {
 		limit = maxOTPHistory
 	}
-	senderTokens := splitFilterTokens(filter.SenderFilter)
-	subjectTokens := splitFilterTokens(filter.SubjectFilter)
 	tag := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(filter.Tag, "+")))
-	hasMetadataFilter := len(senderTokens) > 0 || len(subjectTokens) > 0 || tag != ""
 
 	afterTS := int64(0)
 	hasAfter := filter.After != nil && !filter.After.IsZero()
@@ -306,27 +262,42 @@ func (s *Store) ListAliasOTPsFiltered(
 		afterTS = timestamp(filter.After.UTC())
 	}
 
-	if !hasMetadataFilter && !hasAfter {
-		return s.ListAliasOTPs(ctx, aliasID, limit)
+	key := mailboxCacheKey{
+		kind: mailboxOTPKey, aliasID: aliasID, root: rootAddress, limit: limit,
+		sender: filter.SenderFilter, subject: filter.SubjectFilter, tag: tag,
+		after: afterTS, hasAfter: hasAfter,
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cached, epoch := s.cachedMailbox(key)
+	if cached != nil {
+		return slices.Clone(cached.([]domain.OTPRecord)), nil
 	}
 
-	scanLimit := maxOTPHistory
+	senderTokens := splitFilterTokens(filter.SenderFilter)
+	subjectTokens := splitFilterTokens(filter.SubjectFilter)
+	hasMetadataFilter := len(senderTokens) > 0 || len(subjectTokens) > 0 || tag != ""
+
+	// Keep the partial index predicate and ordering on alias_messages.
+	scanLimit := min(limit+8, maxOTPHistory)
+	metadata := ""
 	if hasMetadataFilter {
 		scanLimit = 300
+		metadata = ", m.from_json, m.to_json, m.cc_json, m.subject"
+	} else if hasAfter {
+		scanLimit = maxOTPHistory
 	}
-	query := `
-		SELECT am.otp, m.internal_date, m.from_json, m.to_json, m.cc_json, m.subject
+	query := `SELECT am.otp, m.internal_date, m.id` + metadata + `
 		FROM alias_messages am
 		JOIN archived_messages m ON m.id = am.message_id
-		WHERE am.alias_id = ? AND am.otp <> ''`
-	args := []any{aliasID}
+		WHERE am.alias_id = $1 AND am.otp <> ''`
+	args := []any{aliasID, scanLimit}
 	if hasAfter {
-		query += ` AND m.internal_date > ?`
+		query += ` AND m.internal_date > $3`
 		args = append(args, afterTS)
 	}
-	query += ` ORDER BY am.created_at DESC, am.message_id DESC LIMIT ?`
-	args = append(args, scanLimit)
-
+	query += ` ORDER BY am.created_at DESC, am.message_id DESC LIMIT $2`
 	rows, err := s.queryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list filtered alias OTPs: %w", err)
@@ -337,7 +308,12 @@ func (s *Store) ListAliasOTPsFiltered(
 	for rows.Next() {
 		var otp, fromJSON, toJSON, ccJSON, subject string
 		var ts int64
-		if err := rows.Scan(&otp, &ts, &fromJSON, &toJSON, &ccJSON, &subject); err != nil {
+		var messageID int64
+		dest := []any{&otp, &ts, &messageID}
+		if hasMetadataFilter {
+			dest = append(dest, &fromJSON, &toJSON, &ccJSON, &subject)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return nil, fmt.Errorf("scan filtered alias OTP: %w", err)
 		}
 		if !domain.IsSixDigitOTP(otp) {
@@ -347,14 +323,19 @@ func (s *Store) ListAliasOTPsFiltered(
 			continue
 		}
 		result = append(result, domain.OTPRecord{
-			OTP:  otp,
-			Time: timeFromTimestamp(ts),
+			OTP: otp, Time: timeFromTimestamp(ts), MessageID: messageID,
 		})
 		if len(result) >= limit {
 			break
 		}
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if s.mailboxCache.cacheable(key) {
+		s.mailboxCache.put(key, epoch, slices.Clone(result))
+	}
+	return result, nil
 }
 
 // GetLatestAliasOTPFiltered returns the newest valid 6-digit OTP strictly after
@@ -462,21 +443,24 @@ func (s *Store) ListRecentArchivedMailboxMessages(
 	if limit > 20 {
 		limit = 20
 	}
+	key := mailboxCacheKey{kind: mailboxRecentKey, aliasID: aliasID, limit: limit}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	cached, epoch := s.cachedMailbox(key)
+	if cached != nil {
+		page := cached.(recentMailboxPage)
+		return copyRecentMailbox(page.items), page.total, nil
+	}
 	var total int
-	if err := s.queryRowContext(ctx, `SELECT COUNT(*) FROM alias_messages WHERE alias_id = ?`, aliasID).Scan(&total); err != nil {
-		return nil, 0, fmt.Errorf("count archived mailbox messages: %w", err)
-	}
-	if total == 0 {
-		return []domain.ArchivedMailboxMessage{}, 0, nil
-	}
 	rows, err := s.queryContext(ctx, `
-		SELECT `+archivedMailboxColumns+`
+		SELECT COUNT(*) OVER(), `+archivedMailboxColumns+`
 		FROM alias_messages am
 		JOIN aliases al ON al.id = am.alias_id
 		JOIN archived_messages m ON m.id = am.message_id
-		WHERE am.alias_id = ?
+		WHERE am.alias_id = $1
 		ORDER BY m.internal_date DESC, am.mailbox_uid DESC
-		LIMIT ?`, aliasID, limit,
+		LIMIT $2`, aliasID, limit,
 	)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list recent archived mailbox messages: %w", err)
@@ -484,7 +468,7 @@ func (s *Store) ListRecentArchivedMailboxMessages(
 	defer rows.Close()
 	items := make([]domain.ArchivedMailboxMessage, 0, limit)
 	for rows.Next() {
-		item, scanErr := scanArchivedMailboxMessage(rows)
+		item, scanErr := scanArchivedMailboxMessage(mailboxRow{rows, []any{&total}})
 		if scanErr != nil {
 			return nil, 0, scanErr
 		}
@@ -492,6 +476,9 @@ func (s *Store) ListRecentArchivedMailboxMessages(
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
+	}
+	if s.mailboxCache.cacheable(key) {
+		s.mailboxCache.put(key, epoch, recentMailboxPage{items: copyRecentMailbox(items), total: total})
 	}
 	return items, total, nil
 }
@@ -523,7 +510,7 @@ func (s *Store) OpenArchivedContentForPreview(message domain.ArchivedMailboxMess
 	file, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			s.markArchivedContentMissing(message.ID)
+			s.markArchivedContentMissing(message)
 			return nil, ErrNotFound
 		}
 		return nil, err
@@ -531,7 +518,7 @@ func (s *Store) OpenArchivedContentForPreview(message domain.ArchivedMailboxMess
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() != message.ContentBytes {
 		_ = file.Close()
-		s.markArchivedContentMissing(message.ID)
+		s.markArchivedContentMissing(message)
 		return nil, ErrNotFound
 	}
 	return file, nil
@@ -571,7 +558,16 @@ func (s *Store) LookupAliasForInbox(ctx context.Context, rawAddress string) (dom
 
 // SuggestInboxAliases returns up to limit enabled-account aliases matching a
 // partial address or label query, prioritizing aliases that have received mail.
-func (s *Store) SuggestInboxAliases(ctx context.Context, query string, limit int) ([]domain.Alias, error) {
+// A nil accountIDs slice selects all accounts; a non-nil empty slice selects none.
+func (s *Store) SuggestInboxAliases(ctx context.Context, query string, limit int, accountIDs []int64) ([]domain.Alias, error) {
+	for _, id := range accountIDs {
+		if id <= 0 {
+			return nil, ErrPoolInput
+		}
+	}
+	if accountIDs != nil && len(accountIDs) == 0 {
+		return []domain.Alias{}, nil
+	}
 	if limit < 1 {
 		limit = 10
 	}
@@ -585,7 +581,8 @@ func (s *Store) SuggestInboxAliases(ctx context.Context, query string, limit int
 		}
 	}
 	where := ` WHERE ac.enabled = TRUE AND COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'`
-	var args []any
+	condition, args := inboxAccountCondition(accountIDs)
+	where += condition
 	if query != "" {
 		pattern := "%" + escapeLikePattern(query) + "%"
 		where += ` AND (LOWER(al.address) LIKE LOWER(?) ESCAPE '!' OR LOWER(al.label) LIKE LOWER(?) ESCAPE '!')`
@@ -594,7 +591,7 @@ func (s *Store) SuggestInboxAliases(ctx context.Context, query string, limit int
 	args = append(args, limit)
 	rows, err := s.queryContext(ctx, `
 		SELECT `+aliasColumns+aliasJoins+where+`
-		ORDER BY CASE WHEN EXISTS (SELECT 1 FROM alias_messages am WHERE am.alias_id = al.id) THEN 0 ELSE 1 END,
+		ORDER BY CASE WHEN EXISTS (SELECT 1`+aliasBusinessMailRows+`) THEN 0 ELSE 1 END,
 		         al.updated_at DESC, al.id DESC
 		LIMIT ?`, args...)
 	if err != nil {
@@ -610,187 +607,4 @@ func (s *Store) SuggestInboxAliases(ctx context.Context, query string, limit int
 		items = append(items, alias)
 	}
 	return items, rows.Err()
-}
-
-// GetDashboardSummary aggregates real-time operational health across accounts,
-// aliases, mailbox pool, and disk archive storage.
-func (s *Store) GetDashboardSummary(ctx context.Context, now, todayStart, recentSince time.Time) (DashboardSummary, error) {
-	summary := DashboardSummary{
-		AttentionAccounts: []AttentionAccount{},
-		GeneratedAt:       now.UTC(),
-	}
-
-	// 1. Account statistics & attention radar
-	rows, err := s.queryContext(ctx, `
-		SELECT a.id, a.name, a.email, a.enabled, a.last_sync_status, a.last_sync_error,
-		       COALESCE(ms.mailbox_type, 'icloud'),
-		       COALESCE(ws.authenticated, FALSE),
-		       COALESCE(acs.authenticated, FALSE),
-		       COALESCE(sch.enabled, FALSE),
-		       COALESCE(px.enabled, FALSE),
-		       EXISTS (SELECT 1 FROM account_auto_login_states als WHERE als.account_id = a.id AND als.status = 'needs_action')
-		FROM accounts a
-		LEFT JOIN account_mailbox_settings ms ON ms.account_id = a.id
-		LEFT JOIN apple_web_sessions ws ON ws.account_id = a.id
-		LEFT JOIN apple_account_sessions acs ON acs.account_id = a.id
-		LEFT JOIN alias_creation_schedules sch ON sch.account_id = a.id
-		LEFT JOIN account_proxy_configs px ON px.account_id = a.id
-		ORDER BY a.id`)
-	if err != nil {
-		return summary, fmt.Errorf("dashboard account query: %w", err)
-	}
-	for rows.Next() {
-		var id int64
-		var name, email, syncStatus, syncErr, mailboxType string
-		var enabled, webAuth, acctAuth, autoCreate, proxyOn, autoLoginNeedsAction bool
-		if scanErr := rows.Scan(&id, &name, &email, &enabled, &syncStatus, &syncErr, &mailboxType, &webAuth, &acctAuth, &autoCreate, &proxyOn, &autoLoginNeedsAction); scanErr != nil {
-			_ = rows.Close()
-			return summary, scanErr
-		}
-		summary.Accounts.Total++
-		if !enabled {
-			summary.Accounts.Disabled++
-			continue
-		}
-		summary.Accounts.Enabled++
-		if proxyOn {
-			summary.Accounts.ProxyEnabled++
-		}
-		if autoCreate {
-			summary.Accounts.AutoCreateEnabled++
-		}
-		isICloud := domain.NormalizeMailboxType(mailboxType) == domain.MailboxTypeICloud
-		if isICloud && webAuth {
-			summary.Accounts.AppleWebConnected++
-		}
-		if isICloud && acctAuth {
-			summary.Accounts.AppleAccountConnected++
-		}
-		if domain.IsIMAPAuthenticationFailure(syncErr) {
-			summary.Accounts.IMAPAuthPaused++
-			if len(summary.AttentionAccounts) < 12 {
-				summary.AttentionAccounts = append(summary.AttentionAccounts, AttentionAccount{
-					ID:     id,
-					Name:   name,
-					Email:  email,
-					Reason: "imap_auth_paused",
-					Detail: "IMAP 收件认证已暂停，请更新 Apple App 专用密码",
-				})
-			}
-		} else {
-			if syncStatus == domain.SyncStatusOK || syncErr == "" {
-				summary.Accounts.IMAPHealthy++
-			}
-			if syncErr != "" && len(summary.AttentionAccounts) < 12 {
-				summary.AttentionAccounts = append(summary.AttentionAccounts, AttentionAccount{
-					ID:     id,
-					Name:   name,
-					Email:  email,
-					Reason: "sync_error",
-					Detail: "收件同步存在异常：" + truncate(syncErr, 96),
-				})
-			} else if isICloud && autoLoginNeedsAction && len(summary.AttentionAccounts) < 12 {
-				summary.AttentionAccounts = append(summary.AttentionAccounts, AttentionAccount{
-					ID:     id,
-					Name:   name,
-					Email:  email,
-					Reason: "auto_login_action",
-					Detail: "自动保活连续受阻已暂停自动重登，请检查 Apple 凭据或接码服务",
-				})
-			} else if isICloud && !webAuth && len(summary.AttentionAccounts) < 12 {
-				summary.AttentionAccounts = append(summary.AttentionAccounts, AttentionAccount{
-					ID:     id,
-					Name:   name,
-					Email:  email,
-					Reason: "apple_auth_required",
-					Detail: "iCloud Web 目录连接未登录或已过期，无法同步/创建隐藏邮箱",
-				})
-			}
-		}
-	}
-	if err := rows.Close(); err != nil {
-		return summary, err
-	}
-
-	// 2. Alias & creation metrics
-	if err := s.queryRowContext(ctx, `
-		SELECT COUNT(*),
-		       COALESCE(SUM(CASE WHEN al.enabled = TRUE AND ac.enabled = TRUE THEN 1 ELSE 0 END), 0),
-		       COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM alias_messages am WHERE am.alias_id = al.id) THEN 1 ELSE 0 END), 0)
-		FROM aliases al
-		JOIN accounts ac ON ac.id = al.account_id
-		WHERE COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'`,
-	).Scan(&summary.Aliases.Total, &summary.Aliases.Enabled, &summary.Aliases.WithMail); err != nil {
-		return summary, fmt.Errorf("dashboard alias stats: %w", err)
-	}
-	_ = s.queryRowContext(ctx, `SELECT COUNT(*) FROM apple_alias_creation_events WHERE created_at >= ?`, timestamp(recentSince.UTC())).Scan(&summary.Aliases.CreatedLastHour)
-	_ = s.queryRowContext(ctx, `SELECT COUNT(*) FROM apple_alias_creation_events WHERE created_at >= ?`, timestamp(todayStart.UTC())).Scan(&summary.Aliases.CreatedToday)
-
-	// 3. Pool metrics
-	_ = s.queryRowContext(ctx, `
-		SELECT COALESCE(SUM(CASE WHEN m.state = 'available' AND `+poolClaimableAliasSQL+` THEN 1 ELSE 0 END), 0),
-		       COALESCE(SUM(CASE WHEN m.state = 'leased' THEN 1 ELSE 0 END), 0),
-		       COALESCE(SUM(CASE WHEN m.state = 'used' THEN 1 ELSE 0 END), 0),
-		       COALESCE(SUM(CASE WHEN m.state = 'paused' THEN 1 ELSE 0 END), 0)
-		FROM pool_members m
-		JOIN aliases al ON al.id = m.alias_id
-		JOIN accounts a ON a.id = al.account_id
-		LEFT JOIN account_mailbox_settings ms ON ms.account_id = a.id
-		WHERE COALESCE(ms.mailbox_type, 'icloud') = 'icloud'`,
-	).Scan(&summary.Pool.Available, &summary.Pool.Leased, &summary.Pool.Used, &summary.Pool.Paused)
-	_ = s.queryRowContext(ctx, `SELECT COUNT(*) FROM pool_project_aliases`).Scan(&summary.Pool.SharedLinks)
-	_ = s.queryRowContext(ctx, `
-		SELECT COUNT(*), COALESCE(SUM(CASE WHEN enabled = TRUE THEN 1 ELSE 0 END), 0)
-		FROM pool_clients`,
-	).Scan(&summary.Pool.ProjectsTotal, &summary.Pool.ProjectsEnabled)
-
-	// 4. Archive storage metrics
-	archiveStats, err := s.MailArchiveStats(ctx)
-	if err == nil {
-		summary.Archive = DashboardArchiveStats{
-			ContentBytes: archiveStats.ContentBytes,
-			ContentLimit: archiveStats.ContentLimit,
-			MessageCount: archiveStats.MessageCount,
-			EvictedCount: archiveStats.EvictedCount,
-		}
-	}
-	return summary, nil
-}
-
-// RunArchiveMaintenance evicts over-quota mail bodies in batches, removes stale
-// orphan temporary files in .tmp, and purges expired admin sessions.
-func (s *Store) RunArchiveMaintenance(ctx context.Context) (ArchiveStats, int, int64, error) {
-	if err := s.EnforceMailArchiveLimit(ctx); err != nil {
-		return ArchiveStats{}, 0, 0, err
-	}
-	cleanedTemp := s.cleanStaleArchiveTempFiles(30 * time.Minute)
-	cleanedSessions, _ := s.DeleteExpiredSessions(ctx)
-	stats, err := s.MailArchiveStats(ctx)
-	return stats, cleanedTemp, cleanedSessions, err
-}
-
-func (s *Store) cleanStaleArchiveTempFiles(maxAge time.Duration) int {
-	tempDir := s.MailArchiveTempDir()
-	if tempDir == "" {
-		return 0
-	}
-	entries, err := os.ReadDir(tempDir)
-	if err != nil {
-		return 0
-	}
-	cutoff := s.now().Add(-maxAge)
-	cleaned := 0
-	for _, entry := range entries {
-		if entry.IsDir() || strings.HasPrefix(entry.Name(), archiveSourceResetPrefix) {
-			continue
-		}
-		info, infoErr := entry.Info()
-		if infoErr != nil || info.ModTime().After(cutoff) {
-			continue
-		}
-		if os.Remove(filepath.Join(tempDir, entry.Name())) == nil {
-			cleaned++
-		}
-	}
-	return cleaned
 }

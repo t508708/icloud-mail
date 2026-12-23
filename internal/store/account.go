@@ -11,51 +11,26 @@ import (
 	"icloud-api/internal/domain"
 )
 
-const accountColumns = `
-	a.id, a.name, a.email, a.imap_host, a.imap_port, a.imap_username,
-	a.password_ciphertext, a.enabled, a.last_sync_status, a.last_sync_error,
-	a.last_synced_at, a.created_at, a.updated_at,
-	(SELECT COUNT(*) FROM aliases al WHERE al.account_id = a.id) AS alias_count,
-	COALESCE((SELECT ams.mailbox_type FROM account_mailbox_settings ams
-		WHERE ams.account_id = a.id), 'icloud') AS mailbox_type,
-	COALESCE((SELECT ams.email_suffix FROM account_mailbox_settings ams
-		WHERE ams.account_id = a.id), '') AS email_suffix,
-	COALESCE((SELECT ams.updated_at FROM account_mailbox_settings ams
-		WHERE ams.account_id = a.id), 0),
-	COALESCE((SELECT amt.updated_at FROM account_mail_transports amt
-		WHERE amt.account_id = a.id), 0),
-	COALESCE((SELECT ap.enabled FROM account_proxy_configs ap WHERE ap.account_id = a.id), FALSE),
-	COALESCE((SELECT ap.endpoint_ciphertext FROM account_proxy_configs ap WHERE ap.account_id = a.id), ''),
-	COALESCE((SELECT ap.upstream_ciphertext FROM account_proxy_configs ap WHERE ap.account_id = a.id), ''),
-	COALESCE((SELECT ap.revision FROM account_proxy_configs ap WHERE ap.account_id = a.id), 0)`
-
-type AccountListFilter struct {
-	Query  string
-	Limit  int
-	Offset int
-}
-
-type AccountPage struct {
-	Items []domain.Account
-	Total int
-}
-
-type accountMailboxState struct {
-	Enabled      bool
-	MailboxType  string
-	EmailSuffix  string
-	Email        string
-	IMAPUsername string
-}
-
-const maxListPageLimit = 1000
-
 func (s *Store) CreateAccount(ctx context.Context, account domain.Account) (domain.Account, error) {
+	accountRole := domain.NormalizeAccountRole(account.AccountRole)
+	if accountRole == "" {
+		return domain.Account{}, ErrInvalidAccountRole
+	}
+	receiveMode := domain.NormalizeReceiveMode(account.ReceiveMode)
+	if receiveMode == "" {
+		return domain.Account{}, ErrInvalidReceiveMode
+	}
+	if receiveMode != domain.ReceiveModeIMAP && account.IMAPPort == 0 {
+		account.IMAPPort = domain.DefaultIMAPPort
+	}
 	mailboxType, mailboxSuffix, mailboxErr := normalizeAccountMailboxSettings(account.MailboxType, account.EmailSuffix)
 	if mailboxErr != nil {
 		return domain.Account{}, fmt.Errorf("create account mailbox settings: %w", mailboxErr)
 	}
 	normalizedEmail := domain.NormalizeEmail(sanitizePostgresText(account.Email))
+	if (receiveMode == domain.ReceiveModeWebmail || receiveMode == domain.ReceiveModeNative) && (mailboxType != domain.MailboxTypeICloud || domain.UsesForwardedICloudIMAP(account)) {
+		return domain.Account{}, ErrICloudMailboxRequired
+	}
 	tx, err := s.beginAddressNamespaceTx(ctx)
 	if err != nil {
 		return domain.Account{}, fmt.Errorf("begin account creation: %w", err)
@@ -77,11 +52,12 @@ func (s *Store) CreateAccount(ctx context.Context, account domain.Account) (doma
 	var id int64
 	err = s.txQueryRowContext(ctx, tx, `
 		INSERT INTO accounts(
-			name, email, imap_host, imap_port, imap_username, password_ciphertext,
+			name, email, account_role, apple_login_id, receive_mode, imap_host, imap_port, imap_username, password_ciphertext,
 			enabled, last_sync_status, last_sync_error, last_synced_at, created_at, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		RETURNING id`,
-		strings.TrimSpace(sanitizePostgresText(account.Name)), normalizedEmail,
+		strings.TrimSpace(sanitizePostgresText(account.Name)), normalizedEmail, accountRole,
+		domain.NormalizeEmail(sanitizePostgresText(account.AppleLoginID)), receiveMode,
 		strings.TrimSpace(sanitizePostgresText(account.IMAPHost)), account.IMAPPort,
 		strings.TrimSpace(sanitizePostgresText(account.IMAPUsername)),
 		account.PasswordCiphertext, account.Enabled, status, sanitizePostgresText(account.LastSyncError),
@@ -90,8 +66,22 @@ func (s *Store) CreateAccount(ctx context.Context, account domain.Account) (doma
 	if err != nil {
 		return domain.Account{}, fmt.Errorf("create account: %w", err)
 	}
+	if upgradedPwd, upgraded, upgradeErr := s.upgradeAccountPasswordV1(id, account.PasswordCiphertext); upgradeErr != nil {
+		return domain.Account{}, fmt.Errorf("create account password upgrade: %w", upgradeErr)
+	} else if upgraded {
+		if _, err := s.txExecContext(ctx, tx, `UPDATE accounts SET password_ciphertext = ? WHERE id = ?`, upgradedPwd, id); err != nil {
+			return domain.Account{}, fmt.Errorf("store v2 account password: %w", err)
+		}
+		account.PasswordCiphertext = upgradedPwd
+	}
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, account.PasswordCiphertext); err != nil {
+		return domain.Account{}, err
+	}
 	if err := s.upsertAccountMailboxSettingsTx(ctx, tx, id, mailboxType, mailboxSuffix, timestamp(now)); err != nil {
 		return domain.Account{}, fmt.Errorf("create account mailbox settings: %w", err)
+	}
+	if err := s.saveAccountReceiveModeTx(ctx, tx, id, receiveMode, timestamp(now)); err != nil {
+		return domain.Account{}, err
 	}
 	if account.AutoLogin != nil {
 		if err := s.saveAccountAutoLoginConfigTx(ctx, tx, id, *account.AutoLogin, mailboxType); err != nil {
@@ -103,9 +93,39 @@ func (s *Store) CreateAccount(ctx context.Context, account domain.Account) (doma
 			return domain.Account{}, err
 		}
 	}
+	if receiveMode == domain.ReceiveModeNative {
+		if _, err := s.txExecContext(ctx, tx, `UPDATE accounts SET receiver_migrated=TRUE WHERE id=?`, id); err != nil {
+			return domain.Account{}, err
+		}
+	} else if account.ReceiverID != nil {
+		if err := s.bindReceiverTx(ctx, tx, id, *account.ReceiverID); err != nil {
+			return domain.Account{}, err
+		}
+	} else if receiveMode != domain.ReceiveModeNone && receiveMode != domain.ReceiveModeNative {
+		r, err := s.createMailReceiverTx(ctx, tx, MailReceiver{Name: account.Name, Email: normalizedEmail,
+			ReceiverType: receiveMode, IMAPHost: account.IMAPHost, IMAPPort: account.IMAPPort,
+			IMAPUsername: account.IMAPUsername, PasswordCiphertext: account.PasswordCiphertext,
+			Enabled: account.Enabled, OwnerAccountID: &id})
+		if err != nil {
+			return domain.Account{}, err
+		}
+		if _, err := s.txExecContext(ctx, tx, `UPDATE accounts SET receiver_id=?,receiver_migrated=TRUE WHERE id=?`, r.ID, id); err != nil {
+			return domain.Account{}, err
+		}
+	} else {
+		if _, err := s.txExecContext(ctx, tx, `UPDATE accounts SET receiver_migrated=TRUE WHERE id=?`, id); err != nil {
+			return domain.Account{}, err
+		}
+	}
+	if mailboxType == domain.MailboxTypeICloud {
+		if _, err := s.txExecContext(ctx, tx, `INSERT INTO pool_accounts(account_id,auto_enroll,target,enroll_after) VALUES(?,TRUE,0,0) ON CONFLICT(account_id) DO NOTHING`, id); err != nil {
+			return domain.Account{}, fmt.Errorf("init pool auto-enroll for account: %w", err)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return domain.Account{}, fmt.Errorf("commit account creation: %w", err)
 	}
+	s.invalidateAccountCache(id)
 	return s.getAccountAfterWrite(id)
 }
 
@@ -115,6 +135,10 @@ func (s *Store) CreateAccount(ctx context.Context, account domain.Account) (doma
 // endpoint or username) also discards mailbox identity state because UIDs are
 // meaningful only to that source.
 func (s *Store) UpdateAccount(ctx context.Context, account domain.Account) (domain.Account, error) {
+	return s.updateAccountWithReceiver(ctx, account, nil)
+}
+
+func (s *Store) updateAccountWithReceiver(ctx context.Context, account domain.Account, receiver *MailReceiver) (domain.Account, error) {
 	unlockArchive := s.lockMailArchiveAccount(account.ID)
 	defer unlockArchive()
 
@@ -135,13 +159,13 @@ func (s *Store) UpdateAccount(ctx context.Context, account domain.Account) (doma
 
 	var currentPassword string
 	var currentEnabled bool
-	var currentEmail, currentHost, currentUsername string
+	var currentEmail, currentHost, currentUsername, currentAppleLoginID, currentReceiveMode, currentAccountRole string
 	var currentMailboxType, currentEmailSuffix string
 	var currentMailboxVersion int64
 	var currentPort int
 	var hasAliases bool
 	if err := s.txQueryRowContext(ctx, tx, `
-		SELECT password_ciphertext, enabled, email, imap_host, imap_port, imap_username,
+		SELECT password_ciphertext, enabled, email, imap_host, imap_port, imap_username, apple_login_id, receive_mode, account_role,
 		       EXISTS(SELECT 1 FROM aliases WHERE account_id = accounts.id),
 		       COALESCE((SELECT mailbox_type FROM account_mailbox_settings
 			WHERE account_id = accounts.id), 'icloud'),
@@ -150,13 +174,30 @@ func (s *Store) UpdateAccount(ctx context.Context, account domain.Account) (doma
 		       COALESCE((SELECT updated_at FROM account_mailbox_settings
 			WHERE account_id = accounts.id), 0)
 		FROM accounts WHERE id = ?`, account.ID,
-	).Scan(&currentPassword, &currentEnabled, &currentEmail, &currentHost, &currentPort, &currentUsername, &hasAliases, &currentMailboxType, &currentEmailSuffix, &currentMailboxVersion); err != nil {
+	).Scan(&currentPassword, &currentEnabled, &currentEmail, &currentHost, &currentPort, &currentUsername, &currentAppleLoginID, &currentReceiveMode, &currentAccountRole, &hasAliases, &currentMailboxType, &currentEmailSuffix, &currentMailboxVersion); err != nil {
 		if err == sql.ErrNoRows {
 			return domain.Account{}, ErrNotFound
 		}
 		return domain.Account{}, fmt.Errorf("read account before update: %w", err)
 	}
 	requestedEmail := domain.NormalizeEmail(sanitizePostgresText(account.Email))
+	requestedAccountRole := account.AccountRole
+	if requestedAccountRole == "" {
+		requestedAccountRole = currentAccountRole
+	}
+	requestedAccountRole = domain.NormalizeAccountRole(requestedAccountRole)
+	if requestedAccountRole == "" {
+		return domain.Account{}, ErrInvalidAccountRole
+	}
+	requestedAppleLoginID := domain.NormalizeEmail(sanitizePostgresText(account.AppleLoginID))
+	requestedReceiveMode := account.ReceiveMode
+	if requestedReceiveMode == "" {
+		requestedReceiveMode = currentReceiveMode
+	}
+	requestedReceiveMode = domain.NormalizeReceiveMode(requestedReceiveMode)
+	if requestedReceiveMode == "" {
+		return domain.Account{}, ErrInvalidReceiveMode
+	}
 	requestedHost := strings.TrimSpace(sanitizePostgresText(account.IMAPHost))
 	requestedUsername := strings.TrimSpace(sanitizePostgresText(account.IMAPUsername))
 	requestedMailboxType := domain.NormalizeMailboxType(account.MailboxType)
@@ -177,8 +218,15 @@ func (s *Store) UpdateAccount(ctx context.Context, account domain.Account) (doma
 		requestedEmailSuffix = ""
 	}
 	emailChanged := requestedEmail != domain.NormalizeEmail(currentEmail)
+	appleIdentityChanged := requestedMailboxType != domain.NormalizeMailboxType(currentMailboxType) ||
+		(domain.Account{Email: requestedEmail, AppleLoginID: requestedAppleLoginID}).LoginID() !=
+			(domain.Account{Email: currentEmail, AppleLoginID: currentAppleLoginID}).LoginID()
+	receiveModeChanged := requestedReceiveMode != currentReceiveMode
 	usernameChanged := requestedUsername != strings.TrimSpace(currentUsername)
 	mailboxSettingsChanged := requestedMailboxType != domain.NormalizeMailboxType(currentMailboxType) || requestedEmailSuffix != currentEmailSuffix
+	if (requestedReceiveMode == domain.ReceiveModeWebmail || requestedReceiveMode == domain.ReceiveModeNative) && (requestedMailboxType != domain.MailboxTypeICloud || domain.UsesForwardedICloudIMAP(account)) {
+		return domain.Account{}, ErrICloudMailboxRequired
+	}
 	if hasAliases && (emailChanged || mailboxSettingsChanged) {
 		return domain.Account{}, ErrAccountIdentityLocked
 	}
@@ -191,6 +239,24 @@ func (s *Store) UpdateAccount(ctx context.Context, account domain.Account) (doma
 			return domain.Account{}, ErrAliasIdentityConflict
 		}
 	}
+	if account.PasswordCiphertext != "" && s.rowCipher != nil {
+		if receiver != nil && receiver.ID > 0 && strings.HasPrefix(account.PasswordCiphertext, "mrp2.") {
+			rewrappedPwd, rewrapErr := s.rewrapReceiverToAccountPassword(receiver.ID, account.ID, account.PasswordCiphertext, currentPassword)
+			if rewrapErr != nil {
+				return domain.Account{}, fmt.Errorf("rewrap receiver password for account update: %w", rewrapErr)
+			}
+			account.PasswordCiphertext = rewrappedPwd
+		} else {
+			upgradedPwd, _, upgradeErr := s.upgradeAccountPasswordV1(account.ID, account.PasswordCiphertext)
+			if upgradeErr != nil {
+				return domain.Account{}, fmt.Errorf("upgrade account password for update: %w", upgradeErr)
+			}
+			account.PasswordCiphertext = upgradedPwd
+		}
+	}
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, account.PasswordCiphertext); err != nil {
+		return domain.Account{}, err
+	}
 
 	now := s.now()
 	nextAccountVersion, err := s.nextAccountVersion(accountVersion)
@@ -201,6 +267,7 @@ func (s *Store) UpdateAccount(ctx context.Context, account domain.Account) (doma
 		UPDATE accounts SET
 			name = ?,
 			email = CASE WHEN EXISTS(SELECT 1 FROM aliases WHERE account_id = ?) THEN email ELSE ? END,
+			apple_login_id = ?, receive_mode = ?, account_role = ?,
 			imap_host = ?,
 			imap_port = ?,
 			imap_username = ?,
@@ -208,6 +275,7 @@ func (s *Store) UpdateAccount(ctx context.Context, account domain.Account) (doma
 			enabled = ?, updated_at = ?
 		WHERE id = ? AND updated_at = ?`,
 		strings.TrimSpace(sanitizePostgresText(account.Name)), account.ID, requestedEmail,
+		requestedAppleLoginID, requestedReceiveMode, requestedAccountRole,
 		requestedHost, account.IMAPPort, requestedUsername,
 		account.PasswordCiphertext, account.PasswordCiphertext, account.Enabled,
 		nextAccountVersion, account.ID, accountVersion,
@@ -219,7 +287,7 @@ func (s *Store) UpdateAccount(ctx context.Context, account domain.Account) (doma
 		return domain.Account{}, err
 	}
 	mailboxVersion := currentMailboxVersion
-	if emailChanged || usernameChanged || mailboxSettingsChanged || currentEnabled != account.Enabled ||
+	if emailChanged || usernameChanged || mailboxSettingsChanged || receiveModeChanged || currentEnabled != account.Enabled ||
 		requestedHost != strings.TrimSpace(currentHost) || account.IMAPPort != currentPort ||
 		account.PasswordCiphertext != "" && account.PasswordCiphertext != currentPassword {
 		mailboxVersion = nextAccountVersion
@@ -227,11 +295,14 @@ func (s *Store) UpdateAccount(ctx context.Context, account domain.Account) (doma
 	if err := s.upsertAccountMailboxSettingsTx(ctx, tx, account.ID, requestedMailboxType, requestedEmailSuffix, mailboxVersion); err != nil {
 		return domain.Account{}, fmt.Errorf("update account mailbox settings: %w", err)
 	}
+	if err := s.saveAccountReceiveModeTx(ctx, tx, account.ID, requestedReceiveMode, nextAccountVersion); err != nil {
+		return domain.Account{}, err
+	}
 	if account.AutoLogin != nil {
 		if err := s.saveAccountAutoLoginConfigTx(ctx, tx, account.ID, *account.AutoLogin, requestedMailboxType); err != nil {
 			return domain.Account{}, err
 		}
-	} else if emailChanged || requestedMailboxType != domain.NormalizeMailboxType(currentMailboxType) {
+	} else if appleIdentityChanged {
 		if err := s.invalidateAccountAutoLoginIdentityTx(ctx, tx, account.ID); err != nil {
 			return domain.Account{}, err
 		}
@@ -248,8 +319,8 @@ func (s *Store) UpdateAccount(ctx context.Context, account domain.Account) (doma
 	}
 	reenabled := !currentEnabled && account.Enabled
 	if !account.Enabled {
-		if _, err := s.txExecContext(ctx, tx, `INSERT INTO pool_suspended_members(alias_id,state,updated_at)
-			SELECT m.alias_id,`+poolSnapshotMemberStateSQL+`,m.updated_at FROM pool_members m
+		if _, err := s.txExecContext(ctx, tx, `INSERT INTO pool_suspended_members(alias_id,state,updated_at,paused_reason,paused_reason_updated_at)
+			SELECT m.alias_id,`+poolSnapshotMemberStateSQL+`,m.updated_at,m.paused_reason,m.paused_reason_updated_at FROM pool_members m
 			JOIN aliases al ON al.id=m.alias_id WHERE al.account_id=?
 			ON CONFLICT(alias_id) DO NOTHING`, account.ID); err != nil {
 			return domain.Account{}, fmt.Errorf("snapshot pool members after account disable: %w", err)
@@ -267,10 +338,15 @@ func (s *Store) UpdateAccount(ctx context.Context, account domain.Account) (doma
 			WHERE account_id = ?`, timestamp(now), account.ID); err != nil {
 			return domain.Account{}, fmt.Errorf("disable alias creation after account update: %w", err)
 		}
+		if _, err := s.txExecContext(ctx, tx, `UPDATE alias_creation_jobs
+			SET status='stopped', next_run_at=NULL, updated_at=?
+			WHERE account_id=? AND status IN ('running','waiting')`, timestamp(now), account.ID); err != nil {
+			return domain.Account{}, fmt.Errorf("stop alias creation jobs after account disable: %w", err)
+		}
 	}
 	if reenabled {
-		if _, err := s.txExecContext(ctx, tx, `INSERT INTO pool_members(alias_id,state,updated_at)
-			SELECT m.alias_id,`+poolSnapshotMemberStateSQL+`,m.updated_at
+		if _, err := s.txExecContext(ctx, tx, `INSERT INTO pool_members(alias_id,state,updated_at,paused_reason,paused_reason_updated_at)
+			SELECT m.alias_id,`+poolSnapshotMemberStateSQL+`,m.updated_at,m.paused_reason,m.paused_reason_updated_at
 			FROM pool_suspended_members m JOIN aliases al ON al.id=m.alias_id
 			WHERE al.account_id=? ON CONFLICT(alias_id) DO NOTHING`, account.ID); err != nil {
 			return domain.Account{}, fmt.Errorf("restore pool members after account re-enable: %w", err)
@@ -278,6 +354,17 @@ func (s *Store) UpdateAccount(ctx context.Context, account domain.Account) (doma
 		if _, err := s.txExecContext(ctx, tx, `DELETE FROM pool_suspended_members WHERE alias_id IN (
 			SELECT al.id FROM aliases al WHERE al.account_id=?)`, account.ID); err != nil {
 			return domain.Account{}, fmt.Errorf("clear pool member snapshot after account re-enable: %w", err)
+		}
+		if requestedMailboxType == domain.MailboxTypeICloud {
+			var autoEnroll bool
+			if err := s.txQueryRowContext(ctx, tx, `SELECT COALESCE((SELECT auto_enroll FROM pool_accounts WHERE account_id=?), FALSE)`, account.ID).Scan(&autoEnroll); err != nil {
+				return domain.Account{}, fmt.Errorf("check auto-enroll after account re-enable: %w", err)
+			}
+			if autoEnroll {
+				if _, err := s.enrollAccountPoolCandidatesTx(ctx, tx, account.ID, false); err != nil {
+					return domain.Account{}, fmt.Errorf("auto-enroll missing aliases after account re-enable: %w", err)
+				}
+			}
 		}
 	}
 	if requestedMailboxType == domain.MailboxTypeCustom {
@@ -294,8 +381,34 @@ func (s *Store) UpdateAccount(ctx context.Context, account domain.Account) (doma
 
 	passwordChanged := account.PasswordCiphertext != "" && account.PasswordCiphertext != currentPassword
 	endpointChanged := requestedHost != strings.TrimSpace(currentHost) || account.IMAPPort != currentPort
+	if account.Enabled && (receiveModeChanged || passwordChanged || endpointChanged || usernameChanged || reenabled || requestedReceiveMode == domain.ReceiveModeNone) {
+		if receiveModeChanged || passwordChanged || requestedReceiveMode == domain.ReceiveModeNone {
+			if _, err := s.txExecContext(ctx, tx, `
+				UPDATE accounts
+				SET last_sync_status = CASE WHEN last_sync_status = 'error' THEN 'pending' ELSE last_sync_status END,
+				    last_sync_error = ''
+				WHERE id = ? AND (last_sync_status = 'error' OR last_sync_error <> '')`, account.ID); err != nil {
+				return domain.Account{}, fmt.Errorf("clear stale sync error after account update: %w", err)
+			}
+		}
+		if err := s.resetSelfHealTx(ctx, tx, account.ID, "account_updated", now.UTC()); err != nil {
+			return domain.Account{}, fmt.Errorf("reset self-heal after account update: %w", err)
+		}
+	}
 	mailboxSourceChanged := endpointChanged || usernameChanged
-	if emailChanged || requestedMailboxType != domain.NormalizeMailboxType(currentMailboxType) {
+	if appleIdentityChanged {
+		if _, err := s.txExecContext(ctx, tx, `UPDATE device_generations
+			SET status='retired', encrypted_bundle='', updated_at=? WHERE account_id=?`, deviceFirstMillis(now), account.ID); err != nil {
+			return domain.Account{}, fmt.Errorf("retire device generations after Apple identity change: %w", err)
+		}
+		if _, err := s.txExecContext(ctx, tx, `DELETE FROM apple_family_invitations WHERE organizer_account_id=? OR target_account_id=?`, account.ID, account.ID); err != nil {
+			return domain.Account{}, fmt.Errorf("invalidate family invitations: %w", err)
+		}
+		for _, table := range []string{"apple_family_snapshots", "apple_native_sessions", "apple_native_devices", "apple_store_sessions", "apple_aps_devices", "apple_device_list_snapshots"} {
+			if _, err := s.txExecContext(ctx, tx, "DELETE FROM "+table+" WHERE account_id = ?", account.ID); err != nil {
+				return domain.Account{}, fmt.Errorf("invalidate native Apple identity: %w", err)
+			}
+		}
 		if _, err := s.txExecContext(ctx, tx, `DELETE FROM apple_web_sessions WHERE account_id = ?`, account.ID); err != nil {
 			return domain.Account{}, fmt.Errorf("delete apple web session after mailbox identity change: %w", err)
 		}
@@ -303,7 +416,25 @@ func (s *Store) UpdateAccount(ctx context.Context, account domain.Account) (doma
 			return domain.Account{}, fmt.Errorf("delete Apple Account session after mailbox identity change: %w", err)
 		}
 	}
-	if passwordChanged || reenabled || mailboxSourceChanged || emailChanged {
+	var challengesExpired int64
+	if appleIdentityChanged || !account.Enabled {
+		if _, err := s.txExecContext(ctx, tx, `UPDATE capability_sessions
+			SET status='revoked', next_retry_at=NULL, updated_at=? WHERE account_id=?`, deviceFirstMillis(now), account.ID); err != nil {
+			return domain.Account{}, fmt.Errorf("revoke account capabilities: %w", err)
+		}
+		res, err := s.txExecContext(ctx, tx, `UPDATE auth_challenges
+			SET status='expired', resolved_at=? WHERE account_id=? AND status='pending'`, deviceFirstMillis(now), account.ID)
+		if err != nil {
+			return domain.Account{}, fmt.Errorf("expire account challenges: %w", err)
+		}
+		challengesExpired, _ = res.RowsAffected()
+		if _, err := s.txExecContext(ctx, tx, `UPDATE account_jobs
+			SET status='cancelled', locked_by='', locked_until=NULL, updated_at=?
+			WHERE account_id=? AND status IN ('pending','running')`, deviceFirstMillis(now), account.ID); err != nil {
+			return domain.Account{}, fmt.Errorf("cancel account jobs: %w", err)
+		}
+	}
+	if passwordChanged || reenabled || mailboxSourceChanged || emailChanged || receiveModeChanged {
 		// The next sync establishes a new no-backfill boundary. Password rotation
 		// and re-enabling preserve stored mail; changing the mailbox source clears
 		// every UID-scoped projection below.
@@ -368,6 +499,9 @@ func (s *Store) UpdateAccount(ctx context.Context, account domain.Account) (doma
 		}
 	}
 
+	if err := s.syncAccountReceiverTx(ctx, tx, account.ID, requestedReceiveMode, requestedHost, account.IMAPPort, requestedUsername, account.PasswordCiphertext, receiver); err != nil {
+		return domain.Account{}, err
+	}
 	quarantine := mailArchiveQuarantine{}
 	if mailboxSourceChanged {
 		quarantine, err = s.quarantineMailArchiveAccount(account.ID)
@@ -382,7 +516,11 @@ func (s *Store) UpdateAccount(ctx context.Context, account domain.Account) (doma
 		}
 		return domain.Account{}, fmt.Errorf("commit account update: %w", err)
 	}
+	s.invalidateAccountCache(account.ID)
 	quarantine.discard()
+	if challengesExpired > 0 {
+		s.PublishOperationalEvent("auth_challenge", "info", account.ID, s.now())
+	}
 	return s.getAccountAfterWrite(account.ID)
 }
 
@@ -462,134 +600,6 @@ func normalizeAccountMailboxSettings(mailboxType, suffix string) (string, string
 	return mailboxType, suffix, nil
 }
 
-func (s *Store) getAccountAfterWrite(id int64) (domain.Account, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	return s.GetAccount(ctx, id)
-}
-
-func (s *Store) GetAccount(ctx context.Context, id int64) (domain.Account, error) {
-	return scanAccount(s.queryRowContext(ctx,
-		`SELECT `+accountColumns+` FROM accounts a WHERE a.id = ?`, id,
-	))
-}
-
-func (s *Store) GetAccountByEmail(ctx context.Context, email string) (domain.Account, error) {
-	return scanAccount(s.queryRowContext(ctx,
-		`SELECT `+accountColumns+` FROM accounts a WHERE a.email = ?`,
-		domain.NormalizeEmail(sanitizePostgresText(email)),
-	))
-}
-
-func (s *Store) ListAccounts(ctx context.Context) ([]domain.Account, error) {
-	return s.listAccounts(ctx, false)
-}
-
-// ListAccountsPage returns one administrator-facing page and the total number
-// of accounts matching Query. Query is a case-insensitive literal substring
-// match against account email, custom suffix, and name.
-func (s *Store) ListAccountsPage(ctx context.Context, filter AccountListFilter) (AccountPage, error) {
-	if err := validateListPage(filter.Limit, filter.Offset); err != nil {
-		return AccountPage{}, fmt.Errorf("list accounts page: %w", err)
-	}
-
-	predicate := ""
-	var filterArgs []any
-	if query := strings.TrimSpace(sanitizePostgresText(filter.Query)); query != "" {
-		pattern := "%" + escapeLikePattern(query) + "%"
-		predicate = ` WHERE (
-			LOWER(a.email) LIKE LOWER(?) ESCAPE '!'
-			OR LOWER(a.name) LIKE LOWER(?) ESCAPE '!'
-			OR LOWER(COALESCE((SELECT ams.email_suffix FROM account_mailbox_settings ams
-				WHERE ams.account_id = a.id), '')) LIKE LOWER(?) ESCAPE '!'
-		)`
-		filterArgs = append(filterArgs, pattern, pattern, pattern)
-	}
-
-	var total int
-	if err := s.queryRowContext(ctx,
-		`SELECT COUNT(*) FROM accounts a`+predicate,
-		filterArgs...,
-	).Scan(&total); err != nil {
-		return AccountPage{}, fmt.Errorf("count accounts page: %w", err)
-	}
-
-	query := `SELECT ` + accountColumns + ` FROM accounts a` + predicate +
-		` ORDER BY a.email, a.id LIMIT ? OFFSET ?`
-	args := append(append([]any{}, filterArgs...), filter.Limit, filter.Offset)
-	rows, err := s.queryContext(ctx, query, args...)
-	if err != nil {
-		return AccountPage{}, fmt.Errorf("list accounts page: %w", err)
-	}
-	defer rows.Close()
-
-	accounts := make([]domain.Account, 0, filter.Limit)
-	for rows.Next() {
-		account, err := scanAccount(rows)
-		if err != nil {
-			return AccountPage{}, err
-		}
-		accounts = append(accounts, account)
-	}
-	if err := rows.Err(); err != nil {
-		return AccountPage{}, fmt.Errorf("iterate accounts page: %w", err)
-	}
-	return AccountPage{Items: accounts, Total: total}, nil
-}
-
-func (s *Store) ListEnabledAccounts(ctx context.Context) ([]domain.Account, error) {
-	return s.listAccounts(ctx, true)
-}
-
-func (s *Store) listAccounts(ctx context.Context, enabledOnly bool) ([]domain.Account, error) {
-	query := `SELECT ` + accountColumns + ` FROM accounts a`
-	if enabledOnly {
-		query += ` WHERE a.enabled = TRUE`
-	}
-	query += ` ORDER BY a.email, a.id`
-	rows, err := s.queryContext(ctx,
-		query,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("list accounts: %w", err)
-	}
-	defer rows.Close()
-
-	var accounts []domain.Account
-	for rows.Next() {
-		account, err := scanAccount(rows)
-		if err != nil {
-			return nil, err
-		}
-		accounts = append(accounts, account)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate accounts: %w", err)
-	}
-	return accounts, nil
-}
-
-func validateListPage(limit, offset int) error {
-	if limit < 1 {
-		return errors.New("limit must be positive")
-	}
-	if limit > maxListPageLimit {
-		return fmt.Errorf("limit must not exceed %d", maxListPageLimit)
-	}
-	if offset < 0 {
-		return errors.New("offset must not be negative")
-	}
-	return nil
-}
-
-func escapeLikePattern(value string) string {
-	return strings.NewReplacer(
-		"!", "!!",
-		"%", "!%",
-		"_", "!_",
-	).Replace(value)
-}
-
 func (s *Store) DeleteAccount(ctx context.Context, id int64) error {
 	unlockArchive := s.lockMailArchiveAccount(id)
 	defer unlockArchive()
@@ -610,6 +620,7 @@ func (s *Store) DeleteAccount(ctx context.Context, id int64) error {
 		}
 		return err
 	}
+	s.invalidateAccountCache(id)
 	quarantine.discard()
 	return nil
 }
@@ -650,6 +661,7 @@ func (s *Store) SetAccountSyncStatus(
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit account sync status update: %w", err)
 	}
+	s.invalidateAccountCache(id)
 	return nil
 }
 
@@ -663,39 +675,53 @@ func (s *Store) UpdateAccountSyncStatus(
 	return s.SetAccountSyncStatus(ctx, id, status, syncError, syncedAt)
 }
 
-func scanAccount(scanner rowScanner) (domain.Account, error) {
-	var account domain.Account
-	var proxy domain.AccountProxyConfig
-	var enabled bool
-	var lastSyncedAt sql.NullInt64
-	var createdAt, updatedAt int64
-	err := scanner.Scan(
-		&account.ID, &account.Name, &account.Email, &account.IMAPHost, &account.IMAPPort,
-		&account.IMAPUsername, &account.PasswordCiphertext, &enabled,
-		&account.LastSyncStatus, &account.LastSyncError, &lastSyncedAt,
-		&createdAt, &updatedAt, &account.AliasCount,
-		&account.MailboxType, &account.EmailSuffix,
-		&account.MailboxConfigVersion, &account.MailTransportVersion,
-		&proxy.Enabled, &proxy.EndpointCiphertext, &proxy.UpstreamCiphertext, &proxy.Revision,
+// UpdateAccountRoleIfChanged updates accounts.account_role only when it differs
+// from the normalized target role, advancing updated_at and invalidating caches.
+func (s *Store) UpdateAccountRoleIfChanged(ctx context.Context, id int64, role string) (bool, error) {
+	if id < 1 {
+		return false, ErrNotFound
+	}
+	targetRole := domain.NormalizeAccountRole(role)
+	if targetRole == "" {
+		return false, ErrInvalidAccountRole
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{})
+	if err != nil {
+		return false, fmt.Errorf("begin account role update: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	accountVersion, err := s.lockAccountVersionForUpdate(ctx, tx, id)
+	if err != nil {
+		return false, fmt.Errorf("lock account for role update: %w", err)
+	}
+	var currentRole string
+	if err := s.txQueryRowContext(ctx, tx, `SELECT account_role FROM accounts WHERE id = ?`, id).Scan(&currentRole); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, ErrNotFound
+		}
+		return false, fmt.Errorf("read account role: %w", err)
+	}
+	if domain.NormalizeAccountRole(currentRole) == targetRole {
+		return false, nil
+	}
+	nextAccountVersion, err := s.nextAccountVersion(accountVersion)
+	if err != nil {
+		return false, fmt.Errorf("advance account version for role update: %w", err)
+	}
+	result, err := s.txExecContext(ctx, tx, `
+		UPDATE accounts SET account_role = ?, updated_at = ?
+		WHERE id = ? AND updated_at = ?`,
+		targetRole, nextAccountVersion, id, accountVersion,
 	)
 	if err != nil {
-		if err == sql.ErrNoRows {
-			return domain.Account{}, ErrNotFound
-		}
-		return domain.Account{}, fmt.Errorf("scan account: %w", err)
+		return false, fmt.Errorf("update account role: %w", err)
 	}
-	account.Enabled = enabled
-	account.LastSyncedAt = timePtr(lastSyncedAt)
-	account.CreatedAt = timeFromTimestamp(createdAt)
-	account.UpdatedAt = timeFromTimestamp(updatedAt)
-	account.MailboxType = domain.NormalizeMailboxType(account.MailboxType)
-	account.Proxy = &proxy
-	if account.MailboxType == domain.MailboxTypeCustom {
-		if suffix, suffixErr := domain.NormalizeEmailSuffix(account.EmailSuffix); suffixErr == nil {
-			account.EmailSuffix = suffix
-		}
-	} else {
-		account.EmailSuffix = ""
+	if err := requireAffected(result, "account"); err != nil {
+		return false, err
 	}
-	return account, nil
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit account role update: %w", err)
+	}
+	s.invalidateAccountCache(id)
+	return true, nil
 }

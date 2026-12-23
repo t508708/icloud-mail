@@ -43,15 +43,17 @@ func (s *Server) pickupAdmission() gin.HandlerFunc {
 	rate := newWindowLimiter(100, time.Second)
 	return func(c *gin.Context) {
 		switch c.FullPath() {
-		case "/api/v1/otp", "/api/v1/inbox", "/api/v1/mail/latest", "/api/v1/mail/recent", "/api/v1/mail/recent/", "/api/v1/pool/leases/:leaseID/code":
+		case "/api/v1/otp", "/api/v1/inbox", "/inbox/view", "/api/v1/mail/latest", "/api/v1/mail/recent", "/api/v1/mail/recent/", "/api/v1/pool/leases/:leaseID/code":
 		default:
 			c.Next()
 			return
 		}
 		c.Header("Cache-Control", "no-store")
 		if retry := rate.allowAt("pickup", s.now()); retry > 0 {
-			s.rejectMailboxPickup(c, "global_rate", "取件请求较多，请按 Retry-After 重试", retry)
-			return
+			if !s.markSilentPickupRateLimit(c, "global_rate", retry) {
+				s.rejectMailboxPickup(c, "global_rate", "取件请求较多，请按 Retry-After 重试", retry)
+				return
+			}
 		}
 		select {
 		case slots <- struct{}{}:
@@ -75,7 +77,7 @@ func (s *Server) sharedPickupAdmissionWithCapacity(concurrentLimit, waitingLimit
 	waitTickets := make(chan struct{}, waitingLimit+queueLimit/2)
 	return func(c *gin.Context) {
 		switch c.FullPath() {
-		case "/api/v1/otp", "/api/v1/inbox", "/api/v1/mail/latest", "/api/v1/mail/recent", "/api/v1/mail/recent/", "/api/v1/pool/leases/:leaseID/code":
+		case "/api/v1/otp", "/api/v1/inbox", "/inbox/view", "/api/v1/mail/latest", "/api/v1/mail/recent", "/api/v1/mail/recent/", "/api/v1/pool/leases/:leaseID/code":
 		default:
 			c.Next()
 			return
@@ -158,21 +160,35 @@ func (s *Server) beginMailboxPickup(c *gin.Context, accountID, aliasID int64) (f
 	return s.beginMailboxPickupMode(c, accountID, aliasID, false)
 }
 
+// Both maps share one cleanup clock and one capacity budget. Caller holds the mutex.
+func (s *Server) cleanupMailboxPickupRatesLocked(now time.Time) {
+	if now.Before(s.pickupRateCleanupAt) && len(s.aliasDemandRate)+len(s.aliasScopedDemandRate) < pickupRateMaxEntries {
+		return
+	}
+	for id, state := range s.aliasDemandRate {
+		if !state.inFlight && !state.waiting && !now.Before(state.nextAt) {
+			delete(s.aliasDemandRate, id)
+		}
+	}
+	for key, state := range s.aliasScopedDemandRate {
+		if !state.inFlight && !state.waiting && !now.Before(state.nextAt) {
+			delete(s.aliasScopedDemandRate, key)
+		}
+	}
+	s.pickupRateCleanupAt = now.Add(time.Second)
+}
+
 func (s *Server) beginMailboxPickupMode(c *gin.Context, accountID, aliasID int64, waiting bool) (func(), bool) {
+	if publicSilentRateLimited(c) {
+		return func() {}, true
+	}
 	now := s.now()
 	s.aliasDemandRateMu.Lock()
 	if s.aliasDemandRate == nil {
 		s.aliasDemandRate = make(map[int64]aliasDemandRateState)
 		s.accountPickupActive = make(map[int64]int)
 	}
-	if !now.Before(s.pickupRateCleanupAt) {
-		for id, state := range s.aliasDemandRate {
-			if !state.inFlight && !state.waiting && !now.Before(state.nextAt) {
-				delete(s.aliasDemandRate, id)
-			}
-		}
-		s.pickupRateCleanupAt = now.Add(time.Second)
-	}
+	s.cleanupMailboxPickupRatesLocked(now)
 	state, exists := s.aliasDemandRate[aliasID]
 	if s.sharedMailboxReceiver {
 		return s.beginSharedMailboxPickupLocked(c, accountID, aliasID, waiting, now, state, exists)
@@ -189,11 +205,14 @@ func (s *Server) beginMailboxPickupMode(c *gin.Context, accountID, aliasID int64
 		retry = state.nextAt.Sub(now)
 	case s.accountPickupActive[accountID] >= accountLimit:
 		reason, message = "account_concurrency", "此主号取件请求已满，请稍后重试"
-	case !exists && len(s.aliasDemandRate) >= pickupRateMaxEntries:
+	case !exists && len(s.aliasDemandRate)+len(s.aliasScopedDemandRate) >= pickupRateMaxEntries:
 		reason, message = "mailbox_capacity", "取件邮箱较多，请稍后重试"
 	}
 	if message != "" {
 		s.aliasDemandRateMu.Unlock()
+		if s.markSilentPickupRateLimit(c, reason, retry) {
+			return func() {}, true
+		}
 		s.rejectMailboxPickup(c, reason, message, retry)
 		return nil, false
 	}
@@ -228,7 +247,7 @@ func (s *Server) beginSharedMailboxPickupLocked(c *gin.Context, accountID, alias
 	reason, message := "", ""
 	retry := time.Second
 	switch {
-	case !exists && len(s.aliasDemandRate) >= pickupRateMaxEntries:
+	case !exists && len(s.aliasDemandRate)+len(s.aliasScopedDemandRate) >= pickupRateMaxEntries:
 		reason, message = "mailbox_capacity", "取件邮箱较多，请稍后重试"
 	case state.credit < aliasDemandMinimumInterval:
 		reason, message = "mailbox_rate", "此邮箱短时刷新较多，请按剩余时间重试"
@@ -236,6 +255,9 @@ func (s *Server) beginSharedMailboxPickupLocked(c *gin.Context, accountID, alias
 	}
 	if reason != "" {
 		s.aliasDemandRateMu.Unlock()
+		if s.markSilentPickupRateLimit(c, reason, retry) {
+			return func() {}, true
+		}
 		s.rejectMailboxPickup(c, reason, message, retry)
 		return nil, false
 	}
@@ -276,6 +298,9 @@ func (s *Server) beginSharedMailboxPickupLocked(c *gin.Context, accountID, alias
 // callers sharing one HME address do not starve each other with 429s, while
 // upstream IMAP work remains coalesced per primary account.
 func (s *Server) beginScopedMailboxPickupMode(c *gin.Context, accountID, aliasID int64, scope string, waiting bool) (func(), bool) {
+	if publicSilentRateLimited(c) {
+		return func() {}, true
+	}
 	if scope == "" {
 		return s.beginMailboxPickupMode(c, accountID, aliasID, waiting)
 	}
@@ -289,19 +314,7 @@ func (s *Server) beginScopedMailboxPickupMode(c *gin.Context, accountID, aliasID
 	if s.aliasScopedDemandRate == nil {
 		s.aliasScopedDemandRate = make(map[string]aliasDemandRateState)
 	}
-	if !now.Before(s.pickupRateCleanupAt) {
-		for id, state := range s.aliasDemandRate {
-			if !state.inFlight && !state.waiting && !now.Before(state.nextAt) {
-				delete(s.aliasDemandRate, id)
-			}
-		}
-		for k, state := range s.aliasScopedDemandRate {
-			if !state.inFlight && !state.waiting && !now.Before(state.nextAt) {
-				delete(s.aliasScopedDemandRate, k)
-			}
-		}
-		s.pickupRateCleanupAt = now.Add(time.Second)
-	}
+	s.cleanupMailboxPickupRatesLocked(now)
 	state, exists := s.aliasScopedDemandRate[key]
 	totalEntries := len(s.aliasDemandRate) + len(s.aliasScopedDemandRate)
 	if s.sharedMailboxReceiver {
@@ -323,6 +336,9 @@ func (s *Server) beginScopedMailboxPickupMode(c *gin.Context, accountID, aliasID
 	}
 	if message != "" {
 		s.aliasDemandRateMu.Unlock()
+		if s.markSilentPickupRateLimit(c, reason, retry) {
+			return func() {}, true
+		}
 		s.rejectMailboxPickup(c, reason, message, retry)
 		return nil, false
 	}
@@ -370,6 +386,9 @@ func (s *Server) beginScopedSharedMailboxPickupLocked(
 	}
 	if reason != "" {
 		s.aliasDemandRateMu.Unlock()
+		if s.markSilentPickupRateLimit(c, reason, retry) {
+			return func() {}, true
+		}
 		s.rejectMailboxPickup(c, reason, message, retry)
 		return nil, false
 	}

@@ -15,7 +15,10 @@ func migrateAppleAccountSession(ctx context.Context, tx *sql.Tx) error {
   authenticated BOOLEAN NOT NULL DEFAULT FALSE,
   last_validated_at BIGINT,
   created_at BIGINT NOT NULL,
-  updated_at BIGINT NOT NULL
+  updated_at BIGINT NOT NULL,
+  next_refresh_at BIGINT,
+  refresh_state TEXT NOT NULL DEFAULT '',
+  projection_source_updated_at BIGINT NOT NULL DEFAULT 0
  )`)
 	return err
 }

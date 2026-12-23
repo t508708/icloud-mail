@@ -28,6 +28,12 @@ docker compose -f compose.yaml -f compose.build.yaml up -d --build --no-deps --w
 docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull never --no-deps --wait icloud-api
 ```
 
+若启用 Apple 原生虚拟设备边车与家庭组 iCloud+ 编排，在启动命令中叠加 `-f compose.sidecar.yaml`（并在 `.env` 配置 `ICLOUD_API_DEVICE_SIDECAR_TOKEN`）：
+
+```sh
+docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait
+```
+
 Nginx 的 HTTPS 站点至少配置以下代理内容。证书路径使用该站点实际签发的位置：
 
 ```nginx
@@ -89,6 +95,8 @@ openssl s_client -connect imap.example.com:993 \
 ```sh
 # 默认合并 GHCR latest 基础配置和公网证书挂载，保留环境变量占位符。
 bash scripts/render-baota-compose.sh
+# 启用原生虚拟设备边车（Sidecar + Anisette）使用：
+# bash scripts/render-baota-compose.sh compose.yaml compose.sidecar.yaml compose.public.yaml
 # 本地源码构建使用：
 # bash scripts/render-baota-compose.sh compose.yaml compose.build.yaml compose.public.yaml
 # 镜像包安装则使用下面这条生成命令：

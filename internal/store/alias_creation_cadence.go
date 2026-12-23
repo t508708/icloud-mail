@@ -24,6 +24,10 @@ func (s *Store) UpgradeAliasCreationCadence(ctx context.Context, version string,
 		return err
 	}
 	defer tx.Rollback()
+	// Older plans can still be in cooldown even when the cadence is current.
+	if _, err := s.txExecContext(ctx, tx, stopFullAliasSchedulesSQL, timestamp(now), domain.AutoCreationAliasLimit); err != nil {
+		return fmt.Errorf("stop full alias schedules at startup: %w", err)
+	}
 	result, err := s.txExecContext(ctx, tx, `INSERT INTO alias_creation_cadence_versions(version,applied_at) VALUES(?,?) ON CONFLICT(version) DO NOTHING`, version, timestamp(now))
 	if err != nil {
 		return err

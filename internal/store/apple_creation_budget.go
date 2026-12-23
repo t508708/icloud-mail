@@ -94,21 +94,32 @@ func (s *Store) migrateAppleCreationBudget(ctx context.Context, tx *sql.Tx) erro
 // ClaimAppleCreationAttempt atomically checks and consumes one account's
 // shared Apple alias-creation budget. Failed upstream attempts remain charged.
 func (s *Store) ClaimAppleCreationAttempt(ctx context.Context, accountID int64, now time.Time) error {
-	return s.claimAppleCreationAttempt(ctx, accountID, now, false)
+	return s.claimAppleCreationAttempt(ctx, accountID, now, false, false)
+}
+
+// ClaimScheduledAppleCreationAttempt atomically checks that the account is
+// enabled and not self-heal isolated under the account row lock before
+// consuming one background alias-creation budget slot.
+func (s *Store) ClaimScheduledAppleCreationAttempt(ctx context.Context, accountID int64, now time.Time) error {
+	return s.claimAppleCreationAttempt(ctx, accountID, now, false, true)
 }
 
 // Manual probes have their own attempt ledger and do not consume, clear or
 // extend the background creation budget and Apple cooldown.
 func (s *Store) ClaimAppleCreationProbe(ctx context.Context, accountID int64, now time.Time) error {
-	return s.claimAppleCreationAttempt(ctx, accountID, now, true)
+	return s.claimAppleCreationAttempt(ctx, accountID, now, true, false)
 }
 
-func (s *Store) claimAppleCreationAttempt(ctx context.Context, accountID int64, now time.Time, probe bool) error {
+func (s *Store) beginAppleCreationBudgetTx(ctx context.Context) (*sql.Tx, error) {
+	return s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+}
+
+func (s *Store) claimAppleCreationAttempt(ctx context.Context, accountID int64, now time.Time, probe, requireHealthySelfHeal bool) error {
 	if accountID < 1 || now.IsZero() {
 		return errors.New("claim Apple creation attempt: account ID and time are required")
 	}
 	now = now.UTC()
-	tx, err := s.beginAddressNamespaceTx(ctx)
+	tx, err := s.beginAppleCreationBudgetTx(ctx)
 	if err != nil {
 		return fmt.Errorf("begin Apple creation budget claim: %w", err)
 	}
@@ -122,6 +133,17 @@ func (s *Store) claimAppleCreationAttempt(ctx context.Context, accountID int64, 
 	}
 	if !enabled {
 		return ErrAccountDisabled
+	}
+	if requireHealthySelfHeal {
+		var selfHealState string
+		err := s.txQueryRowContext(ctx, tx, `SELECT state FROM account_self_heal WHERE account_id = ?`, accountID).Scan(&selfHealState)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("read account self-heal state for Apple creation budget: %w", err)
+		}
+		switch selfHealState {
+		case "quarantined", "probing", "manual_required":
+			return ErrSelfHealIsolated
+		}
 	}
 
 	// Table names are fixed internal identifiers, never request input.
@@ -139,6 +161,7 @@ func (s *Store) claimAppleCreationAttempt(ctx context.Context, accountID int64, 
 			return fmt.Errorf("read Apple creation cooldown: %w", err)
 		}
 	}
+	hourWindow := appleCreationHourWindow
 	var hourlyCount, dailyCount int
 	var oldestHourly, oldestDaily, latestAttempt sql.NullInt64
 	if err := s.txQueryRowContext(ctx, tx, `
@@ -146,7 +169,7 @@ func (s *Store) claimAppleCreationAttempt(ctx context.Context, accountID int64, 
 		FROM (SELECT attempted_at FROM `+attemptTable+`
 		WHERE account_id = ? AND attempted_at > ?
 		ORDER BY attempted_at DESC LIMIT ?) budget_window`,
-		accountID, timestamp(now.Add(-appleCreationHourWindow)), hourlyLimit,
+		accountID, timestamp(now.Add(-hourWindow)), hourlyLimit,
 	).Scan(&hourlyCount, &oldestHourly, &latestAttempt); err != nil {
 		return fmt.Errorf("count hourly Apple creation attempts: %w", err)
 	}
@@ -165,7 +188,7 @@ func (s *Store) claimAppleCreationAttempt(ctx context.Context, accountID int64, 
 		waitUntil = timeFromTimestamp(cooldownUntil)
 	}
 	if hourlyCount >= hourlyLimit && oldestHourly.Valid {
-		waitUntil = laterTime(waitUntil, timeFromTimestamp(oldestHourly.Int64).Add(appleCreationHourWindow))
+		waitUntil = laterTime(waitUntil, timeFromTimestamp(oldestHourly.Int64).Add(hourWindow))
 	}
 	if dailyCount >= dailyLimit && oldestDaily.Valid {
 		waitUntil = laterTime(waitUntil, timeFromTimestamp(oldestDaily.Int64).Add(appleCreationDayWindow))
@@ -199,12 +222,32 @@ func (s *Store) claimAppleCreationAttempt(ctx context.Context, accountID int64, 
 	return nil
 }
 
+// ReleaseAppleCreationAttempt deletes a previously claimed local budget slot when
+// creation was stopped locally before any remote Apple creation request was sent.
+func (s *Store) ReleaseAppleCreationAttempt(ctx context.Context, accountID int64, attemptedAt time.Time) error {
+	if accountID < 1 || attemptedAt.IsZero() {
+		return nil
+	}
+	tx, err := s.beginAppleCreationBudgetTx(ctx)
+	if err != nil {
+		return fmt.Errorf("begin Apple creation budget release: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := s.txExecContext(ctx, tx,
+		`DELETE FROM apple_creation_attempts WHERE account_id = ? AND attempted_at = ?`,
+		accountID, timestamp(attemptedAt.UTC()),
+	); err != nil {
+		return fmt.Errorf("release Apple creation attempt: %w", err)
+	}
+	return tx.Commit()
+}
+
 // PauseAppleCreation stores the maximum cooldown deadline for an account.
 func (s *Store) PauseAppleCreation(ctx context.Context, accountID int64, until time.Time) error {
 	if accountID < 1 || until.IsZero() {
 		return errors.New("pause Apple creation: account ID and deadline are required")
 	}
-	tx, err := s.beginAddressNamespaceTx(ctx)
+	tx, err := s.beginAppleCreationBudgetTx(ctx)
 	if err != nil {
 		return fmt.Errorf("begin Apple creation pause: %w", err)
 	}
@@ -213,12 +256,17 @@ func (s *Store) PauseAppleCreation(ctx context.Context, accountID int64, until t
 		return fmt.Errorf("lock account for Apple creation pause: %w", err)
 	}
 	if _, err := s.txExecContext(ctx, tx, `
-		INSERT INTO apple_creation_cooldowns(account_id, until_at) VALUES (?, ?)
+		INSERT INTO apple_creation_cooldowns(account_id, until_at, throttle_count, last_throttled_at) VALUES (?, ?, 1, ?)
 		ON CONFLICT (account_id) DO UPDATE SET until_at =
 		CASE WHEN excluded.until_at > apple_creation_cooldowns.until_at
-		THEN excluded.until_at ELSE apple_creation_cooldowns.until_at END`,
-		accountID, timestamp(until)); err != nil {
+		THEN excluded.until_at ELSE apple_creation_cooldowns.until_at END,
+		throttle_count = apple_creation_cooldowns.throttle_count + 1,
+		last_throttled_at = excluded.last_throttled_at`,
+		accountID, timestamp(until), timestamp(s.now().UTC())); err != nil {
 		return fmt.Errorf("store Apple creation pause: %w", err)
+	}
+	if err := s.recordPacingEventTx(ctx, tx, accountID, "throttle", s.now()); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit Apple creation pause: %w", err)

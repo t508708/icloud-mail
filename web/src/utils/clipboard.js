@@ -1,8 +1,14 @@
+import { tt } from "../i18n/index.js";
+
 const OTP_PATH = "/api/v1/otp";
 const LEGACY_RECENT_MAIL_PATHS = new Set([
   "/api/v1/mail/recent",
   "/api/v1/mail/recent/",
 ]);
+
+function invalidDirectLinkError() {
+  return new TypeError(tt("直达链接格式无效。", "Invalid direct link format."));
+}
 
 export function buildRecentMailDirectLink(relativePath, origin = globalThis.location?.origin) {
   if (
@@ -11,7 +17,7 @@ export function buildRecentMailDirectLink(relativePath, origin = globalThis.loca
     !relativePath.startsWith("/") ||
     relativePath.startsWith("//")
   ) {
-    throw new TypeError("邮件 API 直达链接格式无效。");
+    throw invalidDirectLinkError();
   }
 
   let base;
@@ -20,7 +26,7 @@ export function buildRecentMailDirectLink(relativePath, origin = globalThis.loca
     base = new URL(origin);
     target = new URL(relativePath, `${base.origin}/`);
   } catch {
-    throw new TypeError("邮件 API 直达链接格式无效。");
+    throw invalidDirectLinkError();
   }
 
   if (
@@ -31,7 +37,7 @@ export function buildRecentMailDirectLink(relativePath, origin = globalThis.loca
     !LEGACY_RECENT_MAIL_PATHS.has(target.pathname) ||
     target.hash
   ) {
-    throw new TypeError("邮件 API 直达链接格式无效。");
+    throw invalidDirectLinkError();
   }
 
   const queryKeys = [...target.searchParams.keys()];
@@ -42,7 +48,7 @@ export function buildRecentMailDirectLink(relativePath, origin = globalThis.loca
     apiKeys.length !== 1 ||
     !apiKeys[0]
   ) {
-    throw new TypeError("邮件 API 直达链接格式无效。");
+    throw invalidDirectLinkError();
   }
   return target.href;
 }
@@ -54,7 +60,7 @@ export function buildOTPDirectLink(relativePath, origin = globalThis.location?.o
     !relativePath.startsWith("/") ||
     relativePath.startsWith("//")
   ) {
-    throw new TypeError("邮件 API 直达链接格式无效。");
+    throw invalidDirectLinkError();
   }
 
   let base;
@@ -63,7 +69,7 @@ export function buildOTPDirectLink(relativePath, origin = globalThis.location?.o
     base = new URL(origin);
     target = new URL(relativePath, `${base.origin}/`);
   } catch {
-    throw new TypeError("邮件 API 直达链接格式无效。");
+    throw invalidDirectLinkError();
   }
 
   if (
@@ -74,7 +80,7 @@ export function buildOTPDirectLink(relativePath, origin = globalThis.location?.o
     target.pathname !== OTP_PATH ||
     target.hash
   ) {
-    throw new TypeError("邮件 API 直达链接格式无效。");
+    throw invalidDirectLinkError();
   }
 
   const queryKeys = [...target.searchParams.keys()];
@@ -85,7 +91,7 @@ export function buildOTPDirectLink(relativePath, origin = globalThis.location?.o
     tokens.length !== 1 ||
     !tokens[0]
   ) {
-    throw new TypeError("邮件 API 直达链接格式无效。");
+    throw invalidDirectLinkError();
   }
 
   return target.href;

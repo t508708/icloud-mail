@@ -88,8 +88,19 @@ type SessionCipher interface {
 	DecryptAppleSession(string) (string, error)
 }
 
+// AccountBoundSessionCipher binds session ciphertext to its current login owner
+// and channel. A binding failure must never retry through the legacy cipher.
+type AccountBoundSessionCipher interface {
+	EncryptAppleSessionForAccount(int64, string, string, string) (string, error)
+	DecryptAppleSessionForAccount(int64, string, string, string) (string, error)
+}
+
 type PendingAPIKeyCipher interface {
 	EncryptPendingAliasAPIKey(string) (string, error)
+}
+
+type HMEIntentAPIKeyCipher interface {
+	EncryptHMEIntentAPIKey(int64, string) (string, error)
 }
 
 type AppleClient interface {
@@ -150,30 +161,41 @@ type AuthResult struct {
 	Verification *WebVerificationInfo
 }
 
-// WebVerificationInfo exposes only method and opaque phone choices, never a number.
+// WebVerificationInfo exposes only public delivery metadata. Web trusted-device
+// flows use "device"; the coordinator also accepts the "trusted_device" alias.
 type WebVerificationInfo struct {
-	Method            string                 `json:"method"`
-	Sent              bool                   `json:"sent"`
-	PhoneID           int64                  `json:"phone_id"`
-	Phones            []WebVerificationPhone `json:"phones"`
-	RequestAfter      *time.Time             `json:"request_after,omitempty"`
-	DiscoveryStatus   int                    `json:"discovery_status,omitempty"`
-	DeliveryStatus    int                    `json:"delivery_status,omitempty"`
-	DeliveryWarning   string                 `json:"delivery_warning,omitempty"`
-	OptionsSource     string                 `json:"options_source,omitempty"`
-	PhoneListPresent  bool                   `json:"phone_list_present"`
-	RawPhoneCount     int                    `json:"raw_phone_count"`
-	InvalidPhoneCount int                    `json:"invalid_phone_count"`
-	SMSHidden         bool                   `json:"sms_hidden"`
-	AutomaticSMS      bool                   `json:"automatic_sms"`
+	Method             string                 `json:"method"`
+	Sent               bool                   `json:"sent"`
+	PhoneID            int64                  `json:"phone_id"`
+	SelectedPhoneID    int64                  `json:"selected_phone_id"`
+	Phones             []WebVerificationPhone `json:"phones"`
+	TrustedPhones      []WebVerificationPhone `json:"trusted_phones"`
+	LocalCodeEligible  bool                   `json:"local_code_eligible"`
+	RequestAfter       *time.Time             `json:"request_after"`
+	DiscoveryStatus    int                    `json:"discovery_status,omitempty"`
+	DeliveryStatus     int                    `json:"delivery_status,omitempty"`
+	DeliveryWarning    string                 `json:"delivery_warning,omitempty"`
+	OptionsSource      string                 `json:"options_source,omitempty"`
+	PhoneListPresent   bool                   `json:"phone_list_present"`
+	RawPhoneCount      int                    `json:"raw_phone_count"`
+	InvalidPhoneCount  int                    `json:"invalid_phone_count"`
+	SMSHidden          bool                   `json:"sms_hidden"`
+	AutomaticSMS       bool                   `json:"automatic_sms"`
+	TrustedDeviceCount int                    `json:"trusted_device_count"`
+	NoTrustedDevices   bool                   `json:"no_trusted_devices"`
+	TrustedDeviceNames []string               `json:"trusted_device_names"`
+	VerificationOwner  string                 `json:"verification_owner"`
 }
 
 type WebVerificationPhone struct {
-	ID    int64  `json:"id"`
-	Label string `json:"label"`
+	ID            int64  `json:"id"`
+	Label         string `json:"label"`
+	Number        string `json:"number"`
+	LastTwoDigits string `json:"last_two_digits"`
 }
 
 type SyncSummary struct {
+	DirectorySource       string
 	Total                 int
 	CreatedCount          int
 	ExistingCount         int
@@ -192,7 +214,8 @@ type CreatedAlias struct {
 }
 
 type SyncResult struct {
-	Summary SyncSummary
-	Created []CreatedAlias
-	Session SessionInfo
+	DirectorySource string `json:"directory_source"`
+	Summary         SyncSummary
+	Created         []CreatedAlias
+	Session         SessionInfo
 }

@@ -1,0 +1,248 @@
+/* Ensure Element Plus lazy-loaded tab containers and panels with inner sticky headers never clip or trap sticky toolbars */
+.el-tabs > .el-tabs__content,
+.pool-page .el-tabs__content,
+.data-panel:has(> .list-sticky-toolbar),
+.tasks-panel {
+  overflow: visible !important;
+}
+
+.list-sticky-toolbar {
+  position: sticky;
+  top: 66px;
+  z-index: 8;
+  background: var(--lg-control-bg, var(--surface));
+  border: 1px solid var(--lg-control-rim, var(--lg-row-border, var(--border)));
+  border-radius: var(--lg-radius-md, 16px);
+  box-shadow: var(--lg-control-shadow, var(--control-shadow));
+  -webkit-backdrop-filter: blur(12px) saturate(172%);
+  backdrop-filter: blur(12px) saturate(172%);
+  transition: border-color 0.18s ease, background-color 0.18s ease;
+}
+
+/* Unified anti-bleed sticky toolbar & dynamic topbar offset across all list views */
+:is(.admin-shell, body) .list-sticky-toolbar {
+  top: var(--admin-topbar-sticky-offset, 66px);
+  z-index: 24;
+  background: var(--lg-sticky-toolbar-bg, var(--lg-topbar-bg, var(--surface))) !important;
+  border-color: var(--lg-topbar-rim, var(--lg-control-rim, var(--border))) !important;
+  -webkit-backdrop-filter: blur(22px) saturate(175%);
+  backdrop-filter: blur(22px) saturate(175%);
+}
+
+html:is([data-lg-quality="lite"], [data-lg-quality="minimal"]) :is(.admin-shell, body) .list-sticky-toolbar,
+html[data-lg-reduced-transparency="1"] :is(.admin-shell, body) .list-sticky-toolbar {
+  background: var(--surface) !important;
+  border-color: var(--border) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+:where(.admin-content) [id] {
+  scroll-margin-top: calc(var(--admin-topbar-sticky-offset, 72px) + 16px);
+}
+
+.list-sort-bar {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.list-sort-bar__label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.pool-table-viewport {
+  position: relative;
+  z-index: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pool-table-viewport :deep(.el-table),
+.pool-table-viewport .el-table {
+  flex: 0 1 auto;
+}
+
+.pool-table-viewport :deep(.el-table__header-wrapper),
+.pool-table-viewport .el-table__header-wrapper {
+  position: relative;
+  z-index: 3;
+}
+
+/* Wave 10 unified multi-badge & multi-action table cell layout standards */
+.list-identity-row {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.list-identity-row > strong,
+.list-identity-row .accounts-expand-name-btn > strong {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.list-identity-row .el-tag {
+  flex: 0 0 auto;
+  min-height: 20px;
+  height: auto;
+  padding: 0 7px;
+  line-height: 18px;
+}
+
+.list-identity-subline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.list-identity-subline .el-tag {
+  flex: 0 0 auto;
+  min-height: 18px;
+  height: auto;
+  padding: 0 6px;
+  line-height: 16px;
+}
+
+.list-status-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+  width: 100%;
+}
+
+.list-status-cell--end {
+  align-items: flex-end;
+}
+
+.list-badge-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 6px;
+  min-width: 0;
+  max-width: 100%;
+  line-height: 1.25;
+}
+
+.list-status-cell--end .list-badge-group {
+  justify-content: flex-end;
+}
+
+.list-badge-group .el-tag.el-tag {
+  max-width: 100%;
+  min-height: 22px;
+  height: auto;
+  padding: 1px 8px;
+  line-height: 18px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.list-badge-group .sync-status {
+  display: inline-flex;
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+
+.list-status-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--lg-row-border, var(--border));
+  background: var(--lg-chip-glass-bg, var(--surface-subtle));
+  box-shadow: var(--lg-badge-gloss, inset 0 1px 0 rgba(255, 255, 255, 0.32));
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.list-status-pill--healthy {
+  color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 28%, var(--border));
+  background: color-mix(in srgb, var(--success) 10%, transparent);
+}
+
+.list-status-pill--expiring,
+.list-status-pill--throttled {
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 32%, var(--border));
+  background: color-mix(in srgb, var(--warning) 11%, transparent);
+}
+
+.list-status-pill--auth_invalid {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 32%, var(--border));
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+
+.list-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px 10px;
+  width: 100%;
+  min-width: 0;
+  padding-right: 2px;
+}
+
+.list-row-actions--start {
+  justify-content: flex-start;
+  padding-right: 0;
+}
+
+.list-row-actions > .el-button + .el-button {
+  margin-left: 0 !important;
+}
+
+:where(.el-table, .el-table-v2, .virtual-data-table) .el-button.is-link {
+  min-height: 24px;
+  height: auto;
+  padding: 2px 6px;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+:where(.el-table, .el-table-v2, .virtual-data-table) .list-row-actions > .el-button:not(.is-link) {
+  min-height: 26px;
+  white-space: nowrap;
+}
+
+@media (max-width: 768px) {
+  .list-sticky-toolbar,
+  :is(.admin-shell, body) .list-sticky-toolbar {
+    top: var(--admin-topbar-sticky-offset, 58px);
+  }
+}
+
+@media (max-height: 700px) {
+  .list-sticky-toolbar,
+  :is(.admin-shell, body) .list-sticky-toolbar {
+    position: static;
+  }
+}

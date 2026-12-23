@@ -1,0 +1,436 @@
+/* Wave 17m: 全站选中态液态玻璃统一、通透默认按钮、子页面遗漏容器覆盖与无障碍降级
+ * 严格遵循单层光学纪律：独立卡片允许轻柔 backdrop-filter，内嵌子块使用通透玻璃 tint + 菲涅尔边光，不叠多层模糊；
+ * 零 SVG 滤镜引用、零蒙版合成、零多层百分比径向渐变，确保桌面与 iPhone WebView 双端一致通透。 */
+
+/* 1. 通透液态玻璃默认按钮 & Plain 按钮（工作区 + 弹窗 + 抽屉全覆盖；严格排除禁用态） */
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-button--default:not(.is-text):not(.is-link):not(:disabled):not(.is-disabled),
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-button.is-plain:not(.el-button--primary):not(.el-button--danger):not(.el-button--success):not(.el-button--warning):not(:disabled):not(.is-disabled) {
+  background: var(--lg-control-bg);
+  border-color: var(--lg-control-rim);
+  color: var(--text);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 4px 12px rgba(15, 23, 42, 0.06);
+}
+
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-button--default:not(.is-text):not(.is-link):hover:not(:disabled):not(.is-disabled),
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-button.is-plain:not(.el-button--primary):not(.el-button--danger):not(.el-button--success):not(.el-button--warning):hover:not(:disabled):not(.is-disabled) {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.88) 0%, rgba(232, 243, 255, 0.76) 100%);
+  border-color: rgba(59, 130, 246, 0.42);
+  color: var(--primary-dark);
+}
+
+html:is(.dark, [data-theme="dark"]) :is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-button--default:not(.is-text):not(.is-link):not(:disabled):not(.is-disabled),
+html:is(.dark, [data-theme="dark"]) :is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-button.is-plain:not(.el-button--primary):not(.el-button--danger):not(.el-button--success):not(.el-button--warning):not(:disabled):not(.is-disabled) {
+  background: var(--lg-control-bg);
+  border-color: var(--lg-control-rim);
+  color: var(--text);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 6px 16px rgba(2, 6, 15, 0.30);
+}
+
+html:is(.dark, [data-theme="dark"]) :is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-button--default:not(.is-text):not(.is-link):hover:not(:disabled):not(.is-disabled),
+html:is(.dark, [data-theme="dark"]) :is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-button.is-plain:not(.el-button--primary):not(.el-button--danger):not(.el-button--success):not(.el-button--warning):hover:not(:disabled):not(.is-disabled) {
+  background: linear-gradient(180deg, rgba(36, 58, 98, 0.86) 0%, rgba(22, 38, 68, 0.78) 100%);
+  border-color: rgba(147, 197, 253, 0.50);
+  color: #e0f2fe;
+}
+
+/* 1.1 全站禁用按钮统一标准（双主题去饱和灰态 + 弱边框 + 无高光阴影 + not-allowed，保留 .is-loading 正常反馈，不触碰玻璃容器材质） */
+:is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading):not(.is-text):not(.is-link),
+:is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading):not(.is-text):not(.is-link):is(:hover, :focus, :active) {
+  --el-button-disabled-bg-color: rgba(148, 163, 184, 0.16);
+  --el-button-disabled-border-color: rgba(100, 116, 139, 0.28);
+  --el-button-disabled-text-color: rgba(71, 85, 105, 0.56);
+  background: rgba(148, 163, 184, 0.16) !important;
+  border-color: rgba(100, 116, 139, 0.28) !important;
+  color: rgba(71, 85, 105, 0.56) !important;
+  box-shadow: none !important;
+  text-shadow: none !important;
+  opacity: 0.78;
+  cursor: not-allowed !important;
+  transform: none !important;
+}
+
+:is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info):not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled):not(.is-loading),
+:is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info):not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled):not(.is-loading):is(:hover, :focus, :active) {
+  --el-button-disabled-bg-color: rgba(148, 163, 184, 0.22);
+  --el-button-disabled-border-color: rgba(100, 116, 139, 0.32);
+  --el-button-disabled-text-color: rgba(71, 85, 105, 0.64);
+  background: rgba(148, 163, 184, 0.22) !important;
+  border-color: rgba(100, 116, 139, 0.32) !important;
+  color: rgba(71, 85, 105, 0.64) !important;
+  box-shadow: none !important;
+  opacity: 0.78;
+}
+
+:is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.is-text, .is-link):is(:disabled, .is-disabled):not(.is-loading),
+:is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.is-text, .is-link):is(:disabled, .is-disabled):not(.is-loading):is(:hover, :focus, :active) {
+  color: rgba(100, 116, 139, 0.50) !important;
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  cursor: not-allowed !important;
+  transform: none !important;
+}
+
+html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading):not(.is-text):not(.is-link),
+html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading):not(.is-text):not(.is-link):is(:hover, :focus, :active) {
+  --el-button-disabled-bg-color: rgba(148, 163, 184, 0.11);
+  --el-button-disabled-border-color: rgba(148, 163, 184, 0.22);
+  --el-button-disabled-text-color: rgba(148, 163, 184, 0.48);
+  background: rgba(148, 163, 184, 0.11) !important;
+  border-color: rgba(148, 163, 184, 0.22) !important;
+  color: rgba(148, 163, 184, 0.48) !important;
+  box-shadow: none !important;
+  opacity: 0.76;
+}
+
+html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info):not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled):not(.is-loading),
+html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info):not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled):not(.is-loading):is(:hover, :focus, :active) {
+  --el-button-disabled-bg-color: rgba(148, 163, 184, 0.15);
+  --el-button-disabled-border-color: rgba(148, 163, 184, 0.25);
+  --el-button-disabled-text-color: rgba(148, 163, 184, 0.54);
+  background: rgba(148, 163, 184, 0.15) !important;
+  border-color: rgba(148, 163, 184, 0.25) !important;
+  color: rgba(148, 163, 184, 0.54) !important;
+  box-shadow: none !important;
+  opacity: 0.76;
+}
+
+html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.is-text, .is-link):is(:disabled, .is-disabled):not(.is-loading),
+html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.is-text, .is-link):is(:disabled, .is-disabled):not(.is-loading):is(:hover, :focus, :active) {
+  color: rgba(148, 163, 184, 0.44) !important;
+}
+
+:is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading)::after {
+  opacity: 0 !important;
+}
+
+/* 2. 全站 8 大类「被选中态」统一液态玻璃覆盖 */
+
+/* 2.1 侧栏活跃项与徽标 */
+.admin-nav__badge--active {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.62) 0%, rgba(219, 234, 254, 0.46) 100%);
+  border: 1px solid rgba(59, 130, 246, 0.28);
+  color: var(--lg-selected-text);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+html:is(.dark, [data-theme="dark"]) .admin-nav__badge--active {
+  background: linear-gradient(180deg, rgba(96, 165, 250, 0.34) 0%, rgba(37, 99, 235, 0.24) 100%);
+  border-color: rgba(147, 197, 253, 0.42);
+  color: #eff6ff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+/* 2.2 Tabs 选中项（主页面 + 弹窗 + 抽屉 + 账号详情子工作区；挂 .lg-segmented__btn 的由唯一水滴滑块承载） */
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-tabs__item.is-active,
+.detail-workspace-nav__tab.is-active:not(.lg-segmented__btn) {
+  background: var(--lg-selected-bg) !important;
+  border: 1px solid var(--lg-selected-border) !important;
+  color: var(--lg-selected-text) !important;
+  box-shadow: var(--lg-selected-shadow) !important;
+  border-radius: 10px;
+}
+
+/* 2.3 分段控件 / RadioButton / 收件箱分段选中态（.lg-segmented__thumb 由 tokens-2026.css 液滴 ::before 单一源头呈现） */
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-segmented__item-selected,
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-radio-button__original-radio:checked + .el-radio-button__inner,
+.inbox-segmented__btn.is-active:not(.lg-segmented__btn) {
+  background: var(--lg-selected-bg) !important;
+  border-color: var(--lg-selected-border) !important;
+  color: var(--lg-selected-text) !important;
+  box-shadow: var(--lg-selected-shadow) !important;
+}
+
+/* 2.4 全站 18+ 处筛选胶囊、流程步进、状态瓦片与可点击选中卡片 */
+:is(
+  .cap-filter-pill,
+  .health-pill,
+  .roi-pill,
+  .tasks-pill,
+  .batch-pill,
+  .pacing-pill,
+  .inbox-recent-chip,
+  .journey-msg-chip,
+  .intent-chip-btn,
+  .intent-lang-btn,
+  .billing-period-btn,
+  .icloud-plus-panel__plan-card,
+  .family-summary-card--interactive,
+  .sortable-column-header.is-pill
+).is-active,
+:is(
+  .wizard-step-pill,
+  .intent-service-tile,
+  .sla-state-tile
+).is-selected,
+.apple-connection-panel__channel.is-channel-focused,
+.topbar-batch-pill--active {
+  background: var(--lg-selected-bg) !important;
+  border-color: var(--lg-selected-border) !important;
+  color: var(--lg-selected-text) !important;
+  box-shadow: var(--lg-selected-shadow) !important;
+}
+
+/* 2.5 表格选中行 / 高亮行 / VirtualDataTable 选中行（含左右固定列） */
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table {
+  --el-table-current-row-bg-color: transparent;
+}
+
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table__body tr.current-row > td.el-table__cell,
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table__body tr.is-highlighted-client > td.el-table__cell {
+  background: var(--lg-table-row-selected-bg) !important;
+  box-shadow: inset 0 1px 0 var(--lg-selected-border), inset 0 -1px 0 var(--lg-selected-border);
+}
+
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table__body tr.current-row > td.el-table-fixed-column--left,
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table__body tr.current-row > td.el-table-fixed-column--right,
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table__body tr.is-highlighted-client > td.el-table-fixed-column--left,
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table__body tr.is-highlighted-client > td.el-table-fixed-column--right {
+  background: var(--lg-table-fixed-cell-selected-bg) !important;
+}
+
+.virtual-data-table :is(.is-selected, .is-current, [aria-selected="true"]) {
+  background: var(--lg-table-row-selected-bg) !important;
+  border-color: var(--lg-selected-border) !important;
+  box-shadow: inset 0 1px 0 var(--lg-selected-border);
+}
+
+/* 2.6 收件箱选中邮件 & 受信任设备选中账号 */
+.inbox-message-card.is-selected,
+.td-account-pill.is-active {
+  background: var(--lg-selected-bg) !important;
+  border-color: var(--lg-selected-border) !important;
+  color: var(--lg-selected-text) !important;
+  box-shadow: var(--lg-selected-shadow) !important;
+}
+
+/* 2.7 下拉菜单与顶栏外观/强度菜单选中项 */
+.el-select-dropdown__item.is-selected,
+.el-dropdown-menu__item[aria-current="true"],
+.el-dropdown-menu__item.is-active {
+  background: var(--lg-selected-bg) !important;
+  color: var(--lg-selected-text) !important;
+  border-radius: 9px;
+  box-shadow: inset 0 0 0 1px var(--lg-selected-border), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+}
+
+/* 2.8 全部分页器当前页码（列表/任务/全局收件箱/通用分页） */
+:is(.list-pagination, .tasks-pagination, .inbox-global-panel__pager, .el-pagination) .el-pager li.is-active {
+  background: var(--lg-selected-bg) !important;
+  border: 1px solid var(--lg-selected-border) !important;
+  color: var(--lg-selected-text) !important;
+  box-shadow: var(--lg-selected-shadow) !important;
+  border-radius: 10px;
+}
+
+/* 3. 全站 40+ 遗漏子页面、弹窗与抽屉实心容器液态玻璃覆盖 */
+
+/* 3.1 独立外层卡片（允许单层硬件毛玻璃 + 菲涅尔边光） */
+:is(.td-card, .egress-panel, .lglab-shell, .journey-card, .wizard-progress-card) {
+  background: var(--lg-surface-1, var(--lg-control-bg));
+  border: 1px solid var(--lg-rim-outer, var(--lg-control-rim));
+  box-shadow: var(--lg-shadow-1, var(--glass-shadow));
+  backdrop-filter: blur(14px) saturate(162%);
+  -webkit-backdrop-filter: blur(14px) saturate(162%);
+}
+
+html:is(.dark, [data-theme="dark"]) :is(.td-card, .egress-panel, .lglab-shell, .journey-card, .wizard-progress-card) {
+  background: var(--lg-surface-1, var(--lg-control-bg));
+  border-color: var(--lg-rim-outer, var(--lg-control-rim));
+}
+
+/* 3.2 内嵌容器 / 信息条 / 代码盒 / 子行（单层纪律：通透玻璃 tint + 顶高光，不叠加次级 blur） */
+:is(
+  /* 邮箱池 */
+  .intent-code-panel,
+  .pool-lease-summary,
+  .pool-concentration-bar,
+  .pool-project-chip,
+  .sandbox-pane,
+  .sandbox-sig-box,
+  .sandbox-code,
+  .billing-empty,
+  .webhook-kpi-pill,
+  /* 账号列表与详情 */
+  .roi-row,
+  .accounts-count-pill,
+  .cap-filter-pill,
+  .account-alias-search,
+  .account-detail-portal-link,
+  .account-paused-notice,
+  .status-strip__badge,
+  .status-strip__pill,
+  .forwarding-panel__box,
+  .apple-connection-panel__auto-card,
+  .apple-family-panel__mutations,
+  .apple-family-panel__snapshot,
+  .apple-family-panel__member-row,
+  .apple-family-panel__metrics > div,
+  .apple-family-panel__invitations,
+  .apple-family-panel__invitation-row,
+  .apple-family-panel__empty,
+  .icloud-plus-panel__section,
+  .icloud-plus-panel__attempt-row,
+  .mailbox-route-summary,
+  .onboard-advanced,
+  .proxy-card--compact,
+  /* 受信任设备 */
+  .td-code-stage,
+  .td-pairing-banner,
+  .td-page__empty,
+  .td-mobile-switcher-toggle,
+  .td-vault-form,
+  .td-vault-row,
+  .td-vault-card__rbac-note,
+  .td-vault-card__value-row,
+  .td-vault-card__degraded,
+  .td-vault-card__empty,
+  .td-posture-card__degraded,
+  .doctor-layer,
+  .doctor-formula,
+  /* 收件箱 */
+  .inbox-pane-header,
+  .inbox-view-toolbar,
+  .inbox-segmented,
+  .inbox-otp-banner__code,
+  .inbox-attachment-pill,
+  .inbox-global-remark,
+  .inbox-global-account-btn,
+  .inbox-recent-chip,
+  .journey-stage-row,
+  .journey-msg-chip,
+  /* 观测 / 安全 / 任务 / 验证 / 记录 / 登录 */
+  .pacing-pill,
+  .cutover-step,
+  .cutover-advanced,
+  .wizard-code-box,
+  .wizard-rollback-box,
+  .challenges-inbox-view__toolbar,
+  .sync-count-pill,
+  .audit-count-pill,
+  .login-panel .el-alert
+) {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.54) 0%, rgba(238, 246, 255, 0.40) 100%);
+  border-color: rgba(132, 174, 230, 0.34);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72);
+}
+
+.billing-table th {
+  background: var(--lg-table-head-bg);
+  border-bottom-color: var(--lg-table-head-rim);
+}
+
+html:is(.dark, [data-theme="dark"]) :is(
+  .intent-code-panel,
+  .pool-lease-summary,
+  .pool-concentration-bar,
+  .pool-project-chip,
+  .sandbox-pane,
+  .sandbox-sig-box,
+  .sandbox-code,
+  .billing-empty,
+  .webhook-kpi-pill,
+  .roi-row,
+  .accounts-count-pill,
+  .cap-filter-pill,
+  .account-alias-search,
+  .account-detail-portal-link,
+  .account-paused-notice,
+  .status-strip__badge,
+  .status-strip__pill,
+  .forwarding-panel__box,
+  .apple-connection-panel__auto-card,
+  .apple-family-panel__mutations,
+  .apple-family-panel__snapshot,
+  .apple-family-panel__member-row,
+  .apple-family-panel__metrics > div,
+  .apple-family-panel__invitations,
+  .apple-family-panel__invitation-row,
+  .apple-family-panel__empty,
+  .icloud-plus-panel__section,
+  .icloud-plus-panel__attempt-row,
+  .mailbox-route-summary,
+  .onboard-advanced,
+  .proxy-card--compact,
+  .td-code-stage,
+  .td-pairing-banner,
+  .td-page__empty,
+  .td-mobile-switcher-toggle,
+  .td-vault-form,
+  .td-vault-row,
+  .td-vault-card__rbac-note,
+  .td-vault-card__value-row,
+  .td-vault-card__degraded,
+  .td-vault-card__empty,
+  .td-posture-card__degraded,
+  .doctor-layer,
+  .doctor-formula,
+  .inbox-pane-header,
+  .inbox-view-toolbar,
+  .inbox-segmented,
+  .inbox-otp-banner__code,
+  .inbox-attachment-pill,
+  .inbox-global-remark,
+  .inbox-global-account-btn,
+  .inbox-recent-chip,
+  .journey-stage-row,
+  .journey-msg-chip,
+  .pacing-pill,
+  .cutover-step,
+  .cutover-advanced,
+  .wizard-code-box,
+  .wizard-rollback-box,
+  .challenges-inbox-view__toolbar,
+  .sync-count-pill,
+  .audit-count-pill,
+  .login-panel .el-alert
+) {
+  background: linear-gradient(180deg, rgba(24, 40, 72, 0.56) 0%, rgba(14, 24, 46, 0.44) 100%);
+  border-color: rgba(148, 197, 255, 0.24);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+/* 3.3 清透档（clear）下子容器同步更清透 */
+html[data-lg-intensity="clear"] :is(.td-card, .egress-panel, .lglab-shell, .journey-card, .wizard-progress-card) {
+  backdrop-filter: blur(8px) saturate(168%);
+  -webkit-backdrop-filter: blur(8px) saturate(168%);
+}
+
+/* 4. 无障碍兜底（减少透明度 / 高对比 / 强制色；lite 性能档保留清透静态玻璃，不再剥离为白板） */
+html[data-lg-reduced-transparency="1"] :is(.td-card, .egress-panel, .lglab-shell, .journey-card, .wizard-progress-card) {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: var(--surface) !important;
+  border-color: var(--border) !important;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :is(.td-card, .egress-panel, .lglab-shell, .journey-card, .wizard-progress-card) {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background: var(--surface) !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :is(.el-tabs__item.is-active, .detail-workspace-nav__tab.is-active, .inbox-message-card.is-selected, .td-account-pill.is-active) {
+    border-width: 1.5px !important;
+  }
+}
+
+@media (forced-colors: active) {
+  :is(
+    .td-card,
+    .egress-panel,
+    .lglab-shell,
+    .journey-card,
+    .wizard-progress-card,
+    .el-tabs__item.is-active,
+    .inbox-message-card.is-selected,
+    .td-account-pill.is-active
+  ) {
+    border: 1px solid CanvasText !important;
+    box-shadow: none !important;
+    forced-color-adjust: auto;
+  }
+}

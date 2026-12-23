@@ -4,6 +4,11 @@ services:
     image: ${ICLOUD_API_IMAGE:-ghcr.io/t508708/icloud-mail:latest}
     pull_policy: always
     restart: unless-stopped
+    logging: &service-logging
+      driver: json-file
+      options:
+        max-size: ${ICLOUD_API_LOG_MAX_SIZE:-20m}
+        max-file: ${ICLOUD_API_LOG_MAX_FILES:-5}
     stop_grace_period: 2m
     deploy:
       replicas: 1
@@ -13,19 +18,41 @@ services:
     ports:
       - "127.0.0.1:${ICLOUD_API_PORT:-8080}:8080"
       - "127.0.0.1:${ICLOUD_API_IMAPS_PORT:-1993}:1993"
-    environment:
+    environment: &icloud-api-environment
       GIN_MODE: release
       ICLOUD_API_ADDR: 0.0.0.0:8080
       ICLOUD_API_DATABASE_CONFIG_DIR: /run/icloud-api-database
       ICLOUD_API_INSTALLATION_STATE_DIR: /run/icloud-api-installation
-      ICLOUD_API_LEGACY_SQLITE: /app/legacy/icloud-api.db
       ICLOUD_API_WEB_ROOT: /app/web
       ICLOUD_API_MASTER_KEY: ${ICLOUD_API_MASTER_KEY:-}
-      ICLOUD_API_MASTER_KEY_FILE: /app/keys/master.key
+      ICLOUD_API_MASTER_KEY_FILE: ${ICLOUD_API_MASTER_KEY_FILE:-/app/keys/master.key}
+      ICLOUD_API_MASTER_KEY_RING: ${ICLOUD_API_MASTER_KEY_RING:-}
+      ICLOUD_API_MASTER_KEY_RING_FILE: ${ICLOUD_API_MASTER_KEY_RING_FILE:-}
+      ICLOUD_API_ACTIVE_KEY_ID: ${ICLOUD_API_ACTIVE_KEY_ID:-primary}
+      ICLOUD_API_ENABLE_V2_CRYPTO_WRITES: ${ICLOUD_API_ENABLE_V2_CRYPTO_WRITES:-false}
+      ICLOUD_API_REJECT_UNKEYED_TOKENS: ${ICLOUD_API_REJECT_UNKEYED_TOKENS:-false}
+      ICLOUD_API_STRICT_SECRET_PERMS: ${ICLOUD_API_STRICT_SECRET_PERMS:-false}
+      # Emergency legacy management API compatibility expires 2027-01-05.
+      ICLOUD_API_ENABLE_LEGACY_ADMIN_API_COMPAT: ${ICLOUD_API_ENABLE_LEGACY_ADMIN_API_COMPAT:-false}
+      # Read-only pickup endpoints serve archives when enforcement limits refreshes.
+      ICLOUD_API_PUBLIC_RATE_LIMIT_MODE: ${ICLOUD_API_PUBLIC_RATE_LIMIT_MODE:-enforce}
+      ICLOUD_API_PUBLIC_RATE_LIMIT_IP_PER_MIN: ${ICLOUD_API_PUBLIC_RATE_LIMIT_IP_PER_MIN:-120}
+      ICLOUD_API_PUBLIC_RATE_LIMIT_IP_BURST: ${ICLOUD_API_PUBLIC_RATE_LIMIT_IP_BURST:-40}
+      ICLOUD_API_PUBLIC_RATE_LIMIT_KEY_PER_MIN: ${ICLOUD_API_PUBLIC_RATE_LIMIT_KEY_PER_MIN:-60}
+      ICLOUD_API_PUBLIC_RATE_LIMIT_KEY_BURST: ${ICLOUD_API_PUBLIC_RATE_LIMIT_KEY_BURST:-20}
       ICLOUD_API_ADMIN_PATH_FILE: /app/keys/admin-path
       ICLOUD_API_ADMIN_PATH: ${ICLOUD_API_ADMIN_PATH:-}
       ICLOUD_API_MAIL_CONTENT_DIR: /app/mail-archive
       ICLOUD_API_MAIL_CONTENT_LIMIT_BYTES: ${ICLOUD_API_MAIL_CONTENT_LIMIT_BYTES:-10737418240}
+      ICLOUD_API_MAIL_CONTENT_RETENTION_DAYS: ${ICLOUD_API_MAIL_CONTENT_RETENTION_DAYS:-0}
+      ICLOUD_API_LOG_LEVEL: ${ICLOUD_API_LOG_LEVEL:-info}
+      ICLOUD_API_METRICS_BEARER_TOKEN: ${ICLOUD_API_METRICS_BEARER_TOKEN:-}
+      ICLOUD_DB_SLOW_QUERY_MS: ${ICLOUD_DB_SLOW_QUERY_MS:-500}
+      ICLOUD_API_DB_MAX_OPEN_CONNS: ${ICLOUD_API_DB_MAX_OPEN_CONNS:-}
+      ICLOUD_API_READ_HEADER_TIMEOUT: ${ICLOUD_API_READ_HEADER_TIMEOUT:-5s}
+      ICLOUD_API_READ_TIMEOUT: ${ICLOUD_API_READ_TIMEOUT:-20s}
+      ICLOUD_API_WRITE_TIMEOUT: ${ICLOUD_API_WRITE_TIMEOUT:-}
+      ICLOUD_API_IDLE_TIMEOUT: ${ICLOUD_API_IDLE_TIMEOUT:-60s}
       ICLOUD_API_PUBLIC_IMAP_ADDR: 0.0.0.0:1993
       ICLOUD_API_PUBLIC_IMAP_SERVER_NAME: ${ICLOUD_API_PUBLIC_IMAP_SERVER_NAME:-localhost}
       ICLOUD_API_PUBLIC_IMAP_TLS_CERT_FILE: ${ICLOUD_API_PUBLIC_IMAP_TLS_CERT_FILE:-}
@@ -40,17 +67,34 @@ services:
       ICLOUD_API_MAIL_ON_DEMAND_ONLY: ${ICLOUD_API_MAIL_ON_DEMAND_ONLY:-true}
       ICLOUD_API_IMAP_FALLBACK_INTERVAL: ${ICLOUD_API_IMAP_FALLBACK_INTERVAL:-15m}
       ICLOUD_API_IMAP_TIMEOUT: ${ICLOUD_API_IMAP_TIMEOUT:-8s}
+      ICLOUD_API_ANISETTE_SERVERS: ${ICLOUD_API_ANISETTE_SERVERS:-}
+      ICLOUD_API_APPLE_TLS_PROFILE: ${ICLOUD_API_APPLE_TLS_PROFILE:-apple_safari}
+      ICLOUD_API_DEVICE_SIDECAR_URL: ${ICLOUD_API_DEVICE_SIDECAR_URL:-}
+      ICLOUD_API_DEVICE_SIDECAR_TOKEN: ${ICLOUD_API_DEVICE_SIDECAR_TOKEN:-}
+      ICLOUD_API_DEVICE_SIDECAR_NODES: ${ICLOUD_API_DEVICE_SIDECAR_NODES:-}
+      ICLOUD_API_DEVICE_SIDECAR_EGRESS_GROUPS: ${ICLOUD_API_DEVICE_SIDECAR_EGRESS_GROUPS:-}
+      ICLOUD_API_NATIVE_BREAKER_THRESHOLD: ${ICLOUD_API_NATIVE_BREAKER_THRESHOLD:-5}
+      ICLOUD_API_NATIVE_BREAKER_WINDOW: ${ICLOUD_API_NATIVE_BREAKER_WINDOW:-5m}
+      ICLOUD_API_FAMILY_CACHE_TTL: ${ICLOUD_API_FAMILY_CACHE_TTL:-15m}
+      ICLOUD_FAMILY_NAME_REPAIRS: ${ICLOUD_FAMILY_NAME_REPAIRS:-}
+      ICLOUD_API_NATIVE_TIMEOUT: ${ICLOUD_API_NATIVE_TIMEOUT:-30s}
+      ICLOUD_API_CODE_REPLAY_WINDOW: ${ICLOUD_API_CODE_REPLAY_WINDOW:-90s}
+      ICLOUD_API_LOCAL_CODE_POLL_INTERVAL: ${ICLOUD_API_LOCAL_CODE_POLL_INTERVAL:-2s}
+      ICLOUD_API_DEVICE_RUNTIME_MODE: ${ICLOUD_API_DEVICE_RUNTIME_MODE:-embedded}
+      ICLOUD_API_DEVICE_RUNTIME_URL: ${ICLOUD_API_DEVICE_RUNTIME_URL:-http://apple-device-runtime:8091}
+      ICLOUD_API_DEVICE_RUNTIME_TOKEN: ${ICLOUD_API_DEVICE_RUNTIME_TOKEN:-}
       # Per-account full sync deadline; keep it at least twice IMAP_TIMEOUT.
       ICLOUD_API_SYNC_TIMEOUT: ${ICLOUD_API_SYNC_TIMEOUT:-70s}
       ICLOUD_API_SYNC_CONCURRENCY: ${ICLOUD_API_SYNC_CONCURRENCY:-3}
       ICLOUD_API_SHUTDOWN_TIMEOUT: ${ICLOUD_API_SHUTDOWN_TIMEOUT:-110s}
       ICLOUD_API_MAX_MESSAGE_BYTES: ${ICLOUD_API_MAX_MESSAGE_BYTES:-104857600}
       ICLOUD_API_MAX_BODY_BYTES: ${ICLOUD_API_MAX_BODY_BYTES:-524288}
+      ICLOUD_API_OTP_MAX_AGE_SECONDS: ${ICLOUD_API_OTP_MAX_AGE_SECONDS:-1800}
       ICLOUD_API_OTP_RETURN_LAST_ONLY: ${ICLOUD_API_OTP_RETURN_LAST_ONLY:-false}
       ICLOUD_API_OTP_RETURN_LATEST_ONLY: ${ICLOUD_API_OTP_RETURN_LATEST_ONLY:-}
       ICLOUD_API_ALLOW_WEAK_RECIPIENT_HEADERS: ${ICLOUD_API_ALLOW_WEAK_RECIPIENT_HEADERS:-false}
       # The port is published on host loopback only. Trust the Docker bridge so
-      # the 1Panel proxy's X-Forwarded-For value can restore the client IP.
+      # your reverse proxy's X-Forwarded-For value can restore the client IP.
       # Override this with the exact bridge gateway or CIDR when known.
       ICLOUD_API_TRUSTED_PROXIES: ${ICLOUD_API_TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       TZ: ${TZ:-Asia/Shanghai}
@@ -58,7 +102,6 @@ services:
       - postgres_socket:/var/run/postgresql:ro
       - postgres_config:/run/icloud-api-database:ro
       - installation_state:/run/icloud-api-installation
-      - icloud_api_data:/app/legacy:ro
       - icloud_api_keys:/app/keys
       - icloud_api_mail_archive:/app/mail-archive
     read_only: true
@@ -75,7 +118,40 @@ services:
       retries: 3
       start_period: 10s
 
+  apple-device-runtime:
+    logging: *service-logging
+    profiles: [device-runtime]
+    image: ${ICLOUD_API_IMAGE:-ghcr.io/t508708/icloud-mail:latest}
+    pull_policy: always
+    restart: unless-stopped
+    stop_grace_period: 2m
+    depends_on:
+      icloud-api:
+        condition: service_healthy
+    environment:
+      <<: *icloud-api-environment
+      ICLOUD_API_DEVICE_RUNTIME_MODE: worker
+      ICLOUD_API_DEVICE_RUNTIME_ADDR: 0.0.0.0:8091
+    volumes:
+      - postgres_socket:/var/run/postgresql:ro
+      - postgres_config:/run/icloud-api-database:ro
+      - icloud_api_keys:/app/keys:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null --header=\"X-Apple-Runtime-Token: $$ICLOUD_API_DEVICE_RUNTIME_TOKEN\" http://127.0.0.1:8091/internal/apple-runtime/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
   postgres:
+    logging: *service-logging
     image: ${ICLOUD_API_POSTGRES_IMAGE:-ghcr.io/t508708/icloud-mail-postgres:latest}
     pull_policy: always
     restart: unless-stopped
@@ -95,6 +171,8 @@ services:
       - listen_addresses=
       - -c
       - unix_socket_directories=/var/run/postgresql
+      - -c
+      - idle_in_transaction_session_timeout=60s
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - postgres_socket:/var/run/postgresql
@@ -112,6 +190,5 @@ volumes:
   postgres_socket:
   postgres_config:
   installation_state:
-  icloud_api_data:
   icloud_api_keys:
   icloud_api_mail_archive:

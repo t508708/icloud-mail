@@ -2,13 +2,11 @@ package mail
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"sort"
 
 	imapv2 "github.com/emersion/go-imap/v2"
-	imapclientv2 "github.com/emersion/go-imap/v2/imapclient"
 
 	"icloud-api/internal/domain"
 )
@@ -32,7 +30,7 @@ func (f *Fetcher) MarkSeen(
 	password string,
 	expectedUIDValidity uint32,
 	uids []uint32,
-) error {
+) (retErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -46,20 +44,19 @@ func (f *Fetcher) MarkSeen(
 	if expectedUIDValidity == 0 {
 		return fmt.Errorf("%w: expected UIDVALIDITY is zero", ErrInvalidIMAPConfig)
 	}
-	if err := validateIMAPAccount(account, password); err != nil {
-		return err
-	}
-
 	settings := f.settings()
-	settings, err = f.accountSettings(account, settings)
+	account, settings, err = f.resolveIMAPSettings(ctx, account, password, settings)
 	if err != nil {
 		return err
+	}
+	if settings.nativeAuth != nil {
+		defer func() { retErr = redactNativeError(retErr, settings.nativeSensitive.list()...) }()
 	}
 	host, address, username, err := accountEndpoint(account)
 	if err != nil {
 		return err
 	}
-	client, err := dialSeenIMAP(ctx, address, host, settings)
+	client, _, release, err := acquireArchiveConnection(ctx, account.ID, address, host, username, password, settings)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -67,28 +64,7 @@ func (f *Fetcher) MarkSeen(
 		return fmt.Errorf("connect IMAP %s to mark messages seen: %w", address, err)
 	}
 
-	stopCancellation := make(chan struct{})
-	cancellationStopped := make(chan struct{})
-	go func() {
-		defer close(cancellationStopped)
-		select {
-		case <-ctx.Done():
-			_ = client.Close()
-		case <-stopCancellation:
-		}
-	}()
-	defer func() {
-		close(stopCancellation)
-		<-cancellationStopped
-		_ = client.Close()
-	}()
-
-	if err := client.Login(username, password).Wait(); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return fmt.Errorf("login IMAP account to mark messages seen: %w", err)
-	}
+	defer func() { release(retErr == nil) }()
 	mailbox, err := client.Select("INBOX", &imapv2.SelectOptions{ReadOnly: false}).Wait()
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -128,24 +104,6 @@ func (f *Fetcher) MarkSeen(
 		return fmt.Errorf("mark IMAP messages seen with UID STORE: %w", err)
 	}
 	return nil
-}
-
-// dialSeenIMAP keeps the write-side compatibility path independent from the
-// archive fetcher's connection implementation.
-func dialSeenIMAP(ctx context.Context, address, serverName string, settings fetchSettings) (*imapclientv2.Client, error) {
-	connection, err := settings.dialContext(ctx, address)
-	if err != nil {
-		return nil, err
-	}
-	tlsConfig := &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12}
-	tlsConnection := tls.Client(connection, tlsConfig)
-	handshakeContext, cancel := context.WithTimeout(ctx, settings.timeout)
-	defer cancel()
-	if err := tlsConnection.HandshakeContext(handshakeContext); err != nil {
-		_ = connection.Close()
-		return nil, err
-	}
-	return imapclientv2.New(tlsConnection, &imapclientv2.Options{WordDecoder: headerWordDecoder}), nil
 }
 
 func normalizeUIDs(uids []uint32) ([]uint32, error) {

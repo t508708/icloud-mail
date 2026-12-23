@@ -41,24 +41,26 @@ var (
 // a cursor is first created or UIDVALIDITY changes.
 type Fetcher struct {
 	IMAPTimeout time.Duration
+	// ProxyAccountDecrypt binds saved account proxy decryption to the owning account ID and field ("endpoint" or "upstream").
+	ProxyAccountDecrypt func(accountID int64, field, ciphertext string) (string, error)
 	// ProxyDecrypt is assigned at startup to decrypt saved account proxy endpoints.
 	ProxyDecrypt func(string) (string, error)
 	MaxAliases   int
 	// MaxCandidates bounds the recent UID window established on a reset.
-	MaxCandidates            int
-	MaxIncrementalCandidates int
-	MaxHeaderBytes           int
-	MaxMessageBytes          int
-	MaxBodyBytes             int
-	MaxParsedMessageBytes    int
-	ActiveRecentWindow       time.Duration
-	// Deprecated: active recovery uses ActiveRecentWindow and UID pagination,
-	// rather than truncating the whole window to a fixed message count.
-	ActiveRecentCandidates    int
+	MaxCandidates             int
+	MaxIncrementalCandidates  int
+	MaxHeaderBytes            int
+	MaxMessageBytes           int
+	MaxBodyBytes              int
+	MaxParsedMessageBytes     int
+	ActiveRecentWindow        time.Duration
 	AllowWeakRecipientHeaders bool
 	// ArchiveTempDir receives complete MIME literals before the store publishes
 	// them atomically into the archive tree.
-	ArchiveTempDir string
+	ArchiveTempDir     string
+	nativeAuthProvider NativeAuthProvider
+	nativeObservers    nativeIMAPObservers
+	connections        connectionPool
 
 	now func() time.Time
 }
@@ -130,6 +132,13 @@ func (f *Fetcher) FetchAliasIncremental(ctx context.Context, account domain.Acco
 }
 
 type fetchSettings struct {
+	pool                      *connectionPool
+	connection                *activeConnection
+	nativeObservers           *nativeIMAPObservers
+	nativeAuth                *NativeIMAPAuth
+	nativeRefresh             func(context.Context) (NativeIMAPAuth, error)
+	nativeDeny                func(context.Context) error
+	nativeSensitive           *nativeSensitiveSet
 	proxy                     *netproxy.Config
 	targetAliasAddress        string
 	targetAliasID             int64
@@ -152,16 +161,26 @@ func (f *Fetcher) accountSettings(account domain.Account, settings fetchSettings
 	if account.Proxy == nil || !account.Proxy.Enabled {
 		return settings, nil
 	}
-	if f == nil || f.ProxyDecrypt == nil {
+	if f == nil || (f.ProxyAccountDecrypt == nil && f.ProxyDecrypt == nil) {
 		return settings, errors.New("IMAP account proxy decryptor is unavailable")
 	}
-	endpoint, err := f.ProxyDecrypt(account.Proxy.EndpointCiphertext)
+	ownerID := account.Proxy.AccountID
+	if ownerID <= 0 {
+		ownerID = account.ID
+	}
+	decryptField := func(field, ciphertext string) (string, error) {
+		if f.ProxyAccountDecrypt != nil && (ownerID > 0 || f.ProxyDecrypt == nil) {
+			return f.ProxyAccountDecrypt(ownerID, field, ciphertext)
+		}
+		return f.ProxyDecrypt(ciphertext)
+	}
+	endpoint, err := decryptField("endpoint", account.Proxy.EndpointCiphertext)
 	if err != nil {
 		return settings, fmt.Errorf("decrypt IMAP account proxy: %w", err)
 	}
 	upstream := ""
 	if account.Proxy.UpstreamCiphertext != "" {
-		upstream, err = f.ProxyDecrypt(account.Proxy.UpstreamCiphertext)
+		upstream, err = decryptField("upstream", account.Proxy.UpstreamCiphertext)
 		if err != nil {
 			return settings, fmt.Errorf("decrypt IMAP upstream proxy: %w", err)
 		}
@@ -199,6 +218,8 @@ func (f *Fetcher) settings() fetchSettings {
 		settings.maxParsedMessageBytes = settings.maxBodyBytes + defaultMetadataResultBytes
 		return settings
 	}
+	settings.nativeObservers = &f.nativeObservers
+	settings.pool = &f.connections
 	if f.IMAPTimeout > 0 {
 		settings.timeout = f.IMAPTimeout
 	}
@@ -297,7 +318,7 @@ func validateIMAPAccount(account domain.Account, password string) error {
 	if !account.Enabled {
 		return ErrAccountDisabled
 	}
-	if password == "" {
+	if password == "" && domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative {
 		return fmt.Errorf("%w: empty password", ErrInvalidIMAPConfig)
 	}
 	return nil

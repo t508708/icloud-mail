@@ -22,6 +22,8 @@
 
 ### 授权范围与第三方内容
 
+Apple 家庭共享与 APS 协议参考了 MIT 许可的 [Laky-64/appleservices](https://github.com/Laky-64/appleservices) 实现（参考提交 `b8fe43b`，`Copyright (c) 2026 Lauren`）。保留原作者版权与 MIT 许可声明。
+
 该许可仅在授权者实际拥有相应版权或明确授权的范围内生效。本说明不主张维护者拥有上游代码或其他贡献者的版权，也不替代这些权利人的授权。此前对维护者拥有“原创增量”的笼统表述未经逐项权属核验，本次予以更正。
 
 上游已有代码、其他权利人的贡献及第三方依赖保留各自权利和许可状态，本次三项限制不替代第三方直接授予的权利。根目录许可证或托管平台的标签均不证明整个派生代码库已取得统一授权。
@@ -38,7 +40,7 @@
 - [cquxl/iCloud-Alias-Hub](https://github.com/cquxl/iCloud-Alias-Hub)：连接续期与管理交互参考；其 `NOTICE.md` 对自身授权另有说明。
 - [pyicloud](https://github.com/picklepete/pyicloud)、[ImapFlow](https://github.com/postalsys/imapflow)：会话持久化与 IMAP 同步工程参考。
 
-参考依据和固定版本见 `docs/APPLE-ACCOUNT-RENEWAL.md`、`docs/APPLE-ACCOUNT-RISK-REVIEW.md`、`docs/MAIL-RECEPTION.md`。引用某项目并不表示该项目的许可证覆盖本仓库。
+参考依据和固定版本见 `docs/APPLE-ACCOUNT-RENEWAL.md`、`docs/MAIL-RECEPTION.md`。引用某项目并不表示该项目的许可证覆盖本仓库。
 
 Go 与 npm 依赖按各自许可证分发，版本记录于 `go.mod`、`go.sum` 和 `web/package-lock.json`。本次改动后的镜像构建在 `/usr/share/licenses/icloud-mail/` 同时包含本项目 `LICENSE` 与本说明；应用镜像另保留 Go 标准库许可证和构建依赖中的 LICENSE / NOTICE 等文件及版本索引。基础镜像组件沿用其发行版的授权与来源，本仓库未重新许可这些依赖。本项目为非官方自托管工具，与 Apple Inc. 无隶属或背书关系。
 
@@ -64,6 +66,8 @@ Application is limited to the maintainer's relevant copyright or licensing autho
 
 ### Third-party rights
 
+The Apple Family Sharing and APS protocols draw on the MIT-licensed [Laky-64/appleservices](https://github.com/Laky-64/appleservices) project (referenced revision `b8fe43b`, `Copyright (c) 2026 Lauren`). The original authors' copyright and MIT license remain applicable.
+
 The grant is effective only to the extent that the grantor holds the relevant copyright or explicit permission to license it. This notice does not assert that the maintainer owns upstream code or other contributors' copyright, and does not replace permission from those rights holders. The earlier blanket description of maintainer-owned “original contributions” had not been verified contribution by contribution and is corrected here.
 
 Pre-existing upstream code, other parties' contributions, and third-party dependencies retain their respective rights and licensing status. These restrictions do not replace rights granted directly by third-party holders. A root license file or hosting-platform label does not establish uniform permission for the entire combined codebase.
@@ -80,7 +84,7 @@ The project is independently maintained at [t508708/icloud-mail](https://github.
 - [cquxl/iCloud-Alias-Hub](https://github.com/cquxl/iCloud-Alias-Hub): session renewal and management interaction reference; its own `NOTICE.md` describes its licensing.
 - [pyicloud](https://github.com/picklepete/pyicloud) and [ImapFlow](https://github.com/postalsys/imapflow): session persistence and IMAP synchronization references.
 
-Reference details and pinned versions are recorded in `docs/APPLE-ACCOUNT-RENEWAL.md`, `docs/APPLE-ACCOUNT-RISK-REVIEW.md`, and `docs/MAIL-RECEPTION.md`. Citing a project does not extend its license to this repository.
+Reference details and pinned versions are recorded in `docs/APPLE-ACCOUNT-RENEWAL.md` and `docs/MAIL-RECEPTION.md`. Citing a project does not extend its license to this repository.
 
 Go and npm dependencies retain their respective licenses; versions are recorded in `go.mod`, `go.sum`, and `web/package-lock.json`. Builds using the current Dockerfile include this notice and `LICENSE` under `/usr/share/licenses/icloud-mail/`. The application image additionally includes the Go standard library license, dependency license and notice files, and version indexes. Base-image components retain their distribution licenses. This repository does not relicense those components.
 

@@ -142,7 +142,18 @@ func (s *Store) importAliases(
 		Conflicts: make([]domain.AliasImportConflict, 0),
 	}
 	pending := make([]domain.AliasImportCandidate, 0, len(normalized))
+	intent, intentErr := scanHMECreationIntent(s.txQueryRowContext(ctx, tx,
+		`SELECT `+hmeCreationIntentColumns+` FROM hme_creation_intents WHERE account_id=?`, accountID))
+	if intentErr != nil && intentErr != ErrNotFound {
+		return domain.AliasImportResult{}, nil, intentErr
+	}
 	for _, candidate := range normalized {
+		if intentErr == nil && (candidate.Address == intent.Address || candidate.Label == intent.Label) {
+			if strict {
+				return result, nil, ErrAliasConfirmationPending
+			}
+			continue
+		}
 		existing, findErr := s.getAliasByAddressTx(ctx, tx, candidate.Address)
 		switch {
 		case findErr == nil && existing.AccountID == accountID:
@@ -171,12 +182,9 @@ func (s *Store) importAliases(
 	limitEnabledAliases := mailboxHasEnabledAliasLimit(state.MailboxType)
 	var enabledCount int
 	if limitEnabledAliases {
-		if err := s.txQueryRowContext(ctx, tx, `
-			SELECT COUNT(*) FROM aliases
-			WHERE account_id = ?
-			  AND (enabled = TRUE OR (enabled = FALSE AND last_sync_error = ?))`,
-			accountID, domain.AppleAliasConfirmationPending,
-		).Scan(&enabledCount); err != nil {
+		var err error
+		enabledCount, err = s.countAliasCreationOccupancyTx(ctx, tx, accountID)
+		if err != nil {
 			return domain.AliasImportResult{}, nil, fmt.Errorf("count enabled and confirmation-pending aliases before import: %w", err)
 		}
 	}

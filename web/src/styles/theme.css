@@ -1,52 +1,81 @@
 /* Local theme tokens shared by the workspace and Element Plus. */
 :root {
   color-scheme: light;
-  --app-bg: #edf1f7;
+  --app-bg: #eef2f6;
   --surface: #ffffff;
-  --surface-subtle: #f3f5f8;
+  --surface-subtle: #f3f6fb;
+  --glass-solid-fallback: #ffffff;
   --border: #e0e5ed;
   --border-strong: #bdc6d3;
-  --text: #202631;
-  --text-secondary: #586577;
-  --text-muted: #657285;
+  --text: #090f1d;
+  --text-secondary: #182538;
+  --text-muted: #314158;
   --primary: #006bdf;
   --on-primary: #ffffff;
   --primary-dark: #005abb;
   --primary-soft: #e5f0ff;
-  --success: #21753c;
-  --success-soft: #e7f5eb;
-  --warning: #8a590a;
-  --warning-soft: #fff3d8;
-  --danger: #be343a;
-  --danger-soft: #fff0f0;
-  --danger-border: #efc8cb;
+  --success: #166534;
+  --success-soft: #dcfce7;
+  --warning: #854d0e;
+  --warning-soft: #fef3c7;
+  --danger: #b91c1c;
+  --danger-soft: #fee2e2;
+  --danger-border: #fca5a5;
   --purple: #7850bb;
   --purple-soft: #eee7fa;
   --focus-ring: #007aff70;
   --sidebar: var(--surface-subtle);
-  --sidebar-hover: #ffffff8c;
-  --glass-bg: #ffffffa8;
-  --glass-border: #ffffffdc;
-  --active-glass: #ffffffd9;
+  --sidebar-hover: rgba(255, 255, 255, 0.42);
+  --glass-bg: #ffffff33;
+  --glass-border: #ffffffd6;
+  --active-glass: rgba(255, 255, 255, 0.58);
   --loading-mask: #ffffffb8;
   --table-header: #f6f8fb;
-  --row-hover: #eef5ff;
-  --ambient: radial-gradient(ellipse at 6% 0%, #c8ddf28c, transparent 48%), radial-gradient(ellipse at 92% 75%, #d1d9f16b, transparent 50%);
-  --glass-shadow: inset 0 1px 0 #ffffffb3, 0 8px 32px #2b3c5710, 0 1px 3px #2b3c5708;
-  --control-shadow: inset 0 1px 0 #ffffffa6, 0 2px 5px #26384f12;
-  --panel-shadow: 0 2px 10px #2b3c5705;
+  --row-hover: rgba(174, 207, 250, 0.68);
+  --ambient: radial-gradient(62% 50% at 12% 10%, rgba(248, 230, 230, 0.52), transparent 70%), radial-gradient(58% 46% at 88% 14%, rgba(132, 184, 236, 0.24), transparent 70%), radial-gradient(62% 50% at 18% 86%, rgba(116, 198, 190, 0.22), transparent 72%), radial-gradient(58% 46% at 84% 84%, rgba(148, 166, 226, 0.20), transparent 72%), linear-gradient(138deg, #f8f7f5 0%, #f0f5fa 36%, #e6f1f4 68%, #eef2f9 100%);
+  --glass-shadow: inset 0 1.2px 0.5px #fffffff2, 0 10px 30px #1e3a6818, 0 2px 6px #1e3a680f;
+  --control-shadow: inset 0 1.2px 0.5px #fffffff0, 0 3px 10px #1e3a6814;
+  --panel-shadow: 0 4px 14px #1e3a680d;
+  --lg-topbar-bg: linear-gradient(180deg, rgba(246, 251, 255, 0.30) 0%, rgba(230, 241, 255, 0.20) 100%);
+  --lg-topbar-rim: rgba(132, 174, 230, 0.72);
+  --lg-topbar-blur: 4px;
+  --lg-sticky-toolbar-bg: linear-gradient(180deg, rgba(244, 250, 255, 0.32) 0%, rgba(224, 238, 255, 0.22) 100%);
+  --lg-control-bg: linear-gradient(180deg, rgba(247, 251, 255, 0.38) 0%, rgba(228, 240, 255, 0.26) 100%);
+  --lg-control-rim: rgba(114, 160, 222, 0.68);
+  --lg-control-shadow: inset 1px 1.2px 0.6px rgba(255, 255, 255, 0.92), inset 0 -1px 1px rgba(30, 64, 124, 0.09), 0 10px 26px rgba(20, 44, 86, 0.09);
+  --lg-table-frame-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.19) 0%, rgba(244, 250, 255, 0.10) 50%, rgba(234, 245, 255, 0.14) 100%);
+  --lg-table-head-bg: linear-gradient(180deg, rgba(214, 232, 255, 0.28) 0%, rgba(192, 218, 252, 0.18) 100%);
+  --lg-table-head-rim: rgba(118, 162, 224, 0.44);
+  --lg-table-row-bg: rgba(255, 255, 255, 0.04);
+  --lg-table-row-stripe-bg: rgba(232, 243, 255, 0.10);
+  --lg-table-row-hover-bg: rgba(196, 222, 255, 0.22);
+  --lg-table-row-selected-bg: linear-gradient(90deg, rgba(59, 130, 246, 0.16) 0%, rgba(147, 197, 253, 0.12) 100%);
+  --lg-table-fixed-cell-bg: linear-gradient(180deg, rgba(238, 246, 255, 0.22) 0%, rgba(220, 236, 255, 0.16) 100%);
+  --lg-table-fixed-cell-hover-bg: linear-gradient(180deg, rgba(214, 234, 255, 0.44) 0%, rgba(196, 224, 255, 0.36) 100%);
+  --lg-table-fixed-cell-selected-bg: linear-gradient(180deg, rgba(204, 228, 255, 0.50) 0%, rgba(186, 216, 255, 0.42) 100%);
+  --lg-selected-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.74) 0%, rgba(214, 234, 255, 0.56) 100%);
+  --lg-selected-border: rgba(59, 130, 246, 0.46);
+  --lg-selected-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.90), inset 0 0 12px rgba(147, 197, 253, 0.22), 0 4px 14px rgba(37, 99, 235, 0.12);
+  --lg-selected-text: #0055ba;
+  --lg-drawer-bg: linear-gradient(145deg, rgba(248, 252, 255, 0.44) 0%, rgba(238, 246, 254, 0.34) 54%, rgba(234, 244, 253, 0.38) 100%);
+  --lg-cmdk-bg: linear-gradient(145deg, rgba(249, 252, 255, 0.50) 0%, rgba(238, 246, 255, 0.40) 56%, rgba(234, 244, 253, 0.44) 100%);
+  --lg-popper-bg: linear-gradient(168deg, rgba(250, 253, 255, 0.97) 0%, rgba(242, 248, 255, 0.96) 56%, rgba(240, 246, 254, 0.97) 100%);
+  --lg-popper-rim: rgba(132, 174, 230, 0.72);
+  --lg-popper-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 14px 34px rgba(15, 23, 42, 0.14), 0 4px 12px rgba(15, 23, 42, 0.08);
 }
 
-html.dark {
+html.dark,
+html[data-theme="dark"] {
   color-scheme: dark;
-  --app-bg: #11151d;
-  --surface: #1d232e;
-  --surface-subtle: #272f3c;
+  --app-bg: #090e17;
+  --surface: #171f2c;
+  --surface-subtle: #202a3b;
+  --glass-solid-fallback: #171f2c;
   --border: #333d4c;
   --border-strong: #536075;
-  --text: #eef2f9;
-  --text-secondary: #b4bfd0;
-  --text-muted: #9aa8bd;
+  --text: #f8fafc;
+  --text-secondary: #dce6f5;
+  --text-muted: #b2c3dc;
   --primary: #72b4ff;
   --on-primary: #102137;
   --primary-dark: #9bcbff;
@@ -61,20 +90,48 @@ html.dark {
   --purple: #c1a3f6;
   --purple-soft: #382e4e;
   --focus-ring: #72b4ff8c;
-  --sidebar-hover: #ffffff0e;
-  --glass-bg: #222c3bc7;
-  --glass-border: #ffffff1c;
-  --active-glass: #53678245;
+  --sidebar-hover: rgba(148, 197, 255, 0.11);
+  --glass-bg: #0f172a2b;
+  --glass-border: #ffffff29;
+  --active-glass: rgba(46, 82, 144, 0.36);
   --loading-mask: #1d232ecc;
   --table-header: #242c39;
   --row-hover: #28384d;
-  --ambient: radial-gradient(ellipse at 6% 0%, #27426273, transparent 48%), radial-gradient(ellipse at 92% 75%, #3e365445, transparent 50%);
+  --ambient: radial-gradient(62% 50% at 14% 12%, rgba(52, 152, 156, 0.20), transparent 70%), radial-gradient(58% 48% at 86% 14%, rgba(78, 134, 206, 0.19), transparent 70%), radial-gradient(64% 50% at 54% 88%, rgba(96, 120, 196, 0.15), transparent 74%), radial-gradient(52% 42% at 18% 82%, rgba(182, 168, 155, 0.08), transparent 70%), linear-gradient(138deg, #080d15 0%, #0b1522 42%, #0c1926 72%, #090f1a 100%);
   --glass-shadow: inset 0 1px 0 #ffffff0f, 0 12px 36px #00000026, 0 1px 3px #0000001a;
   --control-shadow: inset 0 1px 0 #ffffff0f, 0 2px 6px #00000024;
   --panel-shadow: 0 2px 10px #0000000d;
+  --lg-topbar-bg: linear-gradient(180deg, rgba(22, 38, 68, 0.34) 0%, rgba(13, 23, 44, 0.24) 100%);
+  --lg-topbar-rim: rgba(148, 197, 255, 0.36);
+  --lg-topbar-blur: 4px;
+  --lg-sticky-toolbar-bg: linear-gradient(180deg, rgba(24, 42, 74, 0.34) 0%, rgba(14, 24, 44, 0.24) 100%);
+  --lg-control-bg: linear-gradient(180deg, rgba(24, 40, 72, 0.38) 0%, rgba(14, 24, 45, 0.28) 100%);
+  --lg-control-rim: rgba(148, 197, 255, 0.30);
+  --lg-control-shadow: inset 1px 1.2px 0.6px rgba(255, 255, 255, 0.34), inset 0 -1px 1px rgba(2, 6, 15, 0.48), 0 10px 26px rgba(2, 6, 15, 0.36);
+  --lg-table-frame-bg: linear-gradient(135deg, rgba(24, 38, 64, 0.18) 0%, rgba(14, 24, 42, 0.12) 50%, rgba(20, 34, 58, 0.15) 100%);
+  --lg-table-head-bg: linear-gradient(180deg, rgba(36, 62, 108, 0.30) 0%, rgba(18, 32, 58, 0.20) 100%);
+  --lg-table-head-rim: rgba(148, 197, 255, 0.24);
+  --lg-table-row-bg: rgba(14, 23, 40, 0.08);
+  --lg-table-row-stripe-bg: rgba(22, 36, 64, 0.14);
+  --lg-table-row-hover-bg: rgba(42, 72, 122, 0.30);
+  --lg-table-row-selected-bg: linear-gradient(90deg, rgba(59, 130, 246, 0.28) 0%, rgba(37, 99, 235, 0.16) 100%);
+  --lg-table-fixed-cell-bg: linear-gradient(180deg, rgba(20, 34, 64, 0.24) 0%, rgba(12, 22, 42, 0.18) 100%);
+  --lg-table-fixed-cell-hover-bg: linear-gradient(180deg, rgba(30, 52, 92, 0.46) 0%, rgba(20, 36, 66, 0.38) 100%);
+  --lg-table-fixed-cell-selected-bg: linear-gradient(180deg, rgba(36, 66, 118, 0.54) 0%, rgba(24, 46, 86, 0.46) 100%);
+  --lg-selected-bg: linear-gradient(180deg, rgba(96, 165, 250, 0.34) 0%, rgba(37, 99, 235, 0.20) 100%);
+  --lg-selected-border: rgba(147, 197, 253, 0.44);
+  --lg-selected-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), inset 0 0 12px rgba(96, 165, 250, 0.16), 0 6px 16px rgba(2, 8, 23, 0.34);
+  --lg-selected-text: #dbeafe;
+  --lg-drawer-bg: linear-gradient(145deg, rgba(20, 34, 60, 0.48) 0%, rgba(12, 21, 40, 0.38) 54%, rgba(16, 28, 52, 0.42) 100%);
+  --lg-cmdk-bg: linear-gradient(145deg, rgba(20, 34, 60, 0.54) 0%, rgba(12, 21, 40, 0.44) 58%, rgba(16, 28, 52, 0.48) 100%);
+  --lg-popper-bg: linear-gradient(168deg, rgba(19, 31, 56, 0.97) 0%, rgba(13, 22, 42, 0.96) 58%, rgba(16, 27, 50, 0.97) 100%);
+  --lg-popper-rim: rgba(154, 198, 255, 0.46);
+  --lg-popper-shadow: inset 0 1px 0 rgba(220, 238, 255, 0.22), 0 16px 38px rgba(2, 6, 18, 0.56), 0 4px 14px rgba(0, 0, 0, 0.36);
 }
 
-:root, html.dark {
+:root,
+html.dark,
+html[data-theme="dark"] {
   --el-color-primary: var(--primary);
   --el-color-primary-light-3: color-mix(in srgb, var(--el-color-primary) 70%, var(--surface));
   --el-color-primary-light-5: color-mix(in srgb, var(--el-color-primary) 50%, var(--surface));
@@ -126,18 +183,80 @@ html.dark {
   --el-fill-color-light: var(--surface-subtle);
   --el-fill-color-lighter: var(--surface-subtle);
   --el-fill-color-extra-light: var(--surface-subtle);
-  --el-fill-color-blank: var(--surface);
+  --el-fill-color-blank: rgba(255, 255, 255, 0.5);
   --el-fill-color-dark: var(--border);
   --el-fill-color-darker: var(--border-strong);
   --el-mask-color: var(--loading-mask);
   --el-box-shadow-light: var(--glass-shadow);
 }
 
+html.dark,
+html[data-theme="dark"] {
+  --el-fill-color-blank: var(--surface);
+}
+
+html:not(.dark):not([data-theme="dark"]) {
+  --el-fill-color-blank: rgba(255, 255, 255, 0.5);
+}
+
+@media screen and (max-width: 1100px) {
+  :root {
+    --lg-drawer-bg: linear-gradient(145deg, rgba(246, 251, 255, 0.48) 0%, rgba(236, 245, 255, 0.42) 54%, rgba(234, 244, 253, 0.46) 100%);
+  }
+  html.dark,
+  html[data-theme="dark"] {
+    --lg-drawer-bg: linear-gradient(145deg, rgba(16, 26, 46, 0.52) 0%, rgba(12, 20, 36, 0.46) 54%, rgba(14, 23, 42, 0.48) 100%);
+  }
+}
+
 /* Respect transparency preferences and keep unsupported browsers legible. */
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  :root, html.dark { --glass-bg: var(--surface); --active-glass: var(--surface-subtle); }
+  :root, html.dark {
+    --glass-bg: var(--glass-solid-fallback);
+    --active-glass: var(--surface-subtle);
+    --lg-topbar-bg: var(--surface);
+    --lg-sticky-toolbar-bg: var(--surface);
+    --lg-control-bg: var(--surface);
+    --lg-table-frame-bg: var(--surface);
+    --lg-table-head-bg: var(--table-header);
+    --lg-table-fixed-cell-bg: var(--surface);
+    --lg-table-fixed-cell-hover-bg: var(--row-hover);
+    --lg-drawer-bg: var(--surface);
+    --lg-popper-bg: var(--surface);
+  }
 }
-@media (prefers-reduced-transparency: reduce) {
-  :root, html.dark { --glass-bg: var(--surface); --active-glass: var(--surface-subtle); }
+html[data-lg-intensity="clear"]:not(.dark) {
+  --lg-table-frame-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.13) 0%, rgba(246, 251, 255, 0.05) 50%, rgba(236, 246, 255, 0.08) 100%);
+}
+html.dark[data-lg-intensity="clear"] {
+  --lg-table-frame-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.08) 0%, rgba(15, 24, 42, 0.07) 50%, rgba(186, 216, 255, 0.05) 100%);
+}
+html[data-lg-reduced-transparency="1"] {
+  --glass-bg: var(--glass-solid-fallback);
+  --active-glass: var(--surface-subtle);
+  --lg-topbar-bg: var(--surface);
+  --lg-sticky-toolbar-bg: var(--surface);
+  --lg-control-bg: var(--surface);
+  --lg-table-frame-bg: var(--surface);
+  --lg-table-head-bg: var(--table-header);
+  --lg-table-fixed-cell-bg: var(--surface);
+  --lg-table-fixed-cell-hover-bg: var(--row-hover);
+  --lg-drawer-bg: var(--surface);
+  --lg-popper-bg: var(--surface);
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :root, html.dark {
+    --glass-bg: var(--glass-solid-fallback);
+    --active-glass: var(--surface-subtle);
+    --lg-topbar-bg: var(--surface);
+    --lg-sticky-toolbar-bg: var(--surface);
+    --lg-control-bg: var(--surface);
+    --lg-table-frame-bg: var(--surface);
+    --lg-table-head-bg: var(--table-header);
+    --lg-table-fixed-cell-bg: var(--surface);
+    --lg-table-fixed-cell-hover-bg: var(--row-hover);
+    --lg-drawer-bg: var(--surface);
+    --lg-popper-bg: var(--surface);
+  }
   * { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
 }

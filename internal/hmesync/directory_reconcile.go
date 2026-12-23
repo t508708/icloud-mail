@@ -19,6 +19,9 @@ type directoryReconcileRepository interface {
 // A positive entry in either channel wins over absence in the other. Failure of
 // the cross-check disables cleanup for this sync, never becoming an empty list.
 func (s *Service) directoryForReconciliation(ctx context.Context, account domain.Account, startedAt time.Time, directory syncDirectory) (syncDirectory, bool, error) {
+	if directory.fromNative {
+		return directory, true, nil
+	}
 	repo, ok := s.repo.(directoryReconcileRepository)
 	if !ok {
 		return directory, false, nil

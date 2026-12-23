@@ -247,7 +247,7 @@ curl -X POST 'https://mail.example.com/ADMIN_PATH/api/v1/pool/aliases/batch/jobs
 - 停用主号时，下属邮箱从隐藏邮箱列表和邮箱池入池候选中隐藏，邮箱池成员也不会进入可分配库存；系统保留停用前的启用及池成员快照。重新启用主号后恢复邮箱列表显示，并按该快照恢复：原本启用且在池内的邮箱恢复可分配，原本单独停用或不在池内的邮箱维持原状态。此过程只暂停/恢复有效状态，不删除邮箱、凭据、邮件或领取历史。
 - 邮件历史随地址保留，完整 IMAPS 与原 OTP API 仍可读取该地址的既有归档；本次任务取码使用 lease code 接口。
 - 项目 Key 轮换保留其领取记录。停用项目会停止邮箱池 API 访问，独立邮箱凭据仍按自身状态生效，可在「隐私邮箱」页面轮换或停用。
-- PostgreSQL 和 SQLite 均使用事务及唯一索引防止重复分配；本部署运行单应用实例，保留上游调度和全量轮换的进程内协调要求。
+- 邮箱池仅使用 PostgreSQL，通过事务及唯一索引防止重复分配。本部署运行单应用实例，保留上游调度和全量轮换的进程内协调要求。
 
 ## 部署与维护
 
@@ -270,18 +270,8 @@ docker compose exec -T icloud-api cat /app/keys/admin-password
 
 浏览器打开自己部署的 `https://mail.example.com/admin/`，用户名 `admin`。环境示例设置 `ICLOUD_API_ADMIN_PATH=/admin`，密码由首次启动独立生成。未配置公网域名时可使用 [交付说明](../DELIVERY.md) 中的 SSH 转发访问。
 
-数据库、keys 和 mail archive 共同组成恢复点，备份沿用主 README 的成组流程。新增 `pool_*` 表随 PostgreSQL 备份完整保存。开发分支为 `feature/mailbox-pool`，更新上游时保留此分支的本地修改并重新构建。
+数据库、keys 和 mail archive 共同组成恢复点，备份沿用主 README 的成组流程。新增 `pool_*` 表随 PostgreSQL 备份完整保存。
 
-可运行 `sh scripts/backup-local.sh`，会短暂停止应用完成一致性备份，随后自动启动。输出位于 `.local/backups/UTC时间/`，包含 PostgreSQL、密钥、邮件正文、部署环境，以及存在时的公网 IMAPS 证书与校验文件。项目 Key 在自己安装的控制面板中创建和轮换。
+可运行 `bash scripts/backup-local.sh`，会短暂停止应用完成一致性备份，随后自动启动。输出位于 `.local/backups/UTC时间.随机后缀/`，包含 PostgreSQL、密钥、邮件正文、部署环境，以及存在时的公网 IMAPS 证书与校验文件。项目 Key 在自己安装的控制面板中创建和轮换。
 
-验证命令：
-
-```sh
-go test ./...
-go vet ./...
-go test -race ./internal/store ./internal/httpserver ./internal/autocreate -run '^TestPool'
-cd web
-npm ci
-npm test
-npm run build
-```
+从源码构建时，在仓库根目录执行 `docker compose -f compose.yaml -f compose.build.yaml build`。单独构建 Go 服务和 Web 面板的命令见[本地开发验证](REFERENCE.md#本地开发验证)。

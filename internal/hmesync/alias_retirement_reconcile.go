@@ -64,6 +64,11 @@ func (s *Service) ReconcileRetirementAliases(ctx context.Context, targets []Alia
 	for accountID, indexes := range byAccount {
 		workers.Go(func() {
 			err, panicked := runAliasDeletionSafely(func() error {
+				ctx, finish, err := s.beginRuntimeFlow(ctx, accountID)
+				if err != nil {
+					return err
+				}
+				defer finish()
 				return s.withAliasDeletionAccount(ctx, accountID, slots, func(_ func(context.Context, time.Duration) error) error {
 					batch, err := s.retirementDirectory(ctx, accountID)
 					if err != nil {
@@ -199,6 +204,9 @@ func (s *Service) retirementReadCooldown(accountID int64) error {
 	if !until.After(now) {
 		delete(s.retirementReadCooldowns, accountID)
 	}
+	if s.retirementCooldownOverflow.After(until) {
+		until = s.retirementCooldownOverflow
+	}
 	s.operationMu.Unlock()
 	if !until.After(now) {
 		return nil
@@ -221,6 +229,21 @@ func (s *Service) rememberRetirementReadCooldown(accountID int64, err error) {
 	s.operationMu.Lock()
 	if s.retirementReadCooldowns == nil {
 		s.retirementReadCooldowns = make(map[int64]time.Time)
+	}
+	if len(s.retirementReadCooldowns) >= 1024 {
+		now := s.now()
+		for id, deadline := range s.retirementReadCooldowns {
+			if !deadline.After(now) {
+				delete(s.retirementReadCooldowns, id)
+			}
+		}
+	}
+	if _, exists := s.retirementReadCooldowns[accountID]; !exists && len(s.retirementReadCooldowns) >= 4096 {
+		if until.After(s.retirementCooldownOverflow) {
+			s.retirementCooldownOverflow = until
+		}
+		s.operationMu.Unlock()
+		return
 	}
 	if until.After(s.retirementReadCooldowns[accountID]) {
 		s.retirementReadCooldowns[accountID] = until

@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"mime"
-	stdmail "net/mail"
+	"net/textproto"
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	imap "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapserver"
@@ -20,7 +22,6 @@ import (
 
 	"icloud-api/internal/domain"
 	"icloud-api/internal/secure"
-	"icloud-api/internal/store"
 )
 
 type Repository interface {
@@ -30,44 +31,72 @@ type Repository interface {
 	OpenArchivedContent(domain.ArchivedMailboxMessage) (*os.File, error)
 }
 
-type Session struct {
-	repo        Repository
-	cipher      *secure.Cipher
-	now         func() time.Time
-	authCheck   func() bool
-	authFailure func()
+type publicMailboxRepository interface {
+	ListPublicMailboxMessages(context.Context, int64, int) ([]domain.ArchivedMailboxMessage, map[uint32]bool, error)
+}
 
-	binding           domain.MailboxBinding
-	credentialVersion int64
-	loadedUIDNext     uint32
-	selected          bool
-	messages          []domain.ArchivedMailboxMessage
+type archiveStatter interface {
+	HasArchivedContentFile(domain.ArchivedMailboxMessage) bool
+}
+
+type Session struct {
+	ctx            context.Context
+	cancel         context.CancelFunc
+	repo           Repository
+	cipher         *secure.Cipher
+	now            func() time.Time
+	authCheck      func(string) bool
+	authFailure    func(string)
+	mailboxChanges func(int64) (<-chan struct{}, time.Duration)
+	wake           func(int64)
+	bye            func(string) error
+	transport      *budgetConn
+
+	// go-imap doesn't join the IDLE goroutine on EOF or malformed DONE.
+	mu                  sync.Mutex
+	binding             domain.MailboxBinding
+	credentialVersion   int64
+	loadedUIDNext       uint32
+	selectedUIDValidity uint32
+	seen                map[uint32]bool
+	refreshFlagsAt      time.Time
+	selected            bool
+	messages            []domain.ArchivedMailboxMessage
+	uids                []uint32
 }
 
 var _ imapserver.SessionSASL = (*Session)(nil)
 var _ imapserver.SessionMove = (*Session)(nil)
 
 func NewSession(repo Repository, cipher *secure.Cipher) *Session {
-	return &Session{repo: repo, cipher: cipher, now: time.Now}
+	return newSession(context.Background(), repo, cipher)
+}
+
+func newSession(parent context.Context, repo Repository, cipher *secure.Cipher) *Session {
+	ctx, cancel := context.WithCancel(parent)
+	return &Session{ctx: ctx, cancel: cancel, repo: repo, cipher: cipher, now: time.Now}
 }
 
 func (s *Session) Close() error {
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.binding = domain.MailboxBinding{}
 	s.credentialVersion = 0
-	s.loadedUIDNext = 0
-	s.messages = nil
-	s.selected = false
+	s.clearSelection()
 	return nil
 }
 
 func (s *Session) Login(username, password string) error {
-	if s.authCheck != nil && !s.authCheck() {
+	if s.authCheck != nil && !s.authCheck(username) {
 		return imapserver.ErrAuthFailed
 	}
-	binding, err := s.repo.GetMailboxBindingByIMAPPasswordHash(context.Background(), secure.HashToken(password))
+	binding, err := s.repo.GetMailboxBindingByIMAPPasswordHash(s.ctx, secure.HashToken(password))
 	if err != nil || !sameMailboxIdentity(binding, username) {
 		if s.authFailure != nil {
-			s.authFailure()
+			s.authFailure(username)
 		}
 		return imapserver.ErrAuthFailed
 	}
@@ -97,13 +126,13 @@ func (s *Session) Authenticate(mechanism string) (sasl.Server, error) {
 }
 
 func (s *Session) loginAccessToken(username, token string) error {
-	if s.authCheck != nil && !s.authCheck() {
+	if s.authCheck != nil && !s.authCheck(username) {
 		return imapserver.ErrAuthFailed
 	}
-	binding, err := s.repo.GetMailboxBindingByAddress(context.Background(), domain.NormalizeEmail(username))
+	binding, err := s.repo.GetMailboxBindingByAddress(s.ctx, domain.NormalizeEmail(username))
 	if err != nil || !sameMailboxIdentity(binding, username) || s.cipher == nil {
 		if s.authFailure != nil {
-			s.authFailure()
+			s.authFailure(username)
 		}
 		return imapserver.ErrAuthFailed
 	}
@@ -119,7 +148,7 @@ func (s *Session) loginAccessToken(username, token string) error {
 		now,
 	) {
 		if s.authFailure != nil {
-			s.authFailure()
+			s.authFailure(username)
 		}
 		return imapserver.ErrAuthFailed
 	}
@@ -173,35 +202,93 @@ func (server *xoauth2Server) Next(response []byte) ([]byte, bool, error) {
 }
 
 func (s *Session) Select(mailbox string, _ *imap.SelectOptions) (*imap.SelectData, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := s.refreshBinding(); err != nil {
 		return nil, err
 	}
 	if !isInbox(mailbox) {
 		return nil, noSuchMailbox()
 	}
-	messages, err := s.repo.ListArchivedMailboxMessages(context.Background(), s.binding.Alias.ID)
+	messages, seen, err := s.loadMailbox()
 	if err != nil {
 		return nil, err
 	}
-	s.messages = messages
-	s.loadedUIDNext = s.binding.Alias.MailboxUIDNext
+	s.applyMailbox(messages, seen)
+	s.selectedUIDValidity = s.binding.Alias.MailboxUIDValidity
 	s.selected = true
-	return &imap.SelectData{
+	s.wakeMailbox()
+	data := &imap.SelectData{
 		Flags:          []imap.Flag{imap.FlagSeen},
 		PermanentFlags: []imap.Flag{},
 		NumMessages:    uint32(len(messages)),
 		UIDNext:        imap.UID(s.binding.Alias.MailboxUIDNext),
-		UIDValidity:    s.binding.Alias.MailboxUIDValidity,
-	}, nil
+		UIDValidity:    s.selectedUIDValidity,
+	}
+	for i, message := range s.messages {
+		if !seen[message.MailboxUID] {
+			data.FirstUnseenSeqNum = uint32(i + 1)
+			break
+		}
+	}
+	return data, nil
+}
+
+func (s *Session) loadMailbox() ([]domain.ArchivedMailboxMessage, map[uint32]bool, error) {
+	var messages []domain.ArchivedMailboxMessage
+	var seen map[uint32]bool
+	var err error
+	if repo, ok := s.repo.(publicMailboxRepository); ok {
+		messages, seen, err = repo.ListPublicMailboxMessages(s.ctx, s.binding.Alias.ID, maxMailboxMessages+1)
+	} else {
+		messages, err = s.repo.ListArchivedMailboxMessages(s.ctx, s.binding.Alias.ID)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(messages) > maxMailboxMessages {
+		return nil, nil, limitError("Mailbox message limit exceeded")
+	}
+	for _, msg := range messages {
+		if msg.UIDValidity != 0 && msg.UIDValidity != s.binding.Alias.MailboxUIDValidity {
+			return nil, nil, s.endSession("UIDVALIDITY changed")
+		}
+	}
+	return messages, seen, nil
+}
+
+func (s *Session) applyMailbox(messages []domain.ArchivedMailboxMessage, seen map[uint32]bool) {
+	s.setMessages(messages)
+	s.seen = seen
+	s.loadedUIDNext = s.binding.Alias.MailboxUIDNext
+	s.refreshFlagsAt = s.now().Add(time.Minute)
+}
+
+func (s *Session) wakeMailbox() {
+	if s.wake != nil {
+		s.wake(s.binding.Alias.ID)
+	}
 }
 
 func (s *Session) Unselect() error {
-	s.selected = false
-	s.messages = nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.clearSelection()
 	return nil
 }
 
+func (s *Session) clearSelection() {
+	s.selected = false
+	s.selectedUIDValidity = 0
+	s.loadedUIDNext = 0
+	s.seen = nil
+	s.messages = nil
+	s.uids = nil
+}
+
 func (s *Session) List(writer *imapserver.ListWriter, reference string, patterns []string, options *imap.ListOptions) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := s.refreshBinding(); err != nil {
 		return err
 	}
@@ -214,7 +301,7 @@ func (s *Session) List(writer *imapserver.ListWriter, reference string, patterns
 		}
 		data := &imap.ListData{Mailbox: "INBOX", Delim: '/', Attrs: []imap.MailboxAttr{imap.MailboxAttrNoInferiors}}
 		if options != nil && options.ReturnStatus != nil {
-			status, err := s.Status("INBOX", options.ReturnStatus)
+			status, err := s.inboxStatus(options.ReturnStatus)
 			if err != nil {
 				return err
 			}
@@ -226,23 +313,38 @@ func (s *Session) List(writer *imapserver.ListWriter, reference string, patterns
 }
 
 func (s *Session) Status(mailbox string, options *imap.StatusOptions) (*imap.StatusData, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if !isInbox(mailbox) {
 		return nil, noSuchMailbox()
 	}
 	if err := s.refreshBinding(); err != nil {
 		return nil, err
 	}
-	messages, err := s.repo.ListArchivedMailboxMessages(context.Background(), s.binding.Alias.ID)
-	if err != nil {
-		return nil, err
-	}
+	return s.inboxStatus(options)
+}
+
+func (s *Session) inboxStatus(options *imap.StatusOptions) (*imap.StatusData, error) {
 	data := &imap.StatusData{Mailbox: "INBOX"}
 	if options == nil {
 		return data, nil
 	}
-	count := uint32(len(messages))
+	var messages []domain.ArchivedMailboxMessage
+	var seen map[uint32]bool
+	if options.NumMessages || options.NumUnseen || options.Size {
+		if s.selected && s.loadedUIDNext == s.binding.Alias.MailboxUIDNext && s.now().Before(s.refreshFlagsAt) {
+			messages, seen = s.messages, s.seen
+		} else {
+			var err error
+			messages, seen, err = s.loadMailbox()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	zero := uint32(0)
 	if options.NumMessages {
+		count := uint32(len(messages))
 		data.NumMessages = &count
 	}
 	if options.NumRecent {
@@ -255,7 +357,13 @@ func (s *Session) Status(mailbox string, options *imap.StatusOptions) (*imap.Sta
 		data.UIDValidity = s.binding.Alias.MailboxUIDValidity
 	}
 	if options.NumUnseen {
-		data.NumUnseen = &count
+		var unseen uint32
+		for _, message := range messages {
+			if !seen[message.MailboxUID] {
+				unseen++
+			}
+		}
+		data.NumUnseen = &unseen
 	}
 	if options.NumDeleted {
 		data.NumDeleted = &zero
@@ -263,7 +371,11 @@ func (s *Session) Status(mailbox string, options *imap.StatusOptions) (*imap.Sta
 	if options.Size {
 		var total int64
 		for _, message := range messages {
-			total += s.messageSize(message)
+			if message.ContentState == domain.ArchiveContentAvailable && message.ContentBytes > 0 {
+				total += message.ContentBytes
+			} else {
+				total += int64(len(placeholderMIME(message, s.binding.Alias.Address)))
+			}
 		}
 		data.Size = &total
 	}
@@ -271,82 +383,86 @@ func (s *Session) Status(mailbox string, options *imap.StatusOptions) (*imap.Sta
 }
 
 func (s *Session) Fetch(writer *imapserver.FetchWriter, numberSet imap.NumSet, options *imap.FetchOptions) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if !s.selected {
 		return errors.New("INBOX is not selected")
 	}
 	if err := s.refreshBinding(); err != nil {
 		return err
 	}
-	for index, message := range s.messages {
+	for _, index := range s.messageIndexes(numberSet) {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+		message := s.messages[index]
 		sequence := uint32(index + 1)
-		if !numberSetContains(numberSet, sequence, imap.UID(message.MailboxUID)) {
-			continue
-		}
-		response := writer.CreateMessage(sequence)
-		response.WriteUID(imap.UID(message.MailboxUID))
-		if options.Flags {
-			response.WriteFlags([]imap.Flag{})
-		}
-		if options.InternalDate {
-			response.WriteInternalDate(message.InternalDate)
-		}
-		if options.RFC822Size {
-			response.WriteRFC822Size(s.messageSize(message))
-		}
-		if options.Envelope {
-			response.WriteEnvelope(messageEnvelope(message))
-		}
-		if options.BodyStructure != nil {
-			reader, _, err := s.openMessage(message)
-			if err != nil {
-				return err
-			}
-			response.WriteBodyStructure(imapserver.ExtractBodyStructure(reader))
-			_ = reader.Close()
-		}
-		for _, section := range options.BodySection {
-			if err := s.writeBodySection(response, message, section); err != nil {
-				return err
-			}
-		}
-		for _, section := range options.BinarySection {
-			reader, _, err := s.openMessage(message)
-			if err != nil {
-				return err
-			}
-			content := imapserver.ExtractBinarySection(reader, section)
-			_ = reader.Close()
-			literal := response.WriteBinarySection(section, int64(len(content)))
-			if _, err := literal.Write(content); err != nil {
-				_ = literal.Close()
-				return err
-			}
-			if err := literal.Close(); err != nil {
-				return err
-			}
-		}
-		for _, section := range options.BinarySectionSize {
-			reader, _, err := s.openMessage(message)
-			if err != nil {
-				return err
-			}
-			size := imapserver.ExtractBinarySectionSize(reader, section)
-			_ = reader.Close()
-			response.WriteBinarySectionSize(section, size)
-		}
-		if err := response.Close(); err != nil {
+		if err := s.fetchMessage(writer, message, sequence, options); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Session) writeBodySection(response *imapserver.FetchResponseWriter, message domain.ArchivedMailboxMessage, section *imap.FetchItemBodySection) error {
-	reader, size, err := s.openMessage(message)
-	if err != nil {
+func (s *Session) fetchMessage(writer *imapserver.FetchWriter, message domain.ArchivedMailboxMessage, sequence uint32, options *imap.FetchOptions) error {
+	var reader readSeekCloser
+	var size int64
+	if options.BodyStructure != nil || len(options.BodySection)+len(options.BinarySection)+len(options.BinarySectionSize) > 0 {
+		var err error
+		reader, size, err = s.openMessage(message)
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+	}
+	response := writer.CreateMessage(sequence)
+	response.WriteUID(imap.UID(message.MailboxUID))
+	if options.Flags {
+		response.WriteFlags(messageFlags(s.seen[message.MailboxUID]))
+	}
+	if options.InternalDate {
+		response.WriteInternalDate(message.InternalDate)
+	}
+	if options.RFC822Size {
+		if reader != nil {
+			response.WriteRFC822Size(size)
+		} else {
+			response.WriteRFC822Size(s.messageSize(message))
+		}
+	}
+	if options.Envelope {
+		response.WriteEnvelope(messageEnvelope(message))
+	}
+	if options.BodyStructure != nil {
+		response.WriteBodyStructure(imapserver.ExtractBodyStructure(io.NewSectionReader(reader, 0, size)))
+	}
+	for _, section := range options.BodySection {
+		if err := s.writeBodySection(response, io.NewSectionReader(reader, 0, size), size, section); err != nil {
+			return err
+		}
+	}
+	for _, section := range options.BinarySection {
+		content := imapserver.ExtractBinarySection(io.NewSectionReader(reader, 0, size), section)
+		literal := response.WriteBinarySection(section, int64(len(content)))
+		if _, err := literal.Write(content); err != nil {
+			_ = literal.Close()
+			return err
+		}
+		if err := literal.Close(); err != nil {
+			return err
+		}
+	}
+	for _, section := range options.BinarySectionSize {
+		sectionSize := imapserver.ExtractBinarySectionSize(io.NewSectionReader(reader, 0, size), section)
+		response.WriteBinarySectionSize(section, sectionSize)
+	}
+	if err := response.Close(); err != nil {
 		return err
 	}
-	defer reader.Close()
+	return nil
+}
+
+func (s *Session) writeBodySection(response *imapserver.FetchResponseWriter, reader *io.SectionReader, size int64, section *imap.FetchItemBodySection) error {
 	wholeMessage := len(section.Part) == 0 && section.Specifier == imap.PartSpecifierNone &&
 		len(section.HeaderFields) == 0 && len(section.HeaderFieldsNot) == 0
 	if wholeMessage {
@@ -376,18 +492,38 @@ func (s *Session) writeBodySection(response *imapserver.FetchResponseWriter, mes
 }
 
 func (s *Session) Search(kind imapserver.NumKind, criteria *imap.SearchCriteria, _ *imap.SearchOptions) (*imap.SearchData, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if !s.selected {
 		return nil, errors.New("INBOX is not selected")
 	}
 	if err := s.refreshBinding(); err != nil {
 		return nil, err
 	}
+	if err := checkSearchCriteria(criteria, 0); err != nil {
+		return nil, err
+	}
+	remaining := int64(maxSearchBytes)
 	var sequenceSet imap.SeqSet
 	var uidSet imap.UIDSet
 	data := &imap.SearchData{}
-	for index, message := range s.messages {
+	var candidates imap.NumSet = imap.SeqSet{{Start: 1, Stop: uint32(len(s.messages))}}
+	if criteria != nil && len(criteria.UID) > 0 {
+		candidates = criteria.UID[0]
+	} else if criteria != nil && len(criteria.SeqNum) > 0 {
+		candidates = criteria.SeqNum[0]
+	}
+	for _, index := range s.messageIndexes(candidates) {
+		if err := s.ctx.Err(); err != nil {
+			return nil, err
+		}
+		message := s.messages[index]
 		sequence := uint32(index + 1)
-		matched, err := s.messageMatches(message, sequence, criteria)
+		content := searchContent{session: s, message: message, remaining: &remaining}
+		matched, err := s.messageMatches(&content, sequence, criteria)
+		if content.file != nil {
+			_ = content.file.Close()
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -418,17 +554,48 @@ func (s *Session) Search(kind imapserver.NumKind, criteria *imap.SearchCriteria,
 	return data, nil
 }
 
-func (s *Session) messageMatches(message domain.ArchivedMailboxMessage, sequence uint32, criteria *imap.SearchCriteria) (bool, error) {
+// Check even unreachable branches and searches on empty mailboxes.
+func checkSearchCriteria(criteria *imap.SearchCriteria, depth int) error {
+	if criteria == nil {
+		return nil
+	}
+	if depth > maxSearchDepth {
+		return limitError("SEARCH nesting limit exceeded")
+	}
+	if criteria.ModSeq != nil {
+		return &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeCannot, Text: "MODSEQ is not supported"}
+	}
+	for i := range criteria.Not {
+		if err := checkSearchCriteria(&criteria.Not[i], depth+1); err != nil {
+			return err
+		}
+	}
+	for i := range criteria.Or {
+		for j := range criteria.Or[i] {
+			if err := checkSearchCriteria(&criteria.Or[i][j], depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Session) messageMatches(content *searchContent, sequence uint32, criteria *imap.SearchCriteria) (bool, error) {
 	if criteria == nil {
 		return true, nil
 	}
+	message := content.message
 	for _, set := range criteria.SeqNum {
-		if !set.Contains(sequence) {
+		if !numericRangeContains(set, sequence, uint32(len(s.messages))) {
 			return false, nil
 		}
 	}
 	for _, set := range criteria.UID {
-		if !set.Contains(imap.UID(message.MailboxUID)) {
+		maximum := uint32(0)
+		if len(s.uids) > 0 {
+			maximum = s.uids[len(s.uids)-1]
+		}
+		if !numericRangeContains(set, message.MailboxUID, maximum) {
 			return false, nil
 		}
 	}
@@ -439,91 +606,277 @@ func (s *Session) messageMatches(message domain.ArchivedMailboxMessage, sequence
 		(message.HeaderDate == nil || !dateMatches(*message.HeaderDate, criteria.SentSince, criteria.SentBefore)) {
 		return false, nil
 	}
+	seen := s.seen[message.MailboxUID]
 	for _, flag := range criteria.Flag {
-		if flag != "" {
+		if !seen || !strings.EqualFold(string(flag), string(imap.FlagSeen)) {
 			return false, nil
 		}
 	}
-	if criteria.Larger != 0 && s.messageSize(message) <= criteria.Larger {
-		return false, nil
-	}
-	if criteria.Smaller != 0 && s.messageSize(message) >= criteria.Smaller {
-		return false, nil
-	}
-	for _, header := range criteria.Header {
-		if !strings.Contains(strings.ToLower(messageHeaderValue(message, header.Key)), strings.ToLower(header.Value)) {
+	for _, flag := range criteria.NotFlag {
+		if seen && strings.EqualFold(string(flag), string(imap.FlagSeen)) {
 			return false, nil
 		}
 	}
-	for _, pattern := range append(append([]string{}, criteria.Body...), criteria.Text...) {
-		reader, _, err := s.openMessage(message)
-		if err != nil {
+	if criteria.Larger != 0 || criteria.Smaller != 0 {
+		size, err := content.size()
+		if err != nil || (criteria.Larger != 0 && size <= criteria.Larger) || (criteria.Smaller != 0 && size >= criteria.Smaller) {
 			return false, err
 		}
-		matched, searchErr := readerContainsFold(reader, pattern)
-		_ = reader.Close()
-		if searchErr != nil || !matched {
-			return false, searchErr
+	}
+	if len(criteria.Header)+len(criteria.Body)+len(criteria.Text) > 0 {
+		if err := content.open(); err != nil {
+			return false, err
+		}
+		if len(criteria.Header)+len(criteria.Body) > 0 {
+			if err := content.readHeader(); err != nil {
+				return false, err
+			}
 		}
 	}
-	for _, not := range criteria.Not {
-		matched, err := s.messageMatches(message, sequence, &not)
+	for _, header := range criteria.Header {
+		if !content.matchHeader(header) {
+			return false, nil
+		}
+	}
+	for _, pattern := range criteria.Body {
+		if matched, err := content.contains(content.bodyOffset, pattern); err != nil || !matched {
+			return false, err
+		}
+	}
+	for _, pattern := range criteria.Text {
+		if matched, err := content.contains(0, pattern); err != nil || !matched {
+			return false, err
+		}
+	}
+	for i := range criteria.Not {
+		matched, err := s.messageMatches(content, sequence, &criteria.Not[i])
 		if err != nil || matched {
 			return false, err
 		}
 	}
-	for _, pair := range criteria.Or {
-		left, err := s.messageMatches(message, sequence, &pair[0])
+	for i := range criteria.Or {
+		pair := &criteria.Or[i]
+		left, err := s.messageMatches(content, sequence, &pair[0])
 		if err != nil {
 			return false, err
 		}
-		right, err := s.messageMatches(message, sequence, &pair[1])
-		if err != nil || !left && !right {
+		if left {
+			continue
+		}
+		right, err := s.messageMatches(content, sequence, &pair[1])
+		if err != nil || !right {
 			return false, err
 		}
-	}
-	if criteria.ModSeq != nil {
-		return false, &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeCannot, Text: "MODSEQ is not supported"}
 	}
 	return true, nil
 }
 
+// One verified file per message, one disk budget for the entire SEARCH.
+type searchContent struct {
+	session    *Session
+	message    domain.ArchivedMailboxMessage
+	remaining  *int64
+	opened     bool
+	file       *os.File
+	header     textproto.MIMEHeader
+	bodyOffset int64
+}
+
+func (c *searchContent) open() error {
+	if c.opened || c.message.ContentState != domain.ArchiveContentAvailable || c.message.ContentBytes <= 0 {
+		return nil
+	}
+	// Store.OpenArchivedContent reads the whole file before returning it.
+	if c.message.ContentBytes > *c.remaining {
+		return limitError("SEARCH scan limit exceeded")
+	}
+	*c.remaining -= c.message.ContentBytes
+	c.opened = true
+	file, err := c.session.repo.OpenArchivedContent(c.message)
+	if err == nil {
+		c.file = file
+	}
+	return nil
+}
+
+func (c *searchContent) size() (int64, error) {
+	if _, ok := c.session.repo.(archiveStatter); ok {
+		return c.session.messageSize(c.message), nil
+	}
+	if err := c.open(); err != nil {
+		return 0, err
+	}
+	if c.file != nil {
+		return c.message.ContentBytes, nil
+	}
+	return int64(len(placeholderMIME(c.message, c.session.binding.Alias.Address))), nil
+}
+
+func (c *searchContent) ReadAt(p []byte, off int64) (int, error) {
+	if err := c.session.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if *c.remaining == 0 {
+		return 0, limitError("SEARCH scan limit exceeded")
+	}
+	n, err := c.file.ReadAt(p[:min(int64(len(p)), *c.remaining)], off)
+	*c.remaining -= int64(n)
+	if n < len(p) && err == nil {
+		err = limitError("SEARCH scan limit exceeded")
+	}
+	return n, err
+}
+
+func (c *searchContent) readHeader() error {
+	if c.file == nil || c.header != nil {
+		return nil
+	}
+	section := io.NewSectionReader(c, 0, min(c.message.ContentBytes, maxHeaderBytes))
+	reader := bufio.NewReader(section)
+	header, err := textproto.NewReader(reader).ReadMIMEHeader()
+	if err != nil {
+		var limit *imap.Error
+		if errors.As(err, &limit) || c.session.ctx.Err() != nil {
+			return err
+		}
+		if errors.Is(err, io.EOF) && c.message.ContentBytes > maxHeaderBytes {
+			return limitError("SEARCH header limit exceeded")
+		}
+		// Malformed headers have no reliable body offset.
+		c.header, c.bodyOffset = textproto.MIMEHeader{}, -1
+		return nil
+	}
+	position, err := section.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	c.header, c.bodyOffset = header, position-int64(reader.Buffered())
+	return nil
+}
+
+func (c *searchContent) matchHeader(field imap.SearchCriteriaHeaderField) bool {
+	needle := strings.ToLower(field.Value)
+	if c.file == nil {
+		value := messageHeaderValue(c.message, field.Key)
+		return value != "" && strings.Contains(strings.ToLower(value), needle)
+	}
+	var decoder mime.WordDecoder
+	for _, value := range c.header.Values(field.Key) {
+		if strings.Contains(strings.ToLower(value), needle) {
+			return true
+		}
+		if decoded, err := decoder.DecodeHeader(value); err == nil && strings.Contains(strings.ToLower(decoded), needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *searchContent) contains(offset int64, pattern string) (bool, error) {
+	if c.file == nil || offset < 0 {
+		return false, nil
+	}
+	return readerContainsFold(io.NewSectionReader(c, offset, c.message.ContentBytes-offset), pattern)
+}
+
 func (s *Session) Poll(writer *imapserver.UpdateWriter, _ bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.poll(writer)
+}
+
+func (s *Session) poll(writer *imapserver.UpdateWriter) error {
 	if !s.selected {
 		return nil
 	}
 	if err := s.refreshBinding(); err != nil {
 		return err
 	}
-	// MailboxUIDNext monotonically advances whenever a message is linked to
-	// alias_messages; skip full-history DB scans and JSON decoding when idle.
-	if s.messages != nil && s.binding.Alias.MailboxUIDNext == s.loadedUIDNext {
+	s.wakeMailbox()
+	// Consumption alone doesn't advance UIDNEXT. Bound how often it triggers
+	// a snapshot read, even on busy connections.
+	_, hasFlags := s.repo.(publicMailboxRepository)
+	if s.binding.Alias.MailboxUIDNext == s.loadedUIDNext && (!hasFlags || s.now().Before(s.refreshFlagsAt)) {
 		return nil
 	}
-	messages, err := s.repo.ListArchivedMailboxMessages(context.Background(), s.binding.Alias.ID)
+	messages, seen, err := s.loadMailbox()
 	if err != nil {
 		return err
 	}
-	if len(messages) != len(s.messages) {
+	oldUIDs, oldSeen := s.uids, s.seen
+	s.applyMailbox(messages, seen)
+	// Never silently renumber an existing selection after archive removal.
+	for i, uid := range oldUIDs {
+		if i >= len(s.uids) || s.uids[i] != uid {
+			return s.endSession("Mailbox sequence changed")
+		}
+	}
+	if len(messages) != len(oldUIDs) {
 		if err := writer.WriteNumMessages(uint32(len(messages))); err != nil {
 			return err
 		}
 	}
-	s.messages = messages
-	s.loadedUIDNext = s.binding.Alias.MailboxUIDNext
+	for i, uid := range oldUIDs {
+		if oldSeen[uid] != seen[uid] {
+			if err := writer.WriteMessageFlags(uint32(i+1), imap.UID(uid), messageFlags(seen[uid])); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
 func (s *Session) Idle(writer *imapserver.UpdateWriter, stop <-chan struct{}) error {
-	ticker := time.NewTicker(time.Second)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case <-stop:
+		return nil
+	default:
+	}
+	if s.transport != nil {
+		if err := s.transport.setIdle(true); err != nil {
+			return err
+		}
+		defer s.transport.setIdle(false)
+	}
+	timeout := time.NewTimer(idleTimeout)
+	defer timeout.Stop()
+	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
+	var changes <-chan struct{}
+	subscribe := func() {
+		if s.selected && s.mailboxChanges != nil {
+			changes, _ = s.mailboxChanges(s.binding.Account.ID)
+		}
+	}
+	subscribe()
 	for {
+		if err := s.poll(writer); err != nil {
+			// Returning alone leaves go-imap blocked on the client's DONE.
+			if s.transport != nil {
+				_ = s.transport.Close()
+			}
+			return err
+		}
 		select {
+		case <-timeout.C:
+			return s.endSession("IDLE timeout")
+		case <-s.ctx.Done():
+			return s.ctx.Err()
 		case <-stop:
 			return nil
 		case <-ticker.C:
-			if err := s.Poll(writer, true); err != nil {
-				return err
+			if changes == nil {
+				subscribe()
+			}
+		case _, open := <-changes:
+			if !open {
+				previous := changes
+				subscribe()
+				if changes == previous {
+					changes = nil
+				}
 			}
 		}
 	}
@@ -556,6 +909,26 @@ func readOnlyError() error {
 	return &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCode("READ-ONLY"), Text: "Mailbox is read-only"}
 }
 
+func limitError(text string) error {
+	return &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeLimit, Text: text}
+}
+
+func messageFlags(seen bool) []imap.Flag {
+	if seen {
+		return []imap.Flag{imap.FlagSeen}
+	}
+	return nil
+}
+
+func (s *Session) endSession(reason string) error {
+	s.clearSelection()
+	s.cancel()
+	if s.bye != nil {
+		_ = s.bye(reason)
+	}
+	return &imap.Error{Type: imap.StatusResponseTypeBye, Text: reason}
+}
+
 func noSuchMailbox() error {
 	return &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeNonExistent, Text: "No such mailbox"}
 }
@@ -573,7 +946,10 @@ func (s *Session) refreshBinding() error {
 	if err := s.ensureAuthenticated(); err != nil {
 		return err
 	}
-	binding, err := s.repo.GetMailboxBindingByAddress(context.Background(), s.binding.Alias.Address)
+	binding, err := s.repo.GetMailboxBindingByAddress(s.ctx, s.binding.Alias.Address)
+	if err == nil && s.selected && binding.Alias.MailboxUIDValidity != s.selectedUIDValidity {
+		return s.endSession("UIDVALIDITY changed")
+	}
 	if err != nil ||
 		binding.Alias.ID != s.binding.Alias.ID ||
 		binding.Alias.AccountID != s.binding.Alias.AccountID ||
@@ -588,19 +964,9 @@ func (s *Session) refreshBinding() error {
 	return nil
 }
 
-func numberSetContains(set imap.NumSet, sequence uint32, uid imap.UID) bool {
-	switch set := set.(type) {
-	case imap.SeqSet:
-		return set.Contains(sequence)
-	case imap.UIDSet:
-		return set.Contains(uid)
-	default:
-		return false
-	}
-}
-
 type readSeekCloser interface {
 	io.Reader
+	io.ReaderAt
 	io.Seeker
 	io.Closer
 }
@@ -615,10 +981,6 @@ func (s *Session) openMessage(message domain.ArchivedMailboxMessage) (readSeekCl
 		if err == nil {
 			return file, message.ContentBytes, nil
 		}
-		if !errors.Is(err, store.ErrNotFound) {
-			// A checksum or size mismatch is represented to clients as the same
-			// explanatory placeholder used for a missing file.
-		}
 	}
 	content := placeholderMIME(message, s.binding.Alias.Address)
 	return bytesReadSeekCloser{bytes.NewReader(content)}, int64(len(content)), nil
@@ -626,9 +988,7 @@ func (s *Session) openMessage(message domain.ArchivedMailboxMessage) (readSeekCl
 
 func (s *Session) messageSize(message domain.ArchivedMailboxMessage) int64 {
 	if message.ContentState == domain.ArchiveContentAvailable && message.ContentBytes > 0 {
-		if statter, ok := s.repo.(interface {
-			HasArchivedContentFile(domain.ArchivedMailboxMessage) bool
-		}); ok {
+		if statter, ok := s.repo.(archiveStatter); ok {
 			if statter.HasArchivedContentFile(message) {
 				return message.ContentBytes
 			}
@@ -741,40 +1101,45 @@ func joinAddresses(addresses []domain.MailAddress) string {
 	return strings.Join(values, ", ")
 }
 
+var searchReaders = sync.Pool{New: func() any { return bufio.NewReader(nil) }}
+
 func readerContainsFold(reader io.Reader, pattern string) (bool, error) {
 	if pattern == "" {
 		return true, nil
 	}
-	needle := bytes.ToLower([]byte(pattern))
-	buffer := make([]byte, 32<<10)
-	var tail []byte
-	for {
-		count, err := reader.Read(buffer)
-		if count > 0 {
-			chunk := append(append([]byte(nil), tail...), buffer[:count]...)
-			chunk = bytes.ToLower(chunk)
-			if bytes.Contains(chunk, needle) {
-				return true, nil
-			}
-			keep := len(needle) - 1
-			if keep > len(chunk) {
-				keep = len(chunk)
-			}
-			tail = append(tail[:0], chunk[len(chunk)-keep:]...)
+	// KMP carries only the matched prefix across reads, including split UTF-8.
+	needle := []rune(strings.ToLower(pattern))
+	prefix := make([]int, len(needle))
+	advance := func(n int, r rune) int {
+		for n > 0 && needle[n] != r {
+			n = prefix[n-1]
 		}
+		if needle[n] == r {
+			n++
+		}
+		return n
+	}
+	for i := 1; i < len(needle); i++ {
+		prefix[i] = advance(prefix[i-1], needle[i])
+	}
+	buffer := searchReaders.Get().(*bufio.Reader)
+	buffer.Reset(reader)
+	defer func() {
+		buffer.Reset(nil)
+		searchReaders.Put(buffer)
+	}()
+	matched := 0
+	for {
+		r, _, err := buffer.ReadRune()
 		if err == io.EOF {
 			return false, nil
 		}
 		if err != nil {
 			return false, err
 		}
+		matched = advance(matched, unicode.ToLower(r))
+		if matched == len(needle) {
+			return true, nil
+		}
 	}
-}
-
-func parseMessageHeader(reader io.Reader) (stdmail.Header, error) {
-	message, err := stdmail.ReadMessage(bufio.NewReader(reader))
-	if err != nil {
-		return nil, err
-	}
-	return message.Header, nil
 }

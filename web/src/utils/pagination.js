@@ -1,14 +1,16 @@
+import { tt } from "../i18n/index.js";
+
 export const DEFAULT_PAGE_SIZE = 20;
 export const MAX_PAGE_SIZE = 1000;
 export const ALL_PAGE_SIZE = 0;
 
 export const PAGE_SIZE_OPTIONS = Object.freeze([
-  { value: 20, label: "20 条/页" },
-  { value: 50, label: "50 条/页" },
-  { value: 100, label: "100 条/页" },
-  { value: 500, label: "500 条/页" },
-  { value: 1000, label: "1000 条/页" },
-  { value: ALL_PAGE_SIZE, label: "全部显示" },
+  { value: 20, get label() { return tt("20 条/页", "20 / page"); } },
+  { value: 50, get label() { return tt("50 条/页", "50 / page"); } },
+  { value: 100, get label() { return tt("100 条/页", "100 / page"); } },
+  { value: 500, get label() { return tt("500 条/页", "500 / page"); } },
+  { value: 1000, get label() { return tt("1000 条/页", "1000 / page"); } },
+  { value: ALL_PAGE_SIZE, get label() { return tt("全部显示", "All"); } },
 ]);
 
 const PAGE_SIZE_VALUES = new Set(

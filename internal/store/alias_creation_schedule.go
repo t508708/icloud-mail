@@ -56,7 +56,9 @@ func (s *Store) ListDueAliasCreationSchedules(ctx context.Context, dueAt time.Ti
 		       created_at, updated_at
 		FROM alias_creation_schedules
 		WHERE enabled = TRUE AND next_run_at IS NOT NULL AND next_run_at <= ?
-		ORDER BY next_run_at, account_id`, timestamp(dueAt))
+		  AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = alias_creation_schedules.account_id AND a.enabled = TRUE)
+		ORDER BY next_run_at, account_id
+		LIMIT 500`, timestamp(dueAt))
 	if err != nil {
 		return nil, fmt.Errorf("list due alias creation schedules: %w", err)
 	}
@@ -73,6 +75,36 @@ func (s *Store) ListDueAliasCreationSchedules(ctx context.Context, dueAt time.Ti
 		return nil, fmt.Errorf("iterate due alias creation schedules: %w", err)
 	}
 	return result, nil
+}
+
+// Pending candidates still need confirmation and must not stop the schedule.
+const stopFullAliasSchedulesSQL = `
+	UPDATE alias_creation_schedules
+	SET enabled = FALSE, planned_at_json = '[]', next_run_at = NULL, last_error = '', updated_at = ?
+	WHERE (enabled = TRUE OR last_error <> '') AND (SELECT COUNT(*) FROM aliases a
+		WHERE a.account_id = alias_creation_schedules.account_id AND a.enabled = TRUE) >= ?`
+
+func (s *Store) StopAliasCreationIfFull(ctx context.Context, accountID int64, now time.Time) (bool, error) {
+	result, err := s.execContext(ctx, stopFullAliasSchedulesSQL+` AND account_id = ?`,
+		timestamp(now), domain.AutoCreationAliasLimit, accountID)
+	if err != nil {
+		return false, fmt.Errorf("stop full alias schedule: %w", err)
+	}
+	n, err := result.RowsAffected()
+	return n > 0, err
+}
+
+func (s *Store) requireAutoCreationCapacity(ctx context.Context, tx *sql.Tx, accountID int64) error {
+	var count int
+	if err := s.txQueryRowContext(ctx, tx,
+		`SELECT COUNT(*) FROM aliases WHERE account_id = ? AND enabled = TRUE`, accountID,
+	).Scan(&count); err != nil {
+		return fmt.Errorf("count enabled aliases for automatic creation: %w", err)
+	}
+	if count >= domain.AutoCreationAliasLimit {
+		return ErrAliasLimit
+	}
+	return nil
 }
 
 // EnableAliasCreation atomically replaces the current cycle. The schedule row
@@ -110,6 +142,9 @@ func (s *Store) EnableAliasCreation(ctx context.Context, accountID int64, planne
 	}
 	if !accountEnabled {
 		return ErrAccountDisabled
+	}
+	if err := s.requireAutoCreationCapacity(ctx, tx, accountID); err != nil {
+		return err
 	}
 	_, err = s.txExecContext(ctx, tx, `
 		INSERT INTO alias_creation_schedules(
@@ -157,6 +192,32 @@ func (s *Store) ClaimAliasCreation(ctx context.Context, accountID int64, expecte
 	return s.casAliasCreationPlan(ctx, accountID, expectedNext, planned, attemptedAt, true)
 }
 
+// RestoreAliasCreationAttemptedAt restores last_attempted_at when a claimed
+// scheduled run was deferred locally (e.g. APPLE_CREATION_BUDGET_WAIT) before
+// sending any remote Apple creation request.
+func (s *Store) RestoreAliasCreationAttemptedAt(ctx context.Context, accountID int64, claimedAt time.Time, previousAttemptedAt *time.Time, now time.Time) (bool, error) {
+	if accountID < 1 || claimedAt.IsZero() {
+		return false, nil
+	}
+	var prev any
+	if previousAttemptedAt != nil && !previousAttemptedAt.IsZero() {
+		prev = timestamp(previousAttemptedAt.UTC())
+	}
+	result, err := s.execContext(ctx, `
+		UPDATE alias_creation_schedules
+		SET last_attempted_at = ?, updated_at = ?
+		WHERE account_id = ? AND last_attempted_at = ?`,
+		prev, timestamp(now.UTC()), accountID, timestamp(claimedAt.UTC()))
+	if err != nil {
+		return false, fmt.Errorf("restore alias creation attempted_at: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("restore alias creation attempted_at rows: %w", err)
+	}
+	return affected > 0, nil
+}
+
 func (s *Store) casAliasCreationPlan(ctx context.Context, accountID int64, expectedNext time.Time, planned []time.Time, at time.Time, claim bool) (bool, error) {
 	plannedJSON, err := encodePlannedAliasCreationTimes(planned)
 	if err != nil {
@@ -181,6 +242,9 @@ func (s *Store) casAliasCreationPlan(ctx context.Context, accountID int64, expec
 	} else {
 		query += `next_run_at = ?`
 		args = append(args, timestamp(expectedNext.UTC()))
+	}
+	if claim {
+		query += ` AND NOT EXISTS (SELECT 1 FROM account_self_heal h WHERE h.account_id = alias_creation_schedules.account_id AND h.state IN ('quarantined','probing','manual_required'))`
 	}
 	result, err := s.execContext(ctx, query, args...)
 	if err != nil {

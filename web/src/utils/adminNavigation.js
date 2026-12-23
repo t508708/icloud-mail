@@ -1,10 +1,21 @@
 const sectionBasePaths = [
-  ["dashboard", "/dashboard"],
-  ["inbox", "/inbox"],
-  ["pool", "/pool"],
+  ["cockpit", "/cockpit"],
+  ["cockpit", "/dashboard"],
+  ["approvals", "/approvals"],
+  ["approvals", "/challenges"],
+  ["tasks", "/tasks"],
+  ["accounts", "/accounts"],
+  ["devices", "/devices"],
+  ["devices", "/trusted-devices"],
+  ["family", "/family"],
   ["aliases", "/aliases"],
-  ["audit", "/audit"],
-  ["logs", "/logs"],
+  ["pool", "/pool"],
+  ["inbox", "/inbox"],
+  ["records", "/records"],
+  ["records", "/audit"],
+  ["records", "/logs"],
+  ["observability", "/observability"],
+  ["observability", "/ops"],
   ["security", "/security"],
 ];
 
@@ -13,15 +24,31 @@ function matchesPath(path, basePath) {
 }
 
 export function getActiveAdminSection(path) {
-  if (
-    path === "" ||
-    path === "/" ||
-    matchesPath(path, "/accounts")
-  ) {
-    return "accounts";
+  const normalizedPath = String(path ?? "").split(/[?#]/, 1)[0];
+  if (normalizedPath === "" || normalizedPath === "/") {
+    return "cockpit";
   }
 
   return (
-    sectionBasePaths.find(([, basePath]) => matchesPath(path, basePath))?.[0] || ""
+    sectionBasePaths.find(([, basePath]) =>
+      matchesPath(normalizedPath, basePath),
+    )?.[0] || ""
   );
+}
+
+export function canAccessInboxPortal(auth) {
+  if (!auth) return false;
+  return Boolean(auth.can?.("view") || auth.canAnyAccount?.("view"));
+}
+
+export function canAccessRealtimeInboxMail(auth) {
+  if (!canAccessInboxPortal(auth)) return false;
+  return Boolean(auth.can?.("manage_keys") || auth.canAnyAccount?.("manage_keys"));
+}
+
+export function resolvePermittedInboxTab(rawTab, auth) {
+  if (!canAccessRealtimeInboxMail(auth)) {
+    return "unattributed";
+  }
+  return rawTab === "unattributed" ? "unattributed" : "mail";
 }

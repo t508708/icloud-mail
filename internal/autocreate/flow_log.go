@@ -255,19 +255,7 @@ func (m *Manager) logAliasCreationFailure(
 	nextRunAt *time.Time,
 	failureRecorded, creationDisabled bool,
 ) {
-	m.logAliasCreationFailureWithOperation(
-		ctx,
-		accountID,
-		flow,
-		failedStage,
-		aliasCreationOperation(failedStage),
-		err,
-		scheduledFor,
-		attemptedAt,
-		nextRunAt,
-		failureRecorded,
-		creationDisabled,
-	)
+	m.logAliasCreationFailureWithOperation(ctx, accountID, flow, failedStage, aliasCreationOperation(failedStage), err, scheduledFor, attemptedAt, nextRunAt, failureRecorded, creationDisabled)
 }
 
 func (m *Manager) logAliasCreationFailureWithOperation(
@@ -295,22 +283,13 @@ func (m *Manager) logAliasCreationFailureWithOperation(
 	if failedOperation == "" {
 		failedOperation = aliasCreationOperation(failedStage)
 	}
-	causeCategory := aliasCreationCauseCategory(err, info)
-	attributes := []slog.Attr{
-		slog.String("failed_stage", safeAliasCreationStage(failedStage)),
-		slog.String("failed_operation", failedOperation),
-		slog.String("error_code", info.code),
-		slog.String("error_class", info.class),
-		slog.String("cause_category", causeCategory),
-		slog.String("error_context", info.reason),
-		slog.String("error", info.reason),
+	attributes := aliasCreationAttemptErrorAttrs(
+		flow, failedStage, failedOperation, err,
+		info.code, info.class, aliasCreationCauseCategory(err, info), info.reason,
+		creationDisabled, scheduledFor, attemptedAt, nextRunAt,
 		slog.Bool("failure_state_recorded", failureRecorded),
 		slog.Bool("auto_creation_disabled", creationDisabled),
-		slog.String("schedule_action", aliasCreationScheduleAction(creationDisabled, nextRunAt)),
-		slog.Bool("remote_side_effect_possible", flow.hasRemoteSideEffectPossibleForError(failedStage, err)),
-		slog.Bool("pending_confirmation", aliasCreationPendingConfirmation(err, info.code)),
-	}
-	attributes = append(attributes, aliasCreationTimingAttrs(scheduledFor, attemptedAt, nextRunAt)...)
+	)
 	if info.upstream != nil {
 		attributes = append(attributes,
 			slog.Any("account_failure_diagnostics", info.upstream.AccountFailure),
@@ -328,12 +307,20 @@ func (m *Manager) logAliasCreationFailureWithOperation(
 			)
 		}
 	}
+	remoteSideEffectPossible := flow.hasRemoteSideEffectPossibleForError(failedStage, err)
 	if flow.state == nil {
 		return
 	}
 	flow.state.mu.Lock()
 	defer flow.state.mu.Unlock()
 	if flow.state.terminal {
+		return
+	}
+	var wait interface{ ConfirmationAfter() time.Time }
+	if (errors.As(err, &wait) || info.code == domain.AppleAliasConfirmationPending) && failureRecorded && !creationDisabled {
+		flow.state.stage = domain.AliasCreationPhaseReconciling
+		flow.state.terminal = true
+		m.logAliasCreationFlowLocked(ctx, slog.LevelInfo, "创建意图等待下一次目录确认", accountID, flow, flow.state.stage, flow.state.percent, "run_confirmation_wait", attributes...)
 		return
 	}
 	if (info.code == "APPLE_RATE_LIMITED" || info.code == "APPLE_CREATION_BUDGET_WAIT") && failureRecorded {
@@ -344,18 +331,14 @@ func (m *Manager) logAliasCreationFailureWithOperation(
 	}
 	flow.state.stage = domain.AliasCreationPhaseFailed
 	flow.state.terminal = true
-	m.logAliasCreationFlowLocked(ctx, slog.LevelError, "自动创建隐私邮箱失败", accountID, flow, flow.state.stage, flow.state.percent, "run_failed", attributes...)
-}
-
-func (m *Manager) logAliasCreationCancellation(
-	ctx context.Context,
-	accountID int64,
-	flow aliasCreationFlow,
-	previousStage domain.AliasCreationPhase,
-	scheduledFor, attemptedAt time.Time,
-	nextRunAt *time.Time,
-) {
-	m.logAliasCreationCancellationWithError(ctx, accountID, flow, previousStage, context.Canceled, scheduledFor, attemptedAt, nextRunAt)
+	level := slog.LevelError
+	if failedStage == domain.AliasCreationPhaseValidatingSession &&
+		info.retryable &&
+		!remoteSideEffectPossible &&
+		!creationDisabled {
+		level = slog.LevelWarn
+	}
+	m.logAliasCreationFlowLocked(ctx, level, "自动创建隐私邮箱失败", accountID, flow, flow.state.stage, flow.state.percent, "run_failed", attributes...)
 }
 
 func (m *Manager) logAliasCreationCancellationWithError(
@@ -368,23 +351,16 @@ func (m *Manager) logAliasCreationCancellationWithError(
 	nextRunAt *time.Time,
 ) {
 	code := "CONTEXT_CANCELED"
+	message := "自动创建隐私邮箱已取消"
 	if errors.Is(cause, context.DeadlineExceeded) {
 		code = "CONTEXT_DEADLINE_EXCEEDED"
+		message = "自动创建隐私邮箱超时"
 	}
-	reason := aliasCreationErrorReason(code)
-	attributes := []slog.Attr{
-		slog.String("failed_stage", safeAliasCreationStage(previousStage)),
-		slog.String("failed_operation", aliasCreationOperation(previousStage)),
-		slog.String("error_code", code),
-		slog.String("error_class", "context"),
-		slog.String("cause_category", "context"),
-		slog.String("error_context", reason),
-		slog.String("error", reason),
-		slog.String("schedule_action", aliasCreationScheduleAction(false, nextRunAt)),
-		slog.Bool("remote_side_effect_possible", flow.hasRemoteSideEffectPossibleForError(previousStage, cause)),
-		slog.Bool("pending_confirmation", aliasCreationPendingConfirmation(cause, code)),
-	}
-	attributes = append(attributes, aliasCreationTimingAttrs(scheduledFor, attemptedAt, nextRunAt)...)
+	attributes := aliasCreationAttemptErrorAttrs(
+		flow, previousStage, aliasCreationOperation(previousStage), cause,
+		code, "context", "context", aliasCreationErrorReason(code),
+		false, scheduledFor, attemptedAt, nextRunAt,
+	)
 	if flow.state == nil {
 		return
 	}
@@ -395,10 +371,6 @@ func (m *Manager) logAliasCreationCancellationWithError(
 	}
 	flow.state.stage = domain.AliasCreationPhaseCancelled
 	flow.state.terminal = true
-	message := "自动创建隐私邮箱已取消"
-	if code == "CONTEXT_DEADLINE_EXCEEDED" {
-		message = "自动创建隐私邮箱超时"
-	}
 	m.logAliasCreationFlowLocked(ctx, slog.LevelWarn, message, accountID, flow, flow.state.stage, flow.state.percent, "run_cancelled", attributes...)
 }
 
@@ -409,21 +381,16 @@ func (m *Manager) logAliasCreationCompleted(
 	aliasID int64,
 	scheduledFor, attemptedAt time.Time,
 	nextRunAt *time.Time,
-	resultRecorded bool,
+	resultRecorded, stopped bool,
 ) {
-	attributes := []slog.Attr{
+	attributes := append([]slog.Attr{
 		slog.Int64("alias_id", aliasID),
 		slog.Bool("result_state_recorded", resultRecorded),
-		slog.String("schedule_action", aliasCreationScheduleAction(false, nextRunAt)),
-	}
-	attributes = append(attributes, aliasCreationTimingAttrs(scheduledFor, attemptedAt, nextRunAt)...)
-	level := slog.LevelInfo
-	message := "自动创建隐私邮箱完成"
-	event := "run_completed"
+		slog.String("schedule_action", aliasCreationScheduleAction(stopped, nextRunAt)),
+	}, aliasCreationTimingAttrs(scheduledFor, attemptedAt, nextRunAt)...)
+	level, message, event := slog.LevelInfo, "自动创建隐私邮箱完成", "run_completed"
 	if !resultRecorded {
-		level = slog.LevelWarn
-		message = "自动创建隐私邮箱完成，但计划状态记录失败"
-		event = "run_completed_with_warning"
+		level, message, event = slog.LevelWarn, "自动创建隐私邮箱完成，但计划状态记录失败", "run_completed_with_warning"
 	}
 	if flow.state == nil {
 		return
@@ -445,45 +412,63 @@ func (m *Manager) logAliasCreationStateError(
 	accountID int64,
 	flow aliasCreationFlow,
 	operation string,
-	err error,
+	_ error,
 ) {
-	info := diagnoseAliasCreationError(err)
-	info.code = "AUTO_CREATION_PERSISTENCE_ERROR"
-	info.class = "persistence"
-	info.reason = aliasCreationPersistenceReason(operation)
+	reason := aliasCreationPersistenceReason(operation)
 	m.logAliasCreationFlow(
-		ctx,
-		slog.LevelError,
-		message,
-		accountID,
-		flow,
-		"state_persist_failed",
-		slog.String("failed_operation", operation),
-		slog.String("error_code", info.code),
-		slog.String("error_class", "persistence"),
-		slog.String("cause_category", "persistence"),
-		slog.String("error_context", info.reason),
-		slog.String("error", info.reason),
+		ctx, slog.LevelError, message, accountID, flow, "state_persist_failed",
+		aliasCreationDiagnosticAttrs(operation, "AUTO_CREATION_PERSISTENCE_ERROR", "persistence", "persistence", reason)...,
 	)
 }
 
-func aliasCreationPersistenceReason(operation string) string {
-	switch operation {
-	case "record_creation_failure":
-		return "自动创建失败原因已确定，但失败状态写入数据库失败"
-	case "record_creation_success":
-		return "隐私邮箱已创建，但成功结果写入数据库失败"
-	case "disable_creation_schedule":
-		return "已达到隐私邮箱容量上限，但关闭自动创建计划失败"
-	case "pause_after_untracked_remote_side_effect":
-		return "Apple 可能已创建地址但本地候选未保存，暂停自动创建计划失败"
-	case "reschedule_rate_limit_cooldown":
-		return "Apple 已触发创建限流，但推迟后续自动创建计划失败"
-	case "record_plan_correction_failure":
-		return "认领计划后修正失败状态写入数据库失败"
-	default:
-		return "自动创建结果已确定，但计划状态写入数据库失败"
+func aliasCreationDiagnosticAttrs(operation, code, class, category, reason string) []slog.Attr {
+	return []slog.Attr{
+		slog.String("failed_operation", operation),
+		slog.String("error_code", code),
+		slog.String("error_class", class),
+		slog.String("cause_category", category),
+		slog.String("error_context", reason),
+		slog.String("error", reason),
 	}
+}
+
+func aliasCreationAttemptErrorAttrs(
+	flow aliasCreationFlow,
+	stage domain.AliasCreationPhase,
+	operation string,
+	err error,
+	code, class, category, reason string,
+	disabled bool,
+	scheduledFor, attemptedAt time.Time,
+	nextRunAt *time.Time,
+	extra ...slog.Attr,
+) []slog.Attr {
+	attrs := make([]slog.Attr, 0, 14+len(extra))
+	attrs = append(attrs, slog.String("failed_stage", safeAliasCreationStage(stage)))
+	attrs = append(attrs, aliasCreationDiagnosticAttrs(operation, code, class, category, reason)...)
+	attrs = append(attrs, extra...)
+	attrs = append(attrs,
+		slog.String("schedule_action", aliasCreationScheduleAction(disabled, nextRunAt)),
+		slog.Bool("remote_side_effect_possible", flow.hasRemoteSideEffectPossibleForError(stage, err)),
+		slog.Bool("pending_confirmation", aliasCreationPendingConfirmation(err, code)),
+	)
+	return append(attrs, aliasCreationTimingAttrs(scheduledFor, attemptedAt, nextRunAt)...)
+}
+
+var aliasCreationPersistenceReasons = map[string]string{
+	"record_creation_failure":                  "自动创建失败原因已确定，但失败状态写入数据库失败",
+	"record_creation_success":                  "隐私邮箱已创建，但成功结果写入数据库失败",
+	"disable_creation_schedule":                "已达到隐私邮箱容量上限，但关闭自动创建计划失败",
+	"pause_after_untracked_remote_side_effect": "Apple 可能已创建地址但本地候选未保存，暂停自动创建计划失败",
+	"reschedule_rate_limit_cooldown":           "Apple 已触发创建限流，但推迟后续自动创建计划失败",
+	"record_plan_correction_failure":           "认领计划后修正失败状态写入数据库失败",
+}
+
+func aliasCreationPersistenceReason(operation string) string {
+	if reason, ok := aliasCreationPersistenceReasons[operation]; ok {
+		return reason
+	}
+	return "自动创建结果已确定，但计划状态写入数据库失败"
 }
 
 func aliasCreationTimingAttrs(scheduledFor, attemptedAt time.Time, nextRunAt *time.Time) []slog.Attr {
@@ -510,43 +495,37 @@ func aliasCreationScheduleAction(disabled bool, nextRunAt *time.Time) string {
 	return "none"
 }
 
+type phaseMeta struct {
+	message          string
+	operation        string
+	remoteSideEffect bool
+}
+
+var aliasCreationPhases = map[domain.AliasCreationPhase]phaseMeta{
+	domain.AliasCreationPhasePreparing:              {message: "正在准备自动创建隐私邮箱"},
+	domain.AliasCreationPhaseCheckingAccount:        {message: "正在读取主号状态", operation: "load_account"},
+	domain.AliasCreationPhaseCheckingCapacity:       {message: "正在检查隐私邮箱容量和待确认任务", operation: "check_capacity"},
+	domain.AliasCreationPhaseLoadingSession:         {message: "正在读取 Apple 登录会话", operation: "load_apple_session"},
+	domain.AliasCreationPhaseValidatingSession:      {message: "正在验证 Apple 登录会话", operation: "validate_apple_session"},
+	domain.AliasCreationPhaseCheckingForwarding:     {message: "正在核对隐私邮箱转发目标", operation: "list_aliases_and_check_forwarding"},
+	domain.AliasCreationPhaseInitializingForwarding: {message: "正在初始化隐私邮箱转发目标", operation: "initialize_forwarding_target", remoteSideEffect: true},
+	domain.AliasCreationPhasePreparingKey:           {message: "正在准备本地 API Key", operation: "prepare_api_key"},
+	domain.AliasCreationPhaseReserving:              {message: "正在向 Apple 请求创建隐私邮箱", operation: "reserve_alias", remoteSideEffect: true},
+	domain.AliasCreationPhaseSavingCandidate:        {message: "正在保存待确认的隐私邮箱", operation: "persist_pending_alias", remoteSideEffect: true},
+	domain.AliasCreationPhaseConfirming:             {message: "正在确认隐私邮箱目录记录", operation: "confirm_alias", remoteSideEffect: true},
+	domain.AliasCreationPhaseReconciling:            {message: "正在等待并核对 Apple 隐私邮箱目录", operation: "reconcile_alias_directory", remoteSideEffect: true},
+	domain.AliasCreationPhaseSavingResult:           {message: "正在保存自动创建结果", operation: "save_creation_result", remoteSideEffect: true},
+	domain.AliasCreationPhaseCompleted:              {message: "自动创建隐私邮箱完成"},
+	domain.AliasCreationPhaseFailed:                 {message: "自动创建隐私邮箱失败"},
+	domain.AliasCreationPhaseCancelled:              {message: "自动创建隐私邮箱已取消"},
+	domain.AliasCreationPhaseCooldown:               {},
+}
+
 func aliasCreationStageMessage(stage domain.AliasCreationPhase) string {
-	switch stage {
-	case domain.AliasCreationPhasePreparing:
-		return "正在准备自动创建隐私邮箱"
-	case domain.AliasCreationPhaseCheckingAccount:
-		return "正在读取主号状态"
-	case domain.AliasCreationPhaseCheckingCapacity:
-		return "正在检查隐私邮箱容量和待确认任务"
-	case domain.AliasCreationPhaseLoadingSession:
-		return "正在读取 Apple 登录会话"
-	case domain.AliasCreationPhaseValidatingSession:
-		return "正在验证 Apple 登录会话"
-	case domain.AliasCreationPhaseCheckingForwarding:
-		return "正在核对隐私邮箱转发目标"
-	case domain.AliasCreationPhaseInitializingForwarding:
-		return "正在初始化隐私邮箱转发目标"
-	case domain.AliasCreationPhasePreparingKey:
-		return "正在准备本地 API Key"
-	case domain.AliasCreationPhaseReserving:
-		return "正在向 Apple 请求创建隐私邮箱"
-	case domain.AliasCreationPhaseSavingCandidate:
-		return "正在保存待确认的隐私邮箱"
-	case domain.AliasCreationPhaseConfirming:
-		return "正在确认隐私邮箱目录记录"
-	case domain.AliasCreationPhaseReconciling:
-		return "正在等待并核对 Apple 隐私邮箱目录"
-	case domain.AliasCreationPhaseSavingResult:
-		return "正在保存自动创建结果"
-	case domain.AliasCreationPhaseCompleted:
-		return "自动创建隐私邮箱完成"
-	case domain.AliasCreationPhaseFailed:
-		return "自动创建隐私邮箱失败"
-	case domain.AliasCreationPhaseCancelled:
-		return "自动创建隐私邮箱已取消"
-	default:
-		return "自动创建隐私邮箱阶段已更新"
+	if meta, ok := aliasCreationPhases[stage]; ok && meta.message != "" {
+		return meta.message
 	}
+	return "自动创建隐私邮箱阶段已更新"
 }
 
 func safeAliasCreationStage(value domain.AliasCreationPhase) string {
@@ -558,28 +537,19 @@ func safeAliasCreationStage(value domain.AliasCreationPhase) string {
 }
 
 func isKnownAliasCreationPhase(value domain.AliasCreationPhase) bool {
-	switch value {
-	case domain.AliasCreationPhasePreparing,
-		domain.AliasCreationPhaseCheckingAccount,
-		domain.AliasCreationPhaseCheckingCapacity,
-		domain.AliasCreationPhaseLoadingSession,
-		domain.AliasCreationPhaseValidatingSession,
-		domain.AliasCreationPhaseCheckingForwarding,
-		domain.AliasCreationPhaseInitializingForwarding,
-		domain.AliasCreationPhasePreparingKey,
-		domain.AliasCreationPhaseReserving,
-		domain.AliasCreationPhaseSavingCandidate,
-		domain.AliasCreationPhaseConfirming,
-		domain.AliasCreationPhaseReconciling,
-		domain.AliasCreationPhaseSavingResult,
-		domain.AliasCreationPhaseCompleted,
-		domain.AliasCreationPhaseFailed,
-		domain.AliasCreationPhaseCancelled,
-		domain.AliasCreationPhaseCooldown:
-		return true
-	default:
-		return false
+	_, ok := aliasCreationPhases[value]
+	return ok
+}
+
+func aliasCreationOperation(stage domain.AliasCreationPhase) string {
+	if meta, ok := aliasCreationPhases[stage]; ok && meta.operation != "" {
+		return meta.operation
 	}
+	return "create_alias"
+}
+
+func aliasCreationRemoteSideEffectPossible(stage domain.AliasCreationPhase) bool {
+	return aliasCreationPhases[stage].remoteSideEffect
 }
 
 func safeAliasCreationEvent(value string) string {
@@ -718,64 +688,63 @@ func diagnoseAliasCreationError(err error) aliasCreationErrorInfo {
 	return info
 }
 
+type errorCodeMeta struct {
+	class  string
+	reason string
+}
+
+const defaultAliasCreationErrorReason = "自动创建在本地处理阶段失败，请结合失败步骤和部署日志排查"
+
+var aliasCreationErrorCodes = map[string]errorCodeMeta{
+	"AUTO_CREATE_FAILED":                  {"internal", defaultAliasCreationErrorReason},
+	"ALIAS_LIMIT_REACHED":                 {"capacity", "主号已达到隐私邮箱容量上限"},
+	"CONTEXT_CANCELED":                    {"context", "自动创建任务被服务停止或请求取消"},
+	"CONTEXT_DEADLINE_EXCEEDED":           {"context", "自动创建操作超时，后续计划会继续执行"},
+	"APPLE_INVALID_ALIAS_RESPONSE":        {"apple_upstream", "Apple 返回的隐私邮箱地址无效"},
+	"APPLE_LOGIN_REQUIRED":                {"session", "Apple 账户尚未登录，请先同步隐私邮箱并完成登录"},
+	"APPLE_SESSION_EXPIRED":               {"session", "Apple 登录会话已过期，请重新登录后再执行自动创建"},
+	"APPLE_ACCOUNT_LOGIN_REQUIRED":        {"session", "Apple Account 新通道尚未登录，请先完成该通道登录"},
+	"APPLE_ACCOUNT_SESSION_EXPIRED":       {"session", "Apple Account 管理会话已过期，请重新登录新通道"},
+	"APPLE_CREDENTIALS_INVALID":           {"session", "Apple 登录凭据无效，请重新登录 Apple 账户"},
+	"APPLE_VERIFICATION_INVALID":          {"session", "Apple 双重认证状态无效，请重新登录 Apple 账户"},
+	"APPLE_FLOW_EXPIRED":                  {"session", "Apple 登录验证流程已过期，请重新登录 Apple 账户"},
+	"APPLE_ACCOUNT_ACTION_REQUIRED":       {"account_state", "Apple 账户需要完成条款确认或其他账户操作"},
+	"ACCOUNT_RISK_FROZEN":                 {"account_state", "主号处于风控静默期，已保留自动创建计划"},
+	"APPLE_ACCOUNT_LOCKED":                {"account_state", "Apple 已锁定该主号，已保留自动创建计划"},
+	"APPLE_SIGNIN_RESTRICTED":             {"account_state", "Apple 已限制该主号登录，已保留自动创建计划"},
+	"APPLE_RISK_BLOCKED":                  {"account_state", "Apple 已拒绝该主号操作，已保留自动创建计划"},
+	"APPLE_ACCOUNT_TERMS_UPDATE_REQUIRED": {"account_state", "Apple 账户需要确认更新后的条款"},
+	"APPLE_HME_AUTH_FAILED":               {"account_state", "Apple 账户已通过验证，但隐藏邮箱目录未接受此会话；登录状态已保留，自动创建已暂停，请检查 iCloud 网页的隐藏邮箱服务"},
+	"APPLE_RATE_LIMITED":                  {"apple_upstream", "Apple 请求被限流，受影响通道冷却后继续执行；公共前置请求限流时暂停主号计划"},
+	"APPLE_ALIAS_CAPACITY_REACHED":        {"capacity", "Apple 已明确返回隐藏邮箱数量达到上限，请先在 Apple 端整理不再使用的地址；重新登录不会增加容量"},
+	"APPLE_CREATION_NOT_ALLOWED":          {"apple_upstream", "Apple 暂未允许创建隐藏邮箱（HTTP 412），返回信息未明确说明原因；这不代表需要处理账户条款，原因记录见操作日志"},
+	"APPLE_CREATION_BUDGET_WAIT":          {"apple_upstream", "本地主号创建预算已用尽，冷却后将自动继续"},
+	"APPLE_UPSTREAM_ERROR":                {"apple_upstream", "Apple 服务返回异常，请结合 HTTP 状态和服务码指纹排查"},
+	"APPLE_ALIAS_CONFIRMATION_PENDING":    {"schedule", "创建结果等待目录确认，确认前不会重复创建"},
+	"APPLE_ACCOUNT_MISMATCH":              {"account_state", "Apple 登录账户或默认转发目标与当前主号不匹配"},
+	"APPLE_FORWARDING_TARGET_MISSING":     {"account_state", "Apple 未能确认隐私邮箱的默认转发目标，本次未发起创建；请确认当前主号可作为转发邮箱，或先在 iCloud 手动创建一个隐私邮箱"},
+	"ACCOUNT_CHANGED":                     {"account_state", "主号信息在创建过程中发生变化，本次操作未发布结果"},
+	"ALIAS_OWNERSHIP_CONFLICT":            {"account_state", "Apple 创建的隐私邮箱归属于其他主号"},
+	"ACCOUNT_DISABLED":                    {"account_state", "当前主号已停用，请先启用主号"},
+	"IMAP_AUTHENTICATION_PAUSED":          {"account_state", "IMAP 认证异常，自动连接已暂停；更新收件凭据或重新启用主号后再试"},
+	"AUTO_CREATION_UNAVAILABLE":           {"internal", "自动创建服务未正确初始化"},
+	"AUTO_CREATE_PLAN_CORRECTION_FAILED":  {"persistence", "认领计划后无法保存下一次执行时间，本次远端创建未开始，请检查数据库状态"},
+	"AUTO_CREATE_SCHEDULE_ERROR":          {"schedule", "自动创建计划处理失败，请结合失败操作检查计划计算或数据库状态"},
+	"AUTO_CREATION_PERSISTENCE_ERROR":     {"persistence", "隐私邮箱已处理，但本地结果或计划状态未能保存，请检查数据库状态"},
+	"AUTO_CREATION_CRYPTO_ERROR":          {"crypto", "自动创建所需的本地密钥处理失败，请检查密钥配置"},
+}
+
 func isAllowedAliasCreationErrorCode(code string) bool {
-	switch code {
-	case "AUTO_CREATE_FAILED",
-		"ALIAS_LIMIT_REACHED",
-		"CONTEXT_CANCELED",
-		"CONTEXT_DEADLINE_EXCEEDED",
-		"APPLE_INVALID_ALIAS_RESPONSE",
-		"APPLE_LOGIN_REQUIRED",
-		"APPLE_SESSION_EXPIRED",
-		"APPLE_ACCOUNT_LOGIN_REQUIRED",
-		"APPLE_ACCOUNT_SESSION_EXPIRED",
-		"APPLE_CREDENTIALS_INVALID",
-		"APPLE_VERIFICATION_INVALID",
-		"APPLE_FLOW_EXPIRED",
-		"APPLE_ACCOUNT_ACTION_REQUIRED",
-		"APPLE_HME_AUTH_FAILED",
-		"APPLE_RATE_LIMITED",
-		"APPLE_ALIAS_CAPACITY_REACHED",
-		"APPLE_CREATION_NOT_ALLOWED",
-		"APPLE_CREATION_BUDGET_WAIT",
-		"APPLE_UPSTREAM_ERROR",
-		"APPLE_ALIAS_CONFIRMATION_PENDING",
-		"APPLE_ACCOUNT_MISMATCH",
-		"APPLE_FORWARDING_TARGET_MISSING",
-		"ACCOUNT_CHANGED",
-		"ALIAS_OWNERSHIP_CONFLICT",
-		"ACCOUNT_DISABLED",
-		"IMAP_AUTHENTICATION_PAUSED",
-		"AUTO_CREATION_UNAVAILABLE",
-		"AUTO_CREATE_PLAN_CORRECTION_FAILED",
-		"AUTO_CREATE_SCHEDULE_ERROR",
-		"AUTO_CREATION_PERSISTENCE_ERROR",
-		"AUTO_CREATION_CRYPTO_ERROR":
-		return true
-	default:
-		return false
-	}
+	_, ok := aliasCreationErrorCodes[code]
+	return ok
 }
 
 func aliasCreationErrorClass(code string) string {
+	if meta, ok := aliasCreationErrorCodes[code]; ok {
+		return meta.class
+	}
 	switch {
-	case code == "ALIAS_LIMIT_REACHED" || code == "APPLE_ALIAS_CAPACITY_REACHED":
-		return "capacity"
-	case code == "AUTO_CREATE_PLAN_CORRECTION_FAILED" || code == "AUTO_CREATION_PERSISTENCE_ERROR":
-		return "persistence"
-	case code == "AUTO_CREATE_SCHEDULE_ERROR":
-		return "schedule"
-	case code == "AUTO_CREATION_CRYPTO_ERROR":
-		return "crypto"
-	case code == "CONTEXT_CANCELED" || code == "CONTEXT_DEADLINE_EXCEEDED":
-		return "context"
-	case code == "APPLE_ACCOUNT_ACTION_REQUIRED" || code == "APPLE_HME_AUTH_FAILED" || code == "APPLE_ACCOUNT_MISMATCH" || code == "IMAP_AUTHENTICATION_PAUSED" ||
-		code == "APPLE_FORWARDING_TARGET_MISSING" ||
-		code == "ACCOUNT_CHANGED" || code == "ALIAS_OWNERSHIP_CONFLICT" || code == "ACCOUNT_DISABLED":
-		return "account_state"
-	case strings.HasPrefix(code, "APPLE_SESSION") || strings.HasPrefix(code, "APPLE_LOGIN") ||
-		code == "APPLE_ACCOUNT_LOGIN_REQUIRED" || code == "APPLE_ACCOUNT_SESSION_EXPIRED" ||
-		code == "APPLE_CREDENTIALS_INVALID" || code == "APPLE_VERIFICATION_INVALID" || code == "APPLE_FLOW_EXPIRED":
+	case strings.HasPrefix(code, "APPLE_SESSION") || strings.HasPrefix(code, "APPLE_LOGIN"):
 		return "session"
 	case strings.HasPrefix(code, "APPLE_"):
 		return "apple_upstream"
@@ -854,70 +823,10 @@ func aliasCreationContextOnlyError(err error) bool {
 }
 
 func aliasCreationErrorReason(code string) string {
-	switch code {
-	case "APPLE_LOGIN_REQUIRED":
-		return "Apple 账户尚未登录，请先同步隐私邮箱并完成登录"
-	case "APPLE_ACCOUNT_LOGIN_REQUIRED":
-		return "Apple Account 新通道尚未登录，请先完成该通道登录"
-	case "APPLE_SESSION_EXPIRED":
-		return "Apple 登录会话已过期，请重新登录后再执行自动创建"
-	case "APPLE_ACCOUNT_SESSION_EXPIRED":
-		return "Apple Account 管理会话已过期，请重新登录新通道"
-	case "APPLE_CREDENTIALS_INVALID":
-		return "Apple 登录凭据无效，请重新登录 Apple 账户"
-	case "APPLE_VERIFICATION_INVALID":
-		return "Apple 双重认证状态无效，请重新登录 Apple 账户"
-	case "APPLE_FLOW_EXPIRED":
-		return "Apple 登录验证流程已过期，请重新登录 Apple 账户"
-	case "APPLE_ACCOUNT_ACTION_REQUIRED":
-		return "Apple 账户需要完成条款确认或其他账户操作"
-	case "APPLE_HME_AUTH_FAILED":
-		return "Apple 账户已通过验证，但隐藏邮箱目录未接受此会话；登录状态已保留，自动创建已暂停，请检查 iCloud 网页的隐藏邮箱服务"
-	case "APPLE_RATE_LIMITED":
-		return "Apple 请求被限流，受影响通道冷却后继续执行；公共前置请求限流时暂停主号计划"
-	case "APPLE_ALIAS_CAPACITY_REACHED":
-		return "Apple 已明确返回隐藏邮箱数量达到上限，请先在 Apple 端整理不再使用的地址；重新登录不会增加容量"
-	case "APPLE_CREATION_NOT_ALLOWED":
-		return "Apple 暂未允许创建隐藏邮箱（HTTP 412），返回信息未明确说明原因；这不代表需要处理账户条款，原因记录见操作日志"
-	case "APPLE_CREATION_BUDGET_WAIT":
-		return "本地主号创建预算已用尽，冷却后将自动继续"
-	case "APPLE_ACCOUNT_MISMATCH":
-		return "Apple 登录账户或默认转发目标与当前主号不匹配"
-	case "APPLE_FORWARDING_TARGET_MISSING":
-		return "Apple 未能确认隐私邮箱的默认转发目标，本次未发起创建；请确认当前主号可作为转发邮箱，或先在 iCloud 手动创建一个隐私邮箱"
-	case "APPLE_ALIAS_CONFIRMATION_PENDING":
-		return "Apple 创建结果尚未完成目录确认；后续计划会继续确认，确认前不会重复创建"
-	case "ALIAS_LIMIT_REACHED":
-		return "主号已达到隐私邮箱容量上限"
-	case "ACCOUNT_CHANGED":
-		return "主号信息在创建过程中发生变化，本次操作未发布结果"
-	case "ALIAS_OWNERSHIP_CONFLICT":
-		return "Apple 创建的隐私邮箱归属于其他主号"
-	case "ACCOUNT_DISABLED":
-		return "当前主号已停用，请先启用主号"
-	case "IMAP_AUTHENTICATION_PAUSED":
-		return "IMAP 认证异常，自动连接已暂停；更新收件凭据或重新启用主号后再试"
-	case "AUTO_CREATION_UNAVAILABLE":
-		return "自动创建服务未正确初始化"
-	case "AUTO_CREATE_PLAN_CORRECTION_FAILED":
-		return "认领计划后无法保存下一次执行时间，本次远端创建未开始，请检查数据库状态"
-	case "AUTO_CREATE_SCHEDULE_ERROR":
-		return "自动创建计划处理失败，请结合失败操作检查计划计算或数据库状态"
-	case "AUTO_CREATION_PERSISTENCE_ERROR":
-		return "隐私邮箱已处理，但本地结果或计划状态未能保存，请检查数据库状态"
-	case "AUTO_CREATION_CRYPTO_ERROR":
-		return "自动创建所需的本地密钥处理失败，请检查密钥配置"
-	case "CONTEXT_CANCELED":
-		return "自动创建任务被服务停止或请求取消"
-	case "CONTEXT_DEADLINE_EXCEEDED":
-		return "自动创建操作超时，后续计划会继续执行"
-	case "APPLE_INVALID_ALIAS_RESPONSE":
-		return "Apple 返回的隐私邮箱地址无效"
-	case "APPLE_UPSTREAM_ERROR":
-		return "Apple 服务返回异常，请结合 HTTP 状态和服务码指纹排查"
-	default:
-		return "自动创建在本地处理阶段失败，请结合失败步骤和部署日志排查"
+	if meta, ok := aliasCreationErrorCodes[code]; ok && meta.reason != "" {
+		return meta.reason
 	}
+	return defaultAliasCreationErrorReason
 }
 
 func isSafeDiagnosticToken(value string) bool {
@@ -934,49 +843,4 @@ func isSafeDiagnosticToken(value string) bool {
 		return false
 	}
 	return true
-}
-
-func aliasCreationOperation(stage domain.AliasCreationPhase) string {
-	switch stage {
-	case domain.AliasCreationPhaseCheckingAccount:
-		return "load_account"
-	case domain.AliasCreationPhaseCheckingCapacity:
-		return "check_capacity"
-	case domain.AliasCreationPhaseLoadingSession:
-		return "load_apple_session"
-	case domain.AliasCreationPhaseValidatingSession:
-		return "validate_apple_session"
-	case domain.AliasCreationPhaseCheckingForwarding:
-		return "list_aliases_and_check_forwarding"
-	case domain.AliasCreationPhaseInitializingForwarding:
-		return "initialize_forwarding_target"
-	case domain.AliasCreationPhasePreparingKey:
-		return "prepare_api_key"
-	case domain.AliasCreationPhaseReserving:
-		return "reserve_alias"
-	case domain.AliasCreationPhaseSavingCandidate:
-		return "persist_pending_alias"
-	case domain.AliasCreationPhaseConfirming:
-		return "confirm_alias"
-	case domain.AliasCreationPhaseReconciling:
-		return "reconcile_alias_directory"
-	case domain.AliasCreationPhaseSavingResult:
-		return "save_creation_result"
-	default:
-		return "create_alias"
-	}
-}
-
-func aliasCreationRemoteSideEffectPossible(stage domain.AliasCreationPhase) bool {
-	switch stage {
-	case domain.AliasCreationPhaseInitializingForwarding,
-		domain.AliasCreationPhaseReserving,
-		domain.AliasCreationPhaseSavingCandidate,
-		domain.AliasCreationPhaseConfirming,
-		domain.AliasCreationPhaseReconciling,
-		domain.AliasCreationPhaseSavingResult:
-		return true
-	default:
-		return false
-	}
 }

@@ -1,0 +1,577 @@
+// Package autocreate schedules bounded, rate-limited Hide My Email creation
+// attempts for individual iCloud accounts.
+package autocreate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"strings"
+	"time"
+
+	"icloud-api/internal/apple"
+	"icloud-api/internal/applenative"
+	"icloud-api/internal/domain"
+	"icloud-api/internal/netproxy"
+)
+
+const (
+	creationGuardDeferDelay      = 5 * time.Minute
+	creationGuardErrorDeferDelay = 10 * time.Minute
+)
+
+func isCreationGuardError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrSelfHealIsolated) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "ANTIBAN_PANIC_STOP") ||
+		strings.Contains(msg, "ACCOUNT_RISK_FROZEN") ||
+		strings.Contains(msg, "EGRESS_CIRCUIT_OPEN") ||
+		strings.Contains(msg, "DEDICATED_PROXY_REQUIRED") ||
+		strings.Contains(msg, "APPLE_RISK_BLOCKED") ||
+		strings.Contains(msg, "ACCOUNT_SELF_HEAL_ISOLATED")
+}
+
+func isCreationRiskError(err error) bool {
+	var paused interface{ AccountRiskResumeAt() time.Time }
+	if errors.As(err, &paused) || errors.Is(err, apple.ErrAccountLocked) ||
+		errors.Is(err, apple.ErrSignInRestricted) || applenative.AccountRiskEvidence(err) != nil {
+		return true
+	}
+	switch diagnoseAliasCreationError(err).code {
+	case "ACCOUNT_RISK_FROZEN", "APPLE_ACCOUNT_LOCKED", "APPLE_SIGNIN_RESTRICTED", "APPLE_RISK_BLOCKED":
+		return true
+	}
+	return false
+}
+
+func creationRiskResumeAt(err error) time.Time {
+	var paused interface{ AccountRiskResumeAt() time.Time }
+	if errors.As(err, &paused) {
+		return paused.AccountRiskResumeAt()
+	}
+	return time.Time{}
+}
+
+func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationSchedule) {
+	if !schedule.Enabled || schedule.AccountID < 1 || schedule.NextRunAt == nil {
+		return
+	}
+	expected := schedule.NextRunAt.UTC()
+	now := m.now()
+	if now.Before(expected) {
+		return
+	}
+	if stopped, err := m.repo.StopAliasCreationIfFull(ctx, schedule.AccountID, now); err != nil {
+		m.logAutomaticScheduleError(ctx, schedule.AccountID, "stop_full_schedule", domain.AliasCreationPhaseCheckingCapacity, expected, err)
+		return
+	} else if stopped {
+		return
+	}
+	guardErr := error(nil)
+	if m.creationGuard != nil {
+		guardErr = m.creationGuard(ctx, schedule.AccountID)
+	}
+	if guardErr == nil {
+		if reader, ok := m.repo.(interface {
+			GetAccountSelfHealState(context.Context, int64) (string, error)
+		}); ok {
+			if state, stateErr := reader.GetAccountSelfHealState(ctx, schedule.AccountID); stateErr == nil {
+				switch state {
+				case "quarantined", "probing", "manual_required":
+					guardErr = ErrSelfHealIsolated
+				}
+			}
+		}
+	}
+	if guardErr != nil {
+		resume := creationRiskResumeAt(guardErr)
+		if resume.IsZero() {
+			resume = now.Add(creationGuardDeferDelay)
+		}
+		planned, planErr := m.deferCurrentSlotTo(schedule, expected, resume)
+		if planErr == nil {
+			_, planErr = m.repo.RescheduleAliasCreation(ctx, schedule.AccountID, expected, planned, now)
+		}
+		if planErr != nil {
+			if ctx.Err() != nil {
+				m.logAutomaticScheduleCancellation(ctx, schedule.AccountID, expected, now)
+			} else {
+				m.logAutomaticScheduleError(ctx, schedule.AccountID, "reschedule_guarded_schedule", domain.AliasCreationPhasePreparing, expected, planErr)
+			}
+		} else {
+			m.logAutomaticScheduleError(ctx, schedule.AccountID, "creation_guard_blocked", domain.AliasCreationPhasePreparing, expected, guardErr)
+		}
+		return
+	}
+	if deferred, err := m.deferForPacing(ctx, schedule, now); deferred {
+		if err != nil {
+			m.logAutomaticScheduleError(ctx, schedule.AccountID, "read_account_pacing", domain.AliasCreationPhasePreparing, expected, err)
+		}
+		return
+	}
+	if deferred, err := m.deferForWarmup(ctx, schedule, now); deferred {
+		if err != nil {
+			if ctx.Err() != nil {
+				m.logAutomaticScheduleCancellation(ctx, schedule.AccountID, expected, now)
+			} else {
+				m.logAutomaticScheduleError(ctx, schedule.AccountID, "reschedule_warmup_schedule", domain.AliasCreationPhasePreparing, expected, err)
+			}
+		}
+		return
+	}
+	if now.Sub(expected) > m.overdueGrace {
+		planned, err := m.newPlan(now)
+		if err != nil {
+			m.logAutomaticScheduleError(ctx, schedule.AccountID, "build_overdue_schedule", domain.AliasCreationPhasePreparing, expected, err)
+			return
+		}
+		if _, err := m.repo.RescheduleAliasCreation(ctx, schedule.AccountID, expected, planned, now); err != nil {
+			if ctx.Err() != nil {
+				m.logAutomaticScheduleCancellation(ctx, schedule.AccountID, expected, now)
+			} else {
+				m.logAutomaticScheduleError(ctx, schedule.AccountID, "reschedule_overdue_schedule", domain.AliasCreationPhasePreparing, expected, err)
+			}
+		}
+		return
+	}
+
+	if schedule.LastAttemptedAt != nil {
+		earliest := schedule.LastAttemptedAt.UTC().Add(MinimumInterval)
+		if now.Before(earliest) {
+			planned, err := m.shiftCurrentPlan(schedule, expected, earliest)
+			if err != nil {
+				m.logAutomaticScheduleError(ctx, schedule.AccountID, "build_minimum_interval_schedule", domain.AliasCreationPhasePreparing, expected, err)
+				return
+			}
+			if _, err := m.repo.RescheduleAliasCreation(ctx, schedule.AccountID, expected, planned, now); err != nil {
+				if ctx.Err() != nil {
+					m.logAutomaticScheduleCancellation(ctx, schedule.AccountID, expected, now)
+				} else {
+					m.logAutomaticScheduleError(ctx, schedule.AccountID, "reschedule_minimum_interval", domain.AliasCreationPhasePreparing, expected, err)
+				}
+			}
+			return
+		}
+	}
+
+	if gate, ok := m.repo.(interface {
+		PoolCreationAllowed(context.Context, int64) (bool, error)
+	}); ok {
+		allowed, err := gate.PoolCreationAllowed(ctx, schedule.AccountID)
+		if err != nil {
+			m.logAutomaticScheduleError(ctx, schedule.AccountID, "check_pool_inventory", domain.AliasCreationPhasePreparing, expected, err)
+			return
+		}
+		if !allowed {
+			planned, err := m.planAfterClaim(ctx, schedule, expected, now)
+			if err == nil {
+				_, err = m.repo.RescheduleAliasCreation(ctx, schedule.AccountID, expected, planned, now)
+			}
+			if err != nil {
+				m.logAutomaticScheduleError(ctx, schedule.AccountID, "reschedule_pool_inventory", domain.AliasCreationPhasePreparing, expected, err)
+			}
+			return
+		}
+	}
+	channels := domain.CreationChannelAvailability{AppleAccount: true, ICloudWeb: true}
+	if m.channelAvailability != nil {
+		var err error
+		channels, err = m.channelAvailability(ctx, schedule.AccountID)
+		if err != nil {
+			m.logAutomaticScheduleError(ctx, schedule.AccountID, "read_creation_channels", domain.AliasCreationPhasePreparing, expected, err)
+			return
+		}
+	}
+	slot := CreationsPerCycle - len(futurePlanIncludingCurrent(schedule.PlannedAt, expected))
+	claimAt := now
+	planned, err := m.planAfterClaim(ctx, schedule, expected, claimAt)
+	if err != nil {
+		m.logAutomaticScheduleError(ctx, schedule.AccountID, "build_next_schedule", domain.AliasCreationPhasePreparing, expected, err)
+		return
+	}
+	// Select once so the claim and the creator use the same channel. Account
+	// slots can create and confirm through the Account directory without Web.
+	var creatorContext context.Context
+	var skipped bool
+	switch {
+	case channels.AppleNative:
+		// Preserve slot-level channel selection so a legacy fallback after native
+		// HME fails still balances across apple_account (19/h) and icloud_web (4/h).
+		creatorContext = domain.WithNativeCreation(domain.WithScheduledCreationSlot(ctx, slot))
+	case channels.AppleAccount:
+		creatorContext = domain.WithScheduledCreationSlot(ctx, slot)
+		skipped = !channels.ICloudWeb && domain.ScheduledCreationChannel(creatorContext) == domain.AutoLoginChannelICloudWeb
+	default:
+		creatorContext = domain.WithWebOnlyCreation(ctx)
+		skipped = !channels.ICloudWeb || !domain.WebOnlyCreationSlot(slot)
+	}
+	if !skipped && m.egressRoute != nil {
+		key, routeErr := m.egressRoute(ctx, schedule.AccountID)
+		if routeErr != nil {
+			m.logAutomaticScheduleError(ctx, schedule.AccountID, "resolve_creation_egress", domain.AliasCreationPhasePreparing, expected, routeErr)
+			return
+		}
+		spacing := time.Duration(rand.Int64N(int64(2*time.Second) + 1))
+		if release, wait := netproxy.BackgroundEgress.TryStart(ctx, key, time.Now(), spacing, false); release == nil {
+			resume := m.now().Add(min(wait, 2*time.Second))
+			delayed, delayErr := m.deferCurrentSlotTo(schedule, expected, resume)
+			if delayErr == nil {
+				_, delayErr = m.repo.RescheduleAliasCreation(ctx, schedule.AccountID, expected, delayed, m.now())
+			}
+			if delayErr != nil {
+				m.logAutomaticScheduleError(ctx, schedule.AccountID, "defer_creation_egress", domain.AliasCreationPhasePreparing, expected, delayErr)
+			}
+			return
+		}
+	}
+	var claimed bool
+	if skipped {
+		claimed, err = m.repo.RescheduleAliasCreation(ctx, schedule.AccountID, expected, planned, claimAt)
+	} else {
+		claimed, err = m.repo.ClaimAliasCreation(ctx, schedule.AccountID, expected, planned, claimAt)
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			m.logAutomaticScheduleError(ctx, schedule.AccountID, "claim_schedule_slot", domain.AliasCreationPhasePreparing, expected, err)
+		} else {
+			m.logAutomaticScheduleCancellation(ctx, schedule.AccountID, expected, claimAt)
+		}
+		return
+	}
+	if !claimed {
+		return
+	}
+	// Consume deadlines lacking a usable creation and confirmation channel,
+	// keeping operator opt-in and slot order.
+	if skipped {
+		return
+	}
+	// Claim time is persisted before the remote side effect. Re-read the clock
+	// after the CAS so database latency cannot leave the next deadline inside
+	// MinimumInterval of the post-claim start boundary.
+	attemptedAt := claimAt
+	actualAt := m.now()
+	flow := m.newAliasCreationFlow(actualAt)
+	var nextRunAt *time.Time
+	if len(planned) > 0 {
+		next := planned[0].UTC()
+		nextRunAt = &next
+	}
+	flow.markStarted()
+	startAttributes := aliasCreationTimingAttrs(expected, attemptedAt, nextRunAt)
+	startAttributes = append(startAttributes, slog.String("schedule_action", aliasCreationScheduleAction(false, nextRunAt)))
+	m.logAliasCreationFlow(
+		context.WithoutCancel(ctx),
+		slog.LevelDebug,
+		"自动创建隐私邮箱开始",
+		schedule.AccountID,
+		flow,
+		"run_started",
+		startAttributes...,
+	)
+	if ctx.Err() != nil {
+		m.logAliasCreationCancellationWithError(
+			context.WithoutCancel(ctx),
+			schedule.AccountID,
+			flow,
+			flow.currentStage(),
+			ctx.Err(),
+			expected,
+			attemptedAt,
+			nextRunAt,
+		)
+		return
+	}
+	if actualAt.After(attemptedAt) {
+		corrected, correctedPlan, correctionErr := m.correctPlanAfterClaim(ctx, schedule.AccountID, planned, actualAt)
+		if correctionErr != nil || !corrected {
+			if ctx.Err() != nil {
+				m.logAliasCreationCancellationWithError(
+					context.WithoutCancel(ctx),
+					schedule.AccountID,
+					flow,
+					flow.currentStage(),
+					ctx.Err(),
+					expected,
+					attemptedAt,
+					nextRunAt,
+				)
+				return
+			}
+			correctionCause := error(errAliasCreationPlanConflict)
+			if correctionErr != nil {
+				correctionCause = fmt.Errorf("%w: %w", errAliasCreationPlanCorrection, correctionErr)
+			}
+			failureRecorded := true
+			if recordErr := m.repo.RecordAliasCreationFailure(ctx, schedule.AccountID, actualAt, aliasCreationErrorReason("AUTO_CREATE_PLAN_CORRECTION_FAILED")); recordErr != nil {
+				failureRecorded = false
+				m.logAliasCreationStateError(
+					ctx,
+					"记录自动创建间隔修正失败状态失败",
+					schedule.AccountID,
+					flow,
+					"record_plan_correction_failure",
+					recordErr,
+				)
+			}
+			m.logAliasCreationFailureWithOperation(
+				context.WithoutCancel(ctx),
+				schedule.AccountID,
+				flow,
+				domain.AliasCreationPhasePreparing,
+				"correct_schedule_after_claim",
+				correctionCause,
+				expected,
+				attemptedAt,
+				nextRunAt,
+				failureRecorded,
+				false,
+			)
+			return
+		}
+		planned = correctedPlan
+		attemptedAt = actualAt
+	}
+
+	nextRunAt = nil
+	if len(planned) > 0 {
+		next := planned[0].UTC()
+		nextRunAt = &next
+	}
+	flow.startedAt = attemptedAt
+	creatorContext = domain.WithAliasCreationProgressReporter(creatorContext, func(update domain.AliasCreationProgressUpdate) {
+		m.logAliasCreationProgress(ctx, schedule.AccountID, &flow, update)
+	})
+	alias, createErr := m.creator(creatorContext, schedule.AccountID)
+	address := strings.TrimSpace(alias.Address)
+	if createErr == nil && address == "" {
+		createErr = errEmptyAliasAddress
+	}
+	if createErr != nil {
+		m.observePacing503(ctx, schedule.AccountID, createErr)
+		failedStage := flow.currentStage()
+		if ctx.Err() != nil {
+			info := diagnoseAliasCreationError(createErr)
+			if info.code == "CONTEXT_CANCELED" || info.code == "CONTEXT_DEADLINE_EXCEEDED" {
+				m.logAliasCreationCancellationWithError(
+					context.WithoutCancel(ctx),
+					schedule.AccountID,
+					flow,
+					failedStage,
+					createErr,
+					expected,
+					attemptedAt,
+					nextRunAt,
+				)
+				return
+			}
+		}
+		logContext := context.WithoutCancel(ctx)
+		failureStateContext, cancelFailureStateContext := context.WithTimeout(logContext, terminalStatePersistTimeout)
+		failureRecorded := true
+		var wait interface{ ConfirmationAfter() time.Time }
+		waitingForIntent := errors.As(createErr, &wait)
+		var recordErr error
+		if !waitingForIntent {
+			recordErr = m.repo.RecordAliasCreationFailure(failureStateContext, schedule.AccountID, attemptedAt, failureMessage(createErr))
+		}
+		if recordErr != nil {
+			failureRecorded = false
+			m.logAliasCreationStateError(
+				logContext,
+				"记录自动创建失败状态失败",
+				schedule.AccountID,
+				flow,
+				"record_creation_failure",
+				recordErr,
+			)
+		}
+		cancelFailureStateContext()
+		isBudgetWait := diagnoseAliasCreationError(createErr).code == "APPLE_CREATION_BUDGET_WAIT"
+		isRiskWait := isCreationRiskError(createErr)
+		isGuardWait := isCreationGuardError(createErr) || isRiskWait
+		if isBudgetWait || waitingForIntent || isGuardWait {
+			if restorer, ok := m.repo.(interface {
+				RestoreAliasCreationAttemptedAt(context.Context, int64, time.Time, *time.Time, time.Time) (bool, error)
+			}); ok {
+				restoreCtx, cancelRestore := context.WithTimeout(logContext, terminalStatePersistTimeout)
+				// A pending-confirmation wait skips RecordAliasCreationFailure, so the
+				// row still carries the original claim time; other waits recorded
+				// attemptedAt. Fall back to the other value if the row changed.
+				restoreFrom, restoreAlt := attemptedAt, claimAt
+				if waitingForIntent {
+					restoreFrom, restoreAlt = claimAt, attemptedAt
+				}
+				restored, restoreErr := restorer.RestoreAliasCreationAttemptedAt(restoreCtx, schedule.AccountID, restoreFrom, schedule.LastAttemptedAt, m.now())
+				if restoreErr == nil && !restored && !restoreAlt.Equal(restoreFrom) {
+					_, restoreErr = restorer.RestoreAliasCreationAttemptedAt(restoreCtx, schedule.AccountID, restoreAlt, schedule.LastAttemptedAt, m.now())
+				}
+				if restoreErr != nil {
+					m.logAliasCreationStateError(
+						logContext,
+						"本地额度等待后恢复自动创建尝试时间失败",
+						schedule.AccountID,
+						flow,
+						"restore_attempted_at_after_budget_wait",
+						restoreErr,
+					)
+				}
+				cancelRestore()
+			}
+		}
+		if (waitingForIntent || isGuardWait || aliasCreationRequiresRateLimitCooldown(createErr)) && nextRunAt != nil {
+			// Start the cooldown at the observed failure time. The claim timestamp
+			// can precede Apple's response by several seconds, which would otherwise
+			// shorten the provider's rolling window.
+			delay := appleRateLimitCooldown
+			resume := time.Time{}
+			if isRiskWait {
+				resume = creationRiskResumeAt(createErr)
+				if resume.IsZero() && m.creationGuard != nil {
+					riskCtx, cancel := context.WithTimeout(logContext, terminalStatePersistTimeout)
+					resume = creationRiskResumeAt(m.creationGuard(riskCtx, schedule.AccountID))
+					cancel()
+				}
+			}
+			if waitingForIntent {
+				delay = max(time.Second, wait.ConfirmationAfter().Sub(m.now()))
+			} else if isGuardWait {
+				delay = creationGuardErrorDeferDelay
+			} else if isBudgetWait {
+				delay = max(time.Second, localCreationBudgetRetryDelay(createErr))
+			} else if retryDelay := apple.RetryDelay(createErr); retryDelay > delay {
+				delay = retryDelay
+			}
+			var cooldownPlan []time.Time
+			var cooldownPlanErr error
+			if isBudgetWait || waitingForIntent || isGuardWait {
+				// Preserve the current cycle's remaining slots and anchor by moving
+				// only the current slot to earliest (pushing later slots only if
+				// needed to keep MinimumInterval), avoiding cumulative hourly drift.
+				if resume.IsZero() {
+					resume = m.now().Add(delay)
+				}
+				cooldownPlan, cooldownPlanErr = m.deferCurrentSlotTo(schedule, expected, resume)
+			} else {
+				cooldownPlan, cooldownPlanErr = m.newPlanStartingAt(m.now().Add(delay))
+			}
+			if cooldownPlanErr == nil {
+				expectedNext := nextRunAt.UTC()
+				cooldownContext, cancelCooldownContext := context.WithTimeout(logContext, terminalStatePersistTimeout)
+				var changed bool
+				changed, cooldownPlanErr = m.repo.RescheduleAliasCreation(
+					cooldownContext,
+					schedule.AccountID,
+					expectedNext,
+					cooldownPlan,
+					m.now(),
+				)
+				cancelCooldownContext()
+				if cooldownPlanErr == nil && !changed {
+					cooldownPlanErr = errAliasCreationPlanConflict
+				}
+			}
+			if cooldownPlanErr != nil {
+				failureRecorded = false
+				m.logAliasCreationStateError(
+					logContext,
+					"推迟自动创建计划失败",
+					schedule.AccountID,
+					flow,
+					"reschedule_rate_limit_cooldown",
+					cooldownPlanErr,
+				)
+			} else {
+				next := cooldownPlan[0].UTC()
+				nextRunAt = &next
+			}
+		}
+		creationDisabled := false
+		disableOperation := ""
+		disableMessage := ""
+		switch {
+		case errors.Is(createErr, ErrCapacityReached), errors.Is(createErr, apple.ErrAliasCapacity):
+			disableOperation = "disable_creation_schedule"
+			disableMessage = "达到容量上限后关闭自动创建失败"
+		case isRiskWait:
+		case disableAliasCreationAfterError(createErr) && !(m.channelAvailability != nil && creationSessionError(createErr)):
+			disableOperation = "disable_creation_schedule_after_account_error"
+			disableMessage = "账户或会话异常后关闭自动创建失败"
+		case aliasCreationUntrackedRemoteSideEffect(createErr):
+			disableOperation = "pause_after_untracked_remote_side_effect"
+			disableMessage = "远端地址可能已创建但本地候选未保存，暂停自动创建失败"
+		}
+		if disableOperation != "" {
+			disableContext, cancelDisableContext := context.WithTimeout(logContext, terminalStatePersistTimeout)
+			disableErr := m.repo.DisableAliasCreation(disableContext, schedule.AccountID, m.now())
+			cancelDisableContext()
+			if disableErr != nil {
+				m.logAliasCreationStateError(
+					logContext,
+					disableMessage,
+					schedule.AccountID,
+					flow,
+					disableOperation,
+					disableErr,
+				)
+			} else {
+				creationDisabled = true
+				nextRunAt = nil
+			}
+		}
+		m.logAliasCreationFailure(
+			logContext,
+			schedule.AccountID,
+			flow,
+			failedStage,
+			createErr,
+			expected,
+			attemptedAt,
+			nextRunAt,
+			failureRecorded,
+			creationDisabled,
+		)
+		return
+	}
+	m.recordWarmupCreation(schedule.AccountID, attemptedAt)
+	logContext := context.WithoutCancel(ctx)
+	stateContext, cancelStateContext := context.WithTimeout(logContext, terminalStatePersistTimeout)
+	defer cancelStateContext()
+	resultRecorded := true
+	if recordErr := m.repo.RecordAliasCreationSuccess(stateContext, schedule.AccountID, attemptedAt, address); recordErr != nil {
+		resultRecorded = false
+		m.logAliasCreationStateError(
+			logContext,
+			"记录自动创建成功状态失败",
+			schedule.AccountID,
+			flow,
+			"record_creation_success",
+			recordErr,
+		)
+	}
+	stopped, stopErr := m.repo.StopAliasCreationIfFull(stateContext, schedule.AccountID, m.now())
+	if stopErr != nil {
+		m.logAliasCreationStateError(logContext, "检查自动创建上限失败", schedule.AccountID, flow, "stop_full_schedule", stopErr)
+	}
+	if stopped {
+		nextRunAt = nil
+	}
+	m.logAliasCreationCompleted(
+		logContext,
+		schedule.AccountID,
+		flow,
+		alias.ID,
+		expected,
+		attemptedAt,
+		nextRunAt,
+		resultRecorded,
+		stopped,
+	)
+}

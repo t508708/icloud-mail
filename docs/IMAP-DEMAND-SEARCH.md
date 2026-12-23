@@ -22,18 +22,15 @@ grant access. UID bounds, per-alias cursors, account serialization, throttling,
 BODY.PEEK and read-only mailbox selection remain in use. This adds no polling,
 fallback retries or whole-mailbox body downloads.
 
-The regression fixture reproduces Apple's error for unsupported search fields
-and verifies the supported query finds HME-, To- and Cc-addressed candidates.
-Existing recipient-conflict, substring, independent cursor and OTP URL tests
-cover publication. A read-only production fetch also completed classification,
-MIME parsing and OTP extraction before deployment.
+Check candidates addressed through HME, To and Cc for recipient conflicts and
+substring matches before publication. Verify each cursor independently and
+confirm the OTP URL returns the intended message.
 
 Demand failures now carry the HTTP request ID, account/alias IDs, operation
 stage and a credential-redacted error in one log entry, including failures
 before fetching or during publication. Public responses retain their existing
 error contract.
 
-Mail, syncer and HTTP regression suites passed, including race checks. After
-deployment, the existing public OTP URL returned HTTP 200 with two OTP records
+After deployment, the existing public OTP URL returned HTTP 200 with two OTP records
 in about five seconds. An immediate repeat returned the same records in 18 ms.
 No password, mailbox transport or alias credentials were changed during repair.

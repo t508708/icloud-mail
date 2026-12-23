@@ -14,7 +14,7 @@ import (
 // Reuse the authenticated session DTO, not the cookie, to remove a serial
 // session HTTP round trip on refresh. Every subsequent API still authenticates.
 func (s *Server) adminSessionBootstrap(c *gin.Context) string {
-	view := adminViewForPath(strings.TrimPrefix(c.Request.URL.Path, s.cfg.AdminPath))
+	view := adminViewForPathAndQuery(strings.TrimPrefix(c.Request.URL.Path, s.cfg.AdminPath), c.Request.URL.Query())
 	if view == "" || view == "LoginView" {
 		return ""
 	}
@@ -34,7 +34,11 @@ func (s *Server) adminSessionBootstrap(c *gin.Context) string {
 	if err != nil {
 		return ""
 	}
-	data, err := json.Marshal(adminAPISessionFromDomain(session))
+	dto, err := s.buildAdminAPISessionDTO(ctx, session)
+	if err != nil {
+		return ""
+	}
+	data, err := json.Marshal(dto)
 	if err != nil {
 		return ""
 	}

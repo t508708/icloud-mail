@@ -1,7 +1,6 @@
 package mail
 
 import (
-	"html"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -179,6 +178,21 @@ func adjacentLetterOrNumber(source string, start, end int) bool {
 	return false
 }
 
+func otpSentenceBreak(window string, start, end int) bool {
+	for i, r := range window[start:end] {
+		switch r {
+		case ';', '!', '?', '。', '；', '！', '？':
+			return true
+		case '.':
+			next, _ := utf8.DecodeRuneInString(window[start+i+1:])
+			if start+i+1 == len(window) || unicode.IsSpace(next) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func nearestOTPKeyword(window string, candidateStart, candidateEnd int) (int, bool) {
 	best := 0
 	found := false
@@ -197,12 +211,12 @@ func nearestOTPKeyword(window string, candidateStart, candidateEnd int) (int, bo
 			distance := 0
 			switch {
 			case end < candidateStart:
-				if strings.ContainsAny(window[end:candidateStart], ".;!?。；！？") {
+				if otpSentenceBreak(window, end, candidateStart) {
 					continue
 				}
 				distance = candidateStart - end
 			case start > candidateEnd:
-				if strings.ContainsAny(window[candidateEnd:start], ".;!?。；！？") {
+				if otpSentenceBreak(window, candidateEnd, start) {
 					continue
 				}
 				// Labels normally introduce a code. A reference number just
@@ -231,119 +245,88 @@ func readableHTMLText(source string) string {
 	if len(source) > maxOTPHTMLInputBytes {
 		source = source[:maxOTPHTMLInputBytes]
 	}
-	tokenizer := xhtml.NewTokenizer(strings.NewReader(source))
-	tokenizer.SetMaxBuf(len(source) + 1)
-
-	var out strings.Builder
-	out.Grow(min(len(source), 32<<10))
-	pendingSpace := false
-	var skipTag string
-	skipDepth := 0
-
-	appendSpace := func() {
-		if out.Len() > 0 {
-			pendingSpace = true
-		}
+	doc, err := xhtml.Parse(strings.NewReader(source))
+	if err != nil {
+		return ""
 	}
-	appendText := func(raw string) bool {
-		unescaped := html.UnescapeString(raw)
-		for _, r := range unescaped {
-			if unicode.IsSpace(r) {
-				appendSpace()
-				continue
-			}
-			if pendingSpace && out.Len() > 0 {
-				if out.Len()+1 >= maxOTPPlainTextBytes {
+	out := make([]byte, 0, min(len(source), 32<<10))
+	pendingSpace := false
+	var visit func(*xhtml.Node) bool
+	visit = func(n *xhtml.Node) bool {
+		if n.Type == xhtml.TextNode {
+			for _, r := range n.Data {
+				if unicode.IsSpace(r) {
+					pendingSpace = true
+					continue
+				}
+				if pendingSpace && len(out) > 0 {
+					if len(out)+1 >= maxOTPPlainTextBytes {
+						return false
+					}
+					out = append(out, ' ')
+				}
+				pendingSpace = false
+				if len(out)+utf8.RuneLen(r) > maxOTPPlainTextBytes {
 					return false
 				}
-				out.WriteByte(' ')
-				pendingSpace = false
+				out = utf8.AppendRune(out, r)
 			}
-			rLen := utf8.RuneLen(r)
-			if rLen < 0 || out.Len()+rLen > maxOTPPlainTextBytes {
+			return true
+		}
+		if n.Type == xhtml.ElementNode && (isOTPHTMLIgnoredTag(n.Data) || otpElementHidden(n.Attr)) {
+			return true
+		}
+		block := n.Data == "br" || n.Data == "td" || n.Data == "th" || isOTPHTMLBlockTag(n.Data)
+		if block {
+			pendingSpace = true
+		}
+		prevDigit := false
+		for child := n.FirstChild; child != nil; child = child.NextSibling {
+			before := len(out)
+			if !visit(child) {
 				return false
 			}
-			out.WriteRune(r)
+			// Only join adjacent single-digit cells in the same row. A pair
+			// of multi-digit invoice columns must remain separate.
+			if n.Data == "tr" && child.Type == xhtml.ElementNode && (child.Data == "td" || child.Data == "th") {
+				cell := out[before:]
+				if len(cell) > 0 && cell[0] == ' ' {
+					cell = cell[1:]
+				}
+				digit := len(cell) == 1 && cell[0] >= '0' && cell[0] <= '9'
+				if prevDigit && digit {
+					out = append(out[:before], cell[0])
+				}
+				prevDigit = digit
+			} else if len(out) != before {
+				prevDigit = false
+			}
+		}
+		if block {
+			pendingSpace = true
 		}
 		return true
 	}
-
-	for {
-		typeValue := tokenizer.Next()
-		switch typeValue {
-		case xhtml.ErrorToken:
-			return out.String()
-		case xhtml.StartTagToken, xhtml.SelfClosingTagToken:
-			name, hasAttr := tokenizer.TagName()
-			tag := strings.ToLower(string(name))
-			if tag == "noscript" {
-				tokenizer.NextIsNotRawText()
-			}
-			if skipDepth > 0 {
-				if skipTag == "head" && tag == "body" {
-					skipTag = ""
-					skipDepth = 0
-				} else {
-					if tag == skipTag && !isOTPHTMLVoidTag(tag) && typeValue != xhtml.SelfClosingTagToken {
-						skipDepth++
-					}
-					continue
-				}
-			}
-			if isOTPHTMLIgnoredTag(tag) || otpElementHidden(tokenizer, hasAttr) {
-				if !isOTPHTMLVoidTag(tag) && typeValue != xhtml.SelfClosingTagToken {
-					skipTag = tag
-					skipDepth = 1
-				}
-				continue
-			}
-			if tag == "br" || tag == "td" || tag == "th" || isOTPHTMLBlockTag(tag) {
-				appendSpace()
-			}
-		case xhtml.EndTagToken:
-			name, _ := tokenizer.TagName()
-			tag := strings.ToLower(string(name))
-			if skipDepth > 0 {
-				if tag == skipTag {
-					skipDepth--
-					if skipDepth == 0 {
-						skipTag = ""
-					}
-				}
-				continue
-			}
-			if tag == "td" || tag == "th" || isOTPHTMLBlockTag(tag) {
-				appendSpace()
-			}
-		case xhtml.TextToken:
-			if skipDepth == 0 {
-				if !appendText(string(tokenizer.Text())) {
-					return out.String()
-				}
-			}
-		}
-	}
+	visit(doc)
+	return string(out)
 }
 
-func otpElementHidden(tokenizer *xhtml.Tokenizer, hasAttr bool) bool {
-	hidden := false
-	for hasAttr {
-		k, v, more := tokenizer.TagAttr()
-		hasAttr = more
-		switch strings.ToLower(string(k)) {
+func otpElementHidden(attrs []xhtml.Attribute) bool {
+	for _, attr := range attrs {
+		switch attr.Key {
 		case "hidden":
-			hidden = true
+			return true
 		case "aria-hidden":
-			if strings.EqualFold(strings.TrimSpace(string(v)), "true") {
-				hidden = true
+			if strings.EqualFold(strings.TrimSpace(attr.Val), "true") {
+				return true
 			}
 		case "style":
-			if otpInlineStyleHidden(string(v)) {
-				hidden = true
+			if otpInlineStyleHidden(attr.Val) {
+				return true
 			}
 		}
 	}
-	return hidden
+	return false
 }
 
 func otpInlineStyleHidden(style string) bool {
@@ -384,15 +367,6 @@ func otpInlineStyleHidden(style string) bool {
 func isOTPHTMLIgnoredTag(tag string) bool {
 	switch tag {
 	case "script", "style", "head", "title", "template", "svg", "canvas", "iframe", "noembed", "noframes", "textarea":
-		return true
-	default:
-		return false
-	}
-}
-
-func isOTPHTMLVoidTag(tag string) bool {
-	switch tag {
-	case "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr":
 		return true
 	default:
 		return false

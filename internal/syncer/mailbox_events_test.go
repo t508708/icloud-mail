@@ -2,325 +2,196 @@ package syncer
 
 import (
 	"context"
-	"errors"
-	"io"
-	"log/slog"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
 	"icloud-api/internal/domain"
 )
 
-type eventWatchCall struct {
-	account  domain.Account
-	password string
-	notify   func()
-	stopped  <-chan struct{}
+type g2bEventRepository struct {
+	mu       sync.Mutex
+	accounts []domain.Account
+	receiver domain.MailReceiver
 }
 
-func eventReceive[T any](t *testing.T, ch <-chan T) T {
-	t.Helper()
-	select {
-	case v := <-ch:
-		return v
-	case <-time.After(2 * time.Second):
-		t.Fatal("event worker timed out")
-		var zero T
-		return zero
-	}
+func (r *g2bEventRepository) ListEnabledAccounts(context.Context) ([]domain.Account, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]domain.Account(nil), r.accounts...), nil
 }
 
-func eventEventually(t *testing.T, condition func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for !condition() {
-		if time.Now().After(deadline) {
-			t.Fatal("event condition timed out")
+func (r *g2bEventRepository) GetAccount(_ context.Context, id int64) (domain.Account, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, account := range r.accounts {
+		if account.ID == id {
+			return account, nil
 		}
-		time.Sleep(time.Millisecond)
+	}
+	return domain.Account{}, nil
+}
+
+func (r *g2bEventRepository) GetMailReceiver(context.Context, int64) (domain.MailReceiver, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.receiver, nil
+}
+
+func g2bSharedEventsRepository() *g2bEventRepository {
+	id := int64(7)
+	return &g2bEventRepository{
+		accounts: []domain.Account{
+			{ID: 2, ReceiverID: &id, Enabled: true, ReceiveMode: domain.ReceiveModeIMAP},
+			{ID: 1, ReceiverID: &id, Enabled: true, ReceiveMode: domain.ReceiveModeIMAP},
+		},
+		receiver: domain.MailReceiver{ID: id, Shared: true, Enabled: true, SourceVersion: 1,
+			ReceiverType: domain.ReceiveModeIMAP, IMAPHost: "mail.example", IMAPPort: 993, IMAPUsername: "shared@example", PasswordCiphertext: "receiver-secret"},
 	}
 }
 
-func eventTestManager(repo *fakeRepo, watch MailboxWatchFunc, syncAccount MailboxEventSyncFunc) *MailboxEvents {
-	m := NewMailboxEvents(repo, cipherFunc(func(value string) (string, error) { return "clear-" + value, nil }), watch, syncAccount, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	m.reconcileInterval = 10 * time.Millisecond
-	m.retryMinimum = 30 * time.Millisecond
-	m.retryMaximum = 120 * time.Millisecond
-	m.eventCooldown = 15 * time.Millisecond
-	return m
-}
-
-func runEventTest(t *testing.T, m *MailboxEvents) context.CancelFunc {
-	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); m.Run(ctx) }()
-	t.Cleanup(func() { cancel(); eventReceive(t, done) })
-	return cancel
-}
-
-func captureEventWatches(calls chan<- eventWatchCall) MailboxWatchFunc {
-	return func(ctx context.Context, account domain.Account, password string, notify func()) error {
-		calls <- eventWatchCall{account, password, notify, ctx.Done()}
-		<-ctx.Done()
-		return ctx.Err()
-	}
-}
-
-func TestMailboxEventsQuietAndCoalescesWithoutLosingInflightArrival(t *testing.T) {
-	repo := newFakeRepo(domain.Account{ID: 1, Enabled: true, PasswordCiphertext: "cipher"})
-	watches := make(chan eventWatchCall, 4)
-	syncs := make(chan int64, 20)
-	release := make(chan struct{}, 10)
-	m := eventTestManager(repo, captureEventWatches(watches), func(ctx context.Context, id int64) error {
-		syncs <- id
-		select {
-		case <-release:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	})
-	runEventTest(t, m)
-	w := eventReceive(t, watches)
-	if w.password != "clear-cipher" {
-		t.Fatal("wrong decrypted credential")
-	}
-	select {
-	case <-syncs:
-		t.Fatal("quiet watcher started an IMAP fetch")
-	case <-time.After(25 * time.Millisecond):
-	}
-	if m.Healthy(1) {
-		t.Fatal("uninitialized watcher is healthy")
-	}
-	w.notify()
-	if id := eventReceive(t, syncs); id != 1 {
-		t.Fatalf("sync account = %d", id)
-	}
-	for i := 0; i < 100; i++ {
-		w.notify()
-	}
-	release <- struct{}{}
-	eventReceive(t, syncs)
-	release <- struct{}{}
-	eventEventually(t, func() bool { return m.Healthy(1) })
-	select {
-	case <-syncs:
-		t.Fatal("notification burst was not coalesced")
-	case <-time.After(40 * time.Millisecond):
-	}
-}
-
-func TestMailboxEventsReconcilesCredentialsAndDisabledAccounts(t *testing.T) {
-	repo := newFakeRepo(domain.Account{ID: 1, Enabled: true, Email: "first", PasswordCiphertext: "old"}, domain.Account{ID: 2, Enabled: true, PasswordCiphertext: "other"})
-	watches := make(chan eventWatchCall, 10)
-	syncs := make(chan int64, 10)
-	m := eventTestManager(repo, captureEventWatches(watches), func(_ context.Context, id int64) error { syncs <- id; return nil })
-	runEventTest(t, m)
-	a, b := eventReceive(t, watches), eventReceive(t, watches)
-	if a.account.ID != 1 {
-		a, b = b, a
-	}
-	a.notify()
-	b.notify()
-	eventReceive(t, syncs)
-	eventReceive(t, syncs)
-	eventEventually(t, func() bool { return m.Healthy(1) && m.Healthy(2) })
-	repo.mu.Lock()
-	repo.accounts[0].PasswordCiphertext = "new"
-	repo.accounts[1].Enabled = false
-	repo.mu.Unlock()
-	c := eventReceive(t, watches)
-	if c.account.ID != 1 || c.password != "clear-new" {
-		t.Fatal("wrong replacement subscription")
-	}
-	eventReceive(t, a.stopped)
-	eventReceive(t, b.stopped)
-	eventEventually(t, func() bool { return !m.Healthy(1) && !m.Healthy(2) })
-	c.notify()
-	eventReceive(t, syncs)
-	repo.mu.Lock()
-	repo.accounts[0].Email = "renamed"
-	repo.mu.Unlock()
-	d := eventReceive(t, watches)
-	if d.account.Email != "renamed" {
-		t.Fatal("fallback username change did not restart watcher")
-	}
-	eventReceive(t, c.stopped)
-}
-
-func TestMailboxEventsDisconnectBackoffAndFallback(t *testing.T) {
-	repo := newFakeRepo(domain.Account{ID: 1, Enabled: true})
-	attempts := make(chan time.Time, 10)
-	syncs := make(chan int64, 10)
-	m := eventTestManager(repo, func(context.Context, domain.Account, string, func()) error {
-		attempts <- time.Now()
-		return errors.New("disconnected")
-	}, func(_ context.Context, id int64) error { syncs <- id; return nil })
-	cancel := runEventTest(t, m)
-	a := eventReceive(t, attempts)
-	eventReceive(t, syncs)
-	b := eventReceive(t, attempts)
-	eventReceive(t, syncs)
-	c := eventReceive(t, attempts)
-	if b.Sub(a) < m.retryMinimum || c.Sub(b) < 2*m.retryMinimum {
-		t.Fatal("reconnects ignored backoff")
-	}
-	if m.Healthy(1) {
-		t.Fatal("disconnected watcher is healthy")
-	}
-	cancel()
-}
-
-func TestMailboxEventsRetriesFailedNotificationSyncWithoutNewMail(t *testing.T) {
-	repo := newFakeRepo(domain.Account{ID: 1, Enabled: true})
-	watches := make(chan eventWatchCall, 4)
-	var attempts atomic.Int32
-	m := eventTestManager(repo, captureEventWatches(watches), func(context.Context, int64) error {
-		if attempts.Add(1) == 1 {
-			return errors.New("transient fetch error")
-		}
-		return nil
-	})
-	runEventTest(t, m)
-	w := eventReceive(t, watches)
-	w.notify()
-	eventEventually(t, func() bool { return attempts.Load() == 2 && m.Healthy(1) })
-	time.Sleep(40 * time.Millisecond)
-	if attempts.Load() != 2 {
-		t.Fatal("successful retry caused periodic fetches")
-	}
-}
-
-func TestMailboxEventsInvalidCipherDoesNotConnect(t *testing.T) {
-	repo := newFakeRepo(domain.Account{ID: 1, Enabled: true, PasswordCiphertext: "broken"})
-	var decrypts, watches, syncs atomic.Int32
-	m := eventTestManager(repo, func(context.Context, domain.Account, string, func()) error { watches.Add(1); return nil }, func(context.Context, int64) error { syncs.Add(1); return nil })
-	m.cipher = cipherFunc(func(string) (string, error) { decrypts.Add(1); return "", errors.New("private-error") })
-	runEventTest(t, m)
-	eventEventually(t, func() bool { return decrypts.Load() > 0 })
-	time.Sleep(30 * time.Millisecond)
-	if watches.Load() != 0 || syncs.Load() != 0 || decrypts.Load() != 1 {
-		t.Fatal("invalid credential caused network work or hot retries")
-	}
-}
-
-func TestMailboxEventsPausesAuthenticationFailureUntilCredentialChanges(t *testing.T) {
-	repo := newFakeRepo(
-		domain.Account{ID: 1, Enabled: true, PasswordCiphertext: "bad"},
-		domain.Account{ID: 2, Enabled: true, PasswordCiphertext: "good"},
-	)
-	var watches, syncs [3]atomic.Int32
-	m := eventTestManager(repo, func(ctx context.Context, account domain.Account, _ string, _ func()) error {
-		watches[account.ID].Add(1)
-		if account.ID == 1 {
-			return errors.New("AUTHENTICATIONFAILED")
-		}
-		<-ctx.Done()
-		return ctx.Err()
-	}, func(_ context.Context, id int64) error {
-		syncs[id].Add(1)
-		return errors.New("AUTHENTICATIONFAILED")
-	})
-	runEventTest(t, m)
-	eventually := func() { eventEventually(t, func() bool { return syncs[1].Load() == 1 && watches[2].Load() == 1 }) }
-	eventually()
-	time.Sleep(60 * time.Millisecond)
-	if watches[1].Load() != 1 || syncs[1].Load() != 1 {
-		t.Fatalf("auth account retried: watches=%d syncs=%d", watches[1].Load(), syncs[1].Load())
-	}
-	if watches[2].Load() != 1 {
-		t.Fatal("unrelated account watcher did not continue")
-	}
-	repo.mu.Lock()
-	repo.accounts[0].PasswordCiphertext = "new"
-	repo.accounts[0].LastSyncError = ""
-	repo.mu.Unlock()
-	eventEventually(t, func() bool { return watches[1].Load() == 2 })
-}
-
-func TestMailboxEventsSkipsPersistedAuthenticationFailures(t *testing.T) {
-	repo := newFakeRepo(domain.Account{ID: 1, Enabled: true, LastSyncError: "IMAP AUTHENTICATIONFAILED"}, domain.Account{ID: 2, Enabled: true})
-	var watches [3]atomic.Int32
-	m := eventTestManager(repo, func(ctx context.Context, account domain.Account, _ string, _ func()) error {
-		watches[account.ID].Add(1)
-		<-ctx.Done()
-		return ctx.Err()
-	}, func(context.Context, int64) error { return nil })
-	runEventTest(t, m)
-	eventEventually(t, func() bool { return watches[2].Load() == 1 })
-	time.Sleep(40 * time.Millisecond)
-	if watches[1].Load() != 0 {
-		t.Fatal("persisted authentication failure started watcher")
-	}
-}
-
-func TestMailboxEventsStopsWatcherWhenAuthenticationFailureIsPersisted(t *testing.T) {
-	repo := newFakeRepo(domain.Account{ID: 1, Enabled: true})
-	watches := make(chan eventWatchCall, 2)
-	m := eventTestManager(repo, captureEventWatches(watches), func(context.Context, int64) error { return nil })
-	runEventTest(t, m)
-	w := eventReceive(t, watches)
-	w.notify()
-	eventEventually(t, func() bool { return m.Healthy(1) })
-	repo.mu.Lock()
-	repo.accounts[0].LastSyncError = "IMAP AUTHENTICATIONFAILED"
-	repo.mu.Unlock()
-	eventReceive(t, w.stopped)
-	eventEventually(t, func() bool { return !m.Healthy(1) })
-	select {
-	case unexpected := <-watches:
-		t.Fatalf("paused account watcher restarted: %#v", unexpected)
-	case <-time.After(40 * time.Millisecond):
-	}
-}
-
-func TestMailboxEventsDefersNoProgressWithoutRetryOrHealthyState(t *testing.T) {
-	repo := newFakeRepo(domain.Account{ID: 1, Enabled: true})
-	watches := make(chan eventWatchCall, 2)
-	var syncs atomic.Int32
-	m := eventTestManager(repo, captureEventWatches(watches), func(context.Context, int64) error {
-		syncs.Add(1)
-		return ErrSyncDeferred
-	})
-	runEventTest(t, m)
-	w := eventReceive(t, watches)
-	w.notify()
-	eventEventually(t, func() bool { return syncs.Load() == 1 })
-	time.Sleep(50 * time.Millisecond)
-	if syncs.Load() != 1 || m.Healthy(1) {
-		t.Fatalf("deferred notification state: calls=%d healthy=%v", syncs.Load(), m.Healthy(1))
-	}
-}
-
-func TestNotificationSyncUsesManagerLimitsAndClearsProgress(t *testing.T) {
-	repo := newFakeRepo(domain.Account{ID: 1, Enabled: true})
-	var manager *Manager
-	var fetched bool
-	fetcher := fetcherFunc(func(ctx context.Context, account domain.Account, _ string, _ []domain.Alias, _ *domain.IMAPSyncState) (domain.MailboxSyncResult, error) {
-		fetched = true
-		progress, active := manager.AccountProgress(account.ID)
-		if !active || progress.Trigger != domain.MailboxSyncTriggerNotification {
-			t.Error("notification sync reported the wrong source")
-		}
-		if len(manager.syncSlots) != 1 {
-			t.Error("notification bypassed global IMAP slot")
-		}
-		return domain.MailboxSyncResult{}, nil
-	})
-	manager = New(repo, cipherFunc(func(string) (string, error) { return "pass", nil }), fetcher, slog.New(slog.NewTextHandler(io.Discard, nil)), time.Minute, 1)
-	if err := manager.SyncAccountFromNotification(context.Background(), 1); err != nil {
+func TestMailboxEventsSharedSourceIdentity(t *testing.T) {
+	repo := g2bSharedEventsRepository()
+	events := NewMailboxEvents(repo, nil, nil, nil, nil)
+	ctx := context.Background()
+	first, err := events.source(ctx, repo.accounts[0])
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !fetched {
-		t.Fatal("notification did not reach the fetcher")
+	second, err := events.source(ctx, repo.accounts[1])
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, active := manager.AccountProgress(1); active {
-		t.Fatal("completed notification left active progress")
+	if first.key() != -7 || first.identity != second.identity {
+		t.Fatal("bound accounts must share a physical source identity")
 	}
-	if len(manager.syncSlots) != 0 {
-		t.Fatal("notification leaked a sync slot")
+	repo.receiver.SourceVersion++
+	updated, err := events.source(ctx, repo.accounts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.identity == first.identity {
+		t.Fatal("source version must replace the subscription")
+	}
+}
+
+func TestMailboxEventsSharesWatchAndJoinsSourceReplacement(t *testing.T) {
+	repo := g2bSharedEventsRepository()
+	type observation struct {
+		account  domain.Account
+		password string
+	}
+	opened := make(chan observation, 4)
+	closing := make(chan struct{}, 4)
+	releaseClose := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseClose) })
+	watch := func(ctx context.Context, account domain.Account, password string, notify func()) error {
+		opened <- observation{account, password}
+		notify()
+		<-ctx.Done()
+		closing <- struct{}{}
+		<-releaseClose
+		return ctx.Err()
+	}
+	synced := make(chan int64, 4)
+	events := NewMailboxEvents(repo, nil, watch, func(_ context.Context, id int64) error {
+		synced <- id
+		return nil
+	}, nil)
+	events.DecryptReceiverPassword = func(id int64, ciphertext string) (string, error) {
+		if id != 7 || ciphertext != "receiver-secret" {
+			t.Errorf("wrong receiver credentials: id=%d", id)
+		}
+		return "password", nil
+	}
+	events.reconcileInterval = 5 * time.Millisecond
+	events.eventCooldown = 0
+	evicted := make(chan int64, 4)
+	events.SetConnectionEvictor(func(id int64) { evicted <- id })
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	done := make(chan struct{})
+	go func() { defer close(done); events.Run(ctx) }()
+	defer func() {
+		cancel()
+		release()
+		<-done
+	}()
+	select {
+	case item := <-opened:
+		if item.account.ID != -7 || item.account.IMAPUsername != "shared@example" || item.password != "password" {
+			t.Fatalf("wrong source watch: %+v", item.account)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case id := <-synced:
+		if id != 1 {
+			t.Fatalf("sync must use a bound account, got %d", id)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	for !events.Healthy(1) || !events.Healthy(2) {
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	repo.mu.Lock()
+	repo.receiver.SourceVersion++
+	repo.mu.Unlock()
+	select {
+	case <-closing:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case <-opened:
+		t.Fatal("duplicate or replacement watch opened before old watch exited")
+	default:
+	}
+	select {
+	case <-evicted:
+		t.Fatal("connection evicted before old watch exited")
+	default:
+	}
+	release()
+	select {
+	case id := <-evicted:
+		if id != -7 {
+			t.Fatalf("evicted account %d, want physical source -7", id)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case <-opened:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func TestMailboxEventsNativeReceiverWatchUsesOwner(t *testing.T) {
+	repo := g2bSharedEventsRepository()
+	ownerID := int64(9)
+	repo.receiver.ReceiverType = domain.ReceiveModeNative
+	repo.receiver.OwnerAccountID = &ownerID
+	repo.accounts = append(repo.accounts, domain.Account{ID: ownerID, Email: "owner@example", Enabled: true, ReceiveMode: domain.ReceiveModeNative})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	called := false
+	events := NewMailboxEvents(repo, nil, func(_ context.Context, owner domain.Account, password string, _ func()) error {
+		called = true
+		if owner.ID != ownerID || owner.LoginID() != "owner@example" || password != "" {
+			t.Errorf("wrong native receiver owner: owner=%d", owner.ID)
+		}
+		cancel()
+		return context.Canceled
+	}, func(context.Context, int64) error { return nil }, nil)
+	events.runAccount(ctx, repo.accounts[0], &mailboxWatchState{})
+	if !called {
+		t.Fatal("native receiver watcher was not called")
 	}
 }

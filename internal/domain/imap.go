@@ -78,7 +78,8 @@ func UsesForwardedICloudIMAP(account Account) bool {
 	}
 	accountEmail := NormalizeEmail(account.Email)
 	imapUsername := NormalizeEmail(account.IMAPUsername)
-	if accountEmail != "" && imapUsername != "" && accountEmail != imapUsername {
+	// Apple also accepts short logins; only a different full address signals forwarding.
+	if account.ReceiveMode != ReceiveModeNative && accountEmail != "" && strings.Contains(imapUsername, "@") && accountEmail != imapUsername {
 		return true
 	}
 	host := strings.TrimSpace(account.IMAPHost)
@@ -90,5 +91,57 @@ func UsesForwardedICloudIMAP(account Account) bool {
 		port = DefaultIMAPPort
 	}
 	host, port, err := NormalizeIMAPEndpoint(host, port)
-	return err == nil && (host != DefaultIMAPHost || port != DefaultIMAPPort)
+	return err == nil && (!IsDirectICloudIMAPHost(host) || port != DefaultIMAPPort)
+}
+
+// IsDirectICloudIMAPHost recognizes Apple's global and regional mail hosts.
+func IsDirectICloudIMAPHost(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return strings.HasSuffix(host, ".mail.me.com") ||
+		strings.HasSuffix(host, ".icloud.com") ||
+		strings.HasSuffix(host, ".icloud.com.cn")
+}
+
+// IsICloudMailboxAddress reports whether value is a normalized Apple iCloud
+// mailbox address (@icloud.com, @me.com, or @mac.com).
+func IsICloudMailboxAddress(value string) bool {
+	addr := NormalizeEmail(value)
+	local, domainPart, ok := strings.Cut(addr, "@")
+	if !ok || local == "" || strings.ContainsAny(addr, " \t\r\n,;<>\"") {
+		return false
+	}
+	switch domainPart {
+	case "icloud.com", "me.com", "mac.com":
+		return true
+	default:
+		return false
+	}
+}
+
+// MergeDirectDeliveryEmails returns a deduplicated list of normalized Apple
+// iCloud mailbox addresses combining existing entries with candidates.
+func MergeDirectDeliveryEmails(existing []string, candidates ...string) []string {
+	seen := make(map[string]struct{}, len(existing)+len(candidates))
+	out := make([]string, 0, len(existing)+len(candidates))
+	add := func(raw string) {
+		addr := NormalizeEmail(raw)
+		if !IsICloudMailboxAddress(addr) {
+			return
+		}
+		if _, exists := seen[addr]; exists {
+			return
+		}
+		seen[addr] = struct{}{}
+		out = append(out, addr)
+	}
+	for _, item := range existing {
+		add(item)
+	}
+	for _, item := range candidates {
+		add(item)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

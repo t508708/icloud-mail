@@ -2,10 +2,9 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -17,12 +16,12 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
-
 	"icloud-api/internal/apple"
+	"icloud-api/internal/applefamily"
 	"icloud-api/internal/applog"
 	"icloud-api/internal/autocreate"
 	"icloud-api/internal/config"
+	"icloud-api/internal/deviceruntime"
 	"icloud-api/internal/domain"
 	"icloud-api/internal/hmesync"
 	"icloud-api/internal/httpserver"
@@ -31,6 +30,7 @@ import (
 	"icloud-api/internal/secure"
 	"icloud-api/internal/store"
 	"icloud-api/internal/syncer"
+	"icloud-api/internal/webhook"
 )
 
 func main() {
@@ -44,8 +44,12 @@ func main() {
 		err = runStartupVerification()
 	case len(os.Args) == 3 && os.Args[1] == "admin" && os.Args[2] == "reset":
 		err = runAdminReset()
+	case len(os.Args) == 4 && os.Args[1] == "native" && os.Args[2] == "reset-imap-denial":
+		err = runNativeResetIMAPDenial(os.Args[3])
+	case len(os.Args) >= 3 && os.Args[1] == "maintenance" && os.Args[2] == "compact-latest-messages":
+		err = runCompactLatestMessages(os.Args[3:])
 	default:
-		err = fmt.Errorf("未知命令；可用命令：keygen、verify-startup、admin reset")
+		err = fmt.Errorf("未知命令；可用命令：keygen、verify-startup、admin reset、native reset-imap-denial <account-id>、maintenance compact-latest-messages")
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -53,16 +57,50 @@ func main() {
 	}
 }
 
+// consoleLogLevel maps ICLOUD_API_LOG_LEVEL to a slog level. Unknown values
+// fall back to INFO; config.Load already rejects them at startup.
+func consoleLogLevel(name string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
+
+// runtimeLoggers returns the application logger and the lifecycle logger. Both
+// write structured JSON to stdout, the deployment log of record, at the
+// configured level (INFO by default, so security and operations warnings such
+// as key generation, permission and rate-limit warnings are not lost). The
+// in-memory ring behind the administrator UI always receives every record.
+func runtimeLoggers(out io.Writer, ring *applog.Handler, level slog.Level) (*slog.Logger, *slog.Logger) {
+	newLogger := func(console slog.Level) *slog.Logger {
+		handler := slog.NewJSONHandler(out, &slog.HandlerOptions{Level: console})
+		return slog.New(applog.Tee(applog.WrapRedactingHandler(handler), ring))
+	}
+	// Start-up and shutdown lines stay visible at every level, as before.
+	return newLogger(level), newLogger(min(level, slog.LevelInfo))
+}
+
 func run() error {
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("读取配置: %w", err)
 	}
+	if cfg.DeviceRuntimeMode == "worker" {
+		return deviceruntime.Run(cfg)
+	}
 	applicationLogs := applog.New(2000)
-	logger := slog.New(applog.Tee(
-		slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}),
-		applicationLogs,
-	))
+	logger, lifecycle := runtimeLoggers(os.Stdout, applicationLogs, consoleLogLevel(cfg.LogLevel))
+	slog.SetDefault(logger)
+	if _, permErr := config.EnforceSecretFilePermissions(cfg, false, logger); permErr != nil {
+		return fmt.Errorf("密钥文件权限校验失败: %w", permErr)
+	}
+	config.LogSecurityConfigWarnings(cfg, logger)
 	adminPath, adminPathCreated, err := secure.LoadOrCreateAdminPath(cfg.AdminPathFile, cfg.AdminPath)
 	if err != nil {
 		return fmt.Errorf("初始化管理路径: %w", err)
@@ -76,6 +114,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	db.SetSlowQueryLogger(cfg.DBSlowQueryMS, logger)
 	closeDBOnReturn := true
 	defer func() {
 		if closeDBOnReturn {
@@ -84,9 +123,6 @@ func run() error {
 	}()
 	if keyCreated {
 		logger.Warn("已生成本机主密钥文件，请与数据库一起安全备份", "path", cfg.MasterKeyFile)
-	}
-	if cfg.LegacySQLitePath != "" {
-		logger.Info("旧 SQLite 数据导入检查完成", "path", cfg.LegacySQLitePath)
 	}
 	if err := bootstrapAdmin(context.Background(), db, cfg.AdminUsername, cfg.AdminPassword); err != nil {
 		return err
@@ -106,6 +142,8 @@ func run() error {
 	cfg.AdminPassword = ""
 
 	fetcher := mailfetch.NewFetcher()
+	defer fetcher.Close()
+	fetcher.ProxyAccountDecrypt = cipher.DecryptAccountProxyValue
 	fetcher.ProxyDecrypt = cipher.Decrypt
 	fetcher.IMAPTimeout = cfg.IMAPTimeout
 	fetcher.MaxMessageBytes = int(cfg.MaxMessageBytes)
@@ -125,6 +163,8 @@ func run() error {
 		syncInterval = cfg.IMAPFallbackInterval
 	}
 	manager := syncer.New(db, cipher, fetcher, logger, syncInterval, cfg.SyncConcurrency)
+	manager.DecryptAccountPassword = cipher.DecryptAccountPassword
+	manager.DecryptReceiverPassword = cipher.DecryptReceiverPassword
 	manager.SetSyncTimeout(cfg.SyncTimeout)
 	// HTTP admission already limits each alias to one on-demand read every two
 	// seconds. Keep the shared Apple mailbox cadence aligned with that window:
@@ -132,7 +172,8 @@ func run() error {
 	// until downstream jobs time out.
 	manager.SetMinimumFetchInterval(2 * time.Second)
 	manager.SetOnDemandOnly(cfg.MailOnDemandOnly)
-	mailboxEvents := syncer.NewMailboxEvents(db, cipher, fetcher.WatchMailbox, func(ctx context.Context, accountID int64) error {
+	watchMailbox := manager.WrapMailboxWatch(fetcher.WatchMailbox)
+	mailboxEvents := syncer.NewMailboxEvents(db, cipher, watchMailbox, func(ctx context.Context, accountID int64) error {
 		for batch := 0; batch < 128; batch++ {
 			err := manager.SyncAccountFromNotification(ctx, accountID)
 			if !errors.Is(err, syncer.ErrSyncPending) {
@@ -142,20 +183,55 @@ func run() error {
 		logger.Warn("通知同步达到续批上限，等待后续周期", "account_id", accountID, "operation", "continue_batch_limit")
 		return syncer.ErrSyncDeferred
 	}, logger)
+	mailboxEvents.DecryptAccountPassword = cipher.DecryptAccountPassword
+	mailboxEvents.DecryptReceiverPassword = cipher.DecryptReceiverPassword
+	mailboxEvents.SetNativeMailFallback(manager.NativeMailFallback)
+	mailboxEvents.SetConnectionEvictor(fetcher.EvictAccountConnection)
 	appleClient, err := apple.NewClient(apple.Config{})
 	if err != nil {
 		return fmt.Errorf("初始化 Apple 客户端: %w", err)
 	}
-	hmeService, err := hmesync.New(db, cipher, appleClient, manager)
+	hmeService, err := hmesync.New(db, cipher, appleClient, manager, hmesync.WithTrustedDeviceCodeContext(trustedDeviceVerificationContext))
 	if err != nil {
 		return fmt.Errorf("初始化隐私邮箱同步服务: %w", err)
 	}
 	manager.SetWebMailFetcher(func(ctx context.Context, account domain.Account, alias domain.Alias, known []domain.Alias) (domain.MailboxSyncResult, error) {
+		if domain.NormalizeReceiveMode(account.ReceiveMode) == domain.ReceiveModeNative {
+			if err := hmeService.EnsureHMEConnection(ctx, account.ID, domain.HMEIntentWebmail); err != nil {
+				return domain.MailboxSyncResult{}, err
+			}
+		}
 		remote, err := hmeService.ReadAliasWebMailLocked(ctx, account, alias)
 		if err != nil {
 			return domain.MailboxSyncResult{}, err
 		}
 		return fetcher.ArchiveWebMail(ctx, account, alias, known, remote)
+	})
+	manager.SetSharedWebMailFetcher(func(ctx context.Context, receiver domain.MailReceiver, owner domain.Account, aliases []domain.Alias, previous *domain.IMAPSyncState) (mailfetch.SharedReceiverBatch, error) {
+		remote, err := hmeService.ReadSharedReceiverWebMailLocked(ctx, receiver, owner)
+		if err != nil {
+			return mailfetch.SharedReceiverBatch{}, err
+		}
+		return fetcher.ArchiveSharedWebMail(ctx, receiver, aliases, previous, remote)
+	})
+	manager.SetAccountWebMailFetcher(func(ctx context.Context, account domain.Account, aliases []domain.Alias) (domain.MailboxSyncResult, error) {
+		if domain.NormalizeReceiveMode(account.ReceiveMode) == domain.ReceiveModeNative {
+			if err := hmeService.EnsureHMEConnection(ctx, account.ID, domain.HMEIntentWebmail); err != nil {
+				return domain.MailboxSyncResult{}, err
+			}
+		}
+		remote, err := hmeService.ReadAccountWebMailLocked(ctx, account)
+		if err != nil {
+			return domain.MailboxSyncResult{}, err
+		}
+		return fetcher.ArchiveAccountWebMail(ctx, account, aliases, remote)
+	})
+	manager.SetForwardDrainWebMailFetcher(func(ctx context.Context, receiver domain.MailReceiver, account domain.Account, aliases []domain.Alias) (domain.MailboxSyncResult, error) {
+		remote, err := hmeService.ReadReceiverAccountWebMailLocked(ctx, receiver, account)
+		if err != nil {
+			return domain.MailboxSyncResult{}, err
+		}
+		return fetcher.ArchiveAccountWebMail(ctx, account, aliases, remote)
 	})
 	autoManager, err := autocreate.New(
 		db,
@@ -176,6 +252,8 @@ func run() error {
 		return fmt.Errorf("更新隐私邮箱定时创建频率: %w", err)
 	}
 	seenWorker := syncer.NewSeenWorker(db, cipher, fetcher, manager, logger, time.Minute)
+	seenWorker.DecryptAccountPassword = cipher.DecryptAccountPassword
+	seenWorker.DecryptReceiverPassword = cipher.DecryptReceiverPassword
 	seenWorker.SetOperationTimeout(seenOperationTimeout(cfg.IMAPTimeout))
 	publicIMAPCertFile := cfg.PublicIMAPTLSCertFile
 	publicIMAPKeyFile := cfg.PublicIMAPTLSKeyFile
@@ -185,19 +263,21 @@ func run() error {
 		publicIMAPCertFile = filepath.Join(keysDirectory, "public-imap-cert.pem")
 		publicIMAPKeyFile = filepath.Join(keysDirectory, "public-imap-key.pem")
 	}
-	publicIMAPTLS, publicIMAPCertificateCreated, err := publicimap.LoadOrCreateTLSConfig(
+	publicIMAPCertificates, publicIMAPCertificateCreated, err := publicimap.NewCertificateReloader(
 		publicIMAPCertFile,
 		publicIMAPKeyFile,
 		cfg.PublicIMAPServerName,
 		generatePublicIMAPCertificate,
+		logger,
 	)
 	if err != nil {
 		return fmt.Errorf("初始化 IMAPS TLS: %w", err)
 	}
+	defer publicIMAPCertificates.Close()
 	if publicIMAPCertificateCreated {
 		logger.Warn("已生成持久化本地 IMAPS 证书，请在客户端信任 keys 卷中的 public-imap-cert.pem")
 	}
-	publicIMAPService, err := publicimap.NewService(db, cipher, publicIMAPTLS, imapLogAdapter{logger: logger})
+	publicIMAPService, err := publicimap.NewService(db, cipher, publicIMAPCertificates.TLSConfig(), imapLogAdapter{logger: logger})
 	if err != nil {
 		return fmt.Errorf("初始化 IMAPS 服务: %w", err)
 	}
@@ -209,8 +289,24 @@ func run() error {
 		return fmt.Errorf("初始化 HTTP 服务: %w", err)
 	}
 	web.SetAccountLocker(manager.WithAccountLock)
+	web.SetSelfHealProbe(func(ctx context.Context, accountID int64) error {
+		err := manager.SyncAccountWithTimeout(ctx, accountID)
+		if errors.Is(err, syncer.ErrSyncPending) {
+			return nil
+		}
+		return err
+	})
+	webhookDispatcher := webhook.NewDispatcher(db, webhook.Config{
+		Logger:              logger,
+		DecryptClientSecret: cipher.DecryptWebhookSecret,
+		DecryptSecret:       cipher.Decrypt,
+	})
+	webhookDispatcher.Start(workerContext)
+	defer webhookDispatcher.Stop()
+	web.SetWebhookDispatcher(webhookDispatcher)
 	web.SetApplicationLogSource(applicationLogs)
 	web.SetSyncProgressProvider(manager.AccountProgress)
+	web.SetMailSyncObserver(fetcher)
 	if cfg.IMAPIdleEnabled && !cfg.MailOnDemandOnly {
 		web.SetMailboxWatchHealth(mailboxEvents.Healthy)
 	}
@@ -218,17 +314,86 @@ func run() error {
 		web.SetAliasDemandSync(manager.SyncAliasOnDemand)
 	}
 	var activeReceiver *syncer.ActiveReceiver
+	publicIMAPService.SetMailboxChanges(db.MailboxChanges)
+	web.SetMailboxChanges(db.MailboxChanges)
 	if cfg.MailOnDemandOnly && cfg.IMAPIdleEnabled {
-		activeReceiver = syncer.NewActiveReceiver(workerContext, manager, fetcher.WatchMailbox)
+		activeReceiver = syncer.NewActiveReceiver(workerContext, manager, watchMailbox)
 		defer activeReceiver.Close()
 		web.SetSharedMailboxReceiver(activeReceiver.SyncAlias)
-		web.SetMailboxChanges(activeReceiver.MailboxChanges)
+		web.SetMailboxChanges(combineMailboxChanges(workerContext, db.MailboxChanges, activeReceiver.MailboxChanges))
 	}
 	if cfg.MailOnDemandOnly {
 		logger.Info("邮件收取使用按需模式", "operation", "mail_demand_mode", "periodic_fetch", false,
 			"active_account_receiver", activeReceiver != nil)
 	}
 	web.SetHMESyncService(hmeService)
+	familyService := applefamily.New(db, cipher, cfg,
+		applefamily.NewRemoteAnisetteHeaders(cfg.AnisetteServers, cfg.NativeTimeout))
+	defer familyService.Close()
+	fetcher.SetNativeAuthProvider(familyService)
+	hmeService.SetAntiBanGuard(familyService)
+	familyService.SetAccountRiskWake(hmeService.NotifyAutomaticLogin)
+	autoManager.SetEgressRouteResolver(hmeService.BackgroundEgressRoute)
+	autoManager.SetCreationGuard(func(ctx context.Context, accountID int64) error {
+		if familyService.IsPanicStopActive(ctx) {
+			return applefamily.ErrAntiBanPanicStop
+		}
+		if state, err := db.GetAccountSelfHealState(ctx, accountID); err == nil {
+			switch state {
+			case "quarantined", "probing", "manual_required":
+				return autocreate.ErrSelfHealIsolated
+			}
+		}
+		account, err := db.GetAccount(ctx, accountID)
+		if err != nil {
+			return nil
+		}
+		if err := familyService.CheckAntiBanGuard(ctx, account, true); err != nil {
+			return err
+		}
+		if familyService.IsAccountEgressOpen(account) {
+			return applefamily.ErrEgressOpen
+		}
+		return nil
+	})
+	autoManager.SetWarmupProvider(familyService)
+	go familyService.RunProxyEgressProbeLoop(workerContext, 6*time.Hour)
+	restoreBreakerCtx, restoreBreakerCancel := context.WithTimeout(workerContext, 10*time.Second)
+	if restoredBreakers, restoreErr := familyService.RestoreEgressBreakerStates(restoreBreakerCtx); restoreErr != nil {
+		logger.Warn("启动期恢复持久化出口熔断状态失败", "err", restoreErr)
+	} else if restoredBreakers > 0 {
+		logger.Info("已完成持久化出口熔断状态恢复", "restored_breakers", restoredBreakers)
+	}
+	restoreBreakerCancel()
+	configureDeviceFirst(hmeService, familyService)
+	if cfg.DeviceRuntimeMode != "remote" {
+		if err := familyService.StartRuntime(workerContext); err != nil {
+			return fmt.Errorf("启动 Apple 设备运行服务: %w", err)
+		}
+	} else {
+		web.SetAccountRuntimeEvictor(func(ctx context.Context, accountID int64) error {
+			return applefamily.EvictRemoteRuntimeAccount(ctx, cfg.DeviceRuntimeURL, cfg.DeviceRuntimeToken, accountID)
+		})
+	}
+	web.SetAppleFamilyService(familyService)
+	if cfg.DeviceRuntimeMode != "remote" {
+		migrateCtx, migrateCancel := context.WithTimeout(workerContext, 30*time.Second)
+		migratedCount := familyService.MigrateLegacyTrustedDevices(migrateCtx)
+		regionsFixed, demandsCleared, reconcileErr := db.ReconcileAuthoritativeAutoLoginState(migrateCtx)
+		nativeRegionsFixed := familyService.ReconcileAuthoritativeRegions(migrateCtx)
+		migrateCancel()
+		if migratedCount > 0 {
+			logger.Info("已完成历史虚拟受信任设备代次自愈迁移", "migrated_accounts", migratedCount)
+		}
+		if reconcileErr != nil {
+			logger.Warn("启动期自动登录区域与需求自愈出现异常", "err", reconcileErr)
+		} else if regionsFixed > 0 || nativeRegionsFixed > 0 || demandsCleared > 0 {
+			logger.Info("已完成自动登录权威区域对齐与纯原生通道残留需求清理",
+				"session_regions_fixed", regionsFixed,
+				"native_regions_fixed", nativeRegionsFixed,
+				"legacy_demands_cleared", demandsCleared)
+		}
+	}
 	if err := web.StartAliasCreationJobs(workerContext); err != nil {
 		return fmt.Errorf("初始化后台隐私邮箱创建任务: %w", err)
 	}
@@ -245,15 +410,22 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	drainingRouter := newDrainingHandler(router)
+	var handler http.Handler = router
+	if cfg.DeviceRuntimeMode == "remote" {
+		handler, err = applefamily.NewRuntimeProxy(cfg.DeviceRuntimeURL, cfg.DeviceRuntimeToken, cfg.AdminPath, router)
+		if err != nil {
+			return err
+		}
+	}
+	drainingRouter := newDrainingHandler(handler)
 	httpService := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           drainingRouter,
 		BaseContext:       func(net.Listener) context.Context { return requestContext },
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       20 * time.Second,
-		WriteTimeout:      httpWriteTimeout(cfg.SyncTimeout),
-		IdleTimeout:       60 * time.Second,
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		ReadTimeout:       cfg.ReadTimeout,
+		WriteTimeout:      cfg.WriteTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
 		MaxHeaderBytes:    32 << 10,
 	}
 	if err := publicIMAPService.Listen(cfg.PublicIMAPAddr); err != nil {
@@ -262,18 +434,27 @@ func run() error {
 
 	var background sync.WaitGroup
 	background.Add(9)
+	go func() { defer background.Done(); web.StartBatchJobWorker(workerContext) }()
+	go func() {
+		defer background.Done()
+		<-workerContext.Done()
+		fetcher.Close()
+	}()
 	if activeReceiver != nil {
 		background.Add(1)
 		go func() { defer background.Done(); <-workerContext.Done(); activeReceiver.Close() }()
 	}
-	go func() {
-		defer background.Done()
-		hmeService.RunAccountSessionRenewal(workerContext, logger)
-	}()
-	go func() {
-		defer background.Done()
-		hmeService.RunAutomaticLogin(workerContext, logger)
-	}()
+	if cfg.DeviceRuntimeMode != "remote" {
+		background.Add(2)
+		go func() {
+			defer background.Done()
+			hmeService.RunAccountSessionRenewal(workerContext, logger)
+		}()
+		go func() {
+			defer background.Done()
+			hmeService.RunAutomaticLogin(workerContext, logger)
+		}()
+	}
 	if cfg.IMAPIdleEnabled && !cfg.MailOnDemandOnly {
 		background.Add(1)
 		go func() {
@@ -326,7 +507,7 @@ func run() error {
 	go func() {
 		serverErrors <- serverResult{name: "IMAPS", err: publicIMAPService.Serve()}
 	}()
-	logger.Info(
+	lifecycle.Info(
 		"服务已启动",
 		"http_address", cfg.Addr,
 		"imaps_address", publicIMAPService.Address(),
@@ -345,12 +526,9 @@ func run() error {
 	}
 	shutdownContext, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
+	web.BeginShutdown()
 	requestDone := drainingRouter.Stop()
 	publicIMAPCloseErr := publicIMAPService.Close()
-	// Stop background loops only after new HTTP work is rejected. Existing
-	// requests retain requestContext until HTTP draining finishes or times out.
-	manager.BeginShutdown()
-	cancelWorkers()
 	stopSignal()
 	shutdownErr := shutdownHTTPAndWaitForBackground(
 		shutdownContext,
@@ -358,6 +536,10 @@ func run() error {
 		requestDone,
 		backgroundDone,
 		cancelRequests,
+		func() {
+			manager.BeginShutdown()
+			cancelWorkers()
+		},
 	)
 	if !channelsClosed(requestDone, backgroundDone) {
 		// Do not close the shared database while an owner is still running. The
@@ -373,7 +555,7 @@ func run() error {
 	if err := errors.Join(serveErr, publicIMAPCloseErr, shutdownErr); err != nil {
 		return err
 	}
-	logger.Info("服务已关闭")
+	lifecycle.Info("服务已关闭")
 	return nil
 }
 
@@ -385,13 +567,6 @@ func (adapter imapLogAdapter) Printf(format string, arguments ...any) {
 	if adapter.logger != nil {
 		adapter.logger.Warn("IMAPS 协议错误", "error", fmt.Sprintf(format, arguments...))
 	}
-}
-
-func httpWriteTimeout(syncTimeout time.Duration) time.Duration {
-	if syncTimeout <= 0 {
-		return 10 * time.Second
-	}
-	return 2*syncTimeout + 10*time.Second
 }
 
 func seenOperationTimeout(imapTimeout time.Duration) time.Duration {
@@ -421,20 +596,32 @@ func shutdownHTTPAndWaitForBackground(
 	requestDone <-chan struct{},
 	backgroundDone <-chan struct{},
 	cancelRequests context.CancelFunc,
+	stopBackground ...context.CancelFunc,
 ) error {
+	drainContext := ctx
+	if len(stopBackground) > 0 {
+		// Reserve a final window for workers after requests release their dependencies.
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline)
+			finishWindow := min(5*time.Second, remaining/5)
+			var cancelDrain context.CancelFunc
+			drainContext, cancelDrain = context.WithDeadline(ctx, deadline.Add(-finishWindow))
+			defer cancelDrain()
+		}
+	}
 	var shutdownErr error
 	forcedClose := false
 	shutdownDone := make(chan error, 1)
 	go func() {
-		shutdownDone <- service.Shutdown(ctx)
+		shutdownDone <- service.Shutdown(drainContext)
 	}()
 	select {
 	case err := <-shutdownDone:
 		if err != nil {
 			shutdownErr = fmt.Errorf("关闭 HTTP 服务: %w", err)
 		}
-	case <-ctx.Done():
-		shutdownErr = fmt.Errorf("关闭 HTTP 服务: %w", ctx.Err())
+	case <-drainContext.Done():
+		shutdownErr = fmt.Errorf("关闭 HTTP 服务: %w", drainContext.Err())
 		forcedClose = true
 		if cancelRequests != nil {
 			cancelRequests()
@@ -453,11 +640,18 @@ func shutdownHTTPAndWaitForBackground(
 			shutdownErr = errors.Join(shutdownErr, fmt.Errorf("强制关闭 HTTP 服务: %w", closeErr))
 		}
 	}
+	requestErr := waitForOwnedTasks(drainContext, "HTTP 请求", requestDone)
 	if cancelRequests != nil {
 		cancelRequests()
 	}
+	for _, stop := range stopBackground {
+		if stop != nil {
+			stop()
+		}
+	}
 	return errors.Join(
 		shutdownErr,
+		requestErr,
 		waitForOwnedTasks(ctx, "HTTP 请求", requestDone),
 		waitForOwnedTasks(ctx, "后台任务", backgroundDone),
 	)
@@ -541,335 +735,9 @@ func (h *drainingHandler) finishRequest() {
 }
 
 type startupStore interface {
-	InitializeMasterKeyWithLegacySQLite(
+	VerifyMasterKeyWithValidator(
 		context.Context,
 		[]byte,
-		string,
 		store.MasterKeyCipherValidator,
 	) error
-}
-
-func initializeCipherWithStore(
-	ctx context.Context,
-	database startupStore,
-	masterKey []byte,
-	legacySQLitePath string,
-) (*secure.Cipher, error) {
-	defer zeroBytes(masterKey)
-	cipher, err := secure.NewCipher(masterKey)
-	if err != nil {
-		return nil, fmt.Errorf("初始化凭据加密: %w", err)
-	}
-	if err := database.InitializeMasterKeyWithLegacySQLite(
-		ctx, masterKey, legacySQLitePath, cipher,
-	); err != nil {
-		return nil, masterKeyVerificationError(err, legacySQLitePath)
-	}
-	return cipher, nil
-}
-
-func masterKeyVerificationError(err error, legacySQLitePath string) error {
-	if errors.Is(err, store.ErrMasterKeyMismatch) {
-		return fmt.Errorf("主密钥与 PostgreSQL 数据库不匹配；请恢复与该数据库配套的 keys 卷或原 ICLOUD_API_MASTER_KEY: %w", err)
-	}
-	if errors.Is(err, store.ErrLegacySQLiteImport) {
-		if legacySQLitePath = strings.TrimSpace(legacySQLitePath); legacySQLitePath != "" {
-			return fmt.Errorf("迁移旧 SQLite 数据并校验 PostgreSQL 主密钥（路径 %q）: %w", legacySQLitePath, err)
-		}
-		return fmt.Errorf("迁移旧 SQLite 数据并校验 PostgreSQL 主密钥: %w", err)
-	}
-	return fmt.Errorf("校验 PostgreSQL 主密钥指纹: %w", err)
-}
-
-func zeroBytes(value []byte) {
-	for index := range value {
-		value[index] = 0
-	}
-}
-
-func openInitializedStore(
-	ctx context.Context,
-	cfg config.Config,
-) (*store.Store, *secure.Cipher, bool, error) {
-	masterKey, keyCreated, err := secure.LoadOrCreateMasterKey(cfg.MasterKeyFile)
-	if err != nil {
-		return nil, nil, false, fmt.Errorf("加载主密钥: %w", err)
-	}
-	defer zeroBytes(masterKey)
-
-	db, err := store.OpenContext(ctx, cfg.DatabaseURL)
-	if err != nil {
-		return nil, nil, false, fmt.Errorf("打开数据库: %w", err)
-	}
-	cipher, err := initializeCipherWithStore(ctx, db, masterKey, cfg.LegacySQLitePath)
-	if err != nil {
-		_ = db.Close()
-		return nil, nil, false, err
-	}
-	db.ConfigureAliasCredentialFactory(func(aliasID, version int64) (domain.AliasCredentialMaterial, error) {
-		_, material, issueErr := secure.NewAliasCredentialMaterial(cipher, aliasID, version)
-		return material, issueErr
-	})
-	db.ConfigureAliasCredentialReuseFactory(func(aliasID, version int64, pendingCiphertext string) (domain.AliasCredentialMaterial, error) {
-		apiKey, decryptErr := cipher.DecryptPendingAliasAPIKey(pendingCiphertext)
-		if decryptErr != nil {
-			return domain.AliasCredentialMaterial{}, fmt.Errorf("解密待领取 API Key: %w", decryptErr)
-		}
-		_, material, issueErr := secure.NewAliasCredentialMaterialWithAPIKey(cipher, aliasID, version, apiKey)
-		apiKey = ""
-		return material, issueErr
-	})
-	db.ConfigureAliasCredentialRevealFactory(func(aliasID int64, credentialCiphertext string) (string, error) {
-		credentials, decryptErr := cipher.DecryptAliasCredentials(aliasID, credentialCiphertext)
-		if decryptErr != nil {
-			return "", decryptErr
-		}
-		return credentials.APIKey, nil
-	})
-	db.ConfigureAliasPendingKeyRotationFactory(func(aliasID int64, credentialCiphertext string) (string, error) {
-		credentials, decryptErr := cipher.DecryptAliasCredentials(aliasID, credentialCiphertext)
-		if decryptErr != nil {
-			return "", fmt.Errorf("解密轮换后的隐私邮箱凭据: %w", decryptErr)
-		}
-		pendingCiphertext, encryptErr := cipher.EncryptPendingAliasAPIKey(credentials.APIKey)
-		if encryptErr != nil {
-			return "", fmt.Errorf("加密轮换后的待领取 API Key: %w", encryptErr)
-		}
-		return pendingCiphertext, nil
-	})
-	db.ConfigureAliasAPIKeyRotationFactory(func(aliasID, version int64, credentialCiphertext, apiKey string) (domain.AliasCredentialMaterial, error) {
-		credentials, decryptErr := cipher.DecryptAliasCredentials(aliasID, credentialCiphertext)
-		if decryptErr != nil {
-			return domain.AliasCredentialMaterial{}, decryptErr
-		}
-		credentials.APIKey = apiKey
-		rotatedCiphertext, encryptErr := cipher.EncryptAliasCredentials(aliasID, credentials)
-		if encryptErr != nil {
-			return domain.AliasCredentialMaterial{}, encryptErr
-		}
-		return domain.AliasCredentialMaterial{
-			Ciphertext:       rotatedCiphertext,
-			APIKeyHash:       secure.HashToken(credentials.APIKey),
-			APIKeyPrefix:     credentials.APIKey[:12],
-			IMAPPasswordHash: secure.HashToken(credentials.IMAPPassword),
-			OAuthClientID:    credentials.ClientID,
-			RefreshTokenHash: secure.HashToken(credentials.RefreshToken),
-			Version:          version,
-		}, nil
-	})
-	if err := db.EnsureAliasCredentials(ctx); err != nil {
-		_ = db.Close()
-		return nil, nil, false, fmt.Errorf("初始化隐私邮箱凭证: %w", err)
-	}
-	if err := db.ConfigureMailArchive(cfg.MailContentDir, cfg.MailContentLimitBytes); err != nil {
-		_ = db.Close()
-		return nil, nil, false, fmt.Errorf("初始化邮件归档: %w", err)
-	}
-	if err := db.ReconcileMailArchive(ctx); err != nil {
-		_ = db.Close()
-		return nil, nil, false, fmt.Errorf("校验邮件归档文件: %w", err)
-	}
-	if err := db.EnforceMailArchiveLimit(ctx); err != nil {
-		_ = db.Close()
-		return nil, nil, false, fmt.Errorf("执行邮件归档留存: %w", err)
-	}
-	return db, cipher, keyCreated, nil
-}
-
-type adminBootstrapStatus string
-
-const (
-	adminBootstrapCreated  adminBootstrapStatus = "admin-created"
-	adminBootstrapExisting adminBootstrapStatus = "admin-existing"
-	adminBootstrapRequired adminBootstrapStatus = "admin-required"
-)
-
-func runStartupVerification() error {
-	cfg, err := config.Load()
-	if err != nil {
-		return fmt.Errorf("读取配置: %w", err)
-	}
-	db, _, _, err := openInitializedStore(context.Background(), cfg)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	status, err := checkAdminBootstrap(
-		context.Background(), db, cfg.AdminUsername, cfg.AdminPassword,
-	)
-	cfg.AdminPassword = ""
-	if err != nil {
-		return err
-	}
-	fmt.Println(status)
-	return nil
-}
-
-func runAdminReset() error {
-	cfg, err := config.Load()
-	if err != nil {
-		return fmt.Errorf("读取配置: %w", err)
-	}
-	masterKey, _, err := secure.LoadOrCreateMasterKey(cfg.MasterKeyFile)
-	if err != nil {
-		return fmt.Errorf("加载主密钥: %w", err)
-	}
-	defer zeroBytes(masterKey)
-
-	ctx := context.Background()
-	db, err := store.OpenContext(ctx, cfg.DatabaseURL)
-	if err != nil {
-		return fmt.Errorf("打开数据库: %w", err)
-	}
-	defer db.Close()
-
-	username, err := initializeAndResetAdmin(
-		ctx,
-		db,
-		masterKey,
-		cfg.LegacySQLitePath,
-		func() (string, error) {
-			return resetAdminCredentials(ctx, db, cfg.AdminUsername, cfg.AdminPassword)
-		},
-	)
-	cfg.AdminPassword = ""
-	if err != nil {
-		return err
-	}
-	fmt.Printf("管理员凭据已重置，当前用户名：%s；所有旧登录会话已注销。\n", username)
-	return nil
-}
-
-func initializeAndResetAdmin(
-	ctx context.Context,
-	database startupStore,
-	masterKey []byte,
-	legacySQLitePath string,
-	reset func() (string, error),
-) (string, error) {
-	if _, err := initializeCipherWithStore(ctx, database, masterKey, legacySQLitePath); err != nil {
-		return "", err
-	}
-	return reset()
-}
-
-func bootstrapAdmin(ctx context.Context, db *store.Store, username, configuredPassword string) error {
-	_, err := bootstrapAdminWithStatus(ctx, db, username, configuredPassword)
-	return err
-}
-
-func bootstrapAdminWithStatus(
-	ctx context.Context,
-	db *store.Store,
-	username, configuredPassword string,
-) (adminBootstrapStatus, error) {
-	status, err := checkAdminBootstrap(ctx, db, username, configuredPassword)
-	if err != nil || status == adminBootstrapExisting {
-		return status, err
-	}
-	username = strings.TrimSpace(username)
-	hash, err := bcrypt.GenerateFromPassword([]byte(configuredPassword), 12)
-	if err != nil {
-		return "", fmt.Errorf("哈希管理员密码: %w", err)
-	}
-	if _, err := db.CreateAdmin(ctx, username, string(hash)); err != nil {
-		return "", fmt.Errorf("创建初始管理员: %w", err)
-	}
-	return adminBootstrapCreated, nil
-}
-
-func checkAdminBootstrap(
-	ctx context.Context,
-	db *store.Store,
-	username, configuredPassword string,
-) (adminBootstrapStatus, error) {
-	count, err := db.CountAdmins(ctx)
-	if err != nil {
-		return "", fmt.Errorf("检查管理员: %w", err)
-	}
-	if count > 0 {
-		return adminBootstrapExisting, nil
-	}
-	username = strings.TrimSpace(username)
-	if err := validateAdminCredentials(username, configuredPassword); err != nil {
-		return "", fmt.Errorf("首次启动管理员配置无效: %w", err)
-	}
-	return adminBootstrapRequired, nil
-}
-
-func resetAdminCredentials(ctx context.Context, db *store.Store, username, configuredPassword string) (string, error) {
-	username = strings.TrimSpace(username)
-	if err := validateAdminCredentials(username, configuredPassword); err != nil {
-		return "", fmt.Errorf("管理员重置配置无效: %w", err)
-	}
-
-	admin, lookupErr := db.GetAdminByUsername(ctx, username)
-	if lookupErr != nil {
-		if !errors.Is(lookupErr, store.ErrNotFound) {
-			return "", fmt.Errorf("读取管理员: %w", lookupErr)
-		}
-		admins, err := db.ListAdmins(ctx)
-		if err != nil {
-			return "", fmt.Errorf("读取管理员: %w", err)
-		}
-		if len(admins) == 0 {
-			if err := bootstrapAdmin(ctx, db, username, configuredPassword); err != nil {
-				return "", err
-			}
-			return username, nil
-		}
-		if len(admins) != 1 {
-			return "", fmt.Errorf("数据库中有 %d 个管理员且没有用户名 %q；无法安全确定要重置的账号", len(admins), username)
-		}
-		admin = admins[0]
-	}
-
-	hash, err := bcrypt.GenerateFromPassword([]byte(configuredPassword), 12)
-	if err != nil {
-		return "", fmt.Errorf("哈希管理员密码: %w", err)
-	}
-	if err := db.ResetAdminCredentialsAndRevokeSessions(ctx, admin.ID, admin.PasswordVersion, username, string(hash)); err != nil {
-		return "", fmt.Errorf("重置管理员凭据: %w", err)
-	}
-	return username, nil
-}
-
-func configuredAdminMatches(ctx context.Context, db *store.Store, username, configuredPassword string) (bool, error) {
-	admin, err := db.GetAdminByUsername(ctx, username)
-	if errors.Is(err, store.ErrNotFound) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return bcrypt.CompareHashAndPassword([]byte(admin.PasswordHash), []byte(configuredPassword)) == nil, nil
-}
-
-func validateAdminCredentials(username, password string) error {
-	if username == "" {
-		return fmt.Errorf("ICLOUD_API_ADMIN_USER 不能为空")
-	}
-	if len(username) > 128 {
-		return fmt.Errorf("ICLOUD_API_ADMIN_USER 不能超过 128 字节")
-	}
-	if password == "" {
-		return fmt.Errorf("必须设置 ICLOUD_API_ADMIN_PASSWORD")
-	}
-	if len(password) < 12 {
-		return fmt.Errorf("ICLOUD_API_ADMIN_PASSWORD 至少需要 12 字节")
-	}
-	if len(password) > 72 {
-		return fmt.Errorf("ICLOUD_API_ADMIN_PASSWORD 不能超过 72 字节")
-	}
-	return nil
-}
-
-func printKey() error {
-	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
-		return fmt.Errorf("生成主密钥: %w", err)
-	}
-	fmt.Println(base64.StdEncoding.EncodeToString(key))
-	return nil
 }

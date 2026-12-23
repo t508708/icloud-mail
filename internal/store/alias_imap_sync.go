@@ -99,8 +99,47 @@ func (s *Store) applyAliasMailboxSync(
 	if err := validateMailboxSync(alias.AccountID, []domain.Alias{alias}, result); err != nil {
 		return err
 	}
-	unlockArchive := s.lockMailArchiveAccount(alias.AccountID)
-	defer unlockArchive()
+	var applyErr error
+	func() {
+		unlockArchive := s.lockMailArchiveAccount(alias.AccountID)
+		defer unlockArchive()
+		var sourceErr error
+		result.ArchivedMessages, sourceErr = s.currentArchiveSource(ctx, alias.AccountID, result.ArchivedMessages)
+		if sourceErr != nil {
+			applyErr = sourceErr
+			return
+		}
+		sourceArchivedMessages := append([]domain.ArchivedMessage(nil), result.ArchivedMessages...)
+		for attempt := 0; attempt < 2; attempt++ {
+			err := s.applyAliasMailboxSyncOnce(ctx, expectedAccountVersion, alias, result, sourceArchivedMessages, syncedAt, webmail, observed)
+			if attempt == 0 && errors.Is(err, errStaleReusedArchiveContent) {
+				continue
+			}
+			applyErr = err
+			return
+		}
+		applyErr = ErrAliasMailboxSyncStale
+	}()
+	if applyErr != nil {
+		return applyErr
+	}
+	if err := s.EnforceMailArchiveLimit(ctx); err != nil {
+		return fmt.Errorf("enforce alias mailbox archive limit: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) applyAliasMailboxSyncOnce(
+	ctx context.Context,
+	expectedAccountVersion time.Time,
+	alias domain.Alias,
+	result domain.MailboxSyncResult,
+	sourceArchivedMessages []domain.ArchivedMessage,
+	syncedAt time.Time,
+	webmail bool,
+	observed *domain.Account,
+) error {
+	result.ArchivedMessages = append([]domain.ArchivedMessage(nil), sourceArchivedMessages...)
 	if webmail {
 		messages, err := s.preserveExistingWebmailArchive(ctx, result.ArchivedMessages)
 		if err != nil {
@@ -124,11 +163,12 @@ func (s *Store) applyAliasMailboxSync(
 	syncedAt = syncedAt.UTC()
 	observedAt := result.State.UpdatedAt.UTC()
 
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{})
+	publication, err := s.beginArchivePublication(ctx, false)
 	if err != nil {
 		return fmt.Errorf("begin alias mailbox sync: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer publication.Rollback()
+	tx := publication.Tx
 	accountVersion, err := s.lockAccountVersionForUpdate(ctx, tx, alias.AccountID)
 	if err != nil {
 		return fmt.Errorf("lock account for alias mailbox sync: %w", err)
@@ -275,14 +315,21 @@ func (s *Store) applyAliasMailboxSync(
 	if err := requireAffected(accountResult, "account"); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.observeSelfHealTx(ctx, tx, alias.AccountID, "", syncedAt); err != nil {
+		return fmt.Errorf("record account health: %w", err)
+	}
+	if !result.HasMore {
+		if err := s.recordPacingEventTx(ctx, tx, alias.AccountID, "sync_success", syncedAt); err != nil {
+			return err
+		}
+	}
+	if err := publication.Commit(); err != nil {
 		return fmt.Errorf("commit alias mailbox sync: %w", err)
 	}
 	archiveCommitted = true
+	s.recordArchivedMailJourneys(result.ArchivedMessages)
+	s.notifyMailboxChanges(alias.AccountID)
 	s.cleanupSupersededArchive(ctx, stagedArchive)
-	if err := s.EnforceMailArchiveLimit(ctx); err != nil {
-		return fmt.Errorf("enforce alias mailbox archive limit: %w", err)
-	}
 	return nil
 }
 
@@ -293,13 +340,29 @@ func (s *Store) preserveExistingWebmailArchive(ctx context.Context, messages []d
 	messages = append([]domain.ArchivedMessage(nil), messages...)
 	for i := range messages {
 		message := &messages[i]
-		var state string
+		var state, path, digest string
+		var size int64
 		var bodyTruncated bool
-		err := s.queryRowContext(ctx, `SELECT content_state, body_truncated FROM archived_messages WHERE account_id = ? AND uid_validity = ? AND upstream_uid = ?`, message.AccountID, int64(message.UIDValidity), int64(message.UID)).Scan(&state, &bodyTruncated)
+		err := s.queryRowContext(ctx, `
+			SELECT content_state, body_truncated, content_path, content_bytes, content_sha256
+			FROM archived_messages
+			WHERE account_id = ? AND source_receiver_id=? AND source_version=? AND uid_validity = ? AND upstream_uid = ?
+			  AND NOT EXISTS (SELECT 1 FROM archive_eviction_intents WHERE message_id = archived_messages.id)
+			  AND NOT EXISTS (SELECT 1 FROM archive_file_gc_intents WHERE content_path = archived_messages.content_path)`,
+			message.AccountID, message.ReceiverID, message.SourceVersion, int64(message.UIDValidity), int64(message.UID)).Scan(&state, &bodyTruncated, &path, &size, &digest)
 		if err != nil && err != sql.ErrNoRows {
 			return nil, fmt.Errorf("check existing web mail archive: %w", err)
 		}
 		if err == nil && state == archiveContentAvailable {
+			existingPath, ok := s.safeArchivePath(path)
+			if !ok || path == "" {
+				return nil, errors.New("existing archive destination is unsafe")
+			}
+			if _, exists, err := matchingArchiveFile(existingPath, size, digest); err != nil {
+				return nil, err
+			} else if !exists {
+				continue
+			}
 			message.RawMIME = nil
 			message.RawMIMEPath = ""
 			message.RawSize = 0

@@ -1,0 +1,3145 @@
+/* ==========================================================================
+   Liquid Glass Design Token Convergence
+   Covers: N1 (Radius Ladder), N2 (8pt Spacing & Concentric Padding),
+           N6 (Segmented Role Switch Contrast), N8 (Directional -60° Rim,
+           0.20-0.50 Specular, 2-4px Refraction Blur, <=40px Frosted Cap,
+           saturate(180%), Tint 0.14 Light / 0.40 Dark, Text Surface >=0.60,
+           <=5 Glass Surfaces per Viewport, Zero Glass-on-Glass),
+           #40, #41, #43, #46, #47, #48.
+   ========================================================================== */
+
+:root {
+  /* 1. 8pt Spacing Scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-12: 48px;
+
+  /* 2. Canonical Corner Radius Ladder (Zero >=32px data cards; pill only for floating chrome) */
+  --lg-radius-chip: 8px;
+  --lg-radius-xs: 8px;
+  --lg-radius-menu: 8px;
+  --lg-radius-btn: 10px;
+  --lg-radius-sm: 10px;
+  --lg-radius-popover: 12px;
+  --lg-radius-md: 12px;
+  --lg-radius-card: 16px;
+  --lg-radius-lg: 16px;
+  --lg-radius-dialog: 20px;
+  --lg-radius-xl: 20px;
+  --lg-radius-sheet: 24px;
+  --lg-inner-radius-2: 8px;
+  --lg-inner-radius-3: 10px;
+  /* Stage 3 Concentric Corner Radius Formula: inner R = max(min, outer R - inset) */
+  --lg-r-card-inner: max(6px, calc(var(--lg-radius-card) - 8px));
+  --lg-r-card-sub: max(6px, calc(var(--lg-radius-card) - 10px));
+  --lg-r-dialog-inner: max(8px, calc(var(--lg-radius-dialog) - 10px));
+  --lg-r-sheet-inner: max(10px, calc(var(--lg-radius-sheet) - 12px));
+  --lg-r-table-outer: var(--lg-radius-card);
+  --lg-r-table-inner: max(8px, calc(var(--lg-radius-card) - 8px));
+  --lg-r-seg-outer: 12px;
+  --lg-r-seg-inner: calc(var(--lg-r-seg-outer) - 3px);
+
+  /* Stage 3 Neutral Ambient Shadow Core (pure crystal neutral elevation, zero violet/neon halo) */
+  --lg-glow-rgb: 15, 23, 42;
+  --lg-glow-rgb-ok: 16, 185, 129;
+  --lg-glow-rgb-warn: 245, 158, 11;
+  --lg-glow-rgb-err: 239, 68, 68;
+  --lg-glow-rgb-info: 56, 132, 244;
+
+  /* 3. Blur, Saturation & Tint Tokens — Default = Standard ('tinted') Crystal-Clear Glass Tier */
+  --lg-refract-blur: 0.35px;
+  --lg-refract-sdf-blur: 0.1px;
+  --lg-scroll-focal-blur: 0.5px;
+  --lg-frosted-sm: 1.5px;
+  --lg-frosted-md: 2.5px;
+  --lg-frosted-lg: 3.5px;
+  --lg-frosted-overlay: 5px; /* low-blur crystal clarity: clear 3px < tinted 5px < solid 8px */
+  --lg-frosted-chrome: 3px; /* monotonic chrome blur: clear 1.5px < tinted 3px < solid 5px */
+  --lg-glass-saturate: 168%;
+  --lg-glass-brightness: 101%;
+  --lg-lens-saturate: 168%;
+  --lg-saturate-1: 168%;
+  --lg-saturate-2: 168%;
+  --lg-saturate-3: 168%;
+
+  /* Light Standard ('tinted') Tier: Ultra-clear thin crystal glass + diagonal glaze sheen + crisp rim */
+  --topbar-height: 58px;
+  --lg-refract-clear-blur: 0.15px;
+  --lg-webkit-focal-blur: 0.2px;
+  --lg-webkit-focal-fill: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.14) 0%,
+    rgba(244, 250, 255, 0.055) 50%,
+    rgba(234, 245, 255, 0.09) 100%
+  );
+  --lg-webkit-structural-fill: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.14) 0%,
+    rgba(244, 250, 255, 0.065) 50%,
+    rgba(234, 245, 255, 0.09) 100%
+  );
+  /* Layer 1 Transparent Base (Standard Tier): see-through glass glaze without milky wash */
+  --lg-glass-tint-refract: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.14) 0%,
+    rgba(244, 250, 255, 0.055) 50%,
+    rgba(234, 245, 255, 0.09) 100%
+  );
+  --lg-topbar-refract-bg: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.26) 0%,
+    rgba(244, 249, 255, 0.21) 56%,
+    rgba(236, 245, 252, 0.16) 100%
+  );
+  --lg-sidebar-refract-bg: linear-gradient(
+    165deg,
+    rgba(255, 255, 255, 0.16) 0%,
+    rgba(244, 249, 255, 0.11) 54%,
+    rgba(238, 245, 252, 0.08) 100%
+  );
+  --lg-glass-tint-modal-refract: linear-gradient(
+    145deg,
+    rgba(255, 255, 255, 0.38) 0%,
+    rgba(246, 251, 255, 0.32) 54%,
+    rgba(238, 246, 253, 0.26) 100%
+  );
+  --lg-structural-glass-bg: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.14) 0%,
+    rgba(244, 250, 255, 0.065) 50%,
+    rgba(234, 245, 255, 0.09) 100%
+  );
+  --lg-chrome-glass-bg: linear-gradient(
+    138deg,
+    rgba(252, 254, 255, 0.26) 0%,
+    rgba(242, 248, 255, 0.21) 48%,
+    rgba(238, 245, 252, 0.16) 100%
+  );
+  --lg-chrome-glass-bg-mobile: linear-gradient(
+    180deg,
+    rgba(246, 251, 255, 0.32) 0%,
+    rgba(236, 246, 255, 0.22) 100%
+  );
+  --lg-sticky-bar-glass-bg: linear-gradient(
+    180deg,
+    rgba(246, 251, 255, 0.28) 0%,
+    rgba(236, 245, 255, 0.19) 100%
+  );
+  --lg-glass-tint-sidebar: linear-gradient(
+    165deg,
+    rgba(255, 255, 255, 0.16) 0%,
+    rgba(244, 249, 255, 0.11) 54%,
+    rgba(238, 245, 252, 0.08) 100%
+  );
+  --lg-chrome-seam: rgba(148, 184, 232, 0.26);
+  --lg-chrome-bottom-rim: rgba(255, 255, 255, 0.54);
+  --lg-chrome-shadow:
+    0 12px 30px -6px rgb(15 23 42 / 0.085),
+    0 3px 10px -2px rgb(15 23 42 / 0.045),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.72),
+    inset 0 -1px 0 rgba(140, 180, 232, 0.24);
+  --lg-glass-tint-modal: linear-gradient(
+    145deg,
+    rgba(252, 254, 255, 0.38) 0%,
+    rgba(244, 250, 255, 0.32) 54%,
+    rgba(236, 246, 253, 0.26) 100%
+  );
+  --lg-glass-tint-popover: rgba(248, 252, 255, 0.97);
+  --lg-scrollbar-thumb: rgba(100, 116, 139, 0.28);
+  --lg-scrollbar-thumb-hover: rgba(71, 85, 105, 0.46);
+  --el-scrollbar-bg-color: var(--lg-scrollbar-thumb);
+  --el-scrollbar-hover-bg-color: var(--lg-scrollbar-thumb-hover);
+  --el-scrollbar-opacity: 1;
+  --el-scrollbar-hover-opacity: 1;
+  --lg-text-surface-bg: rgba(242, 248, 255, 0.07);
+  --lg-drawer-inner-card-bg: rgba(244, 249, 255, 0.12);
+  --lg-drawer-inner-card-rim: rgba(138, 176, 228, 0.38);
+  --lg-text-carrier-bg: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.14) 0%,
+    rgba(244, 250, 255, 0.055) 50%,
+    rgba(234, 245, 255, 0.09) 100%
+  );
+  --lg-text-carrier-sub-bg: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.13) 0%,
+    rgba(246, 251, 255, 0.06) 50%,
+    rgba(234, 245, 255, 0.09) 100%
+  );
+  --lg-crystal-tray-bg: rgba(255, 255, 255, 0.06);
+  --lg-crystal-tray-rim: rgba(148, 184, 232, 0.22);
+  --lg-crystal-subrow-rim: rgba(255, 255, 255, 0.30);
+  --lg-crystal-subrow-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.38),
+    inset 0 -1px 1px rgba(132, 176, 234, 0.12);
+  --lg-table-head-bg: linear-gradient(
+    180deg,
+    rgba(216, 234, 255, 0.26) 0%,
+    rgba(202, 224, 252, 0.16) 100%
+  );
+  --lg-table-head-rim: rgba(136, 174, 226, 0.36);
+  --lg-row-bg: rgba(255, 255, 255, 0.03);
+  --lg-row-hover-bg: rgba(255, 255, 255, 0.16);
+  --lg-table-row-bg: rgba(255, 255, 255, 0.03);
+  --lg-table-row-stripe-bg: rgba(230, 242, 255, 0.10);
+  --lg-table-row-hover-bg: rgba(59, 130, 246, 0.11);
+  --lg-table-fixed-glass-bg: linear-gradient(180deg, rgba(246, 250, 255, 0.994), rgba(238, 245, 255, 0.996));
+  --lg-table-fixed-glass-hover-bg: rgba(191, 219, 254, 0.62);
+  --lg-table-fixed-cell-bg: var(--lg-table-fixed-glass-bg);
+  --lg-table-fixed-cell-hover-bg: linear-gradient(
+    180deg,
+    rgba(216, 233, 254, 0.995) 0%,
+    rgba(206, 226, 252, 0.997) 100%
+  );
+  --lg-table-fixed-cell-selected-bg: linear-gradient(
+    180deg,
+    rgba(206, 226, 253, 0.996) 0%,
+    rgba(196, 218, 250, 0.998) 100%
+  );
+
+  /* 4. Layer 3 & Layer 4 (Standard Tier): 1.5px Pure White Specular Arc + Tight 4px Inner Refraction + Crisp Floating Shadow (Zero Purple) */
+  --lg-directional-rim-gradient: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(255, 255, 255, 0.62) 0deg,
+    rgba(148, 184, 232, 0.045) 92deg,
+    rgba(255, 255, 255, 0.32) 180deg,
+    rgba(148, 184, 232, 0.045) 268deg,
+    rgba(255, 255, 255, 0.38) 324deg,
+    rgba(255, 255, 255, 0.64) 360deg
+  );
+  --lg-rim-chroma-sim: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(255, 255, 255, 0.36) 0deg,
+    rgba(176, 216, 250, 0.16) 26deg,
+    rgba(176, 216, 250, 0.00) 86deg,
+    rgba(248, 250, 255, 0.00) 144deg,
+    rgba(248, 250, 255, 0.14) 180deg,
+    rgba(176, 216, 250, 0.09) 208deg,
+    rgba(248, 250, 255, 0.00) 258deg,
+    rgba(176, 216, 250, 0.11) 322deg,
+    rgba(255, 255, 255, 0.36) 360deg
+  );
+  --lg-rim-chroma-focal: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(255, 255, 255, 0.38) 0deg,
+    rgba(176, 216, 250, 0.16) 28deg,
+    rgba(176, 216, 250, 0.00) 88deg,
+    rgba(248, 250, 255, 0.14) 180deg,
+    rgba(176, 216, 250, 0.08) 212deg,
+    rgba(248, 250, 255, 0.00) 264deg,
+    rgba(255, 255, 255, 0.38) 360deg
+  );
+  --lg-bevel-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.72),
+    inset 1.5px 0 0 rgba(255, 255, 255, 0.54),
+    inset 0 -1.5px 0 rgba(15, 23, 42, 0.09);
+  --lg-token-shadow:
+    0 14px 32px -10px rgba(15, 23, 42, 0.10),
+    var(--lg-bevel-shadow);
+  --lg-webkit-outer-shadow:
+    0 14px 32px -10px rgba(15, 23, 42, 0.11),
+    0 3px 10px -2px rgba(15, 23, 42, 0.05);
+  --lg-webkit-chroma-shadow:
+    inset 2px 1.5px 2.5px -1.2px rgba(176, 216, 250, 0.14),
+    inset -2px -1.5px 2.5px -1.2px rgba(248, 250, 255, 0.12);
+  --lg-webkit-meniscus-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.72),
+    inset 1.5px 0 0 rgba(255, 255, 255, 0.54),
+    inset 0 3.5px 4px -2.5px rgba(255, 255, 255, 0.46),
+    inset 3px 0 3.5px -2px rgba(226, 240, 255, 0.25),
+    inset 0 -1.5px 0 rgba(15, 23, 42, 0.08),
+    inset -1.5px 0 0 rgba(15, 23, 42, 0.05);
+  --lg-token-border: rgba(255, 255, 255, 0.32);
+  --lg-carrier-border: rgba(255, 255, 255, 0.34);
+  --lg-shell-frame-shadow:
+    0 0 0 24px var(--lg-canvas-bg, #eef4fb),
+    0 14px 36px rgb(15 23 42 / 0.068),
+    inset 1px 1.5px 1.5px rgba(255, 255, 255, 0.38),
+    inset 0 2.5px 0 -1.5px rgba(255, 255, 255, 0.20),
+    inset -0.75px -1px 1.5px rgba(140, 184, 240, 0.15);
+}
+
+html:is(.dark, [data-theme="dark"]) {
+  /* Dark Standard ('tinted') Tier: Night-comfort calibrated ice-crystal glass (Fixes U8 Dark Glare) */
+  --lg-glass-saturate: 118%;
+  --lg-glass-brightness: 103%;
+  --lg-lens-saturate: 118%;
+  --lg-saturate-1: 118%;
+  --lg-saturate-2: 118%;
+  --lg-saturate-3: 118%;
+  /* Stage 3 Neutral Front Tint (Dark Standard Tier): clearer crystal window, night-comfort glare ceiling preserved */
+  --lg-glow-rgb: 2, 6, 15;
+  --lg-webkit-focal-fill: linear-gradient(
+    135deg,
+    rgba(24, 38, 64, 0.13) 0%,
+    rgba(14, 24, 42, 0.07) 50%,
+    rgba(20, 34, 58, 0.10) 100%
+  );
+  --lg-webkit-structural-fill: linear-gradient(
+    135deg,
+    rgba(24, 38, 64, 0.13) 0%,
+    rgba(14, 24, 42, 0.08) 50%,
+    rgba(20, 34, 58, 0.10) 100%
+  );
+  --lg-glass-tint-refract: linear-gradient(
+    135deg,
+    rgba(24, 38, 64, 0.13) 0%,
+    rgba(14, 24, 42, 0.07) 50%,
+    rgba(20, 34, 58, 0.10) 100%
+  );
+  --lg-topbar-refract-bg: linear-gradient(
+    180deg,
+    rgba(18, 28, 48, 0.32) 0%,
+    rgba(13, 21, 38, 0.26) 56%,
+    rgba(10, 17, 32, 0.20) 100%
+  );
+  --lg-sidebar-refract-bg: linear-gradient(
+    165deg,
+    rgba(18, 28, 48, 0.16) 0%,
+    rgba(13, 21, 38, 0.11) 54%,
+    rgba(11, 18, 33, 0.08) 100%
+  );
+  --lg-glass-tint-modal-refract: linear-gradient(
+    145deg,
+    rgba(18, 28, 48, 0.38) 0%,
+    rgba(13, 21, 38, 0.32) 54%,
+    rgba(10, 17, 32, 0.26) 100%
+  );
+  --lg-structural-glass-bg: linear-gradient(
+    135deg,
+    rgba(24, 38, 64, 0.13) 0%,
+    rgba(14, 24, 42, 0.08) 50%,
+    rgba(20, 34, 58, 0.10) 100%
+  );
+  --lg-chrome-glass-bg: linear-gradient(
+    138deg,
+    rgba(18, 28, 48, 0.32) 0%,
+    rgba(13, 21, 38, 0.26) 48%,
+    rgba(11, 18, 34, 0.20) 100%
+  );
+  --lg-chrome-glass-bg-mobile: linear-gradient(
+    180deg,
+    rgba(14, 24, 44, 0.36) 0%,
+    rgba(10, 18, 34, 0.26) 100%
+  );
+  --lg-sticky-bar-glass-bg: linear-gradient(
+    180deg,
+    rgba(18, 29, 50, 0.32) 0%,
+    rgba(12, 21, 38, 0.24) 100%
+  );
+  --lg-glass-tint-sidebar: linear-gradient(
+    165deg,
+    rgba(18, 28, 48, 0.16) 0%,
+    rgba(13, 21, 38, 0.11) 54%,
+    rgba(11, 18, 33, 0.08) 100%
+  );
+  --lg-chrome-seam: rgba(156, 198, 248, 0.18);
+  --lg-chrome-bottom-rim: rgba(176, 214, 255, 0.26);
+  --lg-chrome-shadow:
+    0 14px 34px -6px rgb(0 0 0 / 0.40),
+    0 4px 12px -2px rgb(0 0 0 / 0.26),
+    inset 0 1.5px 0 rgba(224, 240, 255, 0.28),
+    inset 0 -1px 0 rgba(2, 8, 23, 0.42);
+  --lg-glass-tint-modal: linear-gradient(
+    145deg,
+    rgba(16, 26, 46, 0.38) 0%,
+    rgba(12, 20, 36, 0.32) 54%,
+    rgba(10, 17, 31, 0.26) 100%
+  );
+  --lg-glass-tint-popover: rgba(15, 24, 44, 0.97);
+  --lg-scrollbar-thumb: rgba(148, 163, 184, 0.28);
+  --lg-scrollbar-thumb-hover: rgba(186, 204, 230, 0.48);
+  --el-scrollbar-bg-color: var(--lg-scrollbar-thumb);
+  --el-scrollbar-hover-bg-color: var(--lg-scrollbar-thumb-hover);
+  --el-scrollbar-opacity: 1;
+  --el-scrollbar-hover-opacity: 1;
+  --lg-text-surface-bg: rgba(176, 210, 250, 0.04);
+  --lg-drawer-inner-card-bg: rgba(18, 30, 54, 0.14);
+  --lg-drawer-inner-card-rim: rgba(160, 202, 250, 0.24);
+  --lg-text-carrier-bg: linear-gradient(
+    135deg,
+    rgba(24, 38, 64, 0.13) 0%,
+    rgba(14, 24, 42, 0.07) 50%,
+    rgba(20, 34, 58, 0.10) 100%
+  );
+  --lg-text-carrier-sub-bg: linear-gradient(
+    135deg,
+    rgba(24, 38, 64, 0.09) 0%,
+    rgba(14, 24, 42, 0.05) 50%,
+    rgba(20, 34, 58, 0.07) 100%
+  );
+  --lg-crystal-tray-bg: rgba(176, 210, 250, 0.06);
+  --lg-crystal-tray-rim: rgba(168, 206, 248, 0.14);
+  --lg-crystal-subrow-rim: rgba(176, 212, 250, 0.14);
+  --lg-crystal-subrow-shadow:
+    inset 0 1px 1px rgba(220, 238, 255, 0.14),
+    inset 0 -1px 1px rgba(2, 8, 23, 0.24);
+  --lg-table-head-bg: rgba(176, 210, 250, 0.11);
+  --lg-table-head-rim: rgba(160, 202, 248, 0.22);
+  --lg-row-bg: rgba(148, 197, 255, 0.03);
+  --lg-row-hover-bg: rgba(59, 130, 246, 0.15);
+  --lg-table-row-bg: rgba(148, 197, 255, 0.025);
+  --lg-table-row-stripe-bg: rgba(148, 197, 255, 0.05);
+  --lg-table-row-hover-bg: rgba(59, 130, 246, 0.15);
+  --lg-table-fixed-glass-bg: linear-gradient(180deg, rgba(18, 24, 38, 0.994), rgba(13, 18, 30, 0.996));
+  --lg-table-fixed-glass-hover-bg: rgba(59, 130, 246, 0.24);
+  --lg-table-fixed-cell-bg: var(--lg-table-fixed-glass-bg);
+  --lg-table-fixed-cell-hover-bg: linear-gradient(
+    180deg,
+    rgba(24, 40, 72, 0.995) 0%,
+    rgba(19, 33, 60, 0.997) 100%
+  );
+  --lg-table-fixed-cell-selected-bg: linear-gradient(
+    180deg,
+    rgba(28, 46, 82, 0.996) 0%,
+    rgba(22, 38, 68, 0.998) 100%
+  );
+  --lg-directional-rim-gradient: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(232, 246, 255, 0.62) 0deg,
+    rgba(96, 144, 214, 0.04) 92deg,
+    rgba(206, 234, 255, 0.30) 180deg,
+    rgba(96, 144, 214, 0.04) 268deg,
+    rgba(180, 218, 252, 0.32) 324deg,
+    rgba(232, 246, 255, 0.64) 360deg
+  );
+  --lg-rim-chroma-sim: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(248, 250, 255, 0.26) 0deg,
+    rgba(176, 216, 250, 0.16) 26deg,
+    rgba(176, 216, 250, 0.00) 86deg,
+    rgba(248, 250, 255, 0.00) 144deg,
+    rgba(248, 250, 255, 0.14) 180deg,
+    rgba(176, 216, 250, 0.08) 208deg,
+    rgba(248, 250, 255, 0.00) 258deg,
+    rgba(176, 216, 250, 0.10) 322deg,
+    rgba(248, 250, 255, 0.26) 360deg
+  );
+  --lg-rim-chroma-focal: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(248, 250, 255, 0.28) 0deg,
+    rgba(176, 216, 250, 0.16) 28deg,
+    rgba(176, 216, 250, 0.00) 88deg,
+    rgba(248, 250, 255, 0.14) 180deg,
+    rgba(176, 216, 250, 0.08) 212deg,
+    rgba(248, 250, 255, 0.00) 264deg,
+    rgba(248, 250, 255, 0.28) 360deg
+  );
+  --lg-bevel-shadow:
+    inset 0 1.5px 0 rgba(248, 252, 255, 0.42),
+    inset 1.5px 0 0 rgba(224, 240, 255, 0.28),
+    inset 0 -1.5px 0 rgba(2, 6, 15, 0.46);
+  --lg-token-shadow:
+    0 16px 38px -10px rgba(2, 6, 15, 0.50),
+    var(--lg-bevel-shadow);
+  --lg-webkit-outer-shadow:
+    0 16px 36px -10px rgba(2, 6, 15, 0.50),
+    0 4px 12px -2px rgba(0, 0, 0, 0.26);
+  --lg-webkit-chroma-shadow:
+    inset 2px 1.5px 2.5px -1.2px rgba(176, 216, 250, 0.14),
+    inset -2px -1.5px 2.5px -1.2px rgba(248, 250, 255, 0.10);
+  --lg-webkit-meniscus-shadow:
+    inset 0 1.5px 0 rgba(248, 252, 255, 0.44),
+    inset 1.5px 0 0 rgba(226, 240, 255, 0.30),
+    inset 0 3.5px 4px -2.5px rgba(226, 240, 255, 0.26),
+    inset 3px 0 3.5px -2px rgba(176, 216, 250, 0.16),
+    inset 0 -1.5px 0 rgba(2, 6, 15, 0.44),
+    inset -1.5px 0 0 rgba(2, 6, 15, 0.30);
+  --lg-token-border: rgba(176, 210, 248, 0.15);
+  --lg-carrier-border: rgba(176, 210, 248, 0.14);
+  --lg-shell-frame-shadow:
+    0 0 0 24px var(--lg-canvas-bg, #070b14),
+    0 18px 44px rgb(0 0 0 / 0.40),
+    inset 1px 1.5px 1.5px rgba(220, 240, 255, 0.18),
+    inset 0 2.5px 0 -1.5px rgba(206, 232, 255, 0.10),
+    inset -0.75px -1px 1.5px rgba(108, 162, 232, 0.12);
+}
+
+/* ==========================================================================
+   Tier Differentiation Tokens (U5 + U6: 'clear' vs 'tinted' vs 'solid')
+   100% Shared Token Consumption — Zero White-Slab Dropouts in Any Tier
+   ========================================================================== */
+
+/* Tier 1: Clear ('clear') — Ultra-clear crystal thin glass, razor-low blur, pure neutral rim */
+html[data-lg-intensity="clear"] {
+  --lg-refract-blur: 0px;
+  --lg-refract-clear-blur: 0px;
+  --lg-refract-sdf-blur: 0px;
+  --lg-scroll-focal-blur: 0.25px;
+  --lg-webkit-focal-blur: 0px;
+  --lg-webkit-focal-fill: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.08) 0%,
+    rgba(246, 251, 255, 0.02) 50%,
+    rgba(236, 246, 255, 0.045) 100%
+  );
+  --lg-webkit-structural-fill: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.08) 0%,
+    rgba(246, 251, 255, 0.025) 50%,
+    rgba(236, 246, 255, 0.045) 100%
+  );
+  --lg-frosted-sm: 0.75px;
+  --lg-frosted-md: 1px;
+  --lg-frosted-lg: 2px;
+  --lg-frosted-overlay: 3px;
+  --lg-frosted-chrome: 1.5px;
+  --lg-glass-saturate: 174%;
+  --lg-lens-saturate: 174%;
+  --lg-saturate-1: 174%;
+  --lg-saturate-2: 174%;
+  --lg-saturate-3: 174%;
+  --lg-glass-tint-refract: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.08) 0%,
+    rgba(246, 251, 255, 0.02) 50%,
+    rgba(236, 246, 255, 0.045) 100%
+  );
+  --lg-topbar-refract-bg: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.18) 0%,
+    rgba(244, 249, 255, 0.13) 56%,
+    rgba(236, 245, 252, 0.09) 100%
+  );
+  --lg-sidebar-refract-bg: linear-gradient(
+    165deg,
+    rgba(255, 255, 255, 0.09) 0%,
+    rgba(246, 250, 255, 0.055) 54%,
+    rgba(238, 246, 252, 0.035) 100%
+  );
+  --lg-glass-tint-modal-refract: linear-gradient(
+    145deg,
+    rgba(255, 255, 255, 0.28) 0%,
+    rgba(246, 251, 255, 0.22) 54%,
+    rgba(238, 246, 253, 0.18) 100%
+  );
+  --lg-structural-glass-bg: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.08) 0%,
+    rgba(246, 251, 255, 0.025) 50%,
+    rgba(236, 246, 255, 0.045) 100%
+  );
+  --lg-chrome-glass-bg-mobile: linear-gradient(
+    180deg,
+    rgba(248, 252, 255, 0.24) 0%,
+    rgba(238, 247, 255, 0.16) 100%
+  );
+  --lg-text-carrier-bg: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.08) 0%,
+    rgba(246, 251, 255, 0.02) 50%,
+    rgba(236, 246, 255, 0.045) 100%
+  );
+  --lg-text-carrier-sub-bg: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.055) 0%,
+    rgba(248, 252, 255, 0.015) 50%,
+    rgba(236, 246, 255, 0.035) 100%
+  );
+  --lg-crystal-tray-bg: rgba(255, 255, 255, 0.025);
+  --lg-drawer-inner-card-bg: rgba(244, 249, 255, 0.08);
+  --lg-chrome-glass-bg: linear-gradient(
+    138deg,
+    rgba(252, 254, 255, 0.18) 0%,
+    rgba(242, 248, 255, 0.13) 48%,
+    rgba(238, 245, 252, 0.09) 100%
+  );
+  --lg-glass-tint-sidebar: linear-gradient(
+    165deg,
+    rgba(255, 255, 255, 0.09) 0%,
+    rgba(246, 250, 255, 0.055) 54%,
+    rgba(238, 246, 252, 0.035) 100%
+  );
+  --lg-sticky-bar-glass-bg: linear-gradient(
+    180deg,
+    rgba(244, 250, 255, 0.18) 0%,
+    rgba(234, 244, 255, 0.11) 100%
+  );
+  --lg-glass-tint-modal: linear-gradient(
+    145deg,
+    rgba(252, 254, 255, 0.28) 0%,
+    rgba(244, 250, 255, 0.22) 54%,
+    rgba(236, 246, 253, 0.18) 100%
+  );
+  --lg-glass-tint-popover: rgba(248, 252, 255, 0.97);
+  --lg-directional-rim-gradient: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(255, 255, 255, 0.88) 0deg,
+    rgba(148, 184, 232, 0.04) 90deg,
+    rgba(255, 255, 255, 0.42) 180deg,
+    rgba(148, 184, 232, 0.04) 270deg,
+    rgba(255, 255, 255, 0.48) 328deg,
+    rgba(255, 255, 255, 0.88) 360deg
+  );
+  --lg-rim-chroma-sim: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(255, 255, 255, 0.48) 0deg,
+    rgba(176, 216, 250, 0.20) 26deg,
+    rgba(176, 216, 250, 0.00) 86deg,
+    rgba(248, 250, 255, 0.00) 144deg,
+    rgba(248, 250, 255, 0.18) 180deg,
+    rgba(176, 216, 250, 0.10) 208deg,
+    rgba(248, 250, 255, 0.00) 256deg,
+    rgba(176, 216, 250, 0.14) 322deg,
+    rgba(255, 255, 255, 0.48) 360deg
+  );
+  --lg-rim-chroma-focal: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(255, 255, 255, 0.50) 0deg,
+    rgba(176, 216, 250, 0.20) 28deg,
+    rgba(176, 216, 250, 0.00) 88deg,
+    rgba(248, 250, 255, 0.18) 180deg,
+    rgba(176, 216, 250, 0.09) 212deg,
+    rgba(248, 250, 255, 0.00) 264deg,
+    rgba(255, 255, 255, 0.50) 360deg
+  );
+  --lg-bevel-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.72),
+    inset 1.5px 0 0 rgba(255, 255, 255, 0.52),
+    inset 0 -3px 4px -2.5px rgba(15, 23, 42, 0.09);
+  --lg-token-shadow:
+    0 14px 32px -10px rgba(15, 23, 42, 0.085),
+    var(--lg-bevel-shadow);
+  --lg-webkit-outer-shadow:
+    0 14px 32px -10px rgba(15, 23, 42, 0.085),
+    0 3px 10px -2px rgba(15, 23, 42, 0.045);
+  --lg-webkit-chroma-shadow:
+    inset 2px 1.5px 2.5px -1.5px rgba(176, 216, 250, 0.14),
+    inset -1.5px -1.5px 2.5px -1.5px rgba(248, 250, 255, 0.14);
+  --lg-webkit-meniscus-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.72),
+    inset 1.5px 0 0 rgba(255, 255, 255, 0.52),
+    inset 0 3.5px 4px -2.5px rgba(255, 255, 255, 0.46),
+    inset 3px 0 3.5px -2px rgba(226, 240, 255, 0.26),
+    inset 0 -2.5px 3px -1.8px rgba(15, 23, 42, 0.08),
+    inset -2px 0 2.8px -1.8px rgba(15, 23, 42, 0.05);
+}
+
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] {
+  --lg-glass-saturate: 132%;
+  --lg-lens-saturate: 132%;
+  --lg-saturate-1: 132%;
+  --lg-saturate-2: 132%;
+  --lg-saturate-3: 132%;
+  --lg-webkit-focal-fill: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.055) 0%,
+    rgba(15, 24, 42, 0.03) 50%,
+    rgba(186, 216, 255, 0.03) 100%
+  );
+  --lg-webkit-structural-fill: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.055) 0%,
+    rgba(15, 24, 42, 0.035) 50%,
+    rgba(186, 216, 255, 0.03) 100%
+  );
+  --lg-glass-tint-refract: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.055) 0%,
+    rgba(15, 24, 42, 0.03) 50%,
+    rgba(186, 216, 255, 0.03) 100%
+  );
+  --lg-topbar-refract-bg: linear-gradient(
+    180deg,
+    rgba(16, 26, 46, 0.22) 0%,
+    rgba(12, 20, 36, 0.17) 56%,
+    rgba(10, 17, 31, 0.13) 100%
+  );
+  --lg-sidebar-refract-bg: linear-gradient(
+    165deg,
+    rgba(18, 28, 48, 0.09) 0%,
+    rgba(13, 21, 38, 0.055) 54%,
+    rgba(11, 18, 33, 0.035) 100%
+  );
+  --lg-glass-tint-modal-refract: linear-gradient(
+    145deg,
+    rgba(16, 26, 46, 0.32) 0%,
+    rgba(12, 20, 36, 0.25) 54%,
+    rgba(10, 17, 31, 0.22) 100%
+  );
+  --lg-structural-glass-bg: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.055) 0%,
+    rgba(15, 24, 42, 0.035) 50%,
+    rgba(186, 216, 255, 0.03) 100%
+  );
+  --lg-chrome-glass-bg-mobile: linear-gradient(
+    180deg,
+    rgba(14, 24, 44, 0.26) 0%,
+    rgba(10, 18, 34, 0.18) 100%
+  );
+  --lg-text-carrier-bg: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.055) 0%,
+    rgba(15, 24, 42, 0.03) 50%,
+    rgba(186, 216, 255, 0.03) 100%
+  );
+  --lg-text-carrier-sub-bg: linear-gradient(
+    135deg,
+    rgba(232, 244, 255, 0.04) 0%,
+    rgba(15, 24, 42, 0.025) 50%,
+    rgba(186, 216, 255, 0.025) 100%
+  );
+  --lg-crystal-tray-bg: rgba(176, 210, 250, 0.02);
+  --lg-drawer-inner-card-bg: rgba(18, 30, 54, 0.10);
+  --lg-chrome-glass-bg: linear-gradient(
+    138deg,
+    rgba(18, 28, 48, 0.22) 0%,
+    rgba(12, 20, 36, 0.17) 48%,
+    rgba(14, 23, 40, 0.13) 100%
+  );
+  --lg-glass-tint-sidebar: linear-gradient(
+    165deg,
+    rgba(18, 28, 48, 0.09) 0%,
+    rgba(13, 21, 38, 0.055) 54%,
+    rgba(11, 18, 33, 0.035) 100%
+  );
+  --lg-sticky-bar-glass-bg: linear-gradient(
+    180deg,
+    rgba(16, 26, 46, 0.22) 0%,
+    rgba(11, 19, 36, 0.15) 100%
+  );
+  --lg-glass-tint-modal: linear-gradient(
+    145deg,
+    rgba(16, 26, 46, 0.28) 0%,
+    rgba(12, 20, 36, 0.22) 54%,
+    rgba(10, 17, 31, 0.18) 100%
+  );
+  --lg-glass-tint-popover: rgba(15, 24, 44, 0.97);
+  --lg-directional-rim-gradient: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(240, 249, 255, 0.68) 0deg,
+    rgba(90, 140, 212, 0.03) 90deg,
+    rgba(214, 236, 255, 0.34) 180deg,
+    rgba(90, 140, 212, 0.03) 270deg,
+    rgba(180, 218, 252, 0.34) 328deg,
+    rgba(240, 249, 255, 0.68) 360deg
+  );
+  --lg-rim-chroma-sim: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(248, 250, 255, 0.36) 0deg,
+    rgba(176, 216, 250, 0.20) 26deg,
+    rgba(176, 216, 250, 0.00) 86deg,
+    rgba(248, 250, 255, 0.00) 144deg,
+    rgba(248, 250, 255, 0.18) 180deg,
+    rgba(176, 216, 250, 0.09) 208deg,
+    rgba(248, 250, 255, 0.00) 256deg,
+    rgba(176, 216, 250, 0.14) 322deg,
+    rgba(248, 250, 255, 0.36) 360deg
+  );
+  --lg-rim-chroma-focal: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(248, 250, 255, 0.38) 0deg,
+    rgba(176, 216, 250, 0.20) 28deg,
+    rgba(176, 216, 250, 0.00) 88deg,
+    rgba(248, 250, 255, 0.18) 180deg,
+    rgba(176, 216, 250, 0.09) 212deg,
+    rgba(248, 250, 255, 0.00) 264deg,
+    rgba(248, 250, 255, 0.38) 360deg
+  );
+  --lg-bevel-shadow:
+    inset 0 1.5px 0 rgba(248, 252, 255, 0.44),
+    inset 1.5px 0 0 rgba(236, 246, 255, 0.30),
+    inset 0 -3px 4px -2.5px rgba(2, 6, 15, 0.42);
+  --lg-token-shadow:
+    0 16px 36px -10px rgba(2, 6, 15, 0.46),
+    var(--lg-bevel-shadow);
+  --lg-webkit-outer-shadow:
+    0 16px 34px -10px rgba(2, 6, 15, 0.46),
+    0 4px 12px -2px rgba(0, 0, 0, 0.24);
+  --lg-webkit-chroma-shadow:
+    inset 2px 1.5px 2.5px -1.5px rgba(176, 216, 250, 0.14),
+    inset -1.5px -1.5px 2.5px -1.5px rgba(248, 250, 255, 0.11);
+  --lg-webkit-meniscus-shadow:
+    inset 0 1.5px 0 rgba(244, 250, 255, 0.46),
+    inset 1.5px 0 0 rgba(226, 238, 255, 0.30),
+    inset 0 3.5px 4px -2.5px rgba(240, 246, 255, 0.30),
+    inset 3px 0 3.5px -2px rgba(176, 216, 250, 0.16),
+    inset 0 -2.5px 3px -1.8px rgba(2, 6, 15, 0.34),
+    inset -2px 0 2.8px -1.8px rgba(2, 6, 15, 0.24);
+}
+
+/* Tier 3: Low-Transparency ('solid') — Light frosted crystal glass with clear background depth (zero milky slab) */
+html[data-lg-intensity="solid"] {
+  --lg-refract-blur: 1.4px;
+  --lg-refract-clear-blur: 1.1px;
+  --lg-refract-sdf-blur: 0.8px;
+  --lg-scroll-focal-blur: 1.4px;
+  --lg-webkit-focal-blur: 1.1px;
+  --lg-webkit-focal-fill: linear-gradient(
+    135deg,
+    rgba(252, 254, 255, 0.28) 0%,
+    rgba(242, 248, 255, 0.17) 50%,
+    rgba(234, 244, 253, 0.22) 100%
+  );
+  --lg-webkit-structural-fill: linear-gradient(
+    135deg,
+    rgba(252, 254, 255, 0.28) 0%,
+    rgba(242, 248, 255, 0.17) 50%,
+    rgba(234, 244, 253, 0.22) 100%
+  );
+  --lg-frosted-sm: 3px;
+  --lg-frosted-md: 4px;
+  --lg-frosted-lg: 5px;
+  --lg-frosted-overlay: 8px;
+  --lg-frosted-chrome: 5px;
+  --lg-glass-saturate: 152%;
+  --lg-lens-saturate: 152%;
+  --lg-saturate-1: 152%;
+  --lg-saturate-2: 152%;
+  --lg-saturate-3: 152%;
+  --lg-glass-tint-refract: linear-gradient(
+    135deg,
+    rgba(252, 254, 255, 0.28) 0%,
+    rgba(242, 248, 255, 0.17) 50%,
+    rgba(234, 244, 253, 0.22) 100%
+  );
+  --lg-topbar-refract-bg: linear-gradient(
+    180deg,
+    rgba(252, 254, 255, 0.42) 0%,
+    rgba(242, 247, 254, 0.36) 56%,
+    rgba(234, 242, 250, 0.30) 100%
+  );
+  --lg-sidebar-refract-bg: linear-gradient(
+    165deg,
+    rgba(252, 254, 255, 0.28) 0%,
+    rgba(242, 248, 254, 0.23) 54%,
+    rgba(236, 243, 251, 0.18) 100%
+  );
+  --lg-glass-tint-modal-refract: linear-gradient(
+    145deg,
+    rgba(252, 254, 255, 0.54) 0%,
+    rgba(244, 249, 255, 0.48) 54%,
+    rgba(236, 244, 252, 0.42) 100%
+  );
+  --lg-structural-glass-bg: linear-gradient(
+    135deg,
+    rgba(252, 254, 255, 0.28) 0%,
+    rgba(242, 248, 255, 0.17) 50%,
+    rgba(234, 244, 253, 0.22) 100%
+  );
+  --lg-chrome-glass-bg-mobile: linear-gradient(
+    180deg,
+    rgba(244, 249, 255, 0.46) 0%,
+    rgba(234, 244, 255, 0.36) 100%
+  );
+  --lg-text-carrier-bg: linear-gradient(
+    135deg,
+    rgba(252, 254, 255, 0.28) 0%,
+    rgba(242, 248, 255, 0.17) 50%,
+    rgba(234, 244, 253, 0.22) 100%
+  );
+  --lg-text-carrier-sub-bg: linear-gradient(
+    135deg,
+    rgba(252, 254, 255, 0.20) 0%,
+    rgba(242, 248, 255, 0.12) 50%,
+    rgba(234, 244, 253, 0.16) 100%
+  );
+  --lg-crystal-tray-bg: rgba(242, 248, 255, 0.12);
+  --lg-drawer-inner-card-bg: rgba(240, 247, 255, 0.16);
+  --lg-chrome-glass-bg: linear-gradient(
+    138deg,
+    rgba(250, 253, 255, 0.42) 0%,
+    rgba(240, 246, 253, 0.36) 48%,
+    rgba(235, 243, 251, 0.30) 100%
+  );
+  --lg-glass-tint-sidebar: linear-gradient(
+    165deg,
+    rgba(250, 253, 255, 0.28) 0%,
+    rgba(240, 247, 253, 0.23) 54%,
+    rgba(235, 243, 251, 0.18) 100%
+  );
+  --lg-sticky-bar-glass-bg: linear-gradient(
+    180deg,
+    rgba(243, 249, 255, 0.42) 0%,
+    rgba(234, 244, 255, 0.30) 100%
+  );
+  --lg-glass-tint-modal: linear-gradient(
+    145deg,
+    rgba(252, 254, 255, 0.54) 0%,
+    rgba(244, 249, 255, 0.48) 54%,
+    rgba(236, 244, 252, 0.42) 100%
+  );
+  --lg-glass-tint-popover: rgba(248, 252, 255, 0.97);
+  --lg-table-fixed-glass-bg: linear-gradient(
+    180deg,
+    rgba(234, 244, 255, 0.995) 0%,
+    rgba(226, 239, 254, 0.997) 100%
+  );
+  --lg-directional-rim-gradient: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(255, 255, 255, 0.70) 0deg,
+    rgba(162, 192, 230, 0.11) 92deg,
+    rgba(255, 255, 255, 0.32) 180deg,
+    rgba(162, 192, 230, 0.11) 268deg,
+    rgba(246, 251, 255, 0.56) 344deg,
+    rgba(255, 255, 255, 0.70) 360deg
+  );
+  --lg-rim-chroma-sim: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(255, 255, 255, 0.34) 0deg,
+    rgba(176, 216, 250, 0.13) 28deg,
+    rgba(176, 216, 250, 0.00) 86deg,
+    rgba(248, 250, 255, 0.11) 180deg,
+    rgba(176, 216, 250, 0.06) 212deg,
+    rgba(248, 250, 255, 0.00) 264deg,
+    rgba(255, 255, 255, 0.34) 360deg
+  );
+  --lg-rim-chroma-focal: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(255, 255, 255, 0.36) 0deg,
+    rgba(176, 216, 250, 0.13) 28deg,
+    rgba(176, 216, 250, 0.00) 88deg,
+    rgba(248, 250, 255, 0.11) 180deg,
+    rgba(248, 250, 255, 0.00) 266deg,
+    rgba(255, 255, 255, 0.36) 360deg
+  );
+  --lg-bevel-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.78),
+    inset 1.5px 0 0 rgba(255, 255, 255, 0.54),
+    inset 0 -3px 4px -2.5px rgba(15, 23, 42, 0.10);
+  --lg-token-shadow:
+    0 18px 40px -10px rgba(15, 23, 42, 0.11),
+    var(--lg-bevel-shadow);
+  --lg-webkit-outer-shadow:
+    0 18px 38px -10px rgba(15, 23, 42, 0.11),
+    0 4px 12px -2px rgba(15, 23, 42, 0.045);
+  --lg-webkit-chroma-shadow:
+    inset 2px 1.5px 2.5px -1.2px rgba(176, 216, 250, 0.10),
+    inset -1.5px -1.5px 2.5px -1.2px rgba(248, 250, 255, 0.09);
+  --lg-webkit-meniscus-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.78),
+    inset 1.5px 0 0 rgba(255, 255, 255, 0.52),
+    inset 0 3.5px 4px -2.5px rgba(255, 255, 255, 0.48),
+    inset 3px 0 3.5px -2px rgba(226, 240, 255, 0.24),
+    inset 0 -2.5px 3px -1.8px rgba(15, 23, 42, 0.09),
+    inset -2px 0 2.8px -1.8px rgba(15, 23, 42, 0.06);
+}
+
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"] {
+  --lg-glass-saturate: 112%;
+  --lg-lens-saturate: 112%;
+  --lg-saturate-1: 112%;
+  --lg-saturate-2: 112%;
+  --lg-saturate-3: 112%;
+  --lg-webkit-focal-fill: linear-gradient(
+    135deg,
+    rgba(20, 32, 56, 0.28) 0%,
+    rgba(14, 23, 40, 0.18) 50%,
+    rgba(18, 30, 52, 0.23) 100%
+  );
+  --lg-webkit-structural-fill: linear-gradient(
+    135deg,
+    rgba(20, 32, 56, 0.28) 0%,
+    rgba(14, 23, 40, 0.18) 50%,
+    rgba(18, 30, 52, 0.23) 100%
+  );
+  --lg-glass-tint-refract: linear-gradient(
+    135deg,
+    rgba(20, 32, 56, 0.28) 0%,
+    rgba(14, 23, 40, 0.18) 50%,
+    rgba(18, 30, 52, 0.23) 100%
+  );
+  --lg-topbar-refract-bg: linear-gradient(
+    180deg,
+    rgba(16, 26, 46, 0.46) 0%,
+    rgba(12, 20, 36, 0.40) 56%,
+    rgba(10, 17, 31, 0.34) 100%
+  );
+  --lg-sidebar-refract-bg: linear-gradient(
+    165deg,
+    rgba(18, 28, 48, 0.28) 0%,
+    rgba(13, 21, 38, 0.23) 54%,
+    rgba(11, 18, 33, 0.18) 100%
+  );
+  --lg-glass-tint-modal-refract: linear-gradient(
+    145deg,
+    rgba(16, 26, 46, 0.54) 0%,
+    rgba(12, 20, 36, 0.48) 54%,
+    rgba(10, 17, 31, 0.42) 100%
+  );
+  --lg-structural-glass-bg: linear-gradient(
+    135deg,
+    rgba(20, 32, 56, 0.28) 0%,
+    rgba(14, 23, 40, 0.18) 50%,
+    rgba(18, 30, 52, 0.23) 100%
+  );
+  --lg-chrome-glass-bg-mobile: linear-gradient(
+    180deg,
+    rgba(14, 23, 42, 0.48) 0%,
+    rgba(10, 18, 34, 0.38) 100%
+  );
+  --lg-text-carrier-bg: linear-gradient(
+    135deg,
+    rgba(20, 32, 56, 0.28) 0%,
+    rgba(14, 23, 40, 0.18) 50%,
+    rgba(18, 30, 52, 0.23) 100%
+  );
+  --lg-text-carrier-sub-bg: linear-gradient(
+    135deg,
+    rgba(20, 32, 56, 0.20) 0%,
+    rgba(14, 23, 40, 0.12) 50%,
+    rgba(18, 30, 52, 0.16) 100%
+  );
+  --lg-crystal-tray-bg: rgba(18, 30, 54, 0.12);
+  --lg-drawer-inner-card-bg: rgba(18, 30, 54, 0.16);
+  --lg-chrome-glass-bg: linear-gradient(
+    138deg,
+    rgba(18, 28, 48, 0.46) 0%,
+    rgba(12, 20, 36, 0.40) 48%,
+    rgba(14, 23, 40, 0.34) 100%
+  );
+  --lg-glass-tint-sidebar: linear-gradient(
+    165deg,
+    rgba(18, 28, 48, 0.28) 0%,
+    rgba(13, 21, 38, 0.23) 54%,
+    rgba(11, 18, 33, 0.18) 100%
+  );
+  --lg-sticky-bar-glass-bg: linear-gradient(
+    180deg,
+    rgba(16, 27, 48, 0.46) 0%,
+    rgba(12, 21, 38, 0.36) 100%
+  );
+  --lg-glass-tint-modal: linear-gradient(
+    145deg,
+    rgba(16, 26, 46, 0.54) 0%,
+    rgba(12, 20, 36, 0.48) 54%,
+    rgba(10, 17, 31, 0.42) 100%
+  );
+  --lg-glass-tint-popover: rgba(15, 24, 44, 0.97);
+  --lg-table-fixed-glass-bg: linear-gradient(
+    180deg,
+    rgba(18, 30, 52, 0.995) 0%,
+    rgba(14, 24, 43, 0.997) 100%
+  );
+  --lg-directional-rim-gradient: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(228, 242, 255, 0.48) 0deg,
+    rgba(112, 152, 210, 0.08) 92deg,
+    rgba(202, 228, 255, 0.24) 180deg,
+    rgba(112, 152, 210, 0.08) 268deg,
+    rgba(202, 228, 252, 0.38) 344deg,
+    rgba(228, 242, 255, 0.48) 360deg
+  );
+  --lg-rim-chroma-sim: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(248, 250, 255, 0.26) 0deg,
+    rgba(176, 216, 250, 0.13) 28deg,
+    rgba(176, 216, 250, 0.00) 86deg,
+    rgba(248, 250, 255, 0.11) 180deg,
+    rgba(176, 216, 250, 0.06) 212deg,
+    rgba(248, 250, 255, 0.00) 264deg,
+    rgba(248, 250, 255, 0.26) 360deg
+  );
+  --lg-rim-chroma-focal: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(248, 250, 255, 0.28) 0deg,
+    rgba(176, 216, 250, 0.13) 28deg,
+    rgba(176, 216, 250, 0.00) 88deg,
+    rgba(248, 250, 255, 0.11) 180deg,
+    rgba(248, 250, 255, 0.00) 266deg,
+    rgba(248, 250, 255, 0.28) 360deg
+  );
+  --lg-bevel-shadow:
+    inset 0 1.5px 0 rgba(248, 252, 255, 0.30),
+    inset 1.5px 0 0 rgba(240, 246, 255, 0.22),
+    inset 0 -3px 4px -2.5px rgba(2, 6, 15, 0.46);
+  --lg-token-shadow:
+    0 20px 44px -10px rgba(2, 6, 15, 0.52),
+    var(--lg-bevel-shadow);
+  --lg-webkit-outer-shadow:
+    0 20px 42px -10px rgba(2, 6, 15, 0.52),
+    0 4px 12px -2px rgba(0, 0, 0, 0.24);
+  --lg-webkit-chroma-shadow:
+    inset 2px 1.5px 2.5px -1.2px rgba(176, 216, 250, 0.10),
+    inset -1.5px -1.5px 2.5px -1.2px rgba(248, 250, 255, 0.08);
+  --lg-webkit-meniscus-shadow:
+    inset 0 1.5px 0 rgba(240, 246, 255, 0.36),
+    inset 1.5px 0 0 rgba(226, 238, 255, 0.24),
+    inset 0 3.5px 4px -2.5px rgba(240, 246, 255, 0.24),
+    inset 3px 0 3.5px -2px rgba(176, 216, 250, 0.13),
+    inset 0 -2.5px 3px -1.8px rgba(2, 6, 15, 0.36),
+    inset -2px 0 2.8px -1.8px rgba(2, 6, 15, 0.26);
+}
+
+/* Edge Optics Strength Presets (Default = 'standard' above; 'subtle' and 'vivid' kept tunable via data-lg-edge-optics) */
+html[data-lg-edge-optics="subtle"] {
+  --lg-rim-chroma-sim: none;
+  --lg-rim-chroma-focal: none;
+}
+html[data-lg-edge-optics="vivid"]:not([data-lg-intensity="solid"]) {
+  --lg-rim-chroma-sim: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(255, 255, 255, 0.44) 0deg,
+    rgba(176, 216, 250, 0.20) 28deg,
+    rgba(176, 216, 250, 0.00) 90deg,
+    rgba(248, 250, 255, 0.16) 180deg,
+    rgba(176, 216, 250, 0.10) 210deg,
+    rgba(248, 250, 255, 0.00) 264deg,
+    rgba(255, 255, 255, 0.44) 360deg
+  );
+  --lg-rim-chroma-focal: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(255, 255, 255, 0.46) 0deg,
+    rgba(176, 216, 250, 0.20) 28deg,
+    rgba(176, 216, 250, 0.00) 90deg,
+    rgba(248, 250, 255, 0.16) 180deg,
+    rgba(248, 250, 255, 0.00) 268deg,
+    rgba(255, 255, 255, 0.46) 360deg
+  );
+}
+html:is(.dark, [data-theme="dark"])[data-lg-edge-optics="vivid"]:not([data-lg-intensity="solid"]) {
+  --lg-rim-chroma-sim: conic-gradient(
+    from 315deg at 50% 50%,
+    rgba(248, 250, 255, 0.34) 0deg,
+    rgba(176, 216, 250, 0.20) 28deg,
+    rgba(176, 216, 250, 0.00) 90deg,
+    rgba(248, 250, 255, 0.16) 180deg,
+    rgba(176, 216, 250, 0.10) 210deg,
+    rgba(248, 250, 255, 0.00) 264deg,
+    rgba(248, 250, 255, 0.34) 360deg
+  );
+}
+
+/* Override legacy opaque --surface / --surface-subtle tokens inside .admin-shell across ALL 3 tiers */
+html .admin-shell {
+  --surface: rgba(255, 255, 255, 0.15);
+  --surface-subtle: rgba(255, 255, 255, 0.10);
+  --surface-muted: rgba(255, 255, 255, 0.07);
+}
+
+html[data-lg-intensity="solid"] .admin-shell {
+  --surface: rgba(244, 250, 255, 0.30);
+  --surface-subtle: rgba(238, 246, 255, 0.22);
+  --surface-muted: rgba(232, 243, 254, 0.16);
+}
+
+html:is(.dark, [data-theme="dark"]) .admin-shell {
+  --surface: rgba(176, 210, 250, 0.07);
+  --surface-subtle: rgba(176, 210, 250, 0.05);
+  --surface-muted: rgba(176, 210, 250, 0.038);
+}
+
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"] .admin-shell {
+  --surface: rgba(20, 34, 60, 0.28);
+  --surface-subtle: rgba(16, 28, 50, 0.20);
+  --surface-muted: rgba(14, 24, 44, 0.15);
+}
+
+/* ==========================================================================
+   A. Corner Radius Ladder Enforcement (N1)
+   ========================================================================== */
+
+/* Chips & Badges -> 8px */
+:is(.admin-shell, .login-shell, body) :is(.el-tag, .lg-badge, .platter-card__chip, .pool-project-chip, .pool-sort-scope__btn) {
+  border-radius: var(--lg-radius-chip) !important;
+}
+
+/* Buttons, Inputs, Selects, Segmented -> 10px (8-12px ladder) */
+:is(.admin-shell, .login-shell, body) :is(
+  .el-button:not(.is-circle):not(.lg-floating-backtop),
+  .el-input__wrapper,
+  .el-select__wrapper,
+  .el-textarea__inner,
+  .el-segmented
+) {
+  border-radius: var(--lg-radius-btn) !important;
+}
+
+:is(.admin-shell, .login-shell, body) :is(.el-segmented__item, .el-segmented__item-selected) {
+  border-radius: 7px !important; /* Concentric: 10px - 3px padding = 7px */
+}
+
+/* Popovers & Dropdown Menus -> 12px outer, 8px menu items */
+body :is(.el-popper, .el-dropdown__popper, .el-select__popper, .el-picker__popper) {
+  border-radius: var(--lg-radius-popover) !important;
+}
+body .el-dropdown-menu__item,
+body .el-select-dropdown__item {
+  border-radius: var(--lg-radius-menu) !important;
+}
+
+/* Topbar & Sidebar Unified iOS Rounded Shell + Inner Controls -> Crisp Non-Capsule Ladder (U1 + U2 + N1) */
+.admin-shell .admin-shell__frame {
+  display: none;
+}
+
+.admin-shell .admin-topbar,
+.admin-shell .admin-topbar.lg-crystal-bar {
+  box-sizing: border-box !important;
+  position: sticky !important;
+  top: 0;
+  margin: 0 !important;
+  border-top: 0 !important;
+  border-left: 0 !important;
+  border-right: 0 !important;
+  z-index: 130 !important;
+}
+
+.admin-shell .admin-topbar :is(.admin-topbar__tools .el-button, .admin-topbar__account, .admin-menu-button) {
+  border-radius: 10px !important;
+}
+
+.admin-shell .admin-topbar .admin-avatar {
+  border-radius: 7px !important;
+}
+
+.admin-shell .admin-sidebar.lg-ios26-sidebar {
+  box-sizing: border-box !important;
+}
+
+.admin-shell .admin-sidebar :is(.admin-nav__item, .admin-nav__lens-pill, .admin-drawer-close) {
+  border-radius: 8px !important;
+}
+
+.admin-shell .admin-sidebar .lg-segmented {
+  border-radius: 10px !important;
+}
+
+.admin-shell .admin-sidebar :is(.lg-segmented__thumb, .lg-segmented__btn) {
+  border-radius: 7px !important;
+}
+
+/* Cards, Toolbars & Content Surfaces -> 16px (strictly <=20px; zero 24/28/32px cards) */
+:is(.admin-shell, body) :is(
+  .platter-card,
+  .lg-surface,
+  .lg-platter-card,
+  .lg-control-bar,
+  .list-sticky-toolbar,
+  .cockpit-masthead,
+  .cockpit-priority,
+  .cockpit-shortcuts,
+  .cockpit-capability-drillbar,
+  .matrix-tile,
+  .telemetry-pill,
+  .lg-crystal-card,
+  .lg-crystal-panel,
+  .lg-crystal-bar:not(.admin-topbar),
+  .data-panel,
+  .form-panel,
+  .tasks-panel,
+  .section-header.lg-section-header,
+  .security-header,
+  .account-detail-header,
+  .detail-workspace-bar,
+  .family-summary-card,
+  .family-filter-bar,
+  .tasks-kpi-card,
+  .tasks-runtime-strip,
+  .observability-view__kpi,
+  .sla-panel,
+  .pacing-card,
+  .gov-card,
+  .egress-panel,
+  .security-policy-card,
+  .security-form,
+  .cutover-panel,
+  .apple-connection-panel,
+  .apple-family-panel,
+  .icloud-plus-panel,
+  .auto-creation-panel,
+  .creation-job-panel,
+  .forwarding-panel,
+  .td-page__card,
+  .td-card,
+  .td-posture-card,
+  .td-vault-card,
+  .aps-cert-section,
+  .aps-devices-card,
+  .aps-approvals,
+  .pool-api,
+  .intent-card,
+  .inbox-global-panel,
+  .inbox-list-pane,
+  .inbox-detail-pane,
+  .ops-card
+) {
+  border-radius: var(--lg-radius-card) !important;
+}
+
+/* Concentric Inner Blocks inside 16px Cards -> 8px */
+:is(.admin-shell, body) :is(
+  .cockpit-priority__item,
+  .cockpit-matrix__row,
+  .cockpit-river__row,
+  .tasks-runtime-item,
+  .apple-family-panel__member-row,
+  .apple-family-panel__invitation-row,
+  .apple-family-panel__metrics > div,
+  .pool-concentration-bar
+) {
+  border-radius: var(--lg-inner-radius-2) !important;
+}
+
+/* Dialogs, MessageBox, Command Palette, Login Panel -> 20px */
+body :is(.el-dialog, .el-message-box, .cmdk-panel, .login-panel) {
+  border-radius: var(--lg-radius-dialog) !important;
+}
+
+/* Drawers / Sheets -> 24px (<=28px ceiling), overflow clipped cleanly to preserve beveled corners */
+body .el-drawer {
+  overflow: hidden !important;
+  isolation: isolate;
+}
+body .el-drawer.rtl {
+  border-radius: var(--lg-radius-sheet, 24px) 0 0 var(--lg-radius-sheet, 24px) !important;
+}
+body .el-drawer.ltr {
+  border-radius: 0 var(--lg-radius-sheet, 24px) var(--lg-radius-sheet, 24px) 0 !important;
+}
+body .el-drawer.btt {
+  border-radius: var(--lg-radius-sheet, 24px) var(--lg-radius-sheet, 24px) 0 0 !important;
+}
+body .el-drawer.ttb {
+  border-radius: 0 0 var(--lg-radius-sheet, 24px) var(--lg-radius-sheet, 24px) !important;
+}
+
+/* Pill (height/2) Strictly Reserved for Floating Chrome */
+:is(.admin-shell, body) :is(.topbar-cmdk-trigger, .topbar-batch-pill, .lg-floating-backtop) {
+  border-radius: 999px !important;
+}
+
+/* ==========================================================================
+   B. 8pt Padding & Edge Clearance Floor (N2) + Topbar Flush Zero-Ghosting (#43)
+   ========================================================================== */
+
+@media (min-width: 901px) {
+  /* U1 + U2: Unified 22px Rounded iOS Application Shell with Seamless T-Junction & Outer Frame Occlusion */
+  .admin-shell {
+    grid-template-columns: calc(var(--sidebar-width) + 10px) minmax(0, 1fr) !important;
+    padding-right: 10px !important;
+    box-sizing: border-box !important;
+  }
+  .admin-shell .admin-main {
+    padding-top: 10px !important;
+    padding-bottom: 10px !important;
+    min-width: 0 !important;
+  }
+  .admin-shell .admin-shell__frame {
+    display: block !important;
+    position: fixed !important;
+    inset: 10px !important;
+    border-radius: 22px !important;
+    pointer-events: none !important;
+    z-index: 138 !important;
+    box-shadow: var(--lg-shell-frame-shadow) !important;
+  }
+  html.lg-fx-sdf:not([data-lg-reduced-transparency="1"]) .admin-shell .admin-shell__frame::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    opacity: 0.82;
+    pointer-events: none !important;
+    box-shadow:
+      inset 1px 1px 0 rgba(255, 255, 255, 0.56),
+      inset -1px -1px 0 rgba(255, 255, 255, 0.16);
+  }
+  html.lg-fx-sdf:is(.dark, [data-theme="dark"]):not([data-lg-reduced-transparency="1"]) .admin-shell .admin-shell__frame::before {
+    box-shadow:
+      inset 1px 1px 0 rgba(255, 255, 255, 0.22),
+      inset -1px -1px 0 rgba(255, 255, 255, 0.07);
+  }
+  .admin-shell .admin-sidebar.lg-ios26-sidebar {
+    position: fixed !important;
+    top: 10px !important;
+    bottom: 10px !important;
+    left: 10px !important;
+    right: auto !important;
+    width: var(--sidebar-width) !important;
+    margin: 0 !important;
+    border-radius: 22px 0 0 22px !important;
+    border-top: 0 !important;
+    border-left: 0 !important;
+    border-bottom: 0 !important;
+    border-right: 1px solid var(--lg-chrome-seam) !important;
+    z-index: 135 !important;
+    overflow: hidden !important;
+  }
+  .admin-shell .admin-sidebar .admin-sidebar__brand-row {
+    box-sizing: border-box !important;
+    height: var(--topbar-height, 58px) !important;
+    min-height: var(--topbar-height, 58px) !important;
+    padding: 0 16px !important;
+    margin: 0 !important;
+    border-bottom: 1px solid var(--lg-chrome-bottom-rim) !important;
+  }
+  .admin-shell .admin-sidebar .admin-sidebar__brand-row .app-brand {
+    min-height: 0 !important;
+    padding: 0 !important;
+  }
+  .admin-shell .admin-topbar,
+  .admin-shell .admin-topbar.lg-crystal-bar {
+    top: 10px !important;
+    margin: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: var(--topbar-height, 58px) !important;
+    min-height: var(--topbar-height, 58px) !important;
+    padding: 0 20px !important;
+    border-radius: 0 22px 0 0 !important;
+  }
+  .admin-shell .admin-content {
+    padding: 18px 20px 76px;
+  }
+}
+
+.admin-shell .admin-content :is(
+  .platter-card,
+  .data-panel,
+  .form-panel,
+  .tasks-panel,
+  .cockpit-masthead,
+  .cockpit-priority,
+  .cockpit-matrix,
+  .cockpit-river,
+  .sla-panel,
+  .pacing-card,
+  .gov-card,
+  .egress-panel,
+  .security-policy-card,
+  .security-form,
+  .apple-connection-panel,
+  .apple-family-panel:not(.apple-family-panel--flat),
+  .icloud-plus-panel,
+  .auto-creation-panel,
+  .creation-job-panel,
+  .forwarding-panel,
+  .td-page__card,
+  .td-card,
+  .ops-card
+) {
+  padding: 18px 20px !important;
+}
+
+.admin-shell .admin-content :is(.list-sticky-toolbar, .family-filter-bar, .section-header.lg-section-header:not(.section-header--empty)) {
+  padding: 15px 20px !important;
+}
+
+body :is(.el-dialog__body, .el-drawer__body) {
+  padding: 20px 24px !important;
+}
+body :is(.el-dialog__header, .el-drawer__header) {
+  padding: 20px 24px 12px !important;
+}
+body :is(.el-dialog__footer, .el-drawer__footer) {
+  padding: 12px 24px 20px !important;
+}
+html body .el-drawer :is(.el-drawer__header, .el-drawer__body, .el-drawer__footer) {
+  background: transparent !important;
+  position: relative;
+  z-index: 4;
+  isolation: isolate;
+}
+
+/* ==========================================================================
+   C. iOS 26 Hardware Frosted Glass on Primary Surfaces, High-Visibility Snell
+      SDF Refraction (#40), Translucent Dark Inner Layers (#41), Topbar Zero
+      Ghosting (#43) & Strict Zero Glass-on-Glass
+   ========================================================================== */
+
+/* 1. Unified Rounded Desktop Sidebar & Sticky Topbar: Continuous iOS 26 Liquid Glass Shell across All 3 Tiers + Zero Scroll Ghosting (#40 + #41 + #43 + U1 + U2 + U6) */
+.admin-shell :is(.admin-sidebar.lg-ios26-sidebar, .admin-topbar)::before {
+  content: none !important;
+  display: none !important;
+}
+
+html:not([data-lg-reduced-transparency="1"]) .admin-shell .admin-sidebar.lg-ios26-sidebar:not([data-lg-lens-mode="chromium-sdf"]) {
+  background: var(--lg-glass-tint-sidebar) !important;
+  border-top: 0 !important;
+  border-left: 0 !important;
+  border-bottom: 0 !important;
+  border-right: 1px solid var(--lg-chrome-seam) !important;
+  box-shadow: var(--lg-chrome-shadow) !important;
+  -webkit-backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(var(--lg-glass-saturate)) !important;
+  backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(var(--lg-glass-saturate)) !important;
+}
+
+html:not([data-lg-reduced-transparency="1"]) .admin-shell .admin-topbar:not([data-lg-lens-mode="chromium-sdf"]) {
+  background: var(--lg-chrome-glass-bg) !important;
+  border-top: 0 !important;
+  border-left: 0 !important;
+  border-right: 0 !important;
+  border-bottom: 1px solid var(--lg-chrome-bottom-rim) !important;
+  box-shadow: var(--lg-chrome-shadow) !important;
+  -webkit-backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(var(--lg-glass-saturate)) !important;
+  backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(var(--lg-glass-saturate)) !important;
+}
+
+html.lg-fx-sdf:where(:not([data-lg-quality="lite"], [data-lg-quality="minimal"])):not([data-lg-reduced-transparency="1"]) .admin-shell .admin-topbar[data-lg-lens-mode="chromium-sdf"] {
+  background: var(--lg-topbar-refract-bg) !important;
+  border-top: 0 !important;
+  border-left: 0 !important;
+  border-right: 0 !important;
+  border-bottom: 1px solid var(--lg-chrome-bottom-rim) !important;
+  box-shadow:
+    0 8px 22px rgb(15 23 42 / 0.038),
+    inset 0 1px 1px rgba(255, 255, 255, 0.42),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.36) !important;
+  -webkit-backdrop-filter: saturate(var(--lg-glass-saturate)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  backdrop-filter: var(--lg-sdf-filter) saturate(var(--lg-glass-saturate)) brightness(var(--lg-glass-brightness, 100%)) !important;
+}
+
+html.lg-fx-sdf:is(.dark, [data-theme="dark"]):not([data-lg-reduced-transparency="1"]) .admin-shell .admin-topbar[data-lg-lens-mode="chromium-sdf"] {
+  box-shadow:
+    0 8px 22px rgb(0 0 0 / 0.26),
+    inset 0 1px 1px rgba(224, 240, 255, 0.16),
+    inset 0 -1px 0 rgba(176, 214, 255, 0.18) !important;
+}
+
+/* Search Trigger Specular capped at 0.20 per token table; zero nested backdrop-filter */
+.admin-topbar .topbar-cmdk-trigger {
+  --lg-spec-opacity: 0.20 !important;
+  background: rgba(255, 255, 255, 0.44) !important;
+  border: 1px solid rgba(148, 184, 232, 0.26) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.48) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+html:is(.dark, [data-theme="dark"]) .admin-topbar .topbar-cmdk-trigger {
+  background: rgba(18, 30, 54, 0.56) !important;
+  border: 1px solid rgba(176, 214, 255, 0.16) !important;
+  box-shadow: inset 0 1px 0 rgba(224, 240, 255, 0.14) !important;
+}
+
+/* 3. Modals, Drawers, Command Palette & Popovers across ALL 3 Tiers (blur <= 32px, strictly <= 40px) */
+html body :is(.el-dialog, .el-drawer, .el-message-box, .cmdk-panel):not([data-lg-lens-mode="chromium-sdf"]) {
+  background: var(--lg-glass-tint-modal) !important;
+  border: 1px solid var(--lg-token-border) !important;
+  box-shadow: var(--lg-token-shadow) !important;
+  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay)) saturate(var(--lg-glass-saturate)) !important;
+  backdrop-filter: blur(var(--lg-frosted-overlay)) saturate(var(--lg-glass-saturate)) !important;
+}
+html {
+  --lg-static-overlay: rgba(248, 252, 255, 0.97);
+  --lg-popper-elevation: 0 14px 34px rgba(15, 23, 42, 0.14), 0 4px 12px rgba(15, 23, 42, 0.08);
+}
+html:is(.dark, [data-theme="dark"]) {
+  --lg-static-overlay: rgba(15, 24, 44, 0.97);
+  --lg-popper-elevation: 0 16px 38px rgba(2, 6, 18, 0.56), 0 4px 14px rgba(0, 0, 0, 0.36);
+}
+html body :is(.el-popper.el-popper.el-popper, .el-popper, .el-popper.el-popper, .alias-shared-popover) {
+  background: var(--lg-popper-bg, var(--lg-static-overlay)) !important;
+  border: 1px solid var(--lg-carrier-border, var(--lg-popper-rim)) !important;
+  box-shadow: var(--lg-popper-elevation) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+html body :is(.el-popper.el-popper.el-popper, .el-popper, .el-popper.el-popper) > .el-popper__arrow::before {
+  background: var(--lg-static-overlay) !important;
+  border-color: var(--lg-carrier-border, var(--lg-popper-rim)) !important;
+}
+
+/* Zero-specificity containing-block fallback for ::before directional rim: NEVER overrides sticky/fixed/absolute positioning! */
+:where(
+  .lg-crystal-tray,
+  .lg-crystal-card,
+  .lg-crystal-panel,
+  .lg-crystal-bar,
+  [data-lg-lens-mode="chromium-sdf"],
+  .matrix-tile,
+  .telemetry-pill,
+  .platter-card,
+  .data-panel,
+  .form-panel,
+  .tasks-panel,
+  .cockpit-masthead,
+  .cockpit-priority,
+  .cockpit-shortcuts,
+  .cockpit-capability-drillbar,
+  .section-header.lg-section-header,
+  .security-header,
+  .account-detail-header,
+  .family-summary-card,
+  .family-filter-bar,
+  .tasks-kpi-card,
+  .tasks-runtime-strip,
+  .observability-view__kpi,
+  .sla-panel,
+  .pacing-card,
+  .gov-card,
+  .egress-panel,
+  .security-policy-card,
+  .security-form,
+  .cutover-panel,
+  .apple-connection-panel,
+  .apple-family-panel,
+  .icloud-plus-panel,
+  .auto-creation-panel,
+  .creation-job-panel,
+  .forwarding-panel,
+  .td-page__card,
+  .td-card,
+  .aps-cert-section,
+  .aps-devices-card,
+  .aps-approvals,
+  .pool-api,
+  .intent-card,
+  .inbox-global-panel,
+  .inbox-list-pane,
+  .inbox-detail-pane,
+  .ops-card,
+  .sync-log-table-panel,
+  .rbac-table-panel
+) {
+  position: relative;
+}
+
+/* 3b. Canonical Frozen Crystal Glass Classes across ALL 3 Tiers (Single Source of Truth: Card / Panel / Bar / Tray / Subrow) */
+html .admin-shell .admin-content .lg-crystal-tray {
+  background: var(--lg-crystal-tray-bg) !important;
+  border: 1px solid var(--lg-crystal-tray-rim) !important;
+  border-radius: var(--lg-radius-card) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.36) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+html:is(.dark, [data-theme="dark"]) .admin-shell .admin-content .lg-crystal-tray {
+  box-shadow: inset 0 1px 0 rgba(196, 224, 255, 0.14) !important;
+}
+
+html :is(.admin-shell .admin-content, .el-dialog, .el-drawer) .lg-crystal-subrow {
+  background: var(--lg-text-carrier-sub-bg) !important;
+  border: 1px solid var(--lg-crystal-subrow-rim) !important;
+  box-shadow: var(--lg-crystal-subrow-shadow) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+html :is(.admin-shell .admin-content, .el-dialog, .el-drawer) .lg-crystal-subrow:hover {
+  border-color: var(--lg-chip-glass-rim) !important;
+}
+
+/* Important declarations in the first layer win, including accessibility overrides. */
+@layer lg-surface-guards, glass-budget;
+@layer glass-budget {
+  html:is([data-lg-quality="lite"], [data-lg-quality="minimal"]) :is(body, body *),
+  html:is([data-lg-quality="lite"], [data-lg-quality="minimal"]) *::before,
+  html:is([data-lg-quality="lite"], [data-lg-quality="minimal"]) *::after,
+  :is(.matrix-tile, .telemetry-pill, .el-popper),
+  :is(.matrix-tile, .telemetry-pill, .el-popper)::before,
+  :is(.matrix-tile, .telemetry-pill, .el-popper)::after {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+  html:is([data-lg-quality="lite"], [data-lg-quality="minimal"]) :is(
+    .admin-sidebar, .admin-topbar, .list-sticky-toolbar, .el-dialog, .el-drawer, .el-message-box, .cmdk-panel
+  ) {
+    background-color: var(--lg-static-overlay) !important;
+  }
+}
+
+html[data-lg-quality="lite"] {
+  --lg-card-undertone: rgba(90, 224, 255, 0.028);
+}
+html:is(.dark, [data-theme="dark"])[data-lg-quality="lite"] {
+  --lg-card-undertone: rgba(0, 84, 225, 0.02);
+}
+html:is([data-lg-quality="lite"], [data-lg-quality="minimal"]),
+html[data-lg-reduced-transparency="1"] {
+  --lg-card-backdrop: none;
+}
+
+/* 4. Primary Feature & Data Surfaces across ALL 3 Tiers (clear / tinted / solid — Zero White-Slab Dropouts!)
+      Wrapped in :where(...) so specificity stays (0,2,1) and NEVER crushes Section 4a/4b/4c (WebKit focal) or Section 5 (Blink SDF)! */
+html .admin-shell .admin-content :where(
+  .lg-crystal-card, .lg-crystal-panel, .lg-crystal-bar,
+  .matrix-tile,
+  .platter-card, .data-panel, .form-panel,
+  .cockpit-masthead, .cockpit-priority, .cockpit-shortcuts, .cockpit-capability-drillbar,
+  .section-header.lg-section-header, .pool-commercial-bar, .security-header, .account-detail-header,
+  .family-summary-card, .family-filter-bar, .list-sticky-toolbar,
+  .tasks-kpi-card, .tasks-runtime-strip, .observability-view__kpi,
+  .sla-panel, .pacing-card, .gov-card, .egress-panel,
+  .security-policy-card, .security-form, .cutover-panel,
+  .apple-connection-panel, .apple-family-panel:not(.apple-family-panel--flat),
+  .icloud-plus-panel, .auto-creation-panel, .creation-job-panel, .forwarding-panel,
+  .td-page__card, .td-card, .aps-cert-section, .aps-devices-card, .aps-approvals,
+  .pool-api, .intent-card, .inbox-detail-pane,
+  .ops-card
+):where(:not(.lg-crystal-tray):not([data-lg-lens-mode="chromium-sdf"]):not(.river-item):not(.mobile-record):not(.telemetry-pill):not(.pool-table-scroll):not(.virtual-list-table):not(.challenges-recent-panel):not(.inbox-global-panel):not(.inbox-list-pane):not(.sync-log-table-panel):not(.rbac-table-panel):not(.tasks-panel)) {
+  background: var(--lg-text-carrier-bg), var(--lg-card-undertone, transparent) !important;
+  border: 1px solid transparent !important;
+  border-color: rgba(255, 255, 255, 0.46) rgba(148, 188, 238, 0.16) rgba(255, 255, 255, 0.26) rgba(255, 255, 255, 0.34) !important;
+  box-shadow: var(--lg-token-shadow) !important;
+  --lg-card-filter: blur(var(--lg-refract-clear-blur, 0.25px)) saturate(var(--lg-glass-saturate)) brightness(var(--lg-glass-brightness, 100%));
+  -webkit-backdrop-filter: var(--lg-card-backdrop, var(--lg-card-filter)) !important;
+  backdrop-filter: var(--lg-card-backdrop, var(--lg-card-filter)) !important;
+  --lg-spec-opacity: 0.72;
+}
+
+/* 4a. Dense Sub-Rows & Telemetry Pills (River Items / Mobile Record Cards / Compact Telemetry Pills):
+       Clean pearlescent translucent fill + crisp directional rim, ZERO per-row live backdrop-filter stacking! */
+html .admin-shell .admin-content :is(
+  .river-item,
+  .mobile-record,
+  .telemetry-pill
+):where(:not(.lg-crystal-tray):not([data-lg-lens-mode="chromium-sdf"])) {
+  background: var(--lg-text-carrier-sub-bg) !important;
+  border: 1px solid var(--lg-crystal-subrow-rim) !important;
+  box-shadow: var(--lg-crystal-subrow-shadow) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  --lg-spec-opacity: 0.38;
+}
+
+/* Frosted sticky toolbar on active glass tiers. */
+html:where(:not([data-lg-quality="lite"], [data-lg-quality="minimal"])):not([data-lg-reduced-transparency="1"]) .admin-shell .admin-content .list-sticky-toolbar {
+  background: var(--lg-sticky-bar-glass-bg) !important;
+  -webkit-backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(var(--lg-glass-saturate)) !important;
+  backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(var(--lg-glass-saturate)) !important;
+}
+
+html:is(.dark, [data-theme="dark"]) .admin-shell .admin-content :where(
+  .lg-crystal-card, .lg-crystal-panel, .lg-crystal-bar,
+  .matrix-tile,
+  .platter-card, .data-panel, .form-panel,
+  .cockpit-masthead, .cockpit-priority, .cockpit-shortcuts, .cockpit-capability-drillbar,
+  .section-header.lg-section-header, .pool-commercial-bar, .security-header, .account-detail-header,
+  .family-summary-card, .family-filter-bar, .list-sticky-toolbar,
+  .tasks-kpi-card, .tasks-runtime-strip, .observability-view__kpi,
+  .sla-panel, .pacing-card, .gov-card, .egress-panel,
+  .security-policy-card, .security-form, .cutover-panel,
+  .apple-connection-panel, .apple-family-panel:not(.apple-family-panel--flat),
+  .icloud-plus-panel, .auto-creation-panel, .creation-job-panel, .forwarding-panel,
+  .td-page__card, .td-card, .aps-cert-section, .aps-devices-card, .aps-approvals,
+  .pool-api, .intent-card, .inbox-detail-pane,
+  .ops-card
+):where(:not(.lg-crystal-tray):not([data-lg-lens-mode="chromium-sdf"]):not(.river-item):not(.mobile-record):not(.telemetry-pill):not(.pool-table-scroll):not(.virtual-list-table):not(.challenges-recent-panel):not(.inbox-global-panel):not(.inbox-list-pane):not(.sync-log-table-panel):not(.rbac-table-panel):not(.tasks-panel)) {
+  border-color: rgba(216, 236, 255, 0.24) rgba(112, 160, 224, 0.11) rgba(164, 204, 248, 0.16) rgba(184, 216, 252, 0.19) !important;
+  --lg-spec-opacity: 0.68;
+}
+
+/* 4b. Structural Layer (Tables, Virtual Lists & Dense Row Containers):
+       Clean pearlescent translucent fill + soft bevel highlight + dual-color prism rim, ZERO multi-megapixel live backdrop-filter blur!
+       Specificity (0,4,1) cleanly beats Section 4 (0,2,1). */
+html .admin-shell .admin-content :is(
+  .pool-table-scroll,
+  .virtual-list-table,
+  .challenges-recent-panel,
+  .inbox-global-panel,
+  .inbox-list-pane,
+  .sync-log-table-panel,
+  .rbac-table-panel,
+  .tasks-panel,
+  .data-panel:has(:is(.el-table, .virtual-data-table, .el-table-v2, table, .alias-rows-table, .alias-mobile-list))
+):where(:not(.lg-crystal-tray):not([data-lg-lens-mode="chromium-sdf"]):not(.river-item):not(.mobile-record):not(.telemetry-pill):not(.lg-structural-override-none)) {
+  background: var(--lg-structural-glass-bg) !important;
+  border: 1px solid transparent !important;
+  border-color: rgba(255, 255, 255, 0.48) rgba(148, 163, 184, 0.14) rgba(148, 163, 184, 0.18) rgba(176, 216, 250, 0.14) !important;
+  box-shadow: var(--lg-token-shadow) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  --lg-spec-opacity: 0.84;
+}
+
+html:is(.dark, [data-theme="dark"]) .admin-shell .admin-content :is(
+  .pool-table-scroll,
+  .virtual-list-table,
+  .challenges-recent-panel,
+  .inbox-global-panel,
+  .inbox-list-pane,
+  .sync-log-table-panel,
+  .rbac-table-panel,
+  .tasks-panel,
+  .data-panel:has(:is(.el-table, .virtual-data-table, .el-table-v2, table, .alias-rows-table, .alias-mobile-list))
+):where(:not(.lg-crystal-tray):not([data-lg-lens-mode="chromium-sdf"]):not(.river-item):not(.mobile-record):not(.telemetry-pill):not(.lg-structural-override-none)) {
+  border-color: rgba(240, 246, 255, 0.24) rgba(148, 163, 184, 0.09) rgba(148, 163, 184, 0.13) rgba(176, 216, 250, 0.13) !important;
+  --lg-spec-opacity: 0.80;
+}
+
+/* 4c. WebKit (iPhone / Safari) Focal & Structural High-Fidelity 4-Layer Optical Approximation:
+       Strict ZERO mask-composite / ZERO mask-image (WKWebView opaque-white guard);
+       Uses dedicated crisp 3-5px bevel+chroma rim (--lg-webkit-outer-shadow + --lg-webkit-meniscus-shadow + --lg-webkit-chroma-shadow)
+       WITHOUT stacking 14-layer --lg-token-shadow/--lg-bevel-shadow inner haze, so the glass center stays crystal clear across all 3 tiers.
+       Overlays (.el-dialog/.el-drawer/.cmdk-panel) remain isolated so their anti-bleed --lg-frosted-overlay is NEVER downgraded! */
+html:not(.lg-fx-sdf):not([data-lg-reduced-transparency="1"]) .admin-shell .admin-content :is(
+  .lg-crystal-card,
+  .lg-crystal-panel,
+  .lg-crystal-bar:not(.admin-topbar),
+  .matrix-tile,
+  .platter-card,
+  .cockpit-masthead,
+  .cockpit-priority,
+  .cockpit-shortcuts,
+  .cockpit-capability-drillbar,
+  .section-header.lg-section-header,
+  .pool-commercial-bar,
+  .security-header,
+  .account-detail-header,
+  .family-summary-card,
+  .tasks-kpi-card,
+  .tasks-runtime-strip,
+  .observability-view__kpi,
+  .sla-panel,
+  .pacing-card,
+  .gov-card,
+  .egress-panel,
+  .security-policy-card,
+  .security-form,
+  .cutover-panel,
+  .apple-connection-panel,
+  .apple-family-panel:not(.apple-family-panel--flat),
+  .icloud-plus-panel,
+  .auto-creation-panel,
+  .creation-job-panel,
+  .forwarding-panel,
+  .td-page__card,
+  .td-card,
+  .aps-cert-section,
+  .aps-devices-card,
+  .aps-approvals,
+  .pool-api,
+  .intent-card,
+  .inbox-detail-pane,
+  .ops-card,
+  .form-panel,
+  .data-panel
+):not(.lg-crystal-tray):not(.river-item):not(.mobile-record):not(.telemetry-pill):not(.pool-table-scroll):not(.virtual-list-table):not(.challenges-recent-panel):not(.inbox-global-panel):not(.inbox-list-pane):not(.sync-log-table-panel):not(.rbac-table-panel):not(.tasks-panel):not(:has(:is(.el-table, .virtual-data-table, .el-table-v2, table, .alias-rows-table, .alias-mobile-list))) {
+  background: var(--lg-webkit-focal-fill), var(--lg-card-undertone, transparent) !important;
+  border: 1.5px solid transparent !important;
+  border-color: rgba(255, 255, 255, 0.72) rgba(148, 163, 184, 0.16) rgba(148, 163, 184, 0.20) rgba(176, 216, 250, 0.14) !important;
+  box-shadow: var(--lg-webkit-outer-shadow), var(--lg-webkit-meniscus-shadow), var(--lg-webkit-chroma-shadow) !important;
+  --lg-card-filter: blur(var(--lg-webkit-focal-blur, 0.35px)) saturate(var(--lg-glass-saturate)) brightness(var(--lg-glass-brightness, 100%));
+  -webkit-backdrop-filter: var(--lg-card-backdrop, var(--lg-card-filter)) !important;
+  backdrop-filter: var(--lg-card-backdrop, var(--lg-card-filter)) !important;
+}
+
+html:not(.lg-fx-sdf):not([data-lg-reduced-transparency="1"]) body :is(.el-dialog, .el-drawer, .el-message-box, .cmdk-panel) {
+  background: var(--lg-glass-tint-modal-refract) !important;
+  border: 1.5px solid transparent !important;
+  border-color: rgba(255, 255, 255, 0.72) rgba(148, 163, 184, 0.16) rgba(148, 163, 184, 0.20) rgba(176, 216, 250, 0.14) !important;
+  box-shadow: var(--lg-webkit-outer-shadow), var(--lg-webkit-meniscus-shadow), var(--lg-webkit-chroma-shadow) !important;
+  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 6px)) saturate(var(--lg-glass-saturate)) !important;
+  backdrop-filter: blur(var(--lg-frosted-overlay, 6px)) saturate(var(--lg-glass-saturate)) !important;
+}
+
+html:is(.dark, [data-theme="dark"]):not(.lg-fx-sdf):not([data-lg-reduced-transparency="1"]) .admin-shell .admin-content :is(
+  .lg-crystal-card,
+  .lg-crystal-panel,
+  .lg-crystal-bar:not(.admin-topbar),
+  .matrix-tile,
+  .platter-card,
+  .cockpit-masthead,
+  .cockpit-priority,
+  .cockpit-shortcuts,
+  .cockpit-capability-drillbar,
+  .section-header.lg-section-header,
+  .pool-commercial-bar,
+  .security-header,
+  .account-detail-header,
+  .family-summary-card,
+  .tasks-kpi-card,
+  .tasks-runtime-strip,
+  .observability-view__kpi,
+  .sla-panel,
+  .pacing-card,
+  .gov-card,
+  .egress-panel,
+  .security-policy-card,
+  .security-form,
+  .cutover-panel,
+  .apple-connection-panel,
+  .apple-family-panel:not(.apple-family-panel--flat),
+  .icloud-plus-panel,
+  .auto-creation-panel,
+  .creation-job-panel,
+  .forwarding-panel,
+  .td-page__card,
+  .td-card,
+  .aps-cert-section,
+  .aps-devices-card,
+  .aps-approvals,
+  .pool-api,
+  .intent-card,
+  .inbox-detail-pane,
+  .ops-card,
+  .form-panel,
+  .data-panel
+):not(.lg-crystal-tray):not(.river-item):not(.mobile-record):not(.telemetry-pill):not(.pool-table-scroll):not(.virtual-list-table):not(.challenges-recent-panel):not(.inbox-global-panel):not(.inbox-list-pane):not(.sync-log-table-panel):not(.rbac-table-panel):not(.tasks-panel):not(:has(:is(.el-table, .virtual-data-table, .el-table-v2, table, .alias-rows-table, .alias-mobile-list))),
+html:is(.dark, [data-theme="dark"]):not(.lg-fx-sdf):not([data-lg-reduced-transparency="1"]) body :is(.el-dialog, .el-drawer, .el-message-box, .cmdk-panel) {
+  border-color: rgba(240, 246, 255, 0.34) rgba(148, 163, 184, 0.10) rgba(148, 163, 184, 0.14) rgba(176, 216, 250, 0.14) !important;
+  box-shadow: var(--lg-webkit-outer-shadow), var(--lg-webkit-meniscus-shadow), var(--lg-webkit-chroma-shadow) !important;
+}
+
+html:not(.lg-fx-sdf):not([data-lg-reduced-transparency="1"]) .admin-shell .admin-content :is(
+  .pool-table-scroll,
+  .virtual-list-table,
+  .challenges-recent-panel,
+  .inbox-global-panel,
+  .inbox-list-pane,
+  .sync-log-table-panel,
+  .rbac-table-panel,
+  .tasks-panel,
+  :is(.data-panel, .lg-crystal-panel):has(:is(.el-table, .virtual-data-table, .el-table-v2, table, .alias-rows-table, .alias-mobile-list))
+):not(.lg-crystal-tray):not(.lg-structural-override-none) {
+  background: var(--lg-webkit-structural-fill) !important;
+  border: 1.5px solid transparent !important;
+  border-color: rgba(255, 255, 255, 0.62) rgba(148, 163, 184, 0.14) rgba(148, 163, 184, 0.18) rgba(176, 216, 250, 0.12) !important;
+  box-shadow: var(--lg-webkit-outer-shadow), var(--lg-webkit-meniscus-shadow), var(--lg-webkit-chroma-shadow) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+html:is(.dark, [data-theme="dark"]):not(.lg-fx-sdf):not([data-lg-reduced-transparency="1"]) .admin-shell .admin-content :is(
+  .pool-table-scroll,
+  .virtual-list-table,
+  .challenges-recent-panel,
+  .inbox-global-panel,
+  .inbox-list-pane,
+  .sync-log-table-panel,
+  .rbac-table-panel,
+  .tasks-panel,
+  :is(.data-panel, .lg-crystal-panel):has(:is(.el-table, .virtual-data-table, .el-table-v2, table, .alias-rows-table, .alias-mobile-list))
+):not(.lg-crystal-tray):not(.lg-structural-override-none) {
+  border-color: rgba(240, 246, 255, 0.28) rgba(148, 163, 184, 0.09) rgba(148, 163, 184, 0.12) rgba(176, 216, 250, 0.12) !important;
+}
+
+/* 5. Snell SDF Lens Surfaces (#40) — True displacement synthesized LAST (zero post-displacement CSS blur).
+      Continuous SDF glass is maintained throughout scrolling (zero .lg-scrolling backdrop swap / aurora jump). */
+html.lg-fx-sdf:where(:not([data-lg-quality="lite"], [data-lg-quality="minimal"])):not([data-lg-reduced-transparency="1"]) :is(.admin-shell, .login-shell, body) [data-lg-lens-mode="chromium-sdf"]:not(.admin-topbar):not(.admin-sidebar):not(.el-dialog):not(.el-drawer):not(.el-message-box):not(.cmdk-panel) {
+  background: var(--lg-glass-tint-refract) !important;
+  border: 1px solid transparent !important;
+  box-shadow: var(--lg-token-shadow) !important;
+  -webkit-backdrop-filter: saturate(var(--lg-glass-saturate)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  backdrop-filter: var(--lg-sdf-filter) saturate(var(--lg-glass-saturate)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  --lg-spec-opacity: 0.92;
+}
+
+html.lg-fx-sdf:where(:not([data-lg-quality="lite"], [data-lg-quality="minimal"])):not([data-lg-reduced-transparency="1"]) :is(.admin-shell, .login-shell, body) .admin-sidebar.lg-ios26-sidebar[data-lg-lens-mode="chromium-sdf"] {
+  background: var(--lg-sidebar-refract-bg, var(--lg-glass-tint-sidebar)) !important;
+  border-top: 0 !important;
+  border-left: 0 !important;
+  border-bottom: 0 !important;
+  border-right: 1px solid var(--lg-chrome-seam) !important;
+  box-shadow: var(--lg-chrome-shadow) !important;
+  -webkit-backdrop-filter: saturate(var(--lg-glass-saturate)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  backdrop-filter: var(--lg-sdf-filter) saturate(var(--lg-glass-saturate)) brightness(var(--lg-glass-brightness, 100%)) !important;
+}
+
+html.lg-fx-sdf:where(:not([data-lg-quality="lite"], [data-lg-quality="minimal"])):not([data-lg-reduced-transparency="1"]) body :is(.el-dialog, .el-drawer, .el-message-box, .cmdk-panel)[data-lg-lens-mode="chromium-sdf"] {
+  background: var(--lg-glass-tint-modal-refract) !important;
+  border: 1px solid transparent !important;
+  box-shadow: var(--lg-token-shadow) !important;
+  -webkit-backdrop-filter: saturate(var(--lg-glass-saturate)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  backdrop-filter: var(--lg-sdf-filter) saturate(var(--lg-glass-saturate)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  --lg-spec-opacity: 0.98;
+}
+
+html.lg-fx-sdf:is(.dark, [data-theme="dark"]):not([data-lg-reduced-transparency="1"]) :is(.admin-shell, .login-shell, body) [data-lg-lens-mode="chromium-sdf"]:not(.admin-topbar) {
+  --lg-spec-opacity: 0.86;
+}
+
+html.lg-fx-sdf:is(.dark, [data-theme="dark"]):not([data-lg-reduced-transparency="1"]) body :is(.el-dialog, .el-drawer, .el-message-box, .cmdk-panel)[data-lg-lens-mode="chromium-sdf"] {
+  --lg-spec-opacity: 0.94;
+}
+
+/* Keep the bevel below structural, nested and chrome rules in the cascade. */
+html:is(.dark, [data-theme="dark"]) {
+  --lg-gpu-bevel-light: rgba(226, 240, 255, 0.30);
+  --lg-gpu-bevel-shade: rgba(2, 6, 18, 0.44);
+}
+html:not([data-lg-reduced-transparency="1"]) body [data-lg-lens-mode="gpu-glass"]:where(:not(
+  .lg-crystal-tray, .lg-crystal-subrow, .river-item, .mobile-record, .telemetry-pill,
+  table, .el-table, .el-table-v2, .virtual-data-table, .alias-rows-table, .alias-mobile-list,
+  .loading-panel, .lg-glass-skeleton, .el-skeleton, .list-sticky-toolbar,
+  .admin-topbar, .admin-sidebar, .el-dialog, .el-drawer, .el-message-box, .cmdk-panel
+)) {
+  box-shadow:
+    inset 1.2px 1.2px 0 var(--lg-gpu-bevel-light, rgba(255, 255, 255, 0.74)),
+    inset -1px -1px 0 var(--lg-gpu-bevel-shade, rgba(124, 160, 214, 0.24)),
+    var(--lg-token-shadow) !important;
+  -webkit-backdrop-filter: blur(var(--lg-gpu-glass-blur, var(--lg-refract-clear-blur, 1.5px))) saturate(var(--lg-glass-saturate, 172%)) brightness(var(--lg-glass-brightness, 102%)) !important;
+  backdrop-filter: blur(var(--lg-gpu-glass-blur, var(--lg-refract-clear-blur, 1.5px))) saturate(var(--lg-glass-saturate, 172%)) brightness(var(--lg-glass-brightness, 102%)) !important;
+}
+
+/* Rim border-color clearing & 1.5px conic highlight arc + dual-color rim dispersion stay ACTIVE even when data-lg-quality="lite" */
+html.lg-fx-sdf:not([data-lg-reduced-transparency="1"]) :is(.admin-shell, .login-shell, body) :is(
+  .lg-crystal-card, .lg-crystal-panel, .lg-crystal-bar:not(.admin-topbar),
+  .matrix-tile, .telemetry-pill,
+  .platter-card, .data-panel, .form-panel, .tasks-panel,
+  .cockpit-masthead, .cockpit-priority, .cockpit-shortcuts, .cockpit-capability-drillbar,
+  .section-header.lg-section-header, .pool-commercial-bar, .security-header, .account-detail-header,
+  .family-summary-card, .family-filter-bar, .list-sticky-toolbar,
+  .tasks-kpi-card, .tasks-runtime-strip, .observability-view__kpi,
+  .sla-panel, .pacing-card, .gov-card, .egress-panel,
+  .security-policy-card, .security-form, .cutover-panel,
+  .apple-connection-panel, .apple-family-panel:not(.apple-family-panel--flat),
+  .icloud-plus-panel, .auto-creation-panel, .creation-job-panel, .forwarding-panel,
+  .td-page__card, .td-card, .aps-cert-section, .aps-devices-card, .aps-approvals,
+  .pool-api, .intent-card, .inbox-global-panel, .inbox-list-pane, .inbox-detail-pane,
+  .ops-card, .sync-log-table-panel, .rbac-table-panel,
+  .el-dialog, .el-drawer, .el-message-box, .cmdk-panel, .login-panel
+):not(.lg-crystal-tray) {
+  border-color: transparent !important;
+}
+
+html.lg-fx-sdf:not([data-lg-reduced-transparency="1"]) :is(.admin-shell, .login-shell, body) :is(
+  .lg-conic-rim, .lg-sdf-lens, .lg-refract, .lg-surface, .lg-control-bar,
+  .lg-platter-card, .lg-dialog-surface, .lg-drawer-surface, [data-lg-lens-auto]:not(.el-table),
+  [data-lg-lens-mode="chromium-sdf"]:not(.admin-topbar),
+  .lg-crystal-card, .lg-crystal-panel, .lg-crystal-bar:not(.admin-topbar),
+  .matrix-tile, .telemetry-pill,
+  .platter-card, .data-panel, .form-panel, .tasks-panel,
+  .cockpit-masthead, .cockpit-priority, .cockpit-shortcuts, .cockpit-capability-drillbar,
+  .section-header.lg-section-header, .pool-commercial-bar, .security-header, .account-detail-header,
+  .family-summary-card, .family-filter-bar, .list-sticky-toolbar,
+  .tasks-kpi-card, .tasks-runtime-strip, .observability-view__kpi,
+  .sla-panel, .pacing-card, .gov-card, .egress-panel,
+  .security-policy-card, .security-form, .cutover-panel,
+  .apple-connection-panel, .apple-family-panel:not(.apple-family-panel--flat),
+  .icloud-plus-panel, .auto-creation-panel, .creation-job-panel, .forwarding-panel,
+  .td-page__card, .td-card, .aps-cert-section, .aps-devices-card, .aps-approvals,
+  .pool-api, .intent-card, .inbox-global-panel, .inbox-list-pane, .inbox-detail-pane,
+  .ops-card, .sync-log-table-panel, .rbac-table-panel,
+  .el-dialog, .el-drawer, .el-message-box, .cmdk-panel, .login-panel
+):not(.lg-crystal-tray)::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1.5px;
+  pointer-events: none !important;
+  z-index: 3;
+  opacity: var(--lg-spec-opacity, 0.90);
+  background: var(--lg-rim-chroma-focal), var(--lg-directional-rim-gradient);
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+}
+
+/* Keep every .el-drawer rim highlight ::before strictly beneath z-index:4 header/body/footer content */
+html body .el-drawer::before {
+  z-index: 1 !important;
+  pointer-events: none !important;
+}
+
+/* Structural tables/lists and low-end chroma sim downgrade engage dual-color rim simulation (zero extra DOM, zero per-frame SVG cost).
+   NOTE: .lg-scrolling is intentionally excluded here so focal card ::before rim color stays 100% stable during scroll (zero flicker). */
+html.lg-fx-sdf:not([data-lg-reduced-transparency="1"]) .admin-shell .admin-content :is(
+  .pool-table-scroll,
+  .virtual-list-table,
+  .challenges-recent-panel,
+  .inbox-global-panel,
+  .inbox-list-pane,
+  .sync-log-table-panel,
+  .rbac-table-panel,
+  .tasks-panel,
+  .data-panel:has(:is(.el-table, .virtual-data-table, .el-table-v2, table, .alias-rows-table, .alias-mobile-list)),
+  .list-sticky-toolbar,
+  .family-filter-bar
+):not(.lg-crystal-tray)::before,
+html.lg-fx-sdf:is([data-lg-chroma-mode="sim"], [data-lg-quality="lite"]):not([data-lg-reduced-transparency="1"]) :is(.admin-shell, .login-shell, body) :is(
+  [data-lg-lens-mode="chromium-sdf"]:not(.admin-topbar),
+  .lg-crystal-card, .lg-crystal-panel, .platter-card, .cockpit-masthead, .cockpit-priority,
+  .section-header.lg-section-header, .el-dialog, .el-drawer, .el-message-box, .cmdk-panel
+):not(.lg-crystal-tray)::before {
+  background: var(--lg-rim-chroma-sim), var(--lg-directional-rim-gradient);
+}
+
+/* Standalone tables not wrapped inside .data-panel across ALL 3 Tiers: Structural zero-blur pearlescent layer */
+html .admin-shell .admin-content > :is(.el-table, .virtual-data-table) {
+  background: var(--lg-structural-glass-bg) !important;
+  border: 1px solid var(--lg-carrier-border) !important;
+  border-radius: var(--lg-r-table-outer) !important;
+  box-shadow: var(--lg-token-shadow) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+/* Tables already inside a glass panel or dialog/drawer: transparent shell + concentric inner radius + zero nested blur across ALL 3 Tiers */
+html :is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(
+  .lg-crystal-panel, .lg-crystal-card,
+  .data-panel, .tasks-panel, .sync-log-table-panel, .rbac-table-panel,
+  .sla-panel, .pacing-card, .gov-card, .egress-panel, .inbox-global-panel, .inbox-list-pane
+) :is(.el-table, .virtual-data-table),
+html body :is(.el-dialog, .el-drawer) :is(.el-table, .virtual-data-table) {
+  background: transparent !important;
+  border-radius: var(--lg-r-table-inner) !important;
+  box-shadow: none !important;
+  border-color: var(--lg-table-head-rim) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+html body :is(.el-dialog, .el-drawer) .el-table {
+  --el-table-bg-color: transparent !important;
+  --el-table-tr-bg-color: var(--lg-table-row-bg) !important;
+  --el-table-header-bg-color: var(--lg-table-head-bg) !important;
+  --el-table-row-hover-bg-color: var(--lg-table-row-hover-bg) !important;
+}
+
+html body :is(.el-dialog, .el-drawer) .el-table :is(
+  .el-table__inner-wrapper,
+  .el-table__header-wrapper,
+  .el-table__body-wrapper,
+  tr,
+  td.el-table__cell:not(.el-table-fixed-column--left):not(.el-table-fixed-column--right)
+) {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+html body :is(.el-dialog, .el-drawer) .el-table th.el-table__cell:not(.el-table-fixed-column--left):not(.el-table-fixed-column--right) {
+  background: var(--lg-table-head-bg) !important;
+}
+
+/* Textareas & Credential JSON Code Wells inside Glass Panels / Dialogs / Drawers: Eliminate opaque white slabs */
+html :is(.admin-shell, .el-dialog, .el-drawer, .el-message-box) .el-textarea {
+  --el-input-bg-color: transparent !important;
+}
+
+html :is(.admin-shell, .el-dialog, .el-drawer, .el-message-box) .el-textarea__inner {
+  background: rgba(244, 249, 255, 0.62) !important;
+  border: 1px solid var(--lg-crystal-subrow-rim) !important;
+  box-shadow:
+    inset 0 1px 2px rgba(15, 23, 42, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.72) !important;
+  color: var(--ink, #0f172a) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawer, .el-message-box) .el-textarea__inner {
+  background: rgba(12, 22, 40, 0.62) !important;
+  border-color: rgba(168, 208, 252, 0.24) !important;
+  box-shadow:
+    inset 0 1px 3px rgba(0, 0, 0, 0.32),
+    inset 0 1px 0 rgba(208, 230, 255, 0.14) !important;
+  color: #e2e8f0 !important;
+}
+
+/* Nested SectionHeader & Disclosure inside an Outer Glass Card/Panel (e.g. AccountMailReceptionSection):
+   Eliminate nested gray box-in-box slab while preserving crisp inner divider */
+html .admin-shell .admin-content :is(
+  .lg-crystal-card,
+  .lg-crystal-panel,
+  .data-panel,
+  .form-panel,
+  .tasks-panel,
+  .section-block:not(.lg-crystal-tray)
+) > .section-header.lg-section-header {
+  background: transparent !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--lg-table-head-rim) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 0 0 12px !important;
+  margin-bottom: 4px !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+html .admin-shell .admin-content :is(
+  .lg-crystal-card,
+  .lg-crystal-panel,
+  .data-panel,
+  .form-panel,
+  .tasks-panel,
+  .section-block:not(.lg-crystal-tray)
+) > .section-header.lg-section-header::before {
+  content: none !important;
+  display: none !important;
+}
+
+html .admin-shell .admin-content .section-block:is(.lg-crystal-card, .lg-crystal-panel) .settings-disclosure {
+  background: var(--lg-text-carrier-sub-bg) !important;
+  border: 1px solid var(--lg-crystal-subrow-rim) !important;
+  box-shadow: var(--lg-crystal-subrow-shadow) !important;
+}
+
+html .admin-shell .admin-content .section-block:is(.lg-crystal-card, .lg-crystal-panel) .settings-disclosure .detail-grid > div {
+  background: transparent !important;
+}
+
+/* #41 Dark Inner Sub-Rows across ALL 3 Tiers */
+html:is(.dark, [data-theme="dark"]) .admin-shell .admin-content :is(
+  .cockpit-matrix__more,
+  .river-pause-btn, .cockpit-river__link,
+  .cockpit-attention-row, .cockpit-priority__item, .cockpit-matrix__row, .cockpit-matrix__cell, .cockpit-river__row,
+  .apple-family-panel__member-row,
+  .apple-family-panel__invitation-row, .apple-family-panel__metrics > div,
+  .icloud-plus-panel [class*="__card"], .icloud-plus-panel [class*="__box"],
+  .td-page__card [class*="__item"], .security-policy-card [class*="__item"], .sla-panel [class*="__card"]
+):not([data-lg-lens-mode="chromium-sdf"]):not(.lg-crystal-card):not(.lg-crystal-panel):not(.lg-crystal-bar) {
+  background: var(--lg-text-carrier-sub-bg) !important;
+  border-color: var(--lg-crystal-subrow-rim) !important;
+}
+
+/* U4 + M12: Light-mode Badge / Pill / Cockpit Title / Card Subtitle / Pagination High-Contrast & Glass Polish across All 3 Tiers */
+html:not(.dark):not([data-theme="dark"]) .admin-shell .admin-content :is(
+  .cockpit-masthead__title,
+  .matrix-tile__name,
+  .cockpit-river__title,
+  .section-header__title,
+  .tasks-panel__title,
+  .tasks-kpi-card__value,
+  .tasks-runtime-item__value,
+  .platter-card__title,
+  .platter-card h2,
+  .platter-card h3
+) {
+  color: #091324 !important;
+}
+
+html:not(.dark):not([data-theme="dark"]) .admin-shell .admin-content :is(
+  .field-help,
+  .tasks-kpi-card :is(.tasks-kpi-card__label, .tasks-kpi-card__sub, .tasks-kpi-card__meta, small, p),
+  .tasks-runtime-item :is(.tasks-runtime-item__label, .tasks-runtime-item__sub, .tasks-runtime-item__meta, small, p),
+  .tasks-panel :is(.tasks-panel__sub, .tasks-panel__hint, .tasks-panel__meta, small, p),
+  .platter-card :is(.platter-card__sub, .platter-card__subtitle, .platter-card__hint, .platter-card__meta, .card-subtitle, small, p)
+):not(.lg-badge):not(.el-tag):not(.el-button) {
+  color: #24344c !important;
+}
+
+html:not(.dark):not([data-theme="dark"]) .admin-shell .admin-content .cockpit-masthead__clock {
+  color: #16263d !important;
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+html:not(.dark):not([data-theme="dark"]) .admin-shell .admin-content .lg-badge:is(.is-ok, .lg-badge--ok) {
+  color: #084822 !important;
+  background: rgba(16, 185, 129, 0.16) !important;
+  border-color: rgba(5, 150, 105, 0.40) !important;
+  font-weight: 650 !important;
+}
+
+html:not(.dark):not([data-theme="dark"]) .admin-shell .admin-content .lg-badge:is(.is-warn, .lg-badge--warn) {
+  color: #78350f !important;
+  background: rgba(245, 158, 11, 0.16) !important;
+  border-color: rgba(217, 119, 6, 0.40) !important;
+  font-weight: 650 !important;
+}
+
+html:not(.dark):not([data-theme="dark"]) .admin-shell .admin-content .lg-badge:is(.is-info, .lg-badge--info) {
+  color: #0c4a6e !important;
+  background: rgba(14, 165, 233, 0.15) !important;
+  border-color: rgba(2, 132, 199, 0.38) !important;
+  font-weight: 650 !important;
+}
+
+html:not(.dark):not([data-theme="dark"]) .admin-shell .admin-content .lg-badge:is(.is-err, .lg-badge--err) {
+  color: #881337 !important;
+  background: rgba(244, 63, 94, 0.16) !important;
+  border-color: rgba(225, 29, 72, 0.38) !important;
+  font-weight: 650 !important;
+}
+
+html:is(.dark, [data-theme="dark"]) .admin-shell .admin-content .lg-badge:is(.is-ok, .lg-badge--ok) {
+  color: #86efac !important;
+  background: rgba(16, 185, 129, 0.18) !important;
+  border-color: rgba(52, 211, 153, 0.34) !important;
+  font-weight: 600 !important;
+}
+
+html:is(.dark, [data-theme="dark"]) .admin-shell .admin-content .lg-badge:is(.is-warn, .lg-badge--warn) {
+  color: #fcd34d !important;
+  background: rgba(245, 158, 11, 0.18) !important;
+  border-color: rgba(251, 191, 36, 0.34) !important;
+  font-weight: 600 !important;
+}
+
+html:is(.dark, [data-theme="dark"]) .admin-shell .admin-content .lg-badge:is(.is-info, .lg-badge--info) {
+  color: #93c5fd !important;
+  background: rgba(59, 130, 246, 0.18) !important;
+  border-color: rgba(96, 165, 250, 0.34) !important;
+  font-weight: 600 !important;
+}
+
+html:is(.dark, [data-theme="dark"]) .admin-shell .admin-content .lg-badge:is(.is-err, .lg-badge--err) {
+  color: #fda4af !important;
+  background: rgba(244, 63, 94, 0.18) !important;
+  border-color: rgba(251, 113, 133, 0.34) !important;
+  font-weight: 600 !important;
+}
+
+html .admin-shell .admin-content .list-sort-bar.lg-crystal-bar {
+  padding: 8px 16px !important;
+  border-radius: 12px !important;
+}
+
+html .admin-shell .admin-content :is(
+  .pool-table-scroll,
+  .data-panel.virtual-list-table,
+  .challenges-recent-panel,
+  .inbox-global-panel,
+  .sync-log-table-panel,
+  .rbac-table-panel,
+  .tasks-panel
+):not([data-lg-lens-mode="chromium-sdf"]) {
+  transform: translateZ(0);
+}
+
+html .admin-shell .admin-content .list-pagination {
+  background: var(--lg-text-carrier-sub-bg) !important;
+  border: 1px solid var(--lg-crystal-subrow-rim) !important;
+  border-radius: 12px !important;
+  padding: 8px 14px !important;
+  box-shadow: var(--lg-crystal-subrow-shadow) !important;
+}
+
+/* Layout/style containment keeps menus and shadows visible. */
+:is(.lg-crystal-card, .lg-crystal-panel, .platter-card, .ops-card, .family-summary-card,
+  .tasks-kpi-card, .observability-view__kpi, .admin-sidebar, .data-panel, .tasks-panel,
+  .pool-table-scroll, .virtual-data-table) {
+  contain: layout style;
+}
+
+/* Fixed Action & First Columns in VirtualDataTable, ElTable & Pool HTML Tables: Same-Hue ~95% Pearlescent Glass Occlusion (Zero nested blur, zero text bleed) */
+html :is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(
+  .virtual-data-table .el-table-v2__right,
+  .virtual-data-table .el-table-v2__left,
+  .el-table td.el-table-fixed-column--right,
+  .el-table td.el-table-fixed-column--left,
+  .el-table th.el-table-fixed-column--right,
+  .el-table th.el-table-fixed-column--left,
+  .el-table .el-table__row--striped td.el-table-fixed-column--right,
+  .el-table .el-table__row--striped td.el-table-fixed-column--left,
+  .pool-table th.pool-col-actions,
+  .pool-table td.pool-col-actions,
+  .pool-table th.is-sticky-right,
+  .pool-table td.is-sticky-right,
+  .pool-table th.is-sticky-left,
+  .pool-table td.is-sticky-left
+) {
+  z-index: 3 !important;
+  background: var(--lg-table-fixed-glass-bg) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+html :is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(
+  .virtual-data-table .el-table-v2__right,
+  .el-table td.el-table-fixed-column--right,
+  .el-table th.el-table-fixed-column--right,
+  .pool-table th.pool-col-actions,
+  .pool-table td.pool-col-actions,
+  .pool-table th.is-sticky-right,
+  .pool-table td.is-sticky-right
+) {
+  box-shadow: inset 1px 0 0 var(--lg-table-head-rim), -8px 0 18px -10px rgba(15, 23, 42, 0.22) !important;
+}
+
+html :is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(
+  .virtual-data-table .el-table-v2__left,
+  .el-table td.el-table-fixed-column--left,
+  .el-table th.el-table-fixed-column--left,
+  .pool-table th.is-sticky-left,
+  .pool-table td.is-sticky-left
+) {
+  box-shadow: inset -1px 0 0 var(--lg-table-head-rim), 8px 0 18px -10px rgba(15, 23, 42, 0.22) !important;
+}
+
+html :is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(
+  .el-table.el-table--enable-row-hover .el-table__body :is(tr:hover, tr.hover-row) > :is(
+    td.el-table-fixed-column--left,
+    td.el-table-fixed-column--right
+  ),
+  .pool-table tbody tr:hover > :is(td.pool-col-actions, td.is-sticky-right, td.is-sticky-left)
+) {
+  background: var(--lg-table-fixed-cell-hover-bg) !important;
+}
+
+html :is(.admin-shell .admin-content, .el-dialog, .el-drawer) .virtual-data-table :is(
+  .el-table-v2__right .el-table-v2__header-cell,
+  .el-table-v2__left .el-table-v2__header-cell,
+  .el-table-v2__right .el-table-v2__row-cell,
+  .el-table-v2__left .el-table-v2__row-cell
+) {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+/* Use the panel itself as the surface. Frost only the two pinned layers
+   when scrolling content can actually pass underneath them. */
+html:not([data-lg-reduced-transparency="1"]) .admin-shell .admin-content .virtual-list-table
+  .virtual-data-table__viewport:not(.has-pinned-overflow) :is(.el-table-v2__left, .el-table-v2__right) {
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+  html:not([data-lg-reduced-transparency="1"]) .admin-shell .admin-content .virtual-list-table
+    .virtual-data-table__viewport.has-pinned-overflow :is(.el-table-v2__left, .el-table-v2__right) {
+    background: color-mix(in srgb, var(--surface) 38%, transparent) !important;
+    -webkit-backdrop-filter: blur(16px) saturate(125%) !important;
+    backdrop-filter: blur(16px) saturate(125%) !important;
+  }
+}
+
+html:not([data-lg-reduced-transparency="1"]) .admin-shell .admin-content :is(.virtual-list-table, .alias-selection-toolbar)
+  .el-checkbox__input:not(.is-checked, .is-indeterminate, .is-disabled) .el-checkbox__inner {
+  background: transparent !important;
+  border-color: var(--el-text-color-secondary);
+}
+
+/* Decorative glass rims must NEVER intercept pointer clicks on selects/buttons (Fixes X1) */
+:is(.lg-conic-rim, .lg-sdf-lens, .list-sticky-toolbar, .data-panel, .platter-card)::before,
+:is(.lg-conic-rim, .lg-sdf-lens, .list-sticky-toolbar, .data-panel, .platter-card)::after {
+  pointer-events: none !important;
+}
+
+/* Strict Ban on Glass-on-Glass: Every descendant inside a primary glass container MUST NOT run backdrop-filter */
+:is(
+  .admin-sidebar,
+  .admin-topbar,
+  .platter-card,
+  [data-lg-lens-mode="chromium-sdf"],
+  .el-dialog,
+  .el-drawer,
+  .el-message-box,
+  .cmdk-panel,
+  .data-panel,
+  .form-panel,
+  .tasks-panel,
+  .cockpit-masthead,
+  .cockpit-priority,
+  .cockpit-shortcuts,
+  .cockpit-capability-drillbar,
+  .matrix-tile,
+  .telemetry-pill,
+  .lg-crystal-card,
+  .lg-crystal-panel,
+  .lg-crystal-bar,
+  .sla-panel,
+  .pacing-card,
+  .gov-card,
+  .egress-panel,
+  .security-policy-card,
+  .security-form,
+  .cutover-panel,
+  .apple-connection-panel,
+  .apple-family-panel:not(.apple-family-panel--flat),
+  .icloud-plus-panel,
+  .auto-creation-panel,
+  .creation-job-panel,
+  .forwarding-panel,
+  .td-page__card,
+  .td-card,
+  .inbox-global-panel,
+  .inbox-list-pane,
+  .inbox-detail-pane,
+  .ops-card,
+  .sync-log-table-panel,
+  .rbac-table-panel
+):not(.lg-crystal-tray) :is(.platter-card, .data-panel, .form-panel, .tasks-panel, .lg-crystal-card, .lg-crystal-panel, .lg-crystal-bar, .lg-conic-rim, .lg-sdf-lens, [data-lg-lens-mode], .matrix-tile, .telemetry-pill, .river-item, .mobile-record, .list-sticky-toolbar, .lg-control-bar, .ops-card, .sla-panel, .pacing-card, .gov-card, .egress-panel, .security-policy-card, .security-form, .cutover-panel, .apple-connection-panel, .apple-family-panel, .icloud-plus-panel, .auto-creation-panel, .creation-job-panel, .forwarding-panel, .td-card, .td-page__card, .inbox-global-panel, .inbox-list-pane, .inbox-detail-pane, .sync-log-table-panel, .rbac-table-panel, .el-table, .virtual-data-table) {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+/* ==========================================================================
+   D. Segmented Control / Account Role Switch High Contrast (N6)
+   ========================================================================== */
+
+:is(.admin-shell, .el-dialog, .el-drawer, body) .el-form-item__label {
+  color: var(--lg-text-strong, #0f172a) !important;
+  font-weight: 600;
+}
+
+html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawer, body) .el-form-item__label {
+  color: #f1f5f9 !important;
+}
+
+:is(.admin-shell, .el-dialog, .el-drawer, body) .el-segmented {
+  padding: 3px !important;
+  background: rgba(203, 218, 242, 0.56) !important;
+  border: 1px solid rgba(124, 158, 212, 0.52) !important;
+  --el-segmented-color: #1e293b !important;
+  --el-segmented-item-selected-color: #003d87 !important;
+  --el-segmented-item-selected-bg-color: rgba(255, 255, 255, 0.96) !important;
+}
+
+:is(.admin-shell, .el-dialog, .el-drawer, body) .el-segmented .el-segmented__group {
+  position: relative;
+  isolation: isolate;
+}
+
+:is(.admin-shell, .el-dialog, .el-drawer, body) .el-segmented .el-segmented__item {
+  position: relative !important;
+  z-index: 2 !important;
+  background: transparent !important;
+  color: #1e293b !important;
+  font-weight: 560 !important;
+}
+
+:is(.admin-shell, .el-dialog, .el-drawer, body) .el-segmented .el-segmented__item-label {
+  position: relative !important;
+  z-index: 3 !important;
+  color: inherit !important;
+}
+
+:is(.admin-shell, .el-dialog, .el-drawer, body) .el-segmented .el-segmented__item-selected {
+  z-index: 0 !important;
+  pointer-events: none;
+  background: rgba(255, 255, 255, 0.96) !important;
+  border: 1px solid rgba(37, 99, 235, 0.40) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.55),
+    0 2px 6px rgba(15, 23, 42, 0.12) !important;
+}
+
+:is(.admin-shell, .el-dialog, .el-drawer, body) .el-segmented .el-segmented__item.is-selected,
+:is(.admin-shell, .el-dialog, .el-drawer, body) .el-segmented .el-segmented__item.is-selected .el-segmented__item-label {
+  color: #003d87 !important;
+  font-weight: 700 !important;
+}
+
+html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawer, body) .el-segmented {
+  background: rgba(15, 25, 44, 0.82) !important;
+  border: 1px solid rgba(148, 197, 255, 0.30) !important;
+  --el-segmented-color: #dbe7f7 !important;
+  --el-segmented-item-selected-color: #ffffff !important;
+  --el-segmented-item-selected-bg-color: rgba(37, 99, 235, 0.82) !important;
+}
+
+html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawer, body) .el-segmented .el-segmented__item {
+  color: #dbe7f7 !important;
+}
+
+html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawer, body) .el-segmented .el-segmented__item-selected {
+  z-index: 0 !important;
+  background: linear-gradient(180deg, rgba(59, 130, 246, 0.86) 0%, rgba(29, 78, 216, 0.84) 100%) !important;
+  background-color: rgba(37, 99, 235, 0.84) !important;
+  border: 1px solid rgba(147, 197, 253, 0.54) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.42),
+    0 2px 8px rgba(2, 6, 18, 0.48) !important;
+}
+
+html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawer, body) .el-segmented .el-segmented__item.is-selected,
+html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawer, body) .el-segmented .el-segmented__item.is-selected .el-segmented__item-label {
+  color: #ffffff !important;
+  font-weight: 700 !important;
+  text-shadow: 0 1px 2px rgba(2, 6, 18, 0.45);
+}
+
+/* ==========================================================================
+   E. Mobile Topbar Zero-Ghosting (#43), Sticky First Column (#46),
+      Dialog Blank-Zone Compression (#47) & Anti-Word-Break (#48)
+   ========================================================================== */
+
+@media (max-width: 900px) {
+  /* M1 (#43) & Wave 21 R4 bounce2: Mobile presentation-layer optical defocus ONLY (zero desktop drift, zero milky alpha inflation) */
+  .admin-shell .admin-shell__frame {
+    display: none !important;
+  }
+
+  :root {
+    --lg-table-fixed-glass-bg: linear-gradient(
+      180deg,
+      rgba(235, 244, 255, 0.994) 0%,
+      rgba(226, 239, 254, 0.996) 100%
+    );
+    --lg-overlay-scrim-blur: blur(2px);
+    --lg-frosted-overlay: 9px;
+    --lg-topbar-mobile-blur: 5.5px;
+    --lg-chrome-glass-bg-mobile: linear-gradient(
+      180deg,
+      rgba(246, 251, 255, 0.40) 0%,
+      rgba(236, 246, 255, 0.30) 100%
+    );
+  }
+
+  html:is(.dark, [data-theme="dark"]) {
+    --lg-table-fixed-glass-bg: linear-gradient(
+      180deg,
+      rgba(17, 29, 51, 0.994) 0%,
+      rgba(13, 23, 42, 0.996) 100%
+    );
+    --lg-overlay-scrim-blur: blur(2px);
+    --lg-frosted-overlay: 9px;
+    --lg-topbar-mobile-blur: 5.5px;
+    --lg-chrome-glass-bg-mobile: linear-gradient(
+      180deg,
+      rgba(14, 24, 44, 0.44) 0%,
+      rgba(10, 18, 34, 0.34) 100%
+    );
+  }
+
+  html[data-lg-intensity="clear"] {
+    --lg-frosted-overlay: 6px;
+    --lg-glass-tint-modal: rgba(248, 252, 255, 0.34);
+    --lg-topbar-mobile-blur: 4px;
+    --lg-chrome-glass-bg-mobile: linear-gradient(
+      180deg,
+      rgba(248, 252, 255, 0.30) 0%,
+      rgba(238, 247, 255, 0.22) 100%
+    );
+  }
+
+  html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] {
+    --lg-frosted-overlay: 6px;
+    --lg-glass-tint-modal: rgba(14, 23, 40, 0.34);
+    --lg-topbar-mobile-blur: 4px;
+    --lg-chrome-glass-bg-mobile: linear-gradient(
+      180deg,
+      rgba(14, 24, 44, 0.34) 0%,
+      rgba(10, 18, 34, 0.26) 100%
+    );
+  }
+
+  html[data-lg-intensity="tinted"] {
+    --lg-frosted-overlay: 9px;
+    --lg-glass-tint-modal: rgba(246, 251, 255, 0.44);
+    --lg-topbar-mobile-blur: 5.5px;
+    --lg-chrome-glass-bg-mobile: linear-gradient(
+      180deg,
+      rgba(246, 251, 255, 0.40) 0%,
+      rgba(236, 246, 255, 0.30) 100%
+    );
+  }
+
+  html:is(.dark, [data-theme="dark"])[data-lg-intensity="tinted"] {
+    --lg-frosted-overlay: 9px;
+    --lg-glass-tint-modal: rgba(12, 20, 36, 0.46);
+    --lg-topbar-mobile-blur: 5.5px;
+    --lg-chrome-glass-bg-mobile: linear-gradient(
+      180deg,
+      rgba(14, 24, 44, 0.44) 0%,
+      rgba(10, 18, 34, 0.34) 100%
+    );
+  }
+
+  html[data-lg-intensity="solid"] {
+    --lg-frosted-overlay: 13px;
+    --lg-glass-tint-modal: rgba(246, 251, 255, 0.58);
+    --lg-topbar-mobile-blur: 7px;
+    --lg-chrome-glass-bg-mobile: linear-gradient(
+      180deg,
+      rgba(244, 249, 255, 0.52) 0%,
+      rgba(234, 244, 255, 0.42) 100%
+    );
+  }
+
+  html:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"] {
+    --lg-frosted-overlay: 13px;
+    --lg-glass-tint-modal: rgba(13, 22, 39, 0.60);
+    --lg-topbar-mobile-blur: 7px;
+    --lg-chrome-glass-bg-mobile: linear-gradient(
+      180deg,
+      rgba(14, 23, 42, 0.56) 0%,
+      rgba(10, 18, 34, 0.46) 100%
+    );
+  }
+
+  html[data-lg-quality="lite"] {
+    --lg-overlay-scrim-blur: none;
+  }
+
+  html .admin-shell .admin-topbar,
+  html .admin-shell .admin-topbar.lg-crystal-bar {
+    box-sizing: border-box !important;
+    position: sticky !important;
+    top: 0 !important;
+    margin: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    min-height: 54px !important;
+    padding: 8px 14px !important;
+    border-radius: 0 !important;
+    z-index: 140 !important;
+    border-top: 0 !important;
+    border-left: 0 !important;
+    border-right: 0 !important;
+    border-bottom: 1.5px solid var(--lg-chrome-bottom-rim) !important;
+    box-shadow:
+      0 6px 18px rgb(15 23 42 / 0.08),
+      inset 0 -1.5px 0 rgba(255, 255, 255, 0.56),
+      inset 0 -3px 3px -1.5px rgba(176, 216, 250, 0.14) !important;
+  }
+
+  html:is(.dark, [data-theme="dark"]) .admin-shell .admin-topbar,
+  html:is(.dark, [data-theme="dark"]) .admin-shell .admin-topbar.lg-crystal-bar {
+    border-bottom-color: rgba(176, 218, 255, 0.30) !important;
+    box-shadow:
+      0 8px 20px rgb(0 0 0 / 0.34),
+      inset 0 -1.5px 0 rgba(240, 246, 255, 0.26),
+      inset 0 -3px 3px -1.5px rgba(176, 216, 250, 0.14) !important;
+  }
+
+  /* Non-SDF mobile (iPhone WebKit / non-SDF Chromium): crisp crystal blur 4/5.5/7px with clean 3-tier translucency */
+  html:not([data-lg-reduced-transparency="1"]) .admin-shell .admin-topbar:not([data-lg-lens-mode="chromium-sdf"]) {
+    background: var(--lg-chrome-glass-bg-mobile) !important;
+    -webkit-backdrop-filter: blur(var(--lg-topbar-mobile-blur, 5.5px)) saturate(185%) brightness(102%) !important;
+    backdrop-filter: blur(var(--lg-topbar-mobile-blur, 5.5px)) saturate(185%) brightness(102%) !important;
+  }
+
+  /* Blink SDF mobile: keep real translucent SDF refraction + enhanced mobile preBlur (zero milky fallback) */
+  html.lg-fx-sdf:where(:not([data-lg-quality="lite"], [data-lg-quality="minimal"])):not([data-lg-reduced-transparency="1"]) .admin-shell .admin-topbar[data-lg-lens-mode="chromium-sdf"] {
+    background: var(--lg-topbar-refract-bg) !important;
+    -webkit-backdrop-filter: saturate(var(--lg-glass-saturate)) brightness(var(--lg-glass-brightness, 100%)) !important;
+    backdrop-filter: var(--lg-sdf-filter) saturate(var(--lg-glass-saturate)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  }
+}
+
+@media (max-width: 768px) {
+
+  /* P7: Keep bottom clearance for floating back-to-top button so it never overlaps table rows or pagination '>' */
+  .admin-shell .admin-content {
+    padding-bottom: 72px !important;
+  }
+
+  /* #46: Freeze first column on mobile horizontal-scroll tables */
+  .admin-shell .admin-content :is(
+    .obs-table-scroll table,
+    .pacing-table-wrap table,
+    .gov-table-wrap table,
+    .tasks-table-wrap table,
+    .records-table-wrap table
+  ) :is(th:first-child, td:first-child) {
+    position: sticky;
+    left: 0;
+    z-index: 3;
+    background: var(--lg-table-fixed-glass-bg) !important;
+    box-shadow: 2px 0 6px rgba(15, 23, 42, 0.08);
+  }
+
+  .admin-shell .admin-content .el-table .el-table__row td.el-table__cell:first-child:not(.el-table-column--selection),
+  .admin-shell .admin-content .el-table .el-table__header th.el-table__cell:first-child:not(.el-table-column--selection) {
+    position: sticky;
+    left: 0;
+    z-index: 3;
+    background: var(--lg-table-fixed-glass-bg) !important;
+  }
+
+  /* #47: Eliminate 290-400px vertical dead space on mobile dialogs (keep translucent optical defocus, zero milky override) */
+  body .el-overlay-dialog {
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    padding: 12px !important;
+  }
+  body .el-overlay-dialog .el-dialog {
+    margin: 0 auto !important;
+    width: min(94vw, 520px) !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: 88dvh !important;
+    display: flex;
+    flex-direction: column;
+  }
+  body .el-overlay-dialog .el-dialog__body {
+    flex: 0 1 auto !important;
+    min-height: 0 !important;
+    overflow-y: auto;
+    padding: 16px !important;
+  }
+
+  /* #48: Prevent 2-char CJK split ('总/计', '交/易') and badge overflow */
+  .admin-shell .admin-content :is(
+    th, .el-tag, .lg-badge, .el-radio-button__inner, .el-tabs__item, .obs-stat-label, .sla-metric__label
+  ) {
+    white-space: nowrap !important;
+    word-break: keep-all !important;
+  }
+
+  /* #48: Single-row compact mobile pagination without right-edge clipping at 390px */
+  .admin-shell .admin-content :is(.list-pagination, .el-pagination) {
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+    flex-wrap: wrap !important;
+    gap: 4px !important;
+    justify-content: space-between !important;
+  }
+  .admin-shell .admin-content .el-pagination :is(.el-pager li, .btn-prev, .btn-next) {
+    min-width: 26px !important;
+    height: 26px !important;
+    line-height: 26px !important;
+    padding: 0 4px !important;
+    margin: 0 1px !important;
+    font-size: 12px !important;
+  }
+  .admin-shell .admin-content .el-pagination :is(.el-pagination__sizes, .el-pagination__jump) {
+    display: none !important;
+  }
+}
+
+/* ==========================================================================
+   Wave 22 Stage 3 — Prism Craft Upgrade (Single Source of Truth)
+   1. Colored Ambient Shadow Semantic Tones
+   2. Concentric Radius Enforcement (Card / Dialog / Drawer / Table)
+   3. Liquid Droplet Segmented Indicator + Micro-Lens Rim
+   4. Completion State (Zero Strikethrough + Done-at Capsule + One-Shot Shimmer)
+   5. Overlay & Content Swap Motion Standard (<= 250ms Spring + Out-In Swap)
+   ========================================================================== */
+
+/* 3.1 Semantic Tone Binding (neutral crystal shadow preserved; zero violet ambient halo) */
+:is([data-tone="ok"], .lg-tone--ok, .is-tone-ok) { --lg-glow-rgb: var(--lg-glow-rgb-ok, 16, 185, 129); }
+:is([data-tone="warn"], .lg-tone--warn, .is-tone-warn) { --lg-glow-rgb: var(--lg-glow-rgb-warn, 245, 158, 11); }
+:is([data-tone="err"], .lg-tone--err, .is-tone-err) { --lg-glow-rgb: var(--lg-glow-rgb-err, 239, 68, 68); }
+:is([data-tone="info"], .lg-tone--info, .is-tone-info) { --lg-glow-rgb: var(--lg-glow-rgb-info, 56, 132, 244); }
+
+/* 3.2 Concentric Inner Radius Audit Enforcement (inner R = outer R - inset) */
+html .admin-shell .admin-content :is(.platter-card, .lg-crystal-card, .lg-crystal-panel, .data-panel, .tasks-panel, .ops-card, .cutover-panel, .lg-crystal-tray) :is(.lg-crystal-subrow, .kpi-subcard, .platter-card__archive, .matrix-tile, .telemetry-pill, .family-ops-card, .family-ops-cap-item, .icloud-plus-panel__section, .icloud-plus-panel__cap-card, .tasks-job-row, .tasks-box, .tasks-subitem, .cutover-step, .el-alert) {
+  border-radius: var(--lg-r-card-inner) !important;
+}
+html .admin-shell .admin-content :is(.family-ops-card, .icloud-plus-panel__section, .tasks-job-row) :is(.family-ops-cap-item, .icloud-plus-panel__cap-card, .icloud-plus-panel__attempt-row, .tasks-subitem) {
+  border-radius: var(--lg-r-card-sub) !important;
+}
+html body .el-dialog :is(.lg-crystal-subrow, .dialog-section, .dialog-subcard, .credential-json-box, .el-alert, pre) {
+  border-radius: var(--lg-r-dialog-inner) !important;
+}
+html body .el-drawer :is(.lg-crystal-subrow, .drawer-section, .drawer-card, .batch-job-card, .batch-empty__inner, .el-alert) {
+  border-radius: var(--lg-r-sheet-inner) !important;
+}
+html body :is(.cmdk-panel, .cmdk-dialog) :is(.cmdk-item, .cmdk-search-bar) {
+  border-radius: var(--lg-r-dialog-inner) !important;
+}
+
+/* 3.3 Liquid Droplet Segmented Indicator + Micro-Lens (Segmented & Tabs ONLY — regular buttons excluded) */
+.lg-segmented {
+  border-radius: var(--lg-radius-pill);
+  padding: 3px;
+  border: 1px solid var(--lg-carrier-border);
+}
+.lg-segmented__thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 0;
+  border-radius: var(--lg-radius-pill);
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  transform: translate3d(var(--lg-seg-x, 3px), 0, 0);
+  transform-origin: left center;
+  width: var(--lg-seg-w, 0px);
+  transition:
+    transform var(--lg-dur-overlay, 220ms) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1.12, 0.36, 1)),
+    opacity 140ms var(--lg-ease-out);
+  pointer-events: none;
+}
+.lg-segmented__thumb::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.86) 0%,
+    rgba(238, 247, 255, 0.62) 52%,
+    rgba(226, 240, 255, 0.74) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.54);
+  box-shadow:
+    0 3px 10px -2px rgba(15, 23, 42, 0.10),
+    inset 0 1px 0 rgba(255, 255, 255, 0.58),
+    inset -0.8px -0.8px 0.7px rgba(148, 163, 184, 0.20);
+  -webkit-backdrop-filter: blur(6px) saturate(168%);
+  backdrop-filter: blur(6px) saturate(168%);
+  transform-origin: center center;
+}
+html:is(.dark, [data-theme="dark"]) .lg-segmented__thumb::before {
+  background: linear-gradient(
+    155deg,
+    rgba(72, 114, 178, 0.44) 0%,
+    rgba(30, 50, 86, 0.54) 56%,
+    rgba(54, 92, 152, 0.44) 100%
+  );
+  border: 1px solid rgba(196, 224, 255, 0.24);
+  box-shadow:
+    0 3px 12px -2px rgba(2, 6, 15, 0.42),
+    inset 0 1px 0 rgba(240, 246, 255, 0.22),
+    inset -0.8px -0.8px 0.7px rgba(148, 163, 184, 0.16);
+}
+.lg-segmented__thumb[data-droplet-state="moving"]::before {
+  animation: lg-droplet-morph 240ms var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1.12, 0.36, 1)) 1;
+}
+@keyframes lg-droplet-morph {
+  0% { transform: scaleX(1) scaleY(1); }
+  36% { transform: scaleX(var(--lg-droplet-stretch-x, 1.16)) scaleY(var(--lg-droplet-squash-y, 0.91)); }
+  74% { transform: scaleX(0.95) scaleY(1.045); }
+  100% { transform: scaleX(1) scaleY(1); }
+}
+
+/* Sync Element Plus el-segmented & el-tabs active bar into the same droplet micro-lens family */
+html .admin-shell .el-segmented {
+  border-radius: var(--lg-r-seg-outer) !important;
+  padding: 3px !important;
+  border: 1px solid var(--lg-carrier-border) !important;
+}
+html .admin-shell .el-segmented__item-selected {
+  border-radius: var(--lg-r-seg-inner) !important;
+  box-shadow:
+    0 2px 8px -2px rgba(15, 23, 42, 0.10),
+    inset 0 1px 0 rgba(255, 255, 255, 0.52) !important;
+  transition:
+    transform var(--lg-dur-overlay, 220ms) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1.12, 0.36, 1)),
+    width var(--lg-dur-overlay, 220ms) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1.12, 0.36, 1)) !important;
+}
+html .admin-shell .el-tabs__active-bar {
+  height: 3px !important;
+  border-radius: var(--lg-radius-pill) !important;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.16);
+  transition:
+    transform var(--lg-dur-overlay, 220ms) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1.12, 0.36, 1)),
+    width var(--lg-dur-overlay, 220ms) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1.12, 0.36, 1)) !important;
+}
+
+/* 3.4 Completion State Standard: Zero Strikethrough + Receded Contrast + Done-at Capsule + One-Shot Shimmer */
+.lg-completed-item {
+  opacity: 0.90;
+  transition: opacity 180ms var(--lg-ease-out), border-color 180ms var(--lg-ease-out);
+}
+.lg-completed-item,
+.lg-completed-item * {
+  text-decoration: none !important;
+}
+.lg-completed-item:hover {
+  opacity: 0.96;
+}
+.lg-completion-capsule {
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: var(--lg-radius-pill);
+  font-size: 11px;
+  font-weight: 620;
+  line-height: 1.4;
+  white-space: nowrap;
+  color: var(--lg-ok-fg);
+  background: var(--lg-ok-bg);
+  border: 1px solid var(--lg-ok-rim);
+  font-variant-numeric: tabular-nums;
+}
+.lg-completion-capsule__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+.lg-completion-capsule.is-just-completed::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(108deg, transparent 20%, rgba(255, 255, 255, 0.72) 48%, transparent 76%);
+  transform: translate3d(-130%, 0, 0);
+  animation: lg-completion-shimmer 520ms var(--lg-ease-out) 1 forwards;
+}
+@keyframes lg-completion-shimmer {
+  0% { transform: translate3d(-130%, 0, 0); opacity: 0.95; }
+  100% { transform: translate3d(130%, 0, 0); opacity: 0; }
+}
+
+/* 3.5 Overlay Motion Standard (<= 250ms Spring) & Content Swap (Out-In, Zero Overlapping Ghosts) */
+body .dialog-fade-enter-active,
+body .el-drawer-fade-enter-active {
+  transition: opacity var(--lg-dur-overlay, 220ms) var(--lg-ease-out) !important;
+}
+body .dialog-fade-leave-active,
+body .el-drawer-fade-leave-active {
+  transition: opacity var(--lg-dur-overlay-exit, 170ms) var(--lg-ease-out) !important;
+}
+body .dialog-fade-enter-active .el-dialog {
+  animation: lg-overlay-dialog-in var(--lg-dur-overlay, 220ms) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1.12, 0.36, 1)) backwards !important;
+}
+body .dialog-fade-leave-active .el-dialog {
+  animation: lg-overlay-dialog-out var(--lg-dur-overlay-exit, 170ms) var(--lg-ease-out) forwards !important;
+}
+body .el-drawer-fade-enter-active .el-drawer {
+  transition: transform var(--lg-dur-overlay, 220ms) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1.12, 0.36, 1)) !important;
+}
+body .el-drawer-fade-leave-active .el-drawer {
+  transition: transform var(--lg-dur-overlay-exit, 170ms) var(--lg-ease-out) !important;
+}
+body :is(.el-zoom-in-top-enter-active, .el-zoom-in-center-enter-active, .el-fade-in-linear-enter-active) {
+  transition:
+    opacity var(--lg-dur-overlay, 220ms) var(--lg-ease-out),
+    transform var(--lg-dur-overlay, 220ms) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1.12, 0.36, 1)) !important;
+}
+body :is(.el-zoom-in-top-leave-active, .el-zoom-in-center-leave-active, .el-fade-in-linear-leave-active) {
+  transition:
+    opacity var(--lg-dur-overlay-exit, 170ms) var(--lg-ease-out),
+    transform var(--lg-dur-overlay-exit, 170ms) var(--lg-ease-out) !important;
+}
+@keyframes lg-overlay-dialog-in {
+  from { opacity: 0; transform: translate3d(0, 8px, 0) scale(0.965); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes lg-overlay-dialog-out {
+  from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  to { opacity: 0; transform: translate3d(0, 6px, 0) scale(0.975); }
+}
+
+.lg-overlay-pop-enter-active {
+  transition:
+    opacity var(--lg-dur-overlay, 220ms) var(--lg-ease-out),
+    transform var(--lg-dur-overlay, 220ms) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1.12, 0.36, 1));
+}
+.lg-overlay-pop-leave-active {
+  transition:
+    opacity var(--lg-dur-overlay-exit, 170ms) var(--lg-ease-out),
+    transform var(--lg-dur-overlay-exit, 170ms) var(--lg-ease-out);
+}
+.lg-overlay-pop-enter-from,
+.lg-overlay-pop-leave-to {
+  opacity: 0;
+  transform: translate3d(0, 8px, 0) scale(0.97);
+}
+
+/* Keep the backdrop root stable while the incoming view moves. */
+.lg-swap-enter-active {
+  transition: transform var(--lg-dur-switch-in, 120ms) var(--lg-ease-out);
+}
+.lg-swap-leave-active {
+  display: none !important;
+  transition: none !important;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .lg-swap-enter-from {
+    transform: translate3d(0, 4px, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lg-segmented__thumb,
+  .lg-segmented__thumb::before,
+  .lg-segmented__thumb[data-droplet-state="moving"]::before {
+    transition: none !important;
+    animation: none !important;
+  }
+  .lg-completion-capsule.is-just-completed::after,
+  .lg-overlay-pop-enter-active,
+  .lg-overlay-pop-leave-active,
+  .lg-swap-enter-active,
+  .lg-swap-leave-active,
+  body .dialog-fade-enter-active .el-dialog,
+  body .dialog-fade-leave-active .el-dialog {
+    animation: none !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Unified 6px pill scrollbars matching VirtualDataTable / el-scrollbar across all native & Element Plus scrollers */
+.el-scrollbar__bar.is-vertical {
+  width: 6px;
+  right: 2px;
+}
+.el-scrollbar__bar.is-horizontal {
+  height: 6px;
+  bottom: 2px;
+}
+.el-scrollbar__thumb {
+  background-color: var(--lg-scrollbar-thumb);
+  border-radius: 999px;
+  opacity: 1;
+}
+.el-scrollbar__thumb:hover,
+.el-scrollbar__thumb:active {
+  background-color: var(--lg-scrollbar-thumb-hover);
+  opacity: 1;
+}
+
+:where(*) {
+  scrollbar-width: thin;
+  scrollbar-color: var(--lg-scrollbar-thumb) transparent;
+}
+:where(*)::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+:where(*)::-webkit-scrollbar-track,
+:where(*)::-webkit-scrollbar-corner {
+  background: transparent;
+}
+:where(*)::-webkit-scrollbar-thumb {
+  background-color: var(--lg-scrollbar-thumb);
+  border-radius: 999px;
+  border: 0;
+}
+:where(*)::-webkit-scrollbar-thumb:hover,
+:where(*)::-webkit-scrollbar-thumb:active {
+  background-color: var(--lg-scrollbar-thumb-hover);
+}
+
+/* Preserve explicitly hidden scrollbars on navigation rails, segmented controls, and el-scrollbar inner wraps */
+:is(
+  .admin-sidebar,
+  .admin-sidebar--drawer .admin-nav,
+  .mobile-drawer .el-drawer__body,
+  .mobile-drawer__inner,
+  .lg-segmented,
+  .el-tabs__nav-scroll,
+  .detail-workspace-nav,
+  .td-switcher__list,
+  .el-scrollbar__wrap--hidden-default
+) {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+:is(
+  .admin-sidebar,
+  .admin-sidebar--drawer .admin-nav,
+  .mobile-drawer .el-drawer__body,
+  .mobile-drawer__inner,
+  .lg-segmented,
+  .el-tabs__nav-scroll,
+  .detail-workspace-nav,
+  .td-switcher__list,
+  .el-scrollbar__wrap--hidden-default
+)::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+/* Layered important rules take precedence over the unlayered lens and theme rules. */
+@layer lg-surface-guards {
+  [data-lg-offscreen="1"] {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+
+  html[data-lg-reduced-transparency="1"] :is(
+    [data-lg-lens-mode], .lg-sdf-lens, .lg-surface, .lg-control-bar, .lg-platter-card,
+    .lg-crystal-card, .lg-crystal-panel, .lg-crystal-bar, .platter-card, .data-panel, .form-panel,
+    .admin-topbar, .admin-sidebar, .mobile-drawer__inner, .list-sticky-toolbar,
+    .el-dialog, .el-drawer, .el-message-box, .cmdk-panel, .el-popper, .alias-shared-popover
+  ) {
+    background: var(--lg-solid-surface) !important;
+    border-color: var(--lg-solid-rim) !important;
+    box-shadow: none !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+
+  @media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+    :is(
+      [data-lg-lens-mode], .lg-sdf-lens, .lg-surface, .lg-control-bar, .lg-platter-card,
+      .lg-crystal-card, .lg-crystal-panel, .lg-crystal-bar, .platter-card, .data-panel, .form-panel,
+      .admin-topbar, .admin-sidebar, .mobile-drawer__inner, .list-sticky-toolbar,
+      .el-dialog, .el-drawer, .el-message-box, .cmdk-panel, .el-popper, .alias-shared-popover
+    ) {
+      background: var(--lg-solid-surface) !important;
+      border-color: var(--border-strong) !important;
+      box-shadow: none !important;
+      -webkit-backdrop-filter: none !important;
+      backdrop-filter: none !important;
+    }
+    :is([data-lg-lens-mode], .lg-conic-rim, .lg-sdf-lens, .lg-refract)::before {
+      display: none !important;
+    }
+  }
+
+  @media (forced-colors: active) {
+    :root {
+      --lg-solid-surface: Canvas !important;
+      --border-strong: ButtonBorder !important;
+    }
+  }
+}

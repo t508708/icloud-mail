@@ -1,15 +1,20 @@
+import { tt } from "../i18n/index.js";
+
 export const ALIAS_DELETION_POLL_INTERVAL_MS = 2_000;
+export const ALIAS_DELETION_MAX_POLL_INTERVAL_MS = 120_000;
 export const ALIAS_DELETION_REQUEST_TIMEOUT_MS = 10_000;
 
-export const ALIAS_DELETION_OPERATION_LABELS = Object.freeze({
-  validate: "校验",
-  list: "获取邮箱列表",
-  deactivate: "停用邮箱",
-  delete: "删除邮箱",
-});
+export const ALIAS_DELETION_OPERATION_LABELS = Object.freeze(
+  Object.defineProperties({}, {
+    validate: { enumerable: true, get: () => tt("校验", "Validate") },
+    list: { enumerable: true, get: () => tt("获取列表", "List") },
+    deactivate: { enumerable: true, get: () => tt("停用", "Deactivate") },
+    delete: { enumerable: true, get: () => tt("删除", "Delete") },
+  }),
+);
 
 export function formatAliasDeletionResultMessage(result) {
-  if (result?.deleted === true) return "已删除";
+  if (result?.deleted === true) return tt("已删除", "Deleted");
   const retained = result?.localRetained === true;
   const code = typeof result?.code === "string" ? result.code.trim() : "";
   let message = typeof result?.message === "string" ? result.message.trim() : "";
@@ -22,13 +27,20 @@ export function formatAliasDeletionResultMessage(result) {
   }).replace(/^[；;，,。\s]+|[；;，,\s]+$/g, "");
 
   if (code === "APPLE_BATCH_DEFERRED") {
-    message ||= "主号持续限流，尚未向 Apple 发送请求";
-    if (!message.includes("未执行")) message = `未执行：${message}`;
+    message ||= tt("主号限流，未发请求", "Rate-limited, not sent");
+    if (!message.includes("未执行") && !message.includes("Not run")) {
+      message = tt(`未执行：${message}`, `Not run: ${message}`);
+    }
   } else {
-    message ||= code && code !== "UNKNOWN" ? code : "删除结果待确认";
+    message ||= code && code !== "UNKNOWN" ? code : tt("结果待确认", "Needs check");
   }
-  const notice = retained ? "本地记录已保留" : "Apple / 本地状态待核对";
-  return message.includes(notice) ? message : `${message}；${notice}`;
+  const notice = retained
+    ? tt("本地记录已保留", "Local record kept")
+    : tt("请核对 Apple 与本地状态", "Check Apple & local status");
+  if (retained && (message.includes("本地记录已保留") || message.includes("Local record kept"))) {
+    return message;
+  }
+  return message.includes(notice) ? message : tt(`${message}；${notice}`, `${message}; ${notice}`);
 }
 
 export function isAliasDeletionJobActive(job) {
@@ -91,7 +103,7 @@ function validJob(job, expectedId) {
       ![job.requested, job.processed, job.deleted, job.failed].every(
         (count) => Number.isSafeInteger(count) && count >= 0,
       )) {
-    throw Object.assign(new Error("任务查询响应异常，删除结果待确认。"), {
+    throw Object.assign(new Error(tt("查询结果异常，请核对删除状态。", "Invalid job response. Check deletion status.")), {
       code: "INVALID_RESPONSE",
     });
   }
@@ -109,7 +121,9 @@ export function createAliasDeletionController({
   setTimeoutFn = globalThis.setTimeout,
   clearTimeoutFn = globalThis.clearTimeout,
   intervalMs = ALIAS_DELETION_POLL_INTERVAL_MS,
+  maxIntervalMs = ALIAS_DELETION_MAX_POLL_INTERVAL_MS,
   timeoutMs = ALIAS_DELETION_REQUEST_TIMEOUT_MS,
+  documentTarget = typeof globalThis.document === "undefined" ? null : globalThis.document,
 }) {
   let pending = storage?.read() || null;
   let state = {
@@ -124,10 +138,12 @@ export function createAliasDeletionController({
     blocked: true,
   };
   let stopped = false;
+  let paused = false;
   let started = false;
   let timer = null;
   let inFlight = null;
   let readController = null;
+  let failures = 0;
 
   function update(patch) {
     if (stopped) return;
@@ -149,6 +165,7 @@ export function createAliasDeletionController({
 
   function accept(job) {
     if (job) validJob(job);
+    failures = 0;
     if (isAliasDeletionJobTerminal(job)) {
       clearPending();
     } else if (job) {
@@ -158,14 +175,33 @@ export function createAliasDeletionController({
     update({ job, error: null, uncertain: false, unmatched: false, recovering: false });
   }
 
+  function shouldPoll() {
+    return state.recovering || state.uncertain || isAliasDeletionJobActive(state.job);
+  }
+
   function schedule() {
     clearTimer();
-    if (stopped || inFlight || state.submitting) return;
-    if (state.recovering || state.uncertain || isAliasDeletionJobActive(state.job)) {
+    if (stopped || paused || inFlight || state.submitting || Boolean(documentTarget?.hidden)) return;
+    if (shouldPoll()) {
+      const delayMs =
+        failures > 0 && intervalMs <= maxIntervalMs
+          ? Math.min(maxIntervalMs, intervalMs * 2 ** failures)
+          : intervalMs;
       timer = setTimeoutFn(() => {
         timer = null;
         void refresh();
-      }, intervalMs);
+      }, delayMs);
+    }
+  }
+
+  function handleVisibilityChange() {
+    if (stopped || paused) return;
+    if (documentTarget?.hidden) {
+      clearTimer();
+      return;
+    }
+    if (started && shouldPoll() && !inFlight && !state.submitting) {
+      void refresh();
     }
   }
 
@@ -182,7 +218,7 @@ export function createAliasDeletionController({
   }
 
   function refresh({ latest = false } = {}) {
-    if (stopped) return Promise.resolve(false);
+    if (stopped || paused) return Promise.resolve(false);
     if (inFlight) return inFlight;
     if (state.submitting) return Promise.resolve(false);
     clearTimer();
@@ -192,16 +228,18 @@ export function createAliasDeletionController({
     const jobId = pending?.operationId || (!latest && !state.recovering && state.job?.jobId);
     const request = Promise.resolve().then(async () => {
       try {
-        if (stopped) return false;
+        if (stopped || paused) return false;
         const job = await shortRequest(
           (options) => jobId ? getJob(jobId, options) : getLatestJob(options),
           { read: true },
         );
-        if (stopped) return false;
+        if (stopped || paused) return false;
         if (job || jobId) validJob(job, jobId);
         accept(job);
         return true;
       } catch (error) {
+        if (stopped || paused) return false;
+        failures += 1;
         update({
           error,
           recovering: !jobId,
@@ -223,15 +261,45 @@ export function createAliasDeletionController({
   return {
     getState: () => state,
     start() {
-      if (started || stopped) return inFlight || Promise.resolve(false);
+      if (stopped) return Promise.resolve(false);
+      if (paused) return this.resume();
+      if (started) return inFlight || Promise.resolve(false);
       started = true;
+      documentTarget?.addEventListener?.("visibilitychange", handleVisibilityChange);
       return refresh({ latest: true });
+    },
+    pause() {
+      if (stopped || paused) return;
+      paused = true;
+      clearTimer();
+      documentTarget?.removeEventListener?.("visibilitychange", handleVisibilityChange);
+      readController?.abort();
+    },
+    resume() {
+      if (stopped) return Promise.resolve(false);
+      const wasPaused = paused;
+      paused = false;
+      if (!started) {
+        started = true;
+        documentTarget?.addEventListener?.("visibilitychange", handleVisibilityChange);
+        return refresh({ latest: true });
+      }
+      if (wasPaused) {
+        documentTarget?.addEventListener?.("visibilitychange", handleVisibilityChange);
+        onChange(state);
+        if (shouldPoll() && !inFlight && !state.submitting) {
+          return refresh();
+        }
+        schedule();
+      }
+      return inFlight || Promise.resolve(false);
     },
     refresh,
     async submit(ids, csrfToken) {
       if (stopped || state.blocked || inFlight || !ids.length) return false;
       const operationId = createOperationId();
       pending = { operationId };
+      failures = 0;
       storage?.write(pending);
       clearTimer();
       update({ job: null, submitting: true, error: null, unmatched: false });
@@ -255,7 +323,7 @@ export function createAliasDeletionController({
         }
       } finally {
         update({ submitting: false });
-        if (!stopped && (state.uncertain || state.recovering)) void refresh({ latest: true });
+        if (!stopped && !paused && (state.uncertain || state.recovering)) void refresh({ latest: true });
         else schedule();
       }
       return true;
@@ -263,6 +331,7 @@ export function createAliasDeletionController({
     // Explicit reconciliation only; it clears selection in the view and never retries DELETE.
     acknowledgeUnmatched() {
       if (stopped || !state.unmatched || state.checking) return false;
+      failures = 0;
       clearPending();
       clearTimer();
       update({ job: null, error: null, uncertain: false, unmatched: false, recovering: true });
@@ -272,6 +341,7 @@ export function createAliasDeletionController({
     stop() {
       stopped = true;
       clearTimer();
+      documentTarget?.removeEventListener?.("visibilitychange", handleVisibilityChange);
       readController?.abort();
     },
   };

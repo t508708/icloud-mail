@@ -3,152 +3,246 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="icloud-docs-revision" content="2026-10-22-automatic-login-events">
-  <title>iCloud Mail · 接口与接入说明</title>
+  <meta name="icloud-docs-revision" content="2026-12-23-v0.3.0-rc.4-css-i18n-v3">
+  <title>iCloud Mail v0.3.0-rc.4 · Docs</title>
   <style>
-    :root{color-scheme:light dark;font:16px/1.7 system-ui,sans-serif;--bg:#f5f5f7;--surface:#fff;--text:#1d1d1f;--muted:#62626a;--line:#d8d8df;--accent:#0066cc}*{box-sizing:border-box}body{max-width:1000px;margin:0 auto;padding:40px 24px 80px;background:var(--bg);color:var(--text)}h1,h2,h3{line-height:1.3}h1{font-size:32px}h2{font-size:24px;margin-top:0}h3{font-size:18px}a{color:var(--accent)}header p,footer{color:var(--muted)}nav{display:flex;flex-wrap:wrap;gap:8px 20px;margin:24px 0}section{background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:24px;margin:20px 0;scroll-margin-top:24px}code,pre{font-family:ui-monospace,monospace}code{overflow-wrap:anywhere}pre{padding:16px;border:1px solid var(--line);border-radius:10px;overflow:auto;background:var(--bg);font-size:13px;line-height:1.6}.note{padding:12px 16px;border-left:3px solid var(--accent);background:var(--bg)}.table-scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:10px;border-bottom:1px solid var(--line);vertical-align:top}footer{font-size:14px}@media(prefers-color-scheme:dark){:root{--bg:#161618;--surface:#222225;--text:#f5f5f7;--muted:#b0b0b8;--line:#44444a;--accent:#70b7ff}}@media(max-width:600px){body{padding:24px 14px 48px}section{padding:18px}h1{font-size:27px}}
+    :root{color-scheme:light dark;font:16px/1.7 system-ui,-apple-system,sans-serif;--bg:#f5f5f7;--surface:#fff;--text:#1d1d1f;--muted:#62626a;--line:#d8d8df;--accent:#0066cc}
+    *{box-sizing:border-box}
+    body{max-width:960px;margin:0 auto;padding:36px 24px 72px;background:var(--bg);color:var(--text)}
+    h1,h2,h3{line-height:1.35}
+    h1{font-size:30px;margin:0 0 8px}
+    h2{font-size:21px;margin:0 0 12px}
+    h3{font-size:16px;margin:18px 0 8px}
+    a{color:var(--accent);text-decoration:none}
+    a:hover{text-decoration:underline}
+    header p,footer,.muted{color:var(--muted)}
+    nav{display:flex;flex-wrap:wrap;gap:8px 18px;margin:20px 0}
+    section{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:22px 24px;margin:18px 0;scroll-margin-top:20px}
+    code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+    code{overflow-wrap:anywhere;font-size:0.92em}
+    pre{padding:14px 16px;border:1px solid var(--line);border-radius:10px;overflow:auto;background:var(--bg);font-size:13px;line-height:1.6}
+    .note{padding:10px 14px;border-left:3px solid var(--accent);background:var(--bg);border-radius:0 8px 8px 0;font-size:14px}
+    ul{margin:10px 0 14px;padding-left:20px}
+    li{margin:6px 0}
+    .table-scroll{overflow:auto}
+    table{width:100%;border-collapse:collapse;font-size:14px}
+    th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+    .lang-bar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px}
+    .lang-toggle-input{position:absolute;opacity:0;pointer-events:none;width:0;height:0}
+    .lang-btn{display:inline-flex;align-items:center;border:1px solid var(--line);background:var(--surface);color:var(--text);padding:5px 14px;border-radius:999px;cursor:pointer;font-size:13px;user-select:none}
+    .lang-btn:hover{border-color:var(--accent);color:var(--accent)}
+    .lang-toggle-input:focus-visible ~ header .lang-btn{outline:2px solid var(--accent);outline-offset:2px}
+    .lang-toggle-input:not(:checked) ~ * [data-lang="en"]{display:none}
+    .lang-toggle-input:checked ~ * [data-lang="zh"]{display:none}
+    .lang-toggle-input:checked ~ * [data-lang="en"]{display:block}
+    .lang-toggle-input:checked ~ * span[data-lang="en"],.lang-toggle-input:checked ~ * a[data-lang="en"]{display:inline}
+    .community-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 14px;padding:12px 16px;margin:14px 0 6px;border-radius:14px;background:var(--surface);border:1px solid var(--line)}
+    .community-bar__copy{font-size:14px;color:var(--text)}
+    .community-bar__copy strong,.community-bar__copy small{display:block}
+    .community-bar__copy small{font-size:12.5px;color:var(--muted)}
+    .community-bar__links{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+    .community-pill{display:inline-flex;align-items:center;gap:5px;padding:5px 12px;border-radius:999px;font-size:13px;font-weight:600;text-decoration:none;border:1px solid var(--line);color:var(--text);background:var(--bg)}
+    .community-pill--qq{background:#0066cc;border-color:#0066cc;color:#fff}
+    .community-pill--tg{background:#0ea5e9;border-color:#0ea5e9;color:#fff}
+    .community-pill:hover{text-decoration:none;filter:brightness(1.06)}
+    footer{font-size:13px;margin-top:24px}
+    @media(prefers-color-scheme:dark){:root{--bg:#161618;--surface:#222225;--text:#f5f5f7;--muted:#b0b0b8;--line:#44444a;--accent:#70b7ff}}
+    @media(max-width:600px){body{padding:20px 14px 44px}section{padding:16px}h1{font-size:25px}}
   </style>
 </head>
 <body>
+  <input type="checkbox" id="lang-en" class="lang-toggle-input" aria-label="Switch language between Chinese and English">
   <header>
-    <h1>iCloud Mail · 接口与接入说明</h1>
-    <p>文档更新：2026-10-22 · v0.2.8。涵盖独立邮箱取码、项目邮箱池、已使用邮箱退役、按需收件、自动创建与自动保活。HOST、ADMIN_PATH 和凭据均为示例占位符。</p>
+    <div class="lang-bar">
+      <h1>iCloud Mail · <span data-lang="zh">使用与接口说明</span><span data-lang="en">Quick Guide &amp; API</span></h1>
+      <label for="lang-en" class="lang-btn"><span data-lang="zh">English</span><span data-lang="en">简体中文</span></label>
+    </div>
+    <p data-lang="zh">版本 v0.3.0-rc.4（更新：2026-12-23）。下面用最直白的方式说明如何取验证码、看收件、接邮箱池、管理账号与稳定性护栏。示例中 <code>HOST</code>、<code>ADMIN_PATH</code> 和密钥请替换为你自己的值。</p>
+    <p data-lang="en">Version v0.3.0-rc.4 (Updated: 2026-12-23). A plain-language guide to fetching OTP codes, viewing emails, using mailbox pools, and managing accounts and stability guardrails. Replace <code>HOST</code>, <code>ADMIN_PATH</code>, and keys with your own values.</p>
+    <aside class="community-bar" aria-label="Official Community">
+      <div class="community-bar__copy">
+        <strong data-lang="zh">官方交流群 · 获取更新与对接脚本</strong>
+        <strong data-lang="en">Official Community · Updates &amp; API Scripts</strong>
+        <small data-lang="zh">新版本抢先体验 · Python / Node 领号模板 · 部署与使用快速交流</small>
+        <small data-lang="en">Early releases · Ready-to-use Python / Node templates · Setup &amp; usage support</small>
+      </div>
+      <div class="community-bar__links">
+        <a class="community-pill community-pill--qq" href="https://qm.qq.com/q/6KWBNKKDEk" target="_blank" rel="noopener noreferrer"><span data-lang="zh">QQ 群 1105888476 ↗</span><span data-lang="en">QQ Group 1105888476 ↗</span></a>
+        <a class="community-pill community-pill--tg" href="https://t.me/+gvFwlbwqkCo2YWI1" target="_blank" rel="noopener noreferrer"><span data-lang="zh">Telegram 群 ↗</span><span data-lang="en">Telegram Group ↗</span></a>
+      </div>
+    </aside>
   </header>
-  <nav aria-label="文档目录">
-    <a href="#otp">直接取码</a><a href="#inbox">收件预览分享</a><a href="#pool">邮箱池</a><a href="#retirement">已使用邮箱退役</a><a href="#receiving">收件与并行</a><a href="#limits">限流与重试</a><a href="#creation">自动创建</a><a href="#auto-login">自动保活</a><a href="#imaps">IMAPS / OAuth</a>
+
+  <nav aria-label="Contents">
+    <a href="#otp"><span data-lang="zh">1. 取验证码</span><span data-lang="en">1. Get OTP</span></a>
+    <a href="#inbox"><span data-lang="zh">2. 网页查信</span><span data-lang="en">2. Web Inbox</span></a>
+    <a href="#pool"><span data-lang="zh">3. 项目邮箱池</span><span data-lang="en">3. Mailbox Pool</span></a>
+    <a href="#retirement"><span data-lang="zh">4. 清理已用邮箱</span><span data-lang="en">4. Clean Up Used</span></a>
+    <a href="#limits"><span data-lang="zh">5. 常见状态码</span><span data-lang="en">5. Status Codes</span></a>
+    <a href="#creation"><span data-lang="zh">6. 产号与保活</span><span data-lang="en">6. Creation &amp; Keep-Alive</span></a>
+    <a href="#family-plus"><span data-lang="zh">7. 家庭组与更新</span><span data-lang="en">7. Family &amp; Updates</span></a>
+    <a href="#imaps"><span data-lang="zh">8. IMAP 客户端</span><span data-lang="en">8. IMAP Clients</span></a>
+    <a href="#antiban"><span data-lang="zh">9. 防封与风控护栏</span><span data-lang="en">9. Anti-Ban Guardrails</span></a>
   </nav>
 
   <section id="otp">
-    <h2>直接取码</h2>
-    <p>使用单邮箱 API Key，或访问后台签发的取件链接（含单邮箱 <code>icm_</code> 链接与项目专属 <code>icp_</code> 链接）。两种方式任选一种，不同时携带两种凭据。浏览器访问或刷新同样触发按需取件。</p>
-    <pre>curl -H "Authorization: Bearer MAILBOX_API_KEY" https://HOST/api/v1/otp
+    <h2><span data-lang="zh">1. 直接读取验证码</span><span data-lang="en">1. Fetch Verification Codes</span></h2>
+    <p data-lang="zh">有两种方式：用请求头传<strong>单邮箱 API Key</strong>，或直接打开后台复制的<strong>免登录取码链接</strong>（二选一即可）。访问时会自动检查新邮件。</p>
+    <p data-lang="en">Use either a <strong>Mailbox API Key</strong> in the header or a <strong>shareable link</strong> copied from the dashboard. Each request checks for new mail automatically.</p>
+    <pre data-lang="zh">curl -H "Authorization: Bearer MAILBOX_API_KEY" \
+  "https://HOST/api/v1/otp?latest=true&amp;wait_seconds=10"
 
-https://HOST/api/v1/otp?token=DERIVED_TOKEN
-https://HOST/api/v1/otp?token=PROJECT_OTP_TOKEN&amp;after=2026-10-14T07%3A00%3A00Z&amp;tag=chatgpt&amp;latest=true&amp;wait_seconds=10</pre>
-    <p>启用 <code>ICLOUD_API_OTP_RETURN_LATEST_ONLY=true</code>（或请求携带 <code>latest=true</code>）时，有记录时返回归属该邮箱的最新有效验证码：</p>
-    <pre>{"otp":"876543","time":"2026-10-14T15:00:00+08:00"}</pre>
-    <p>没有验证码时返回 <code>200 []</code>。未启用最新模式时返回最新优先的数组，最多 100 条；旧变量 <code>ICLOUD_API_OTP_RETURN_LAST_ONLY</code> 是兼容别名，同时配置以正式变量为准。时间使用部署时区，包含 UTC 偏移。可选过滤参数：<code>after</code>（RFC3339 时间）、<code>sender</code>（发件人域名/关键词）、<code>subject</code>/<code>keyword</code>（主题关键词）、<code>tag</code>/<code>to</code>（子地址标签）、<code>wait_seconds</code>（0–15 秒短等待）。项目专属 <code>icp_</code> 令牌自动叠加项目级发件人/主题过滤规则，并在项目解除共享或停用时独立失效，不影响同邮箱其他项目。</p>
-    <p>识别主题、纯文本与 HTML 可读文本中独立的六位 ASCII 数字。读取可重复，不消费验证码、不改变邮件已读状态。此接口可包含旧归档；需要区分本次任务的新码时，使用 Pool <code>code</code> 接口的 <code>after</code> 参数或本接口的 <code>after</code> 参数。</p>
-    <p class="note">收件地址先完整精确匹配已登记 alias；未命中时，才剥离本地段第一个 <code>+</code> 及其后 tag，保持域名不变，再精确匹配 root。合法 root+tag 邮件可通过 root 取件；未知 root、其他域名及点号近似地址不匹配。完整登记的 + 地址优先归属自身。</p>
+# 或直接使用后台导出的取码链接：
+https://HOST/api/v1/otp?token=DERIVED_TOKEN&amp;latest=true&amp;wait_seconds=10</pre>
+    <pre data-lang="en">curl -H "Authorization: Bearer MAILBOX_API_KEY" \
+  "https://HOST/api/v1/otp?latest=true&amp;wait_seconds=10"
+
+# Or open the shareable link copied from the dashboard:
+https://HOST/api/v1/otp?token=DERIVED_TOKEN&amp;latest=true&amp;wait_seconds=10</pre>
+    <p data-lang="zh">带 <code>latest=true</code> 时，直接返回最新一条验证码；暂时没收到则返回 <code>[]</code>：</p>
+    <p data-lang="en">With <code>latest=true</code>, it returns the latest code directly, or <code>[]</code> if none has arrived yet:</p>
+    <pre>{"otp":"876543","time":"2026-12-19T15:00:00+08:00"}</pre>
+    <p data-lang="zh">常用筛选参数：<code>wait_seconds</code>（最多等 0–15 秒，有新码立刻返回）、<code>after</code>（只看某个时间之后的新码，RFC3339 格式）、<code>sender</code>（发件人）、<code>keyword</code>（主题关键词）、<code>tag</code>（<code>+标签</code>子地址）。重复查询不会删除邮件或标记已读。</p>
+    <p data-lang="en">Useful filters: <code>wait_seconds</code> (0–15s wait), <code>after</code> (RFC3339 timestamp for fresh codes), <code>sender</code>, <code>keyword</code>, and <code>tag</code> (for <code>+tag</code> sub-addresses). Reading never deletes mail or marks it as read.</p>
   </section>
 
   <section id="inbox">
-    <h2>只读收件预览与最近 5 封邮件</h2>
-    <p>使用后台为单邮箱签发的专用只读查件分享令牌（用途隔离，不可用于取码或 OAuth），可安全预览该隐藏邮箱最近 5 封邮件的发件人、主题、识别出的验证码及清洗后的正文：</p>
+    <h2><span data-lang="zh">2. 网页查看最近 5 封邮件</span><span data-lang="en">2. Read-Only Web Inbox (Last 5 Emails)</span></h2>
+    <p data-lang="zh">在后台为邮箱生成一个「只读分享链接」后，发给其他人或自己在浏览器打开，就能直接看到最近 5 封邮件和提取出的验证码，无需登录后台，也无法修改任何设置：</p>
+    <p data-lang="en">Generate a read-only share link for any mailbox to view its last 5 messages and extracted codes in a browser without logging in:</p>
     <pre>https://HOST/inbox/view?token=INBOX_SHARE_TOKEN
-curl 'https://HOST/api/v1/inbox?token=INBOX_SHARE_TOKEN&amp;tag=chatgpt'</pre>
-    <p>网页视图默认在沙箱中隔离渲染邮件正文并拦截远程追踪图片；轮换单邮箱凭据或停用邮箱会立即使旧分享链接失效。</p>
+curl "https://HOST/api/v1/inbox?token=INBOX_SHARE_TOKEN"</pre>
+    <p class="note"><span data-lang="zh">重置该邮箱的密钥或停用邮箱后，旧的分享链接会立刻失效。</span><span data-lang="en">Rotating the mailbox key or disabling the mailbox invalidates old share links immediately.</span></p>
   </section>
 
   <section id="pool">
-    <h2>项目邮箱池</h2>
-    <p>项目接口使用 <code>Authorization: Bearer pool_PROJECT_KEY</code>。Pool Key 与单邮箱 Key 用途不同，租约仅在所属项目内可用。</p>
-    <pre>curl -X POST https://HOST/api/v1/pool/claim \
+    <h2><span data-lang="zh">3. 项目邮箱池（给程序自动领号）</span><span data-lang="en">3. Project Mailbox Pool (For Automation)</span></h2>
+    <p data-lang="zh">每个项目拥有独立的 <code>pool_PROJECT_KEY</code>，领到的邮箱在项目内互不串码。标准用法只要 3 步：<strong>领号 → 等验证码 → 确认已用（或释放）</strong>。</p>
+    <p data-lang="en">Each project gets its own <code>pool_PROJECT_KEY</code> so codes never mix. Standard flow in 3 steps: <strong>Claim → Fetch Code → Commit (or Release)</strong>.</p>
+    <pre data-lang="zh"># 1) 领 1 个可用邮箱（request_id 用来防重复领取）
+curl -X POST https://HOST/api/v1/pool/claim \
   -H "Authorization: Bearer pool_PROJECT_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"request_id":"task-20261014-0001","count":1,"ttl_seconds":1800}'</pre>
-    <p><code>request_id</code> 必填，8–128 位字母、数字、横线或下划线；<code>count</code> 为 1–50，默认 1；<code>ttl_seconds</code> 为 60–86400，默认 1800。领取前持久化编号和原参数。同项目、同编号、同参数返回原领取；参数变化返回 <code>409 IDEMPOTENCY_CONFLICT</code>。库存不足返回 <code>409 POOL_EMPTY</code>，整批不分配。</p>
-    <p>成功时 <code>data.leases</code> 中每项包含 <code>lease</code> 和仍有效的 <code>mailbox</code> 凭据包。取件可使用 <code>mailbox.code_path</code>。业务确认使用后提交 commit，避免尚未使用的领取到期回收。</p>
+  -d '{"request_id":"task-20261219-001","count":1,"ttl_seconds":1800}'
+
+# 2) 等待并读取验证码（最多等 15 秒）
+curl -H "Authorization: Bearer pool_PROJECT_KEY" \
+  "https://HOST/api/v1/pool/leases/LEASE_ID/code?wait_seconds=15"</pre>
+    <pre data-lang="en"># 1) Claim 1 available mailbox (request_id prevents duplicate claims)
+curl -X POST https://HOST/api/v1/pool/claim \
+  -H "Authorization: Bearer pool_PROJECT_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"request_id":"task-20261219-001","count":1,"ttl_seconds":1800}'
+
+# 2) Wait for and fetch the verification code (up to 15s)
+curl -H "Authorization: Bearer pool_PROJECT_KEY" \
+  "https://HOST/api/v1/pool/leases/LEASE_ID/code?wait_seconds=15"</pre>
     <div class="table-scroll"><table>
-      <thead><tr><th>方法与路径</th><th>用途</th></tr></thead><tbody>
-      <tr><td>GET /api/v1/pool/leases</td><td>列出本项目租约；支持 state、limit、offset。</td></tr>
-      <tr><td>GET /api/v1/pool/leases/LEASE_ID</td><td>读取租约；已关闭租约不再返回凭据。</td></tr>
-      <tr><td>POST /api/v1/pool/leases/LEASE_ID/commit</td><td>leased → used，持续保留分配；已使用根邮箱不会被新领取重新分配。</td></tr>
-      <tr><td>POST /api/v1/pool/leases/LEASE_ID/renew</td><td>发送 {"ttl_seconds":1800} 续期。</td></tr>
-      <tr><td>POST /api/v1/pool/leases/LEASE_ID/release</td><td>释放尚未确认使用的领取，轮换邮箱凭据。</td></tr>
-      </tbody></table></div>
-    <h3>本次任务取码与短等待</h3>
-    <pre>curl -H "Authorization: Bearer pool_PROJECT_KEY" \
-  'https://HOST/api/v1/pool/leases/LEASE_ID/code?after=2026-10-14T07%3A00%3A00Z&amp;wait_seconds=15'</pre>
-    <p>查询起点取领取时间与 after 中较晚者；after 使用 RFC3339，带 <code>+</code> 的时区偏移需 URL 编码。<code>wait_seconds</code> 为整数 0–15，默认 0。共享模式下新码到达立即返回；正常无新码到期返回 no_code。同 root 的 +tag 邮件聚合到根租约，子任务顺序由调用项目管理。</p>
-    <pre>{"data":{"success":true,"otp":"876543","time":"2026-10-14T07:00:30Z"}}
-{"data":{"success":false,"code":"no_code","retryable":true}}</pre>
-    <p>HTTP 超时比等待预算多留网络余量。每次检查和最终响应重新核验 Pool Key、项目、live lease 及主号/alias 状态。retiring、retired 或已关闭租约停止取码。</p>
+      <thead><tr><th><span data-lang="zh">接口</span><span data-lang="en">Endpoint</span></th><th><span data-lang="zh">做什么用</span><span data-lang="en">Purpose</span></th></tr></thead>
+      <tbody>
+        <tr><td><code>GET /api/v1/pool/leases</code></td><td><span data-lang="zh">查看当前项目已领取的邮箱列表</span><span data-lang="en">List mailboxes assigned to this project</span></td></tr>
+        <tr><td><code>POST /api/v1/pool/leases/LEASE_ID/commit</code></td><td><span data-lang="zh">确认正式使用，不再被超时回收</span><span data-lang="en">Confirm usage so it will not expire back to the pool</span></td></tr>
+        <tr><td><code>POST /api/v1/pool/leases/LEASE_ID/renew</code></td><td><span data-lang="zh">延长保留时间（传 <code>{"ttl_seconds":1800}</code>）</span><span data-lang="en">Extend hold time (send <code>{"ttl_seconds":1800}</code>)</span></td></tr>
+        <tr><td><code>POST /api/v1/pool/leases/LEASE_ID/release</code></td><td><span data-lang="zh">放弃未使用的邮箱，归还邮箱池并重置密钥</span><span data-lang="en">Return an unused mailbox to the pool and rotate its key</span></td></tr>
+      </tbody>
+    </table></div>
+    <p data-lang="zh">没收到新验证码时，取码接口会返回 <code>{"data":{"success":false,"code":"no_code","retryable":true}}</code>，按需继续轮询即可。</p>
+    <p data-lang="en">If no code has arrived yet, the code endpoint returns <code>{"data":{"success":false,"code":"no_code","retryable":true}}</code>; simply retry until your timeout.</p>
   </section>
 
   <section id="retirement">
-    <h2>已使用隐藏邮箱退役</h2>
-    <p>只删除指定项目已领取并已使用的真实隐藏邮箱；不删除 iCloud 主号，不扫描或删除其其他地址。此流程与旧管理批量删除接口独立。</p>
-    <p>ADMIN_PATH 为部署方提供的管理前缀。三个接口均要求管理员 Session 与原项目 Pool Key；POST 还要求同源 CSRF。这里不公开实际管理前缀。</p>
+    <h2><span data-lang="zh">4. 批量永久删除已用邮箱</span><span data-lang="en">4. Clean Up Used Mailboxes</span></h2>
+    <p data-lang="zh">如果你不再需要某个项目里已用完的隐藏邮箱，可以通过管理员批量接口将其从 Apple 端和本地一起删除（不会影响 Apple 主号和其他邮箱）：</p>
+    <p data-lang="en">Admins can permanently remove finished aliases from both Apple and local storage without affecting the Apple account or other mailboxes:</p>
     <pre>POST /ADMIN_PATH/api/v1/pool/aliases/batch
 GET  /ADMIN_PATH/api/v1/pool/aliases/batch/jobs/OPERATION_ID
 POST /ADMIN_PATH/api/v1/pool/aliases/batch/jobs/OPERATION_ID/reconcile</pre>
-    <pre>curl -X POST 'https://HOST/ADMIN_PATH/api/v1/pool/aliases/batch' \
-  -H 'Cookie: icloud_admin_session=ADMIN_SESSION' \
-  -H 'Origin: https://HOST' \
-  -H 'X-CSRF-Token: ADMIN_CSRF' \
-  -H 'Authorization: Bearer pool_PROJECT_KEY' \
-  -H 'Content-Type: application/json' \
-  -d '{"operation_id":"retire-20261014-0001","items":[{"alias_id":123,"lease_id":"LEASE_ID"}]}'</pre>
-    <p>operation_id 为 16–128 位 ASCII 字母、数字、横线或下划线；items 为 1–100 项。整批预检要求 alias/lease 精确对应、归属当前项目、为唯一 live lease 且状态 used；主号须启用、已认证，alias 须是已确认的真实隐藏邮箱。</p>
-    <p>受理返回 <code>202</code>，事务内将租约置为 retiring，关闭取码、renew、release 和再次 claim。Apple 确认成功后事务收口为 retired，删除本地 alias/pool_member，保留 lease 历史。明确失败恢复 used；远端结果未知或重启中断保持 retiring 与 review / interrupted。</p>
-    <p>同项目、同 operation_id、同顺序 items 重放原作业；内容或项目变化返回 <code>409 IDEMPOTENCY_CONFLICT</code>。GET 与原 POST 重放不重启副作用。GET 返回 200；缺失或其他项目工单返回 <code>404 NOT_FOUND</code>。</p>
-    <pre>{"data":{"operation_id":"retire-20261014-0001","status":"completed","total":1,"processed":1,
-  "items":[{"alias_id":123,"lease_id":"LEASE_ID","state":"retired","result_code":"","result_message":""}],
-  "created_at":"2026-10-14T07:00:00Z","updated_at":"2026-10-14T07:00:30Z"}}</pre>
-    <h3>核验外部退役与显式恢复</h3>
-    <p>向原工单 reconcile 路径 POST 完整原顺序 items 和明确的 resume 值：</p>
-    <pre>{"items":[{"alias_id":123,"lease_id":"LEASE_ID"}],"resume":false}</pre>
-    <p><code>resume=false</code> 仅读完整权威目录，可靠确认原地址不存在时本地收口；仍存在保持 review，逐项码 APPLE_ALIAS_STILL_PRESENT。<code>resume=true</code> 明确授权对目录确认仍存在的原目标继续删除。目录未知保持 review，不盲目重放。成功受理返回 202。</p>
-    <p>核验在途时，同 resume 返回当前快照，不同 resume 返回 <code>409 RETIREMENT_ACTION_CONFLICT</code>。一轮结束后再 POST 可开启下一轮核验；响应丢失先 GET 再决定。逐项常见码：APPLE_RATE_LIMITED、APPLE_UPSTREAM_ERROR、APPLE_DELETE_UNCERTAIN、JOB_INTERRUPTED。响应只含工单、alias/lease 状态和稳定错误码，不返回密钥、Cookie 或邮件。</p>
-  </section>
-
-  <section id="receiving">
-    <h2>按需收件与退役并行</h2>
-    <p>IMAP 增量批次将匹配正文合并为一次 UID FETCH，服务默认每批最多处理 128 条 UID，失败不推进游标；不支持批量正文读取的服务器使用逐封回退。网页正文重建版仅在 Message-ID、旧文件校验和及来源标记核验一致时升级为完整 MIME，保留归档身份与取码记录。</p>
-    <p>默认按需接收。共享模式同主号复用一条 IDLE 通知连接及一条串行读取连接；无有效取件 10 分钟后休眠。取件需求到达且观察超过 5 秒时补查；正常增量按持久化 UID 继续。冷启动或久未同步按服务端日期筛选定位时间窗口，正文限最近 15 分钟，不截断为最后 128 封。待处理时间边界与游标同事务保存，分页及重启继续原窗口；旧 IMAP 服务器可能返回较多日期匹配的 UID 元数据。这些是调度规则，并非投递时延承诺。</p>
-    <p class="note">同主号的 Apple 退役与 IMAP 网络读取可并行。Apple 管理与 IMAP 读取各自按主号串行；保存时用本地事务核验账户配置及每个邮箱身份。退役一个 alias 不再丢弃其他 alias 的整批结果，新加入但未参与本批的地址不会被误标为已同步。</p>
-    <p>IMAP 密码、服务器、用户名、主号启停或收件通道变化使旧观察失效，包括停用后重启、配置切换后切回。retiring 租约立即停止 Pool 取码，其他邮箱继续收件。归档与 UID 同事务提交，未提交批次不推进游标。</p>
-    <p>public IMAPS 仅读本地归档。上游 iCloud IMAP 使用主号配置的 <code>imap.mail.me.com:993</code>、TLS 和 Apple App 专用密码；它与网关签发的单邮箱 IMAP 密码是两套凭据。Apple Account 登录供隐藏邮箱管理使用，重新登录不会替换 IMAP App 专用密码。</p>
+    <p data-lang="zh">提交后返回 <code>202</code> 和任务编号，随时用 <code>GET</code> 查看进度；若网络波动导致部分状态不确定，调用 <code>reconcile</code> 核对实际结果。</p>
+    <p data-lang="en">Returns <code>202</code> with a job ID. Poll <code>GET</code> for progress, or call <code>reconcile</code> if a network hiccup left any item uncertain.</p>
   </section>
 
   <section id="limits">
-    <h2>限流、空结果与重试</h2>
-    <p>同 root 的链接、Bearer Key 与 Pool code 共用容量 2 的令牌桶，每 2 秒恢复 1 次。额度内的并发读者共享同步，普通读取与 Pool 长等待可共存；结束不追加冷却。被拦截刷新不扣额度、不重置恢复时间。旧非共享模式保留独占和完成后 2 秒冷却。</p>
+    <h2><span data-lang="zh">5. 常见返回结果怎么处理</span><span data-lang="en">5. Common Responses</span></h2>
     <div class="table-scroll"><table>
-      <thead><tr><th>响应</th><th>处理方式</th></tr></thead><tbody>
-      <tr><td>200 [] / no_code</td><td>正常读取完成，暂时无符合条件的新码；按任务 deadline 继续等待。</td></tr>
-      <tr><td>429 RATE_LIMITED</td><td>按 Retry-After 秒数或 X-Retry-After-Ms 毫秒数重试，不叠加同 root 的多个长等待。</td></tr>
-      <tr><td>503 SYNC_UNAVAILABLE</td><td>本次同步未完成或上游异常；按 Retry-After 与总 deadline 重试，区别于空结果。</td></tr>
-      <tr><td>503 PICKUP_BUSY</td><td>取件容量不足、队满或排队超时；按 Retry-After 重试，并发本身不返回 429。</td></tr>
-      <tr><td>409 LEASE_CLOSED</td><td>租约关闭、到期或退役，停止该租约取件。</td></tr>
-      <tr><td>401 INVALID_API_KEY / INVALID_POOL_KEY</td><td>核对凭据类型、有效性及轮换状态。</td></tr>
-      </tbody></table></div>
-    <p>X-RateLimit-Reason 区分 mailbox_rate、mailbox_cooldown、global_queue、wait_queue、wait_concurrency、global_concurrency、mailbox_capacity；旧非共享路径还可能返回 mailbox_inflight、account_concurrency、global_rate。在途完成时间未知时，只提供建议复查间隔。</p>
-    <p>共享入口取消每主号 64 与每秒 100 次限制；全站允许 512 个在途、入口总计最多 1024 个请求（含排队），排队预算 2 秒。Pool 长等待最多 384 个在途、总计最多 640 个（含排队），为普通读取预留容量。上游仍共享连接并受全局并发及最短 2 秒启动间隔约束。其他 Pool 路由保留每 IP 每分钟 300 次通用额度。容量按服务进程计数。</p>
-    <p>Apple 创建/删除限流与取件桶独立。退役沿用每主号串行、已有批量并发预算及 Apple Retry-After；未知结果先核验原工单。</p>
+      <thead><tr><th><span data-lang="zh">状态码 / 返回</span><span data-lang="en">Response</span></th><th><span data-lang="zh">含义与建议</span><span data-lang="en">Meaning &amp; Action</span></th></tr></thead>
+      <tbody>
+        <tr><td><code>200 []</code> / <code>no_code</code></td><td><span data-lang="zh">正常，暂时还没收到新验证码，稍后再查</span><span data-lang="en">Normal; no new code yet. Check again shortly.</span></td></tr>
+        <tr><td><code>409 POOL_EMPTY</code></td><td><span data-lang="zh">邮箱池空闲数量不够，先补充邮箱或稍后重试</span><span data-lang="en">Not enough free mailboxes in the pool.</span></td></tr>
+        <tr><td><code>409 LEASE_CLOSED</code></td><td><span data-lang="zh">该分配已结束或邮箱已删除，请停止继续取码</span><span data-lang="en">Assignment ended or mailbox removed; stop polling.</span></td></tr>
+        <tr><td><code>429 RATE_LIMITED</code></td><td><span data-lang="zh">请求太频繁，按响应头 <code>Retry-After</code> 秒数等待后重试</span><span data-lang="en">Too many requests; wait <code>Retry-After</code> seconds.</span></td></tr>
+        <tr><td><code>503 SYNC_UNAVAILABLE</code> / <code>PICKUP_BUSY</code></td><td><span data-lang="zh">上游收信暂时繁忙或波动，稍等几秒重试即可</span><span data-lang="en">Temporary mail sync hiccup or busy queue; retry shortly.</span></td></tr>
+        <tr><td><code>401 INVALID_*_KEY</code></td><td><span data-lang="zh">密钥错误、类型用错或已被重置</span><span data-lang="en">Invalid, mismatched, or rotated API key.</span></td></tr>
+      </tbody>
+    </table></div>
+    <p class="note"><span data-lang="zh">默认按需收信：有人查验证码或看邮件时才会连上游拉取，平时自动休眠省资源；短时间高频刷新会直接返回本地最新结果，不会卡死。</span><span data-lang="en">Mail sync runs on demand when someone checks for codes or opens the inbox, and goes idle when unused. Rapid refreshes safely serve recent cached results.</span></p>
   </section>
 
   <section id="creation">
-    <h2>自动创建与通道恢复</h2>
-    <p>手动与批量创建按实际使用的通道确认原候选，已知来自新通道的待确认项不会阻塞旧通道；来源不明的候选继续先核验。同通道不重复生成，容量、身份和转发目标检查保持。</p>
-    <p>自动创建需在后台主动开启。新通道与旧通道均正常时，每主号每小时最多安排新通道 19 次、旧通道 4 次，共 23 次尝试。</p>
-    <p>新通道过期或退出、旧通道仍正常时，保留计划，分散执行旧通道每小时最多 5 次。新通道重新登录后，后续时间槽自动恢复 19＋4，无需重新开启计划。模式切换和重启均不清空滚动额度或 Apple 冷却。</p>
-    <p>新通道创建、候选完成或详情读取被限流时，只冷却该通道，旧通道按原时间槽与独立额度继续。候选来源及完成 ID 持久保存，取得 ID 后只读取原详情；重复调度不会延长冷却，Apple 更长的 Retry-After 继续生效。目录暂时遗漏地址时可用原 ID 的详情精确核验；结果未知保留候选，历史来源不明项继续先核验原地址。公共会话或目录请求本身被限流时，仍暂停主号计划。</p>
-    <p>旧通道目录失效时暂停远端创建，保留已开启计划；重新登录后继续。创建依赖旧通道目录确认归属和结果，新通道登录态仍需配合目录确认。手动关闭的计划保持关闭，历史关闭项不会在升级时批量重开。</p>
-    <p class="note">次数是本地尝试上限，实际成功数仍取决于 Apple 响应、Retry-After、库存与容量。待确认地址继续核验原候选，未知结果不重复生成。此规则不承诺 Apple 会话长期有效。</p>
+    <h2><span data-lang="zh">6. 自动创建邮箱与账号保活</span><span data-lang="en">6. Auto Creation &amp; Keep-Alive</span></h2>
+    <p data-lang="zh">开启自动创建后，系统会自动控制节奏以减少触发 Apple 冷却：<strong>虚拟设备 + 网页都正常</strong>时，稳态下每账号每小时最多尝试约 <strong>23 个</strong>（新绑定设备会先经过冷启动预热，详见第 9 节）；仅网页模式正常时自动降为约 <strong>5 个/小时</strong>，设备恢复后自动提速。</p>
+    <p data-lang="en">When auto-creation is enabled, the scheduler paces requests automatically: up to <strong>~23/hour</strong> per account at steady state when both Virtual Device and Web modes are ready (newly linked devices warm up first; see Section 9), or <strong>~5/hour</strong> in Web-only mode, recovering automatically once device login is back.</p>
+    <p data-lang="zh">开启保活后，后台每 6.5–7 小时自动续期并自动同意受信任设备登录弹窗。<strong>停用账号</strong>会自动停止业务同步与报错；其中已成功绑定虚拟设备的停用号仍保留验证码接收能力，方便你随时在手机登录验证。</p>
+    <p data-lang="en">Background keep-alive renews sessions every 6.5–7 hours and auto-approves trusted-device sign-in prompts. <strong>Disabled accounts</strong> pause all sync and alerts; if already linked to a virtual device, they still stay ready for 2FA prompts.</p>
   </section>
 
-  <section id="auto-login">
-    <h2>自动保活与过期重登</h2>
-    <p>在添加主号或编辑收件凭据时，可开启自动保活服务，填写 Apple 登录密码、双重验证接码链接及账户区域。默认关闭，只有启用的 iCloud 主号且主动打开该开关，才会自动重新登录新旧通道。</p>
-    <p>按明确会话失效、已知过期时间和配置变更触发，不每 30 秒扫描哪些通道需要重登。普通 429、创建配额和临时网络故障不会作为新重登理由；失败后间隔重试，遵守 Apple 的等待要求，重复事件不重置退避。密码错误或账户待办会暂停自动尝试，人工登录优先。</p>
-    <p>密码和接码链接加密保存、不回显，验证码不持久化。接码链接须能返回该主号的新验证码；关闭开关不强制填写凭据，编辑留空保留已存值。保持退出前请先关闭自动保活，否则退出事件仍可触发自动重新登录。</p>
-    <p class="note">这是过期后重新登录的补充，不表示新通道永久在线。Apple 管理连接与 IMAP App 专用密码独立，自动重登不会替换收件密码。备份和升级时保留数据库与原密钥。</p>
+  <section id="family-plus">
+    <h2><span data-lang="zh">7. 家庭共享、iCloud+ 与后台版本更新</span><span data-lang="en">7. Family Sharing, iCloud+ &amp; Updates</span></h2>
+    <p data-lang="zh">账号列表支持按「主号 + 子号」折叠查看，并在账号前标注地区和角色。日常运行不会频繁检测商店状态，仅在主号兑换礼品卡、开通 iCloud+ 或管理家庭组时按需连接。</p>
+    <p data-lang="en">The account list groups organizers and members in a collapsible tree with leading region and role badges. Store sessions connect only when needed (gift-card redemption, iCloud+ activation, or family changes).</p>
+    <p data-lang="zh">在管理后台「运行监测 → 系统版本」中可随时检查新版本，并支持保存自定义 HTTPS 更新源地址（清空即恢复默认官方地址）：</p>
+    <p data-lang="en">Check for updates or save a custom HTTPS update remote in <strong>Monitoring → System Version</strong> (leave blank to restore default):</p>
+    <pre>GET  /ADMIN_PATH/api/v1/system/version
+POST /ADMIN_PATH/api/v1/system/version/check
+PUT  /ADMIN_PATH/api/v1/system/version/config
+POST /ADMIN_PATH/api/v1/system/version/update</pre>
   </section>
 
   <section id="imaps">
-    <h2>只读 IMAPS 与 OAuth</h2>
-    <p>连接部署方提供的 public IMAPS 主机与端口，用户名为登记的隐藏邮箱，密码为网关签发的单邮箱 IMAP 密码。仅提供只读 INBOX，支持 LIST、STATUS、SELECT/EXAMINE、SEARCH、FETCH、UID FETCH 与 IDLE。</p>
-    <p>用 client ID 与 refresh token 换取一小时有效的 XOAUTH2 令牌：</p>
+    <h2><span data-lang="zh">8. 用邮箱客户端收取（只读 IMAPS）</span><span data-lang="en">8. Connect Mail Apps (Read-Only IMAPS)</span></h2>
+    <p data-lang="zh">支持标准 IMAP 客户端（如 Thunderbird、Apple Mail 等）只读收信：账号填隐藏邮箱地址，密码填后台为该邮箱生成的独立 IMAP 密码（与 Apple 原密码分开，互不影响）。也支持用刷新令牌换取 1 小时有效的 OAuth2 访问令牌：</p>
+    <p data-lang="en">Connect any standard IMAP client (read-only INBOX) using the alias email as username and the mailbox's generated IMAP password. OAuth2 token exchange is also supported:</p>
     <pre>curl -X POST https://HOST/oauth2/v2.0/token \
   -H "Content-Type: application/x-www-form-urlencoded" \
   --data-urlencode "grant_type=refresh_token" \
   --data-urlencode "client_id=CLIENT_ID" \
   --data-urlencode "refresh_token=REFRESH_TOKEN"</pre>
-    <pre>{"access_token":"ACCESS_TOKEN","token_type":"Bearer","expires_in":3600}</pre>
-    <p>轮换邮箱凭据会同时使旧 API Key、链接、IMAP 密码及 OAuth 凭据失效。领取与回收通过事务和唯一 live lease 约束防止重复分配；used 租约保留，退休后的历史 lease 可有空 alias_id。</p>
   </section>
-  <footer>文档由网关内置提供，资源全部本地化，无外部脚本或字体请求。旧版 latest/recent 维持原合同，recent 消费语义与上文可重复读取的 OTP / Pool code 不同。</footer>
+
+  <section id="antiban">
+    <h2><span data-lang="zh">9. 账号防封与风控护栏</span><span data-lang="en">9. Account Anti-Ban &amp; Safety Guardrails</span></h2>
+    <p class="note"><span data-lang="zh"><strong>默认不拦现有直连号：</strong>「严格独立代理隔离」「跨区出口阻断」「机房 IP 阻断」三项拦截开关默认均为<strong>关闭</strong>，升级后未配代理的直连账号照常运行；待配齐静态住宅 / ISP 代理并在后台确认无误后，再按需开启。</span><span data-lang="en"><strong>Direct accounts are not blocked by default:</strong> <strong>Strict Dedicated Proxy Isolation</strong>, <strong>Cross-Region Blocking</strong>, and <strong>Datacenter IP Blocking</strong> are all <strong>off by default</strong>, so existing direct accounts keep working after upgrades. Turn them on only after assigning and verifying static residential or ISP proxies.</span></p>
+    <ul>
+      <li><span data-lang="zh"><strong>每号独立虚拟设备 + 两跳链式代理与防直连围栏：</strong>添加账号时自动分配专属虚拟 Mac 身份与原生指纹隔离；支持「前置中转 + 落地出口」两跳链式代理，已配代理的账号自动启用网络围栏，代理异常直接报错中止，绝不偷偷回退服务器直连 IP。</span><span data-lang="en"><strong>Dedicated Virtual Device, 2-Hop Chain Proxy &amp; Anti-Leak Fence:</strong> Each account automatically gets its own virtual Mac identity and native fingerprint isolation. Proxied accounts support 2-hop chaining (upstream relay + exit proxy) with an automatic anti-direct-leak fence that fails closed on proxy errors and never falls back to the host server IP.</span></li>
+      <li><span data-lang="zh"><strong>五维出口体检与新号冷启动预热：</strong>测试或绑定代理时自动体检出口 IP、国家/城市、时区、ASN 运营商与网络类型（住宅/宽带/机房）并校准时区；新绑定账号的后台自动创建按 0–24h（约 4 个/时）→ 1–3 天（约 12 个/时）→ 3 天后满速平滑爬坡，支持后台一键豁免，且<strong>手动创建别名始终完全豁免限速</strong>。</span><span data-lang="en"><strong>5D Exit Checkup &amp; New-Account Warmup:</strong> Testing or binding a proxy checks exit IP, country/city, timezone, ASN/carrier, and IP type (residential/ISP/datacenter) and aligns timezone automatically. Background auto-creation for newly linked accounts ramps smoothly across 0–24h (~4/h) → 1–3d (~12/h) → 3d+ full speed, supports one-click dashboard exemption, and <strong>manual alias creation is always completely exempt</strong>.</span></li>
+      <li><span data-lang="zh"><strong>持久化级联熔断、家庭组防连坐观察冷却与全局急停：</strong>共享出口多号连续触发风控时自动熔断冷却，状态持久化到数据库、重启不丢；后台「防连坐风险图谱」直观展示共享出口、<code>/24</code> 网段密度、异常重注册与家庭组波及半径（受影响家庭组自动进入观察冷却）；突发异常可一键开启<strong>全局急停（Panic Stop）</strong>暂停全部写操作与自动创建，已入库验证码与只读查信仍可正常使用。</span><span data-lang="en"><strong>Persisted Cascade Breakers, Family Contagion Cooldown &amp; Global Panic Stop:</strong> Shared exits automatically enter cooldown when multiple accounts hit risk errors, and breaker states persist in the database across restarts. The <strong>Contagion Risk Graph</strong> visualizes shared exits, <code>/24</code> subnet clusters, abnormal device reprovisions, and family blast radius (placing affected family groups into observation cooldown). In an emergency, one-click <strong>Global Panic Stop</strong> pauses all writes and auto-creation while keeping stored OTPs and read-only inbox access available.</span></li>
+    </ul>
+
+    <h3><span data-lang="zh">常用管理接口速查</span><span data-lang="en">Admin API Quick Reference</span></h3>
+    <div class="table-scroll"><table>
+      <thead><tr><th><span data-lang="zh">接口</span><span data-lang="en">Endpoint</span></th><th><span data-lang="zh">用途说明</span><span data-lang="en">Purpose</span></th></tr></thead>
+      <tbody>
+        <tr><td><code>GET /ADMIN_PATH/api/v1/system/antiban</code></td><td><span data-lang="zh">查看当前防封策略、TLS 模式、全局急停状态与出口熔断概览</span><span data-lang="en">View current anti-ban policy, active TLS profile, Panic Stop state, and active circuit breakers</span></td></tr>
+        <tr><td><code>PUT /ADMIN_PATH/api/v1/system/antiban/policy</code></td><td><span data-lang="zh">调整防封护栏开关、预热爬坡参数、熔断阈值或启停全局急停</span><span data-lang="en">Update guardrail switches, warmup ramp limits, breaker thresholds, or toggle Global Panic Stop</span></td></tr>
+        <tr><td><code>GET /ADMIN_PATH/api/v1/system/antiban/risk-graph</code></td><td><span data-lang="zh">拉取防连坐风险图谱（共享出口 / <code>/24</code> 网段、GeoIP 错配、异常重注册、家庭组波及半径）</span><span data-lang="en">Fetch the contagion risk graph (shared exits / <code>/24</code> subnets, GeoIP mismatches, abnormal reprovisions, family blast radius)</span></td></tr>
+        <tr><td><code>POST /ADMIN_PATH/api/v1/accounts/:id/warmup/exempt</code></td><td><span data-lang="zh">为指定账号一键豁免或恢复新号冷启动预热限速</span><span data-lang="en">Exempt a specific account from warmup throttling or restore warmup</span></td></tr>
+        <tr><td><code>POST /ADMIN_PATH/api/v1/accounts/proxy-test</code></td><td><span data-lang="zh">测试代理连通性并执行五维出口体检（国家、时区、ASN、网络类型）</span><span data-lang="en">Test proxy connectivity and run the 5D exit checkup (country, timezone, ASN, IP type)</span></td></tr>
+      </tbody>
+    </table></div>
+
+    <h3><span data-lang="zh">运维开关速查</span><span data-lang="en">Operations Switch</span></h3>
+    <div class="table-scroll"><table>
+      <thead><tr><th><span data-lang="zh">环境变量</span><span data-lang="en">Env Variable</span></th><th><span data-lang="zh">默认值与说明</span><span data-lang="en">Default &amp; Usage</span></th></tr></thead>
+      <tbody>
+        <tr><td><code>ICLOUD_API_APPLE_TLS_PROFILE</code></td><td><span data-lang="zh">默认 <code>apple_safari</code>（对敏感 Apple 端点模拟 Safari / NSURLSession TLS 指纹）；仅在排查特殊代理或网络握手异常时设为 <code>stdlib</code> 回退标准 Go TLS 并重启服务。</span><span data-lang="en">Default <code>apple_safari</code> (mimics Safari / NSURLSession TLS on sensitive Apple endpoints). Set to <code>stdlib</code> and restart only when troubleshooting proxy or network TLS handshake issues.</span></td></tr>
+      </tbody>
+    </table></div>
+    <p data-lang="zh">更多细项配置与 Sidecar 并发调优见仓库 <code>docs/ANTI-BAN-GUIDE.md</code>。</p>
+    <p data-lang="en">See <code>docs/ANTI-BAN-GUIDE.en.md</code> in the repository for full details and Sidecar concurrency tuning.</p>
+  </section>
+
+  <footer>
+    <span data-lang="zh">本页由服务本地内置提供，无外部脚本依赖。更完整的字段与高级规则请查阅仓库 <code>docs/</code> 目录 · 官方社区：<a href="https://qm.qq.com/q/6KWBNKKDEk" target="_blank" rel="noopener noreferrer">QQ 群 1105888476</a> · <a href="https://t.me/+gvFwlbwqkCo2YWI1" target="_blank" rel="noopener noreferrer">Telegram 群</a></span>
+    <span data-lang="en">Served locally with zero external dependencies. See the repository <code>docs/</code> folder for full technical references · Community: <a href="https://qm.qq.com/q/6KWBNKKDEk" target="_blank" rel="noopener noreferrer">QQ Group 1105888476</a> · <a href="https://t.me/+gvFwlbwqkCo2YWI1" target="_blank" rel="noopener noreferrer">Telegram Group</a></span>
+  </footer>
 </body>
 </html>

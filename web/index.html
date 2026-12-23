@@ -5,8 +5,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="color-scheme" content="light dark">
-    <script defer src="%BASE_URL%assets/theme-init-v1.js"></script>
-    <script defer src="%BASE_URL%assets/startup-recovery-v1.js"></script>
+    <script defer src="%BASE_URL%assets/theme-init-v2.js"></script>
+    <script defer src="%BASE_URL%assets/startup-recovery-v2.js"></script>
     <style>
       .startup-shell{min-height:80vh;display:grid;place-content:center;gap:16px;padding:24px;text-align:center;font:15px/1.6 system-ui,sans-serif;color:#4b5260}
       .dark .startup-shell{color:#c3c7ce}.startup-shell p{margin:0}.startup-shell button{justify-self:center;padding:10px 20px;border:1px solid #88909d;border-radius:12px;background:transparent;color:inherit;font:inherit;cursor:pointer}.startup-shell [hidden]{display:none}
@@ -15,8 +15,8 @@
     <title>iCloud 隐私邮箱</title>
   </head>
   <body>
-    <div id="app"><div class="startup-shell" role="status"><p id="startup-message">正在加载控制面板…</p><button id="startup-reload" type="button" hidden>重新加载</button><noscript>请启用浏览器 JavaScript 后刷新页面。</noscript></div></div>
-    <div id="resource-recovery" class="resource-recovery" role="alert" hidden>页面资源加载失败，请重新加载后继续。<button id="resource-reload" type="button">重新加载</button></div>
+    <div id="app"><div class="startup-shell" role="status"><p id="startup-message">正在加载控制面板…</p><button id="startup-reload" type="button" hidden>重新加载</button><noscript>请启用浏览器 JavaScript 后刷新页面。 / Please enable JavaScript and refresh the page.</noscript></div></div>
+    <div id="resource-recovery" class="resource-recovery" role="alert" hidden><span id="resource-recovery-text">页面资源加载失败，请重新加载后继续。</span><button id="resource-reload" type="button">重新加载</button><button id="resource-dismiss" type="button">关闭</button></div>
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>

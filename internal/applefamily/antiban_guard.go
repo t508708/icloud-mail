@@ -1,0 +1,1322 @@
+package applefamily
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"icloud-api/internal/apple"
+	"icloud-api/internal/applenative"
+	"icloud-api/internal/domain"
+	"icloud-api/internal/netproxy"
+	"icloud-api/internal/store"
+)
+
+var (
+	ErrAntiBanPanicStop          = errors.New("ANTIBAN_PANIC_STOP")
+	ErrAccountRiskFrozen         = errors.New("ACCOUNT_RISK_FROZEN")
+	ErrDedicatedProxyRequired    = errors.New("DEDICATED_PROXY_REQUIRED")
+	ErrFamilyRiskObserveCooldown = errors.New("FAMILY_RISK_OBSERVE_COOLDOWN")
+)
+
+const (
+	antiBanPolicyCacheTTL             = 3 * time.Second
+	antiBanAccountSilence             = 72 * time.Hour
+	antiBanFamilyObserveCooldownDur   = 6 * time.Hour
+	antiBanPaceMaxJitterMs            = 250
+	antiBanPaceLegacyThresholdMs      = 1500
+	defaultEgressCrossAccountPaceMs   = 4000
+	defaultEgressCrossAccountJitterMs = 2500
+	maxTrackedEgressPaceEntries       = 2048
+	maxConcurrentSensitiveOpEventLog  = 16
+
+	diagUnsupportedDeviceHTTP = "DELEGATE_HTTP_409_ICLOUD_UNSUPPORTED_DEVICE"
+	diagUnsupportedDeviceErr  = "DELEGATE_ERR_ICLOUD_UNSUPPORTED_DEVICE"
+)
+
+// FamilyRiskObservation 描述某家庭成员触发冻结/锁定风控后，同家庭组关联账号的观察冷却状态。
+type FamilyRiskObservation struct {
+	TriggerAccountID  int64     `json:"trigger_account_id"`
+	FamilyID          string    `json:"family_id,omitempty"`
+	MemberAccountIDs  []int64   `json:"member_account_ids,omitempty"`
+	TriggerState      string    `json:"trigger_state"`
+	ReasonCode        string    `json:"reason_code"`
+	EgressFingerprint string    `json:"egress_fingerprint"`
+	Region            string    `json:"region,omitempty"`
+	ObserveUntil      time.Time `json:"observe_until"`
+	RecordedAt        time.Time `json:"recorded_at"`
+}
+
+// FamilyRiskCooldownObserver 在家庭组成员触发冻结/锁定风控时接收同组观察冷却事件。
+type FamilyRiskCooldownObserver func(ctx context.Context, obs FamilyRiskObservation)
+
+type familyRiskPeerRepository interface {
+	ListFamilyGroupAccountIDs(ctx context.Context, accountID int64) (familyID string, memberAccountIDs []int64, err error)
+}
+
+type familyObservationReplayRepository interface {
+	ListLatestFamilyObservationEvents(ctx context.Context, since time.Time) ([]domain.AccountAntiBanEvent, error)
+}
+
+type antiBanEventWriter interface {
+	RecordAccountAntiBanEvent(ctx context.Context, event domain.AccountAntiBanEvent) error
+}
+
+type egressPaceRecord struct {
+	at        time.Time
+	accountID int64
+}
+
+type egressPersistLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type AntiBanOverview struct {
+	Policy                   domain.AntiBanPolicy      `json:"policy"`
+	ActiveBreakers           []EgressSnapshot          `json:"active_breakers"`
+	FrozenAccounts           []domain.AccountRiskState `json:"frozen_accounts"`
+	DirectSharedAccountCount int                       `json:"direct_shared_account_count"`
+	Protections              map[string]bool           `json:"protections"`
+	RiskGraph                domain.AntiBanRiskGraph   `json:"risk_graph"`
+	TLSProfile               string                    `json:"tls_profile"`
+}
+
+type antiBanRepository interface {
+	GetAntiBanPolicy(context.Context) (domain.AntiBanPolicy, error)
+	SaveAntiBanPolicy(context.Context, domain.AntiBanPolicy, string) error
+	GetAccountRiskState(context.Context, int64) (domain.AccountRiskState, error)
+	UpsertAccountRiskState(context.Context, domain.AccountRiskState) error
+	ClearAccountRiskState(context.Context, int64) error
+	ListFrozenAccountRiskStates(context.Context, time.Time) ([]domain.AccountRiskState, error)
+}
+
+type antiBanDirectCountRepository interface {
+	CountDirectSharedAccounts(context.Context) (int, error)
+}
+
+type egressBreakerStateRepository interface {
+	SaveEgressBreakerState(ctx context.Context, state domain.EgressBreakerPersistedState) error
+	DeleteEgressBreakerState(ctx context.Context, egressKey string) error
+	ListEgressBreakerStates(ctx context.Context) ([]domain.EgressBreakerPersistedState, error)
+}
+
+type antiBanEventRepository interface {
+	antiBanEventWriter
+	CountAccountAntiBanEventsSince(ctx context.Context, accountID int64, kind string, since time.Time) (int, error)
+	ListAccountAntiBanEventsSince(ctx context.Context, kind string, since time.Time) ([]domain.AccountAntiBanEvent, error)
+}
+
+type antiBanGuardState struct {
+	mu                    sync.Mutex
+	policyCached          bool
+	policy                domain.AntiBanPolicy
+	policyLoadedAt        time.Time
+	lastSensitiveOp       map[int64]time.Time
+	lastEgressSensitiveOp map[string]egressPaceRecord
+	egressPaceConfigured  bool
+	egressPaceBaseMs      int
+	egressPaceMaxJitterMs int
+	randIntn              func(int) int
+	proxyTimezoneResolver func(context.Context, int64) string
+	familyGroupResolver   func(context.Context, int64) (string, []int64, error)
+	familyRiskObserver    FamilyRiskCooldownObserver
+	accountRiskWake       func(int64)
+	familyObservationMu   sync.Mutex
+	familyObservations    map[int64]FamilyRiskObservation
+	familyObserveRestored bool
+	familyObserveDur      time.Duration
+	breakerPersistBound   bool
+	breakerRestored       bool
+	breakerPersistLocks   map[string]*egressPersistLock
+	sensitiveOpEventSem   chan struct{}
+	reprovisionBound      bool
+	proxyGeoEndpoints     []string
+	proxyGeoFetcher       proxyGeoFetcher
+	proxyDNSFetcher       proxyGeoFetcher
+	proxyGeoGen           map[int64]uint64
+	proxyGeoInFlight      map[int64]uint64
+}
+
+func (s *Service) clock() time.Time {
+	if s != nil && s.now != nil {
+		return s.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Service) attachEgressBreakerPersistence() {
+	if s == nil || s.breaker == nil || s.repo == nil {
+		return
+	}
+	repo, ok := s.repo.(egressBreakerStateRepository)
+	if !ok {
+		return
+	}
+	s.antiBan.mu.Lock()
+	if s.antiBan.breakerPersistBound {
+		s.antiBan.mu.Unlock()
+		return
+	}
+	s.antiBan.breakerPersistBound = true
+	s.antiBan.mu.Unlock()
+
+	breaker := s.breaker
+	breaker.SetOnSequencedStateChange(func(_ context.Context, key string, seq uint64, stateJSON string, openUntil *time.Time, trippedByRisk bool, affectedCount int) {
+		if !breaker.isLatestPersistSequence(key, seq) {
+			return
+		}
+		var openCopy *time.Time
+		if openUntil != nil && !openUntil.IsZero() {
+			t := openUntil.UTC()
+			openCopy = &t
+		}
+		updatedAt := s.clock()
+		shouldDelete := isEmptyPersistedEgressState(stateJSON, openCopy, trippedByRisk, affectedCount)
+
+		s.antiBan.mu.Lock()
+		if s.antiBan.breakerPersistLocks == nil {
+			s.antiBan.breakerPersistLocks = make(map[string]*egressPersistLock)
+		}
+		keyMu := s.antiBan.breakerPersistLocks[key]
+		if keyMu == nil {
+			keyMu = &egressPersistLock{}
+			s.antiBan.breakerPersistLocks[key] = keyMu
+		}
+		keyMu.refs++
+		s.antiBan.mu.Unlock()
+
+		// 非阻塞异步落库并带独立超时，绝不阻塞主请求路径。
+		go func() {
+			keyMu.mu.Lock()
+			defer func() {
+				keyMu.mu.Unlock()
+				s.antiBan.mu.Lock()
+				keyMu.refs--
+				if keyMu.refs == 0 {
+					delete(s.antiBan.breakerPersistLocks, key)
+				}
+				s.antiBan.mu.Unlock()
+			}()
+			if !breaker.isLatestPersistSequence(key, seq) {
+				return
+			}
+
+			writeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if shouldDelete {
+				if err := repo.DeleteEgressBreakerState(writeCtx, key); err != nil {
+					slog.WarnContext(writeCtx, "egress_breaker_state_delete_failed",
+						slog.String("egress_key", key),
+						slog.String("error", err.Error()))
+				}
+				return
+			}
+			if err := repo.SaveEgressBreakerState(writeCtx, domain.EgressBreakerPersistedState{
+				EgressKey:            key,
+				StateJSON:            stateJSON,
+				OpenUntil:            openCopy,
+				TrippedByRisk:        trippedByRisk,
+				AffectedAccountCount: affectedCount,
+				UpdatedAt:            updatedAt,
+			}); err != nil {
+				slog.WarnContext(writeCtx, "egress_breaker_state_save_failed",
+					slog.String("egress_key", key),
+					slog.String("error", err.Error()))
+			}
+		}()
+	})
+}
+
+func isEmptyPersistedEgressState(stateJSON string, openUntil *time.Time, trippedByRisk bool, affectedCount int) bool {
+	if openUntil != nil && !openUntil.IsZero() {
+		return false
+	}
+	if trippedByRisk || affectedCount > 0 {
+		return false
+	}
+	if strings.TrimSpace(stateJSON) == "" {
+		return true
+	}
+	var st PersistedEgressState
+	if err := json.Unmarshal([]byte(stateJSON), &st); err != nil {
+		return false
+	}
+	return st.OpenUntil == nil && st.SharedRateUntil == nil && !st.TrippedByRisk &&
+		len(st.Failures) == 0 && len(st.RiskEvents) == 0 && len(st.RateEvents) == 0
+}
+
+// RestoreEgressBreakerStates 从持久化存储恢复活跃出口熔断态与级联窗口，并确保变更写回回调已绑定。
+func (s *Service) RestoreEgressBreakerStates(ctx context.Context) (int, error) {
+	if s == nil || s.repo == nil {
+		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	familyErr := s.restoreFamilyRiskObservations(ctx)
+	if s.breaker == nil {
+		return 0, familyErr
+	}
+	s.attachEgressBreakerPersistence()
+	repo, ok := s.repo.(egressBreakerStateRepository)
+	if !ok {
+		return 0, familyErr
+	}
+	rows, err := repo.ListEgressBreakerStates(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "egress_breaker_state_restore_failed", slog.String("error", err.Error()))
+		return 0, errors.Join(err, familyErr)
+	}
+	records := make([]EgressPersistedRecord, 0, len(rows))
+	for _, row := range rows {
+		records = append(records, EgressPersistedRecord{
+			EgressKey:     row.EgressKey,
+			StateJSON:     row.StateJSON,
+			OpenUntil:     row.OpenUntil,
+			TrippedByRisk: row.TrippedByRisk,
+			AffectedCount: row.AffectedAccountCount,
+		})
+	}
+	restored := s.breaker.RestorePersistedStates(records)
+	s.antiBan.mu.Lock()
+	s.antiBan.breakerRestored = true
+	s.antiBan.mu.Unlock()
+	return restored, familyErr
+}
+
+func (s *Service) attachReprovisionPersistence() {
+	if s == nil || s.headers == nil {
+		return
+	}
+	remote, ok := s.headers.(*RemoteAnisetteHeaders)
+	if !ok || remote == nil {
+		return
+	}
+	s.antiBan.mu.Lock()
+	if s.antiBan.reprovisionBound {
+		s.antiBan.mu.Unlock()
+		return
+	}
+	s.antiBan.reprovisionBound = true
+	s.antiBan.mu.Unlock()
+
+	remote.SetReprovisionLimiter(anisetteReprovisionLimiterFunc(func(ctx context.Context, accountID int64, deviceKey, reason string, now time.Time) error {
+		policy := s.AntiBanPolicy(ctx)
+		limit := policy.ReprovisionDailyLimit
+		if limit <= 0 {
+			limit = domain.DefaultAntiBanPolicy().ReprovisionDailyLimit
+		}
+		if accountID > 0 {
+			if repo, ok := s.repo.(antiBanEventRepository); ok {
+				count, err := repo.CountAccountAntiBanEventsSince(ctx, accountID, domain.AntiBanEventKindReprovision, now.Add(-24*time.Hour))
+				if err != nil {
+					slog.ErrorContext(ctx, "antiban_reprovision_count_failed_fail_closed",
+						slog.Int64("account_id", accountID),
+						slog.String("reason", reason),
+						slog.String("error", err.Error()))
+					return ErrAnisetteReprovisionRateLimited
+				}
+				if count >= limit {
+					return ErrAnisetteReprovisionRateLimited
+				}
+				return nil
+			}
+		}
+		return remote.allowReprovisionMemory(accountID, deviceKey, limit, defaultAnisetteReprovisionWindow, now)
+	}))
+
+	remote.SetReprovisionObserver(anisetteReprovisionObserverFunc(func(ctx context.Context, event AnisetteReprovisionEvent) {
+		if !event.Allowed || event.AccountID <= 0 {
+			return
+		}
+		repo, ok := s.repo.(antiBanEventRepository)
+		if !ok {
+			return
+		}
+		detail := ""
+		if event.Err != nil {
+			detail = event.Err.Error()
+		}
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if err := repo.RecordAccountAntiBanEvent(writeCtx, domain.AccountAntiBanEvent{
+			AccountID: event.AccountID,
+			Kind:      domain.AntiBanEventKindReprovision,
+			Reason:    event.Reason,
+			Detail:    detail,
+			EgressKey: event.Endpoint,
+			CreatedAt: event.At,
+		}); err != nil {
+			slog.WarnContext(writeCtx, "antiban_reprovision_event_record_failed",
+				slog.Int64("account_id", event.AccountID),
+				slog.String("error", err.Error()))
+		}
+	}))
+}
+
+func (s *Service) ensureAntiBanPersistenceWired(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	s.attachEgressBreakerPersistence()
+	s.attachReprovisionPersistence()
+
+	s.antiBan.mu.Lock()
+	alreadyRestored := s.antiBan.breakerRestored
+	s.antiBan.mu.Unlock()
+	if !alreadyRestored && s.breaker != nil && s.repo != nil {
+		if _, ok := s.repo.(egressBreakerStateRepository); ok {
+			restoreCtx := ctx
+			if restoreCtx == nil {
+				restoreCtx = context.Background()
+			}
+			restoreCtx, cancel := context.WithTimeout(restoreCtx, 3*time.Second)
+			defer cancel()
+			_, _ = s.RestoreEgressBreakerStates(restoreCtx)
+		}
+	}
+}
+
+func (s *Service) syncBreakerRiskPolicy(policy domain.AntiBanPolicy) {
+	if s == nil || s.breaker == nil {
+		return
+	}
+	policy = policy.Normalize()
+	s.breaker.ConfigureRiskPolicy(
+		policy.EgressCascadeThreshold,
+		time.Duration(policy.EgressCascadeWindowSec)*time.Second,
+		time.Duration(policy.EgressCooldownSec)*time.Second,
+	)
+}
+
+func (s *Service) AntiBanPolicy(ctx context.Context) domain.AntiBanPolicy {
+	if s == nil {
+		return domain.DefaultAntiBanPolicy()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := s.clock()
+	s.antiBan.mu.Lock()
+	if s.antiBan.policyCached && now.Sub(s.antiBan.policyLoadedAt) < antiBanPolicyCacheTTL {
+		cached := s.antiBan.policy
+		s.antiBan.mu.Unlock()
+		return cached
+	}
+	fallback := domain.DefaultAntiBanPolicy()
+	if s.antiBan.policyCached {
+		fallback = s.antiBan.policy
+	}
+	s.antiBan.mu.Unlock()
+
+	policy := fallback
+	if repo, ok := s.repo.(antiBanRepository); ok {
+		loaded, err := repo.GetAntiBanPolicy(ctx)
+		if err == nil {
+			policy = loaded.Normalize()
+		} else {
+			slog.ErrorContext(ctx, "antiban policy load failed", slog.String("error", err.Error()))
+		}
+	}
+
+	s.antiBan.mu.Lock()
+	s.antiBan.policy = policy
+	s.antiBan.policyCached = true
+	s.antiBan.policyLoadedAt = now
+	s.antiBan.mu.Unlock()
+	s.syncBreakerRiskPolicy(policy)
+	return policy
+}
+
+func (s *Service) UpdateAntiBanPolicy(ctx context.Context, policy domain.AntiBanPolicy, actor string) (domain.AntiBanPolicy, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	normalized := policy.Normalize()
+	if s == nil {
+		return normalized, nil
+	}
+	if repo, ok := s.repo.(antiBanRepository); ok {
+		if err := repo.SaveAntiBanPolicy(ctx, normalized, actor); err != nil {
+			return domain.AntiBanPolicy{}, err
+		}
+	}
+	s.antiBan.mu.Lock()
+	s.antiBan.policy = normalized
+	s.antiBan.policyCached = true
+	s.antiBan.policyLoadedAt = s.clock()
+	s.antiBan.mu.Unlock()
+	s.syncBreakerRiskPolicy(normalized)
+
+	if normalized.PanicStop {
+		slog.ErrorContext(ctx, "antiban panic stop enabled",
+			slog.String("actor", actor),
+			slog.String("reason", normalized.PanicStopReason))
+	} else {
+		slog.InfoContext(ctx, "antiban policy updated",
+			slog.String("actor", actor),
+			slog.Bool("require_dedicated_proxy", normalized.RequireDedicatedProxy),
+			slog.Int("egress_cascade_threshold", normalized.EgressCascadeThreshold),
+			slog.Int("egress_cascade_window_sec", normalized.EgressCascadeWindowSec),
+			slog.Int("egress_cooldown_sec", normalized.EgressCooldownSec),
+			slog.Int("sensitive_op_min_spacing_ms", normalized.SensitiveOpMinSpacingMs))
+	}
+	return normalized, nil
+}
+
+func (s *Service) IsPanicStopActive(ctx context.Context) bool {
+	return s.AntiBanPolicy(ctx).PanicStop
+}
+
+func (s *Service) IsAccountRiskFrozen(ctx context.Context, accountID int64) bool {
+	state, err := s.AccountRiskState(ctx, accountID)
+	if err != nil {
+		slog.ErrorContext(ctx, "antiban risk state lookup failed", "account_id", accountID, "error", err)
+		return true
+	}
+	return state.IsFrozen(s.clock())
+}
+
+func (s *Service) AccountRiskState(ctx context.Context, accountID int64) (domain.AccountRiskState, error) {
+	if s == nil || accountID <= 0 {
+		return domain.AccountRiskState{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if repo, ok := s.repo.(antiBanRepository); ok {
+		return repo.GetAccountRiskState(ctx, accountID)
+	}
+	return domain.AccountRiskState{}, nil
+}
+
+type accountRiskPausedError struct{ resumeAt time.Time }
+
+func (e accountRiskPausedError) Error() string                  { return ErrAccountRiskFrozen.Error() }
+func (e accountRiskPausedError) Unwrap() error                  { return ErrAccountRiskFrozen }
+func (e accountRiskPausedError) AccountRiskResumeAt() time.Time { return e.resumeAt }
+
+func (s *Service) accountRiskPause(ctx context.Context, id int64) error {
+	state, err := s.AccountRiskState(ctx, id)
+	if err != nil {
+		return errors.Join(ErrAccountRiskFrozen, err)
+	}
+	if state.IsFrozen(s.clock()) {
+		return accountRiskPausedError{store.AccountRiskResumeAt(state)}
+	}
+	return nil
+}
+
+func (s *Service) IsAccountEgressOpen(account domain.Account) bool {
+	if s == nil || s.breaker == nil {
+		return false
+	}
+	identity, err := s.egressIdentityForAccount(account)
+	if err != nil {
+		return false
+	}
+	identity.AccountID = account.ID
+	return s.breaker.IsOpen(identity)
+}
+
+func (s *Service) CheckAntiBanGuard(ctx context.Context, account domain.Account, writeOp bool) error {
+	if s == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.ensureAntiBanPersistenceWired(ctx)
+	policy := s.AntiBanPolicy(ctx)
+	// 紧急止损期间读侧同样受控：任何对 Apple 的出站访问（含只读探测）都应被阻断。
+	if policy.PanicStop {
+		return ErrAntiBanPanicStop
+	}
+	if err := s.accountRiskPause(ctx, account.ID); err != nil {
+		return err
+	}
+	if writeOp && policy.RequireDedicatedProxy {
+		if account.Proxy == nil || !account.Proxy.Enabled || strings.TrimSpace(account.Proxy.EndpointCiphertext) == "" {
+			return ErrDedicatedProxyRequired
+		}
+		if s.cipher != nil {
+			proxyCfg, err := s.accountProxy(account)
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(proxyCfg.Endpoint) == "" {
+				return ErrDedicatedProxyRequired
+			}
+		}
+	}
+	if writeOp && account.ID > 0 && (policy.BlockCrossRegionSensitive || policy.BlockDatacenterSensitive) {
+		if profile, ok := s.getCurrentProxyEgressProfileForAccount(ctx, account); ok {
+			if policy.BlockCrossRegionSensitive && profile.MatchStatus == domain.GeoMatchStatusRegionMismatch {
+				return ErrCrossRegionSensitiveBlocked
+			}
+			if policy.BlockDatacenterSensitive && profile.IPType == domain.ProxyIPTypeDatacenter {
+				return ErrDatacenterSensitiveBlocked
+			}
+		}
+	}
+	if deferred := netproxy.BackgroundManagementDeferred(ctx); deferred != nil {
+		proxy, err := s.accountProxy(account)
+		if err != nil {
+			return err
+		}
+		key, err := netproxy.EgressRouteKey(proxy)
+		if err != nil {
+			return err
+		}
+		if release, _ := netproxy.BackgroundEgress.TryStart(ctx, key, time.Now(), time.Second, false); release == nil {
+			return deferred
+		}
+	}
+	return nil
+}
+
+// ConfigureSensitiveOpEgressPace 配置同出口指纹跨账号敏感操作的错峰基础间隔与最大抖动。
+// 传 base <= 0 恢复默认值（4000ms + 0..2500ms）；maxJitter < 0 恢复默认抖动。
+func (s *Service) ConfigureSensitiveOpEgressPace(base, maxJitter time.Duration) {
+	if s == nil {
+		return
+	}
+	s.antiBan.mu.Lock()
+	if base <= 0 {
+		s.antiBan.egressPaceConfigured = false
+		s.antiBan.egressPaceBaseMs = 0
+		s.antiBan.egressPaceMaxJitterMs = 0
+	} else {
+		s.antiBan.egressPaceConfigured = true
+		s.antiBan.egressPaceBaseMs = int(base / time.Millisecond)
+		if maxJitter < 0 {
+			s.antiBan.egressPaceMaxJitterMs = defaultEgressCrossAccountJitterMs
+		} else {
+			s.antiBan.egressPaceMaxJitterMs = int(maxJitter / time.Millisecond)
+		}
+	}
+	s.antiBan.mu.Unlock()
+}
+
+// SetFamilyRiskCooldownObserver 注册家庭成员触发冻结/锁定风控时的同组观察冷却回调。
+func (s *Service) SetFamilyRiskCooldownObserver(fn FamilyRiskCooldownObserver) {
+	if s == nil {
+		return
+	}
+	s.antiBan.mu.Lock()
+	s.antiBan.familyRiskObserver = fn
+	s.antiBan.mu.Unlock()
+}
+
+// SetFamilyGroupResolver 注册可选的账号家庭组成员查找器，用于将风控事件传播为同组观察冷却。
+func (s *Service) SetFamilyGroupResolver(fn func(context.Context, int64) (string, []int64, error)) {
+	if s == nil {
+		return
+	}
+	s.antiBan.mu.Lock()
+	s.antiBan.familyGroupResolver = fn
+	s.antiBan.mu.Unlock()
+}
+
+// FamilyRiskObservationForAccount 查询指定账号当前是否处于同家庭组风控关联观察冷却期。
+func (s *Service) FamilyRiskObservationForAccount(accountID int64) (FamilyRiskObservation, bool) {
+	if s == nil || accountID <= 0 {
+		return FamilyRiskObservation{}, false
+	}
+	now := s.clock()
+	s.antiBan.familyObservationMu.Lock()
+	defer s.antiBan.familyObservationMu.Unlock()
+	obs, ok := s.antiBan.familyObservations[accountID]
+	if !ok {
+		return FamilyRiskObservation{}, false
+	}
+	if !obs.ObserveUntil.IsZero() && !now.Before(obs.ObserveUntil) {
+		delete(s.antiBan.familyObservations, accountID)
+		return FamilyRiskObservation{}, false
+	}
+	obs.MemberAccountIDs = slices.Clone(obs.MemberAccountIDs)
+	return obs, true
+}
+
+type familyObservationReason struct {
+	FamilyID         string    `json:"family_id"`
+	TriggerAccountID int64     `json:"trigger_account_id"`
+	ReasonCode       string    `json:"reason_code"`
+	ObserveUntil     time.Time `json:"observe_until"`
+}
+
+func (s *Service) restoreFamilyRiskObservations(ctx context.Context) error {
+	s.antiBan.familyObservationMu.Lock()
+	defer s.antiBan.familyObservationMu.Unlock()
+	if s.antiBan.familyObserveRestored {
+		return nil
+	}
+	now := s.clock()
+	since := now.Add(-24 * time.Hour)
+	var events []domain.AccountAntiBanEvent
+	if repo, ok := s.repo.(familyObservationReplayRepository); ok {
+		var err error
+		events, err = repo.ListLatestFamilyObservationEvents(ctx, since)
+		if err != nil {
+			return err
+		}
+	} else if repo, ok := s.repo.(antiBanEventRepository); ok {
+		for _, kind := range []string{domain.AntiBanEventKindFamilyObserve, domain.AntiBanEventKindFamilyObserveCleared} {
+			rows, err := repo.ListAccountAntiBanEventsSince(ctx, kind, since)
+			if err != nil {
+				return err
+			}
+			events = append(events, rows...)
+		}
+	}
+	latest := make(map[int64]domain.AccountAntiBanEvent, len(events))
+	for _, ev := range events {
+		if ev.CreatedAt.Before(since) || (ev.Kind != domain.AntiBanEventKindFamilyObserve && ev.Kind != domain.AntiBanEventKindFamilyObserveCleared) {
+			continue
+		}
+		prev, ok := latest[ev.AccountID]
+		if !ok || ev.CreatedAt.After(prev.CreatedAt) || (ev.CreatedAt.Equal(prev.CreatedAt) && ev.ID >= prev.ID) {
+			latest[ev.AccountID] = ev
+		}
+	}
+	if s.antiBan.familyObservations == nil {
+		s.antiBan.familyObservations = make(map[int64]FamilyRiskObservation)
+	}
+	for id, ev := range latest {
+		if _, live := s.antiBan.familyObservations[id]; live || ev.Kind != domain.AntiBanEventKindFamilyObserve {
+			continue
+		}
+		var reason familyObservationReason
+		if err := json.Unmarshal([]byte(ev.Reason), &reason); err != nil || !now.Before(reason.ObserveUntil) {
+			continue
+		}
+		s.antiBan.familyObservations[id] = FamilyRiskObservation{
+			FamilyID: reason.FamilyID, TriggerAccountID: reason.TriggerAccountID, ReasonCode: reason.ReasonCode,
+			ObserveUntil: reason.ObserveUntil, RecordedAt: ev.CreatedAt, EgressFingerprint: ev.EgressKey,
+		}
+	}
+	s.antiBan.familyObserveRestored = true
+	return nil
+}
+
+func (s *Service) ClearFamilyRiskObservation(ctx context.Context, accountID int64) error {
+	if s == nil || accountID <= 0 {
+		return nil
+	}
+	s.antiBan.familyObservationMu.Lock()
+	defer s.antiBan.familyObservationMu.Unlock()
+	if repo, ok := s.repo.(antiBanEventWriter); ok {
+		if err := repo.RecordAccountAntiBanEvent(ctx, domain.AccountAntiBanEvent{
+			AccountID: accountID, Kind: domain.AntiBanEventKindFamilyObserveCleared, CreatedAt: s.clock(),
+		}); err != nil {
+			return err
+		}
+	}
+	delete(s.antiBan.familyObservations, accountID)
+	return nil
+}
+
+func (s *Service) CheckFamilyObserveGuard(ctx context.Context, accountID int64) error {
+	if s == nil || accountID <= 0 {
+		return nil
+	}
+	if err := s.restoreFamilyRiskObservations(ctx); err != nil {
+		return err
+	}
+	if _, active := s.FamilyRiskObservationForAccount(accountID); active {
+		return ErrFamilyRiskObserveCooldown
+	}
+	return nil
+}
+
+func (s *Service) checkFamilyAddObserveGuard(ctx context.Context, organizerID, targetID int64) error {
+	if err := s.CheckFamilyObserveGuard(ctx, organizerID); err != nil {
+		return err
+	}
+	return s.CheckFamilyObserveGuard(ctx, targetID)
+}
+
+func (s *Service) WaitSensitiveOpPace(ctx context.Context, accountID int64) error {
+	return s.waitSensitiveOpPace(ctx, accountID, "")
+}
+
+// WaitSensitiveOpPaceForAccount 执行「账号级 + 同出口 IP 跨账号级」双维节律锁，并有界异步记录 sensitive_op 事件。
+func (s *Service) WaitSensitiveOpPaceForAccount(ctx context.Context, account domain.Account) error {
+	egressFP := ""
+	if s != nil {
+		if identity, err := s.egressIdentityForAccount(account); err == nil {
+			egressFP = identity.Fingerprint()
+		}
+	}
+	if err := s.waitSensitiveOpPace(ctx, account.ID, egressFP); err != nil {
+		return err
+	}
+	s.recordSensitiveEvent(ctx, account.ID, domain.AntiBanEventKindSensitiveOp, "sensitive_op_pace", egressFP)
+	return nil
+}
+
+func (s *Service) RecordSensitiveBusinessEvent(ctx context.Context, accountID int64, kind, reason string) {
+	switch kind {
+	case domain.AntiBanEventKindGiftCardRedeem, domain.AntiBanEventKindICloudPlusSub, domain.AntiBanEventKindFamilyChange:
+		s.recordSensitiveEvent(ctx, accountID, kind, reason, "")
+	}
+}
+
+func (s *Service) recordSensitiveEvent(ctx context.Context, accountID int64, kind, reason, egressFP string) {
+	if s == nil || accountID <= 0 {
+		return
+	}
+	repo, ok := s.repo.(antiBanEventWriter)
+	if !ok {
+		return
+	}
+	s.antiBan.mu.Lock()
+	if s.antiBan.sensitiveOpEventSem == nil {
+		s.antiBan.sensitiveOpEventSem = make(chan struct{}, maxConcurrentSensitiveOpEventLog)
+	}
+	sem := s.antiBan.sensitiveOpEventSem
+	s.antiBan.mu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		event := domain.AccountAntiBanEvent{AccountID: accountID, Kind: kind, Reason: reason, EgressKey: egressFP, CreatedAt: s.clock()}
+		go func() {
+			defer func() { <-sem }()
+			writeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := repo.RecordAccountAntiBanEvent(writeCtx, event); err != nil {
+				slog.WarnContext(writeCtx, "antiban_sensitive_op_event_failed", "account_id", accountID, "kind", kind, "error", err)
+			}
+		}()
+	default:
+		slog.DebugContext(ctx, "antiban_sensitive_op_event_skipped_busy", "account_id", accountID, "kind", kind)
+	}
+}
+
+func sensitiveOpJitterRangeMs(minSpacingMs int) int {
+	if minSpacingMs <= antiBanPaceLegacyThresholdMs {
+		return antiBanPaceMaxJitterMs
+	}
+	return max(antiBanPaceMaxJitterMs, minSpacingMs/5)
+}
+
+func (s *Service) waitSensitiveOpPace(ctx context.Context, accountID int64, egressFP string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	policy := s.AntiBanPolicy(ctx)
+	minSpacingMs := policy.SensitiveOpMinSpacingMs
+	if minSpacingMs <= 0 {
+		minSpacingMs = domain.DefaultAntiBanPolicy().SensitiveOpMinSpacingMs
+	}
+
+	s.antiBan.mu.Lock()
+	jitterFn := s.antiBan.randIntn
+	if jitterFn == nil {
+		jitterFn = rand.IntN
+	}
+	acctJitterMax := sensitiveOpJitterRangeMs(minSpacingMs)
+	acctJitterMs := 0
+	if acctJitterMax > 0 {
+		acctJitterMs = jitterFn(acctJitterMax + 1)
+		if acctJitterMs < 0 {
+			acctJitterMs = 0
+		} else if acctJitterMs > acctJitterMax {
+			acctJitterMs = acctJitterMax
+		}
+	}
+	target := time.Duration(minSpacingMs+acctJitterMs) * time.Millisecond
+	var crossTarget time.Duration
+	if egressFP != "" {
+		baseMs := policy.EgressCrossAccountSpacingMs
+		if baseMs <= 0 {
+			baseMs = defaultEgressCrossAccountPaceMs
+		}
+		maxJitterMs := defaultEgressCrossAccountJitterMs
+		if s.antiBan.egressPaceConfigured {
+			baseMs = s.antiBan.egressPaceBaseMs
+			maxJitterMs = s.antiBan.egressPaceMaxJitterMs
+		}
+		crossJitterMs := 0
+		if maxJitterMs > 0 {
+			crossJitterMs = jitterFn(maxJitterMs + 1)
+			if crossJitterMs < 0 {
+				crossJitterMs = 0
+			} else if crossJitterMs > maxJitterMs {
+				crossJitterMs = maxJitterMs
+			}
+		}
+		crossTarget = time.Duration(baseMs+crossJitterMs) * time.Millisecond
+	}
+	s.antiBan.mu.Unlock()
+
+	var waitedUntil time.Time
+	for {
+		s.antiBan.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			s.antiBan.mu.Unlock()
+			return err
+		}
+		now := s.clock()
+		if waitedUntil.After(now) {
+			now = waitedUntil
+		}
+		scheduled := s.antiBan.lastSensitiveOp[accountID].Add(target)
+		if prev, ok := s.antiBan.lastEgressSensitiveOp[egressFP]; egressFP != "" && ok && prev.accountID != accountID {
+			if earliest := prev.at.Add(crossTarget); earliest.After(scheduled) {
+				scheduled = earliest
+			}
+		}
+		if wait := scheduled.Sub(now); wait > 0 {
+			s.antiBan.mu.Unlock()
+			if !sleepWithContext(ctx, wait) {
+				return ctx.Err()
+			}
+			waitedUntil = scheduled
+			continue
+		}
+
+		// Only admitted operations advance pacing; canceled waiters leave no reservations.
+		if s.antiBan.lastSensitiveOp == nil {
+			s.antiBan.lastSensitiveOp = make(map[int64]time.Time)
+		}
+		s.antiBan.lastSensitiveOp[accountID] = now
+		if egressFP != "" {
+			if s.antiBan.lastEgressSensitiveOp == nil {
+				s.antiBan.lastEgressSensitiveOp = make(map[string]egressPaceRecord)
+			}
+			if len(s.antiBan.lastEgressSensitiveOp) >= maxTrackedEgressPaceEntries {
+				cutoff := now.Add(-time.Hour)
+				for fp, rec := range s.antiBan.lastEgressSensitiveOp {
+					if rec.at.Before(cutoff) {
+						delete(s.antiBan.lastEgressSensitiveOp, fp)
+					}
+				}
+			}
+			s.antiBan.lastEgressSensitiveOp[egressFP] = egressPaceRecord{at: now, accountID: accountID}
+		}
+		s.antiBan.mu.Unlock()
+		return nil
+	}
+}
+
+func (s *Service) RecordAccountRiskOutcome(ctx context.Context, account domain.Account, region string, err error) {
+	s.recordAccountRiskState(ctx, account, region, err, true)
+}
+
+func (s *Service) recordAccountRiskState(ctx context.Context, account domain.Account, region string, err error, recordBreaker bool) {
+	if s == nil || err == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := s.clock()
+	var (
+		riskState     domain.AccountRiskState
+		triggerEgress bool
+		matched       bool
+	)
+
+	identity, idErr := s.egressIdentityForAccount(account)
+	egressFP := "unknown"
+	if idErr == nil {
+		identity.AccountID = account.ID
+		egressFP = identity.Fingerprint()
+	}
+
+	switch {
+	case isAccountLockError(err):
+		matched = true
+		triggerEgress = true
+		riskState = domain.AccountRiskState{
+			AccountID:         account.ID,
+			State:             domain.RiskStateFrozenLocked,
+			ReasonCode:        "APPLE_ACCOUNT_LOCKED",
+			ReasonDetail:      safeRiskReasonDetail(err),
+			EgressFingerprint: egressFP,
+			Region:            strings.TrimSpace(region),
+			RiskScore:         100,
+			FrozenUntil:       nil,
+			AutoDisabled:      true,
+			UpdatedAt:         now,
+		}
+	case errors.Is(err, applenative.ErrSignInRestricted),
+		errors.Is(err, apple.ErrSignInRestricted),
+		applenative.AccountRiskEvidence(err) != nil:
+		matched = true
+		triggerEgress = true
+		until := now.Add(antiBanAccountSilence)
+		riskState = domain.AccountRiskState{
+			AccountID:         account.ID,
+			State:             domain.RiskStateFrozenRestricted,
+			ReasonCode:        riskReasonCode(err),
+			ReasonDetail:      safeRiskReasonDetail(err),
+			EgressFingerprint: egressFP,
+			Region:            strings.TrimSpace(region),
+			RiskScore:         80,
+			FrozenUntil:       &until,
+			AutoDisabled:      true,
+			UpdatedAt:         now,
+		}
+	default:
+		if code := unsupportedDeviceDiagCode(err); code != "" {
+			matched = true
+			triggerEgress = false
+			until := now.Add(antiBanAccountSilence)
+			riskState = domain.AccountRiskState{
+				AccountID:         account.ID,
+				State:             domain.RiskStateFrozenUnsupportedDevice,
+				ReasonCode:        code,
+				ReasonDetail:      safeRiskReasonDetail(err),
+				EgressFingerprint: egressFP,
+				Region:            strings.TrimSpace(region),
+				RiskScore:         60,
+				FrozenUntil:       &until,
+				AutoDisabled:      false,
+				UpdatedAt:         now,
+			}
+		}
+	}
+
+	if !matched {
+		return
+	}
+
+	if recordBreaker && triggerEgress && s.breaker != nil && idErr == nil {
+		s.breaker.RecordRiskEvent(identity, err)
+	}
+
+	if account.ID > 0 {
+		if repo, ok := s.repo.(antiBanRepository); ok {
+			if saveErr := repo.UpsertAccountRiskState(ctx, riskState); saveErr != nil {
+				slog.ErrorContext(ctx, "antiban risk state persist failed",
+					slog.Int64("account_id", account.ID),
+					slog.String("state", riskState.State),
+					slog.String("reason_code", riskState.ReasonCode),
+					slog.String("error", saveErr.Error()))
+			} else if saved, readErr := repo.GetAccountRiskState(ctx, account.ID); readErr == nil {
+				riskState = saved
+			}
+		}
+	}
+
+	attrs := []any{
+		slog.Int64("account_id", account.ID),
+		slog.String("state", riskState.State),
+		slog.String("reason_code", riskState.ReasonCode),
+		slog.String("reason_detail", riskState.ReasonDetail),
+		slog.String("egress_fingerprint", riskState.EgressFingerprint),
+		slog.String("region", riskState.Region),
+		slog.Bool("egress_cascade", triggerEgress),
+		slog.Bool("auto_disabled", riskState.AutoDisabled),
+	}
+	if riskState.FrozenUntil != nil {
+		attrs = append(attrs, slog.Time("frozen_until", *riskState.FrozenUntil))
+	}
+	slog.ErrorContext(ctx, "antiban risk event recorded", attrs...)
+
+	if account.ID > 0 && (riskState.State == domain.RiskStateFrozenLocked || riskState.State == domain.RiskStateFrozenRestricted) {
+		s.notifyFamilyRiskObservation(ctx, account, riskState, now)
+	}
+}
+
+func (s *Service) notifyFamilyRiskObservation(ctx context.Context, account domain.Account, riskState domain.AccountRiskState, now time.Time) {
+	if s == nil || account.ID <= 0 {
+		return
+	}
+	s.antiBan.mu.Lock()
+	resolver := s.antiBan.familyGroupResolver
+	observer := s.antiBan.familyRiskObserver
+	observeDur := s.antiBan.familyObserveDur
+	s.antiBan.mu.Unlock()
+
+	if observeDur <= 0 {
+		observeDur = antiBanFamilyObserveCooldownDur
+	}
+
+	var (
+		familyID  string
+		memberIDs []int64
+		lookupErr error
+	)
+	if resolver != nil {
+		familyID, memberIDs, lookupErr = resolver(ctx, account.ID)
+	} else if repo, ok := s.repo.(familyRiskPeerRepository); ok {
+		familyID, memberIDs, lookupErr = repo.ListFamilyGroupAccountIDs(ctx, account.ID)
+	}
+	if lookupErr != nil {
+		slog.WarnContext(ctx, "antiban family risk group lookup failed",
+			slog.Int64("account_id", account.ID),
+			slog.String("error", lookupErr.Error()))
+	}
+
+	peers := make([]int64, 0, len(memberIDs))
+	seen := map[int64]struct{}{account.ID: {}}
+	for _, id := range memberIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		peers = append(peers, id)
+	}
+
+	if len(peers) == 0 && familyID == "" && observer == nil {
+		return
+	}
+
+	obs := FamilyRiskObservation{
+		TriggerAccountID:  account.ID,
+		FamilyID:          strings.TrimSpace(familyID),
+		MemberAccountIDs:  peers,
+		TriggerState:      riskState.State,
+		ReasonCode:        riskState.ReasonCode,
+		EgressFingerprint: riskState.EgressFingerprint,
+		Region:            riskState.Region,
+		ObserveUntil:      now.Add(observeDur),
+		RecordedAt:        now,
+	}
+
+	if len(peers) > 0 {
+		slices.Sort(peers)
+		s.antiBan.familyObservationMu.Lock()
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		obs.RecordedAt = s.clock()
+		obs.ObserveUntil = obs.RecordedAt.Add(observeDur)
+		reason, _ := json.Marshal(familyObservationReason{obs.FamilyID, obs.TriggerAccountID, obs.ReasonCode, obs.ObserveUntil})
+		repo, persistent := s.repo.(antiBanEventWriter)
+		if s.antiBan.familyObservations == nil {
+			s.antiBan.familyObservations = make(map[int64]FamilyRiskObservation)
+		}
+		for id, existing := range s.antiBan.familyObservations {
+			if !obs.RecordedAt.Before(existing.ObserveUntil) {
+				delete(s.antiBan.familyObservations, id)
+			}
+		}
+		for _, peerID := range peers {
+			s.antiBan.familyObservations[peerID] = obs
+			if persistent {
+				if err := repo.RecordAccountAntiBanEvent(writeCtx, domain.AccountAntiBanEvent{
+					AccountID: peerID, Kind: domain.AntiBanEventKindFamilyObserve,
+					Reason: string(reason), EgressKey: obs.EgressFingerprint, CreatedAt: obs.RecordedAt,
+				}); err != nil {
+					slog.WarnContext(writeCtx, "antiban_family_observation_persist_failed", "account_id", peerID, "error", err)
+				}
+			}
+		}
+		s.antiBan.familyObservationMu.Unlock()
+	}
+
+	slog.WarnContext(ctx, "antiban family risk observation triggered",
+		slog.Int64("trigger_account_id", obs.TriggerAccountID),
+		slog.String("family_id", obs.FamilyID),
+		slog.Int("peer_count", len(peers)),
+		slog.String("trigger_state", obs.TriggerState),
+		slog.String("reason_code", obs.ReasonCode),
+		slog.Time("observe_until", obs.ObserveUntil))
+
+	if observer != nil {
+		obs.MemberAccountIDs = slices.Clone(obs.MemberAccountIDs)
+		observer(ctx, obs)
+	}
+}
+
+func (s *Service) UnfreezeAccountRisk(ctx context.Context, accountID int64) error {
+	if s == nil || accountID <= 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if repo, ok := s.repo.(interface {
+		UnfreezeAccountAndResume(context.Context, int64) error
+	}); ok {
+		if err := repo.UnfreezeAccountAndResume(ctx, accountID); err != nil {
+			return err
+		}
+	} else if repo, ok := s.repo.(antiBanRepository); ok {
+		if err := repo.ClearAccountRiskState(ctx, accountID); err != nil {
+			return err
+		}
+	}
+	if s.breaker != nil && s.repo != nil {
+		if account, err := s.repo.GetAccount(ctx, accountID); err == nil {
+			if identity, err := s.egressIdentityForAccount(account); err == nil {
+				s.breaker.resetAccountRisk(egressAccountKey(identity.Fingerprint(), accountID))
+			}
+		}
+	}
+	s.antiBan.mu.Lock()
+	wake := s.antiBan.accountRiskWake
+	s.antiBan.mu.Unlock()
+	if wake != nil {
+		wake(accountID)
+	}
+	slog.InfoContext(ctx, "antiban account unfrozen", slog.Int64("account_id", accountID))
+	return nil
+}
+
+func (s *Service) SetAccountRiskWake(wake func(int64)) {
+	s.antiBan.mu.Lock()
+	s.antiBan.accountRiskWake = wake
+	s.antiBan.mu.Unlock()
+}
+
+func (s *Service) ResetEgressBreaker(fingerprint string, all bool) int {
+	if s == nil || s.breaker == nil {
+		return 0
+	}
+	if all {
+		return s.breaker.ResetAll()
+	}
+	if s.breaker.Reset(strings.TrimSpace(fingerprint)) {
+		return 1
+	}
+	return 0
+}
+
+func (s *Service) AntiBanOverview(ctx context.Context) (AntiBanOverview, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.ensureAntiBanPersistenceWired(ctx)
+	policy := s.AntiBanPolicy(ctx)
+	tlsProfile := netproxy.EffectiveAppleTLSProfile()
+	breakerPersisted := false
+	if s != nil && s.breaker != nil {
+		if _, ok := s.repo.(egressBreakerStateRepository); ok {
+			breakerPersisted = true
+		}
+	}
+	overview := AntiBanOverview{
+		Policy:         policy,
+		ActiveBreakers: []EgressSnapshot{},
+		FrozenAccounts: []domain.AccountRiskState{},
+		TLSProfile:     string(tlsProfile),
+		Protections: map[string]bool{
+			"panic_stop":                  policy.PanicStop,
+			"egress_cascade_breaker":      true,
+			"gsa_retry_hardening":         true,
+			"store_retry_hardening":       true,
+			"sensitive_op_pacing":         true,
+			"proxy_fail_closed":           true,
+			"dedicated_proxy_required":    policy.RequireDedicatedProxy,
+			"otp_no_replay":               true,
+			"egress_breaker_persisted":    breakerPersisted,
+			"risk_lookup_fail_closed":     true,
+			"cross_account_egress_pacing": true,
+			"geo_consistency_check":       true,
+			"account_warmup_curve":        policy.WarmupEnabled,
+			"apple_tls_fingerprint":       tlsProfile == netproxy.AppleTLSProfileSafari,
+			"sidecar_chain_proxy":         true,
+		},
+	}
+	if s == nil {
+		return overview, nil
+	}
+	if s.breaker != nil {
+		for _, snap := range s.breaker.Snapshots() {
+			if snap.State != "closed" || snap.TrippedByRisk {
+				overview.ActiveBreakers = append(overview.ActiveBreakers, snap)
+			}
+		}
+	}
+	if repo, ok := s.repo.(antiBanRepository); ok {
+		frozen, err := repo.ListFrozenAccountRiskStates(ctx, s.clock())
+		if err != nil {
+			return overview, err
+		}
+		if frozen != nil {
+			overview.FrozenAccounts = frozen
+		}
+	}
+	if repo, ok := s.repo.(antiBanDirectCountRepository); ok {
+		count, err := repo.CountDirectSharedAccounts(ctx)
+		if err != nil {
+			return overview, err
+		}
+		overview.DirectSharedAccountCount = count
+	}
+	graph, err := s.AntiBanRiskGraph(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "antiban_overview_risk_graph_degraded", slog.String("error", err.Error()))
+	} else {
+		overview.RiskGraph = graph
+	}
+	return overview, nil
+}
+
+func riskReasonCode(err error) string {
+	switch {
+	case errors.Is(err, applenative.ErrAccountLocked), errors.Is(err, apple.ErrAccountLocked):
+		return "APPLE_ACCOUNT_LOCKED"
+	case errors.Is(err, applenative.ErrSignInRestricted), errors.Is(err, apple.ErrSignInRestricted):
+		return "APPLE_SIGNIN_RESTRICTED"
+	case errors.Is(err, applenative.ErrRiskBlocked):
+		return "APPLE_RISK_BLOCKED"
+	default:
+		return "APPLE_RISK_EVENT"
+	}
+}
+
+func unsupportedDeviceDiagCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	var gsaErr *applenative.GSAAuthError
+	if errors.As(err, &gsaErr) && gsaErr != nil {
+		for _, field := range []string{gsaErr.AppleErrorCode, gsaErr.Summary} {
+			if strings.Contains(field, diagUnsupportedDeviceHTTP) {
+				return diagUnsupportedDeviceHTTP
+			}
+			if strings.Contains(field, diagUnsupportedDeviceErr) {
+				return diagUnsupportedDeviceErr
+			}
+		}
+	}
+	msg := err.Error()
+	if strings.Contains(msg, diagUnsupportedDeviceHTTP) {
+		return diagUnsupportedDeviceHTTP
+	}
+	if strings.Contains(msg, diagUnsupportedDeviceErr) {
+		return diagUnsupportedDeviceErr
+	}
+	return ""
+}
+
+func safeRiskReasonDetail(err error) string {
+	var gsaErr *applenative.GSAAuthError
+	if errors.As(err, &gsaErr) && gsaErr != nil {
+		parts := make([]string, 0, 3)
+		if gsaErr.Stage != "" {
+			parts = append(parts, gsaErr.Stage)
+		}
+		if gsaErr.AppleErrorCode != "" {
+			parts = append(parts, gsaErr.AppleErrorCode)
+		}
+		if gsaErr.Summary != "" {
+			parts = append(parts, gsaErr.Summary)
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, ":")
+		}
+	}
+	var statusErr *applenative.GSAStatusError
+	if errors.As(err, &statusErr) && statusErr != nil {
+		return statusErr.Error()
+	}
+	return riskReasonCode(err)
+}

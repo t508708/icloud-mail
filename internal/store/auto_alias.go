@@ -38,7 +38,32 @@ func (s *Store) CreateAliasWithPendingAPIKey(
 	if strings.TrimSpace(apiKeyCiphertext) == "" {
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("create automatic alias: API key ciphertext is empty")
 	}
-	return s.createAutoAliasCandidate(ctx, session, alias, apiKeyCiphertext)
+	return s.createAutoAliasCandidate(ctx, "", appleWebSessionTable, session, alias, apiKeyCiphertext, nil)
+}
+
+// CreateAliasWithPendingAPIKeyForChannel persists a provisional alias and its
+// rotated Apple session in the session table owned by the specified channel.
+func (s *Store) CreateAliasWithPendingAPIKeyForChannel(
+	ctx context.Context,
+	channel string,
+	session domain.AppleWebSession,
+	alias domain.Alias,
+	apiKeyCiphertext string,
+) (domain.Alias, domain.AppleWebSession, error) {
+	if _, ok := appleCreationChannelLimit(channel); !ok {
+		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("invalid automatic alias creation channel")
+	}
+	if alias.CreationChannel != "" && alias.CreationChannel != channel {
+		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("automatic alias channel does not match provenance")
+	}
+	alias.CreationChannel = channel
+	if len(alias.APIKeyHash) == 0 || strings.TrimSpace(alias.APIKeyPrefix) == "" {
+		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("create automatic alias: API key metadata is incomplete")
+	}
+	if strings.TrimSpace(apiKeyCiphertext) == "" {
+		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("create automatic alias: API key ciphertext is empty")
+	}
+	return s.createAutoAliasCandidate(ctx, channel, appleSessionTableForCreationChannel(channel), session, alias, apiKeyCiphertext, nil)
 }
 
 // SupportsV2AutoAliasCredentials identifies the richer implementation without
@@ -58,17 +83,32 @@ func (s *Store) CreateAutoAlias(
 
 func (s *Store) createAutoAliasCandidate(
 	ctx context.Context,
+	channel string,
+	sessionTable string,
 	session domain.AppleWebSession,
 	alias domain.Alias,
 	apiKeyCiphertext string,
+	native *domain.Account,
 ) (domain.Alias, domain.AppleWebSession, error) {
+	if channel != "" {
+		if !validAliasCreationChannel(channel) || alias.CreationChannel != channel {
+			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("invalid automatic alias channel provenance")
+		}
+	}
+	if native != nil {
+		if native.ID != alias.AccountID {
+			return domain.Alias{}, domain.AppleWebSession{}, ErrNativeAccountChanged
+		}
+		session.AccountID, session.AppleID = native.ID, native.LoginID()
+	}
 	if alias.AccountID < 1 || session.AccountID != alias.AccountID {
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("create automatic alias: account identity is invalid")
 	}
-	if strings.TrimSpace(alias.Address) == "" {
+	alias.Address = domain.NormalizeEmail(sanitizePostgresText(alias.Address))
+	if alias.Address == "" {
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("create automatic alias: address is empty")
 	}
-	if strings.TrimSpace(session.Ciphertext) == "" || strings.TrimSpace(session.AppleID) == "" {
+	if native == nil && (strings.TrimSpace(session.Ciphertext) == "" || strings.TrimSpace(session.AppleID) == "") {
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("create automatic alias: Apple session is incomplete")
 	}
 
@@ -82,6 +122,9 @@ func (s *Store) createAutoAliasCandidate(
 	if err != nil {
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("lock account for automatic alias creation: %w", err)
 	}
+	if err := s.requireAppleSessionIdentityTx(ctx, tx, alias.AccountID, session.AppleID); err != nil {
+		return domain.Alias{}, domain.AppleWebSession{}, err
+	}
 	state, err := s.readAccountMailboxStateTx(ctx, tx, alias.AccountID)
 	if err != nil {
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("read account before automatic alias creation: %w", err)
@@ -92,94 +135,148 @@ func (s *Store) createAutoAliasCandidate(
 	if state.MailboxType != domain.MailboxTypeICloud {
 		return domain.Alias{}, domain.AppleWebSession{}, ErrICloudMailboxRequired
 	}
-	if err := s.requireEnabledAliasCapacity(ctx, tx, alias.AccountID); err != nil {
-		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("create automatic alias: %w", err)
-	}
-	initialHash := alias.APIKeyHash
-	if len(initialHash) == 0 {
-		initialHash, err = provisionalAliasHash(nil)
-		if err != nil {
-			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("create automatic alias provisional credential: %w", err)
+	if native != nil {
+		if err := s.requireNativeCandidateIdentityTx(ctx, tx, *native); err != nil {
+			return domain.Alias{}, domain.AppleWebSession{}, err
 		}
 	}
+	// aliases.address is CITEXT. Equality uses its case-insensitive unique index.
+	var aliasID, ownerID int64
+	findExisting := func() error {
+		return s.txQueryRowContext(ctx, tx, `SELECT id, account_id FROM aliases WHERE address = ? FOR UPDATE`, alias.Address).Scan(&aliasID, &ownerID)
+	}
+	foundErr := findExisting()
+	if foundErr != nil && foundErr != sql.ErrNoRows {
+		return domain.Alias{}, domain.AppleWebSession{}, foundErr
+	}
+	existing := foundErr == nil
+	latestIntentCiphertext, err := s.consumeHMECreationIntentTx(ctx, tx, alias, existing)
+	if err != nil {
+		return domain.Alias{}, domain.AppleWebSession{}, err
+	}
+	if latestIntentCiphertext != "" {
+		apiKeyCiphertext = latestIntentCiphertext
+	}
+	if !existing {
+		if err := s.requireEnabledAliasCapacity(ctx, tx, alias.AccountID); err != nil {
+			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("create automatic alias: %w", err)
+		}
+		initialHash := alias.APIKeyHash
+		if len(initialHash) == 0 {
+			initialHash, err = provisionalAliasHash(nil)
+			if err != nil {
+				return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("create automatic alias provisional credential: %w", err)
+			}
+		}
 
-	if err := s.saveAppleWebSessionTx(ctx, tx, session, now); err != nil {
-		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("save rotated Apple session: %w", err)
-	}
-
-	status := strings.TrimSpace(sanitizePostgresText(alias.LastSyncStatus))
-	if status == "" {
-		status = domain.SyncStatusPending
-	}
-	syncError := strings.TrimSpace(sanitizePostgresText(alias.LastSyncError))
-	if !alias.Enabled {
-		status = domain.SyncStatusPending
-		syncError = domain.AppleAliasConfirmationPending
-	}
-	var aliasID int64
-	err = s.txQueryRowContext(ctx, tx, `
+		status := strings.TrimSpace(sanitizePostgresText(alias.LastSyncStatus))
+		if status == "" {
+			status = domain.SyncStatusPending
+		}
+		syncError := strings.TrimSpace(sanitizePostgresText(alias.LastSyncError))
+		if !alias.Enabled {
+			status = domain.SyncStatusPending
+			syncError = domain.AppleAliasConfirmationPending
+		}
+		err = s.txQueryRowContext(ctx, tx, `
 		INSERT INTO aliases(
 			account_id, address, label, api_key_hash, api_key_prefix, credential_mode, enabled,
 			last_sync_status, last_sync_error, last_synced_at,
 			last_accessed_at, created_at, updated_at
 		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (address) DO NOTHING
 		RETURNING id`,
-		alias.AccountID,
-		domain.NormalizeEmail(sanitizePostgresText(alias.Address)),
-		strings.TrimSpace(sanitizePostgresText(alias.Label)), initialHash,
-		strings.TrimSpace(sanitizePostgresText(alias.APIKeyPrefix)),
-		func() string {
-			if apiKeyCiphertext != "" && s.credentialReuseFactory != nil {
-				return domain.AliasCredentialModeV2
-			}
-			return domain.AliasCredentialModeLegacy
-		}(), alias.Enabled, status,
-		syncError, nullableTimestamp(alias.LastSyncedAt),
-		nullableTimestamp(alias.LastAccessedAt), timestamp(now), timestamp(now),
-	).Scan(&aliasID)
-	if err != nil {
-		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("insert automatic alias: %w", err)
+			alias.AccountID,
+			alias.Address,
+			strings.TrimSpace(sanitizePostgresText(alias.Label)), initialHash,
+			strings.TrimSpace(sanitizePostgresText(alias.APIKeyPrefix)),
+			func() string {
+				if apiKeyCiphertext != "" && s.credentialReuseFactory != nil {
+					return domain.AliasCredentialModeV2
+				}
+				return domain.AliasCredentialModeLegacy
+			}(), alias.Enabled, status,
+			syncError, nullableTimestamp(alias.LastSyncedAt),
+			nullableTimestamp(alias.LastAccessedAt), timestamp(now), timestamp(now),
+		).Scan(&aliasID)
+		if err == sql.ErrNoRows {
+			// Another account may have published the address since the first lookup.
+			err = findExisting()
+			existing = true
+		}
+		if err != nil {
+			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("insert automatic alias: %w", err)
+		}
+	}
+	if existing && ownerID != alias.AccountID {
+		// Commit only the matching intent deletion, never touch the other owner.
+		if err := tx.Commit(); err != nil {
+			return domain.Alias{}, domain.AppleWebSession{}, err
+		}
+		return domain.Alias{}, domain.AppleWebSession{}, ErrAliasOwnershipConflict
+	}
+	if native == nil {
+		if err := s.saveAppleSessionTx(ctx, tx, sessionTable, session, now); err != nil {
+			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("save rotated Apple session: %w", err)
+		}
 	}
 	if alias.CreationChannel != "" {
-		if _, ok := appleCreationChannelLimit(alias.CreationChannel); !ok || len(alias.CreationRemoteID) > 1024 {
+		if !validAliasCreationChannel(alias.CreationChannel) || len(alias.CreationRemoteID) > 1024 {
 			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("invalid automatic alias provenance")
 		}
-		if _, err := s.txExecContext(ctx, tx, `INSERT INTO apple_alias_creation_candidates(alias_id, channel, remote_id) VALUES (?, ?, ?)`,
+		if _, err := s.txExecContext(ctx, tx, `INSERT INTO apple_alias_creation_candidates(alias_id, channel, remote_id) VALUES (?, ?, ?) ON CONFLICT(alias_id) DO NOTHING`,
 			aliasID, alias.CreationChannel, alias.CreationRemoteID); err != nil {
 			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("save automatic alias provenance: %w", err)
 		}
 	}
-	if apiKeyCiphertext != "" && s.credentialReuseFactory != nil {
-		if err := s.installAliasCredentialMaterialTx(
-			ctx, tx, aliasID, 1, true, s.credentialReuseFactory,
-			apiKeyCiphertext, alias.APIKeyHash,
-		); err != nil {
-			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("create automatic alias credentials: %w", err)
+	if !existing {
+		rawPendingInput := apiKeyCiphertext
+		if apiKeyCiphertext != "" {
+			rewrappedPending, rewrapErr := s.rewrapIntentToPendingAliasAPIKey(alias.AccountID, aliasID, apiKeyCiphertext)
+			if rewrapErr != nil {
+				return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("rewrap pending automatic alias key: %w", rewrapErr)
+			}
+			apiKeyCiphertext = rewrappedPending
 		}
-		if _, err := s.txExecContext(ctx, tx, `
+		if apiKeyCiphertext != "" && s.credentialReuseFactory != nil {
+			err = s.installAliasCredentialMaterialTx(
+				ctx, tx, aliasID, 1, true, s.credentialReuseFactory,
+				apiKeyCiphertext, alias.APIKeyHash,
+			)
+			if err != nil && rawPendingInput != apiKeyCiphertext && strings.HasPrefix(rawPendingInput, "ak1.") {
+				err = s.installAliasCredentialMaterialTx(
+					ctx, tx, aliasID, 1, true, s.credentialReuseFactory,
+					rawPendingInput, alias.APIKeyHash,
+				)
+			}
+			if err != nil {
+				return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("create automatic alias credentials: %w", err)
+			}
+			if _, err := s.txExecContext(ctx, tx, `
 			INSERT INTO pending_alias_api_keys(alias_id, api_key_ciphertext, created_at)
 			VALUES(?, ?, ?)`, aliasID, apiKeyCiphertext, timestamp(now)); err != nil {
-			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("save pending automatic alias key: %w", err)
-		}
-	} else if apiKeyCiphertext != "" {
-		// Legacy deployments have no v2 issuer. Preserve their original
-		// pending-key record and API-key hash exactly.
-		if _, err := s.txExecContext(ctx, tx, `
+				return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("save pending automatic alias key: %w", err)
+			}
+		} else if apiKeyCiphertext != "" {
+			// Legacy deployments have no v2 issuer. Preserve their original
+			// pending-key record and API-key hash exactly.
+			if _, err := s.txExecContext(ctx, tx, `
 			INSERT INTO pending_alias_api_keys(alias_id, api_key_ciphertext, created_at)
 			VALUES(?, ?, ?)`, aliasID, apiKeyCiphertext, timestamp(now)); err != nil {
-			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("save pending automatic alias key: %w", err)
+				return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("save pending automatic alias key: %w", err)
+			}
+		} else if s.credentialFactory != nil {
+			if _, err := s.installGeneratedAliasCredentialsTx(ctx, tx, aliasID, 1, true); err != nil {
+				return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("create automatic alias credentials: %w", err)
+			}
 		}
-	} else if s.credentialFactory != nil {
-		if _, err := s.installGeneratedAliasCredentialsTx(ctx, tx, aliasID, 1, true); err != nil {
-			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("create automatic alias credentials: %w", err)
-		}
-	}
-	if alias.Enabled {
-		if _, err := s.bumpAccountVersionTx(ctx, tx, alias.AccountID, accountVersion); err != nil {
-			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("advance account version after automatic alias creation: %w", err)
-		}
-		if err := s.autoEnrollAliasTx(ctx, tx, alias.AccountID, aliasID, false); err != nil {
-			return domain.Alias{}, domain.AppleWebSession{}, err
+		if alias.Enabled {
+			if _, err := s.bumpAccountVersionTx(ctx, tx, alias.AccountID, accountVersion); err != nil {
+				return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("advance account version after automatic alias creation: %w", err)
+			}
+			if err := s.autoEnrollAliasTx(ctx, tx, alias.AccountID, aliasID, false); err != nil {
+				return domain.Alias{}, domain.AppleWebSession{}, err
+			}
 		}
 	}
 	// Read the committed-shaped values while the transaction is still open.
@@ -192,19 +289,25 @@ func (s *Store) createAutoAliasCandidate(
 	if err != nil {
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("read automatic alias after insert: %w", err)
 	}
-	if createdAlias.Enabled {
+	if createdAlias.Enabled && !existing {
 		if err := s.recordAliasCreationEventTx(ctx, tx, createdAlias); err != nil {
 			return domain.Alias{}, domain.AppleWebSession{}, err
 		}
 	}
-	savedSession, err := scanAppleWebSession(s.txQueryRowContext(ctx, tx,
-		`SELECT `+appleWebSessionColumns+` FROM apple_web_sessions WHERE account_id = ?`, alias.AccountID,
-	))
-	if err != nil {
-		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("read rotated Apple session after insert: %w", err)
+	var savedSession domain.AppleWebSession
+	if native == nil {
+		savedSession, err = scanAppleSessionProjection(s.txQueryRowContext(ctx, tx,
+			`SELECT `+appleSessionProjectionColumns+` FROM `+sessionTable+` WHERE account_id = ?`, alias.AccountID,
+		))
+		if err != nil {
+			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("read rotated Apple session after insert: %w", err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("commit automatic alias creation: %w", err)
+	}
+	if createdAlias.Enabled && !existing {
+		s.PublishOperationalEvent("alias_create", "info", alias.AccountID, now)
 	}
 	return createdAlias, savedSession, nil
 }
@@ -215,7 +318,7 @@ func (s *Store) GetPendingAutoAliasConfirmation(ctx context.Context, accountID i
 
 // Unknown historical provenance gates both channels; known candidates gate only their own.
 func (s *Store) GetPendingAutoAliasConfirmationForChannel(ctx context.Context, accountID int64, channel string) (domain.PendingAliasAPIKey, error) {
-	if _, ok := appleCreationChannelLimit(channel); !ok {
+	if !validAliasCreationChannel(channel) {
 		return domain.PendingAliasAPIKey{}, fmt.Errorf("invalid pending creation channel")
 	}
 	return s.getPendingAutoAliasConfirmation(ctx, accountID, channel)
@@ -249,7 +352,7 @@ func (s *Store) getPendingAutoAliasConfirmation(ctx context.Context, accountID i
 
 // SaveAliasCreationCandidateDetail checkpoints an exact completed candidate before detail reads.
 func (s *Store) SaveAliasCreationCandidateDetail(ctx context.Context, accountID, aliasID int64, channel, remoteID string) error {
-	if _, ok := appleCreationChannelLimit(channel); !ok || remoteID == "" || len(remoteID) > 1024 {
+	if !validAliasCreationChannel(channel) || remoteID == "" || len(remoteID) > 1024 {
 		return fmt.Errorf("invalid candidate detail checkpoint")
 	}
 	result, err := s.execContext(ctx, `INSERT INTO apple_alias_creation_candidates(alias_id, channel, remote_id)
@@ -326,10 +429,38 @@ func (s *Store) ConfirmPendingAutoAlias(
 	session domain.AppleWebSession,
 	aliasID int64,
 ) (domain.Alias, domain.AppleWebSession, error) {
+	return s.confirmPendingAutoAlias(ctx, "", appleWebSessionTable, session, aliasID, nil)
+}
+
+// ConfirmPendingAutoAliasForChannel confirms a provisional alias and rotates
+// the Apple session in the table owned by channel.
+func (s *Store) ConfirmPendingAutoAliasForChannel(
+	ctx context.Context,
+	channel string,
+	session domain.AppleWebSession,
+	aliasID int64,
+) (domain.Alias, domain.AppleWebSession, error) {
+	if _, ok := appleCreationChannelLimit(channel); !ok {
+		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("invalid pending creation channel")
+	}
+	return s.confirmPendingAutoAlias(ctx, channel, appleSessionTableForCreationChannel(channel), session, aliasID, nil)
+}
+
+func (s *Store) confirmPendingAutoAlias(
+	ctx context.Context,
+	channel string,
+	sessionTable string,
+	session domain.AppleWebSession,
+	aliasID int64,
+	native *domain.Account,
+) (domain.Alias, domain.AppleWebSession, error) {
+	if native != nil {
+		session.AccountID, session.AppleID = native.ID, native.LoginID()
+	}
 	if aliasID < 1 || session.AccountID < 1 {
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("confirm pending automatic alias: identity is invalid")
 	}
-	if strings.TrimSpace(session.Ciphertext) == "" || strings.TrimSpace(session.AppleID) == "" {
+	if native == nil && (strings.TrimSpace(session.Ciphertext) == "" || strings.TrimSpace(session.AppleID) == "") {
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("confirm pending automatic alias: Apple session is incomplete")
 	}
 
@@ -342,6 +473,9 @@ func (s *Store) ConfirmPendingAutoAlias(
 	accountVersion, err := s.lockAccountVersionForUpdate(ctx, tx, session.AccountID)
 	if err != nil {
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("lock account for pending automatic alias confirmation: %w", err)
+	}
+	if err := s.requireAppleSessionIdentityTx(ctx, tx, session.AccountID, session.AppleID); err != nil {
+		return domain.Alias{}, domain.AppleWebSession{}, err
 	}
 	state, err := s.readAccountMailboxStateTx(ctx, tx, session.AccountID)
 	if err != nil {
@@ -356,12 +490,14 @@ func (s *Store) ConfirmPendingAutoAlias(
 
 	var enabled bool
 	var marker string
+	var candidateChannel sql.NullString
 	if err := s.txQueryRowContext(ctx, tx, `
-		SELECT al.enabled, al.last_sync_error
+		SELECT al.enabled, al.last_sync_error, c.channel
 		FROM aliases al
 		JOIN pending_alias_api_keys p ON p.alias_id = al.id
+		LEFT JOIN apple_alias_creation_candidates c ON c.alias_id = al.id
 		WHERE al.id = ? AND al.account_id = ?`, aliasID, session.AccountID,
-	).Scan(&enabled, &marker); err != nil {
+	).Scan(&enabled, &marker, &candidateChannel); err != nil {
 		if err == sql.ErrNoRows {
 			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("confirm pending automatic alias: %w", ErrNotFound)
 		}
@@ -370,11 +506,20 @@ func (s *Store) ConfirmPendingAutoAlias(
 	if enabled || marker != domain.AppleAliasConfirmationPending {
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("confirm pending automatic alias: state marker is invalid")
 	}
+	if channel != "" && candidateChannel.Valid && candidateChannel.String != channel {
+		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("confirm pending automatic alias: channel does not match provenance")
+	}
 	if err := s.requirePendingAutoAliasConfirmationCapacity(ctx, tx, session.AccountID); err != nil {
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("confirm pending automatic alias: %w", err)
 	}
-	if err := s.saveAppleWebSessionTx(ctx, tx, session, now); err != nil {
-		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("save rotated Apple session: %w", err)
+	if native != nil {
+		if err := s.requireNativeCandidateIdentityTx(ctx, tx, *native); err != nil {
+			return domain.Alias{}, domain.AppleWebSession{}, err
+		}
+	} else {
+		if err := s.saveAppleSessionTx(ctx, tx, sessionTable, session, now); err != nil {
+			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("save rotated Apple session: %w", err)
+		}
 	}
 	result, err := s.txExecContext(ctx, tx, `
 		UPDATE aliases
@@ -411,15 +556,19 @@ func (s *Store) ConfirmPendingAutoAlias(
 	if err := s.recordAliasCreationEventTx(ctx, tx, confirmedAlias); err != nil {
 		return domain.Alias{}, domain.AppleWebSession{}, err
 	}
-	savedSession, err := scanAppleWebSession(s.txQueryRowContext(ctx, tx,
-		`SELECT `+appleWebSessionColumns+` FROM apple_web_sessions WHERE account_id = ?`, session.AccountID,
-	))
-	if err != nil {
-		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("read rotated Apple session after confirmation: %w", err)
+	var savedSession domain.AppleWebSession
+	if native == nil {
+		savedSession, err = scanAppleSessionProjection(s.txQueryRowContext(ctx, tx,
+			`SELECT `+appleSessionProjectionColumns+` FROM `+sessionTable+` WHERE account_id = ?`, session.AccountID,
+		))
+		if err != nil {
+			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("read rotated Apple session after confirmation: %w", err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("commit pending automatic alias confirmation: %w", err)
 	}
+	s.PublishOperationalEvent("alias_create", "info", session.AccountID, now)
 	return confirmedAlias, savedSession, nil
 }
 
@@ -428,12 +577,8 @@ func (s *Store) requirePendingAutoAliasConfirmationCapacity(
 	tx *sql.Tx,
 	accountID int64,
 ) error {
-	var count int
-	if err := s.txQueryRowContext(ctx, tx, `
-		SELECT COUNT(*) FROM aliases
-		WHERE account_id = ? AND (enabled = TRUE OR (enabled = FALSE AND last_sync_error = ?))`,
-		accountID, domain.AppleAliasConfirmationPending,
-	).Scan(&count); err != nil {
+	count, err := s.countAliasCreationOccupancyTx(ctx, tx, accountID)
+	if err != nil {
 		return fmt.Errorf("count enabled aliases: %w", err)
 	}
 	// The candidate being confirmed already occupies one pending slot.
@@ -443,34 +588,71 @@ func (s *Store) requirePendingAutoAliasConfirmationCapacity(
 	return nil
 }
 
-func (s *Store) saveAppleWebSessionTx(
+func appleSessionTableForCreationChannel(channel string) string {
+	switch channel {
+	case appleAccountCreationChannel:
+		return appleAccountSessionTable
+	case icloudWebCreationChannel:
+		return appleWebSessionTable
+	default:
+		return ""
+	}
+}
+
+func (s *Store) requireAppleSessionIdentityTx(ctx context.Context, tx *sql.Tx, accountID int64, appleID string) error {
+	var email string
+	var loginID sql.NullString
+	if err := s.txQueryRowContext(ctx, tx, `SELECT email, apple_login_id FROM accounts WHERE id = ?`, accountID).Scan(&email, &loginID); err != nil {
+		return fmt.Errorf("read account identity for automatic alias: %w", err)
+	}
+	identity := domain.Account{Email: email}
+	if loginID.Valid {
+		identity.AppleLoginID = loginID.String
+	}
+	if domain.NormalizeEmail(appleID) != identity.LoginID() {
+		return fmt.Errorf("automatic alias Apple session identity does not match account: %w", ErrNativeAccountChanged)
+	}
+	return nil
+}
+
+func (s *Store) saveAppleSessionTx(
 	ctx context.Context,
 	tx *sql.Tx,
+	table string,
 	session domain.AppleWebSession,
 	now time.Time,
 ) error {
+	if table != appleWebSessionTable && table != appleAccountSessionTable {
+		return fmt.Errorf("save Apple session: invalid session table")
+	}
 	validatedAt := session.LastValidatedAt
 	if validatedAt == nil || validatedAt.IsZero() {
 		validatedAt = &now
 	}
-	_, err := s.txExecContext(ctx, tx, `
-		INSERT INTO apple_web_sessions(
+	q := fmt.Sprintf(`
+		INSERT INTO %s(
 			account_id, session_ciphertext, apple_id, region, authenticated,
-			last_validated_at, created_at, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+			last_validated_at, created_at, updated_at,
+			next_refresh_at, refresh_state, projection_source_updated_at
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id) DO UPDATE SET
 			session_ciphertext = excluded.session_ciphertext,
 			apple_id = excluded.apple_id,
 			region = excluded.region,
 			authenticated = excluded.authenticated,
 			last_validated_at = excluded.last_validated_at,
-			updated_at = excluded.updated_at`,
+			updated_at = excluded.updated_at,
+			next_refresh_at = excluded.next_refresh_at,
+			refresh_state = excluded.refresh_state,
+			projection_source_updated_at = excluded.projection_source_updated_at`, table)
+	_, err := s.txExecContext(ctx, tx, q,
 		session.AccountID,
 		session.Ciphertext,
 		strings.TrimSpace(sanitizePostgresText(session.AppleID)),
 		strings.TrimSpace(sanitizePostgresText(session.Region)),
 		session.Authenticated,
 		timestamp(*validatedAt), timestamp(now), timestamp(now),
+		nullableTimestamp(session.NextRefreshAt), sanitizePostgresText(session.RefreshState), timestamp(now),
 	)
 	return err
 }

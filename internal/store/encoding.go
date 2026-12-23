@@ -6,6 +6,9 @@ import (
 )
 
 func sanitizePostgresText(value string) string {
+	if strings.IndexByte(value, 0) < 0 {
+		return strings.ToValidUTF8(value, "\uFFFD")
+	}
 	value = strings.ToValidUTF8(value, "\uFFFD")
 	return strings.ReplaceAll(value, "\x00", "\uFFFD")
 }

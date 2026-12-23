@@ -1,0 +1,126 @@
+/* Wave 8/9 Public Readonly Webmail — Sandboxed Email Body Stylesheet (strict style-src 'self')
+ * High-contrast eye-care paper surface (#f8fafc) with WCAG AAA ink (#0f172a, 16.98:1)
+ * and safe neutralization of orphaned legacy HTML bgcolor/color attributes.
+ */
+:root {
+  color-scheme: light;
+  --wm-paper-bg: #f8fafc;
+  --wm-paper-ink: #0f172a;
+  --wm-paper-muted: #334155;
+  --wm-paper-link: #1d4ed8;
+  --wm-paper-border: #cbd5e1;
+  --wm-paper-code-bg: #eef2f7;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: #f8fafc !important;
+  color: #0f172a !important;
+  color-scheme: light;
+}
+
+body {
+  padding: 16px;
+  font: 14px/1.65 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Neutralize orphaned legacy HTML color/bgcolor attributes left after inline style stripping */
+[bgcolor] {
+  background-color: transparent !important;
+  color: inherit;
+}
+
+font[color],
+[color] {
+  color: #0f172a !important;
+}
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6,
+strong,
+b {
+  color: #0f172a;
+}
+
+img,
+table,
+video,
+pre {
+  max-width: 100%;
+  height: auto;
+}
+
+table {
+  border-collapse: collapse;
+}
+
+td,
+th {
+  word-break: break-word;
+}
+
+pre,
+code {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  background-color: #eef2f7;
+  color: #0f172a;
+  border-radius: 6px;
+}
+
+pre {
+  padding: 12px 14px;
+  border: 1px solid #cbd5e1;
+  overflow-x: auto;
+}
+
+code {
+  padding: 2px 5px;
+  font-size: 0.9em;
+}
+
+pre code {
+  padding: 0;
+  background-color: transparent;
+  border: 0;
+}
+
+blockquote {
+  margin: 8px 0;
+  padding: 4px 12px;
+  border-left: 3px solid #cbd5e1;
+  color: #334155;
+}
+
+hr {
+  border: 0;
+  border-top: 1px solid #cbd5e1;
+  margin: 14px 0;
+}
+
+a,
+a:visited {
+  color: #1d4ed8 !important;
+  text-decoration: underline;
+  word-break: break-all;
+}
+
+a font[color],
+a [color] {
+  color: inherit !important;
+}
