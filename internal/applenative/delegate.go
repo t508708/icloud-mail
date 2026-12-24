@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -411,6 +410,27 @@ func applyAlignedNACPlatformUUID(req *http.Request, platformUUID string) {
 	}
 }
 
+func ensureTermsAcceptedCookie(jar http.CookieJar, req *http.Request) {
+	if req == nil || req.URL == nil {
+		return
+	}
+	if jar != nil {
+		for _, cookie := range jar.Cookies(req.URL) {
+			if cookie != nil && strings.EqualFold(cookie.Name, "termsAccepted") && strings.TrimSpace(cookie.Value) != "" {
+				return
+			}
+		}
+		jar.SetCookies(req.URL, []*http.Cookie{{Name: "termsAccepted", Value: "true", Path: "/"}})
+		return
+	}
+	for _, cookie := range req.Cookies() {
+		if strings.EqualFold(cookie.Name, "termsAccepted") && strings.TrimSpace(cookie.Value) != "" {
+			return
+		}
+	}
+	req.AddCookie(&http.Cookie{Name: "termsAccepted", Value: "true"})
+}
+
 // LoginDelegatesPrefpane calls Apple's macOS /setup/prefpane/loginDelegates endpoint
 // with iCloudHelper client headers, termsAccepted cookie, and fresh X-Mme-Nas-Qualify validation.
 func LoginDelegatesPrefpane(ctx context.Context, input DelegateV2Input) (DelegateTokens, error) {
@@ -505,13 +525,10 @@ func LoginDelegatesPrefpane(ctx context.Context, input DelegateV2Input) (Delegat
 		req.Header.Set("Accept-Encoding", "gzip")
 		req.Header.Set("X-Apple-ADSID", altDSID)
 		if input.TermsAccepted {
-			if input.CookieJar != nil {
-				if parsedOrigin, pErr := url.Parse(origin); pErr == nil {
-					input.CookieJar.SetCookies(parsedOrigin, []*http.Cookie{{Name: "termsAccepted", Value: "true", Path: "/"}})
-				}
-			} else {
-				req.Header.Set("Cookie", "termsAccepted=true")
-			}
+			ensureTermsAcceptedCookie(input.CookieJar, req)
+		}
+		if acceptedHdr := strings.TrimSpace(input.AcceptedTermsHeader); acceptedHdr != "" {
+			req.Header.Set("X-Apple-I-Accepted-Terms", acceptedHdr)
 		}
 		if len(activeNAC) > 0 {
 			req.Header.Set("X-Mme-Nas-Qualify", base64.StdEncoding.EncodeToString(activeNAC))
@@ -710,13 +727,7 @@ func LoginDelegatesV2(ctx context.Context, input DelegateV2Input) (DelegateToken
 		req.Header.Set("X-Apple-ADSID", altDSID)
 		req.Header.Set("X-MMe-LoggedIn-AppleID", email)
 		if input.TermsAccepted {
-			if input.CookieJar != nil {
-				if parsedOrigin, pErr := url.Parse(origin); pErr == nil {
-					input.CookieJar.SetCookies(parsedOrigin, []*http.Cookie{{Name: "termsAccepted", Value: "true", Path: "/"}})
-				}
-			} else {
-				req.Header.Set("Cookie", "termsAccepted=true")
-			}
+			ensureTermsAcceptedCookie(input.CookieJar, req)
 		}
 		if len(activeNAC) > 0 {
 			req.Header.Set("X-Mme-Nas-Qualify", base64.StdEncoding.EncodeToString(activeNAC))

@@ -1,9 +1,14 @@
 export const DENSITY_STORAGE_KEY = "icloud-admin-density";
-export const DENSITY_CHOICES = Object.freeze(["auto", "compact", "standard", "comfortable"]);
+export const DENSITY_CHOICES = Object.freeze(["auto", "65", "75", "85", "100"]);
 export const DENSITY_CHANGE_EVENT = "icloud:density-change";
 export const DENSITY_COMPACT_MAX_WIDTH = 1920;
 export const DENSITY_COMPACT_MAX_HEIGHT = 860;
 export const DENSITY_DESKTOP_MIN_WIDTH = 901;
+const LEGACY_DENSITY_MAP = Object.freeze({
+  compact: "75",
+  standard: "85",
+  comfortable: "100",
+});
 const RESIZE_DEBOUNCE_MS = 120;
 
 let initialized = false;
@@ -26,7 +31,11 @@ function writeStorage(storage, key, value) {
 }
 
 export function normalizeDensityPreference(value) {
-  return DENSITY_CHOICES.includes(value) ? value : "auto";
+  if (DENSITY_CHOICES.includes(value)) return value;
+  if (typeof value === "string" && LEGACY_DENSITY_MAP[value]) {
+    return LEGACY_DENSITY_MAP[value];
+  }
+  return "auto";
 }
 
 export function resolveEffectiveDensity(preference, width, height) {
@@ -34,10 +43,13 @@ export function resolveEffectiveDensity(preference, width, height) {
   if (pref !== "auto") return pref;
   const w = Number(width) || 0;
   const h = Number(height) || 0;
-  if (w >= DENSITY_DESKTOP_MIN_WIDTH && (w <= DENSITY_COMPACT_MAX_WIDTH || h <= DENSITY_COMPACT_MAX_HEIGHT)) {
-    return "compact";
+  if (w < DENSITY_DESKTOP_MIN_WIDTH) {
+    return "100";
   }
-  return "standard";
+  if (w <= DENSITY_COMPACT_MAX_WIDTH || h <= DENSITY_COMPACT_MAX_HEIGHT) {
+    return "75";
+  }
+  return "85";
 }
 
 export function getDensityPreference() {

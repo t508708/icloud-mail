@@ -35,9 +35,10 @@ const intensityOptions = computed(() => [
 
 const densityOptions = computed(() => [
   { value: "auto", label: t("theme.densityAuto") },
-  { value: "compact", label: t("theme.densityCompact") },
-  { value: "standard", label: t("theme.densityStandard") },
-  { value: "comfortable", label: t("theme.densityComfortable") },
+  { value: "65", label: "65%" },
+  { value: "75", label: "75%" },
+  { value: "85", label: "85%" },
+  { value: "100", label: "100%" },
 ]);
 
 const themeShortLabel = computed(() => {
@@ -61,9 +62,10 @@ const glassShortLabel = computed(() => {
 const densityLabel = (value) => {
   const map = {
     auto: t("theme.densityAuto"),
-    compact: t("theme.densityCompact"),
-    standard: t("theme.densityStandard"),
-    comfortable: t("theme.densityComfortable"),
+    "65": "65%",
+    "75": "75%",
+    "85": "85%",
+    "100": "100%",
   };
   return map[value] || value;
 };
@@ -133,7 +135,7 @@ onBeforeUnmount(() => {
     v-model:visible="popoverOpen"
     trigger="click"
     placement="bottom-end"
-    :width="308"
+    :width="324"
     :offset="10"
     popper-class="theme-control-popover lg-surface lg-tier-3 lg-conic-rim"
     :show-arrow="false"
@@ -201,7 +203,7 @@ onBeforeUnmount(() => {
 
       <section class="theme-panel__group">
         <div class="theme-panel__label">{{ t("theme.sectionDensity") }}</div>
-        <div class="theme-panel__seg theme-panel__seg--4" role="radiogroup" :aria-label="t('theme.sectionDensity')">
+        <div class="theme-panel__seg theme-panel__seg--5" role="radiogroup" :aria-label="t('theme.sectionDensity')">
           <button
             v-for="item in densityOptions"
             :key="item.value"
@@ -255,8 +257,7 @@ onBeforeUnmount(() => {
 </style>
 
 <style>
-html body .el-popper.theme-control-popover,
-html[data-lg-intensity="clear"] body .el-popper.theme-control-popover {
+html body .el-popper.theme-control-popover {
   max-width: calc(100vw - 24px) !important;
   padding: 13px 14px 12px !important;
   border-radius: 16px !important;
@@ -275,8 +276,7 @@ html[data-lg-intensity="clear"] body .el-popper.theme-control-popover {
   color: var(--lg-text-strong, #0f172a);
 }
 
-html:is(.dark, [data-theme="dark"]) body .el-popper.theme-control-popover,
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] body .el-popper.theme-control-popover {
+html:is(.dark, [data-theme="dark"]) body .el-popper.theme-control-popover {
   background: linear-gradient(
     155deg,
     rgba(20, 34, 62, 0.58) 0%,
@@ -292,18 +292,50 @@ html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] body .el-popper.t
   color: #f1f5f9;
 }
 
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]) body .el-popper.theme-control-popover {
-  background: rgba(247, 251, 255, 0.82) !important;
-  border: 1px solid rgba(140, 174, 218, 0.38) !important;
+html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) body .el-popper.theme-control-popover {
+  background: linear-gradient(
+    155deg,
+    rgba(244, 249, 255, 0.50) 0%,
+    rgba(234, 244, 255, 0.40) 100%
+  ) !important;
+  border: 1px solid rgba(136, 170, 214, 0.42) !important;
+  box-shadow:
+    0 18px 42px -12px rgba(15, 23, 42, 0.18),
+    0 4px 12px rgba(15, 23, 42, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.74) !important;
+  -webkit-backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  color: var(--lg-text-strong, #0f172a);
+}
+
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"]:not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) body .el-popper.theme-control-popover {
+  background: linear-gradient(
+    155deg,
+    rgba(18, 30, 54, 0.54) 0%,
+    rgba(11, 19, 36, 0.44) 100%
+  ) !important;
+  border: 1px solid rgba(165, 208, 255, 0.24) !important;
+  box-shadow:
+    0 20px 44px -10px rgba(0, 0, 0, 0.56),
+    0 4px 14px rgba(0, 0, 0, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.20) !important;
+  -webkit-backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  color: #f1f5f9;
+}
+
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) body .el-popper.theme-control-popover {
+  background: rgba(240, 247, 255, 0.60) !important;
+  border: 1px solid rgba(104, 142, 194, 0.24) !important;
   box-shadow:
     0 16px 38px -12px rgba(15, 23, 42, 0.16),
     0 4px 12px rgba(15, 23, 42, 0.07),
-    inset 0 1px 0 rgba(255, 255, 255, 0.72) !important;
-  -webkit-backdrop-filter: blur(var(--lg-dropdown-blur, 20px)) saturate(155%) !important;
-  backdrop-filter: blur(var(--lg-dropdown-blur, 20px)) saturate(155%) !important;
+    inset 0 1px 0 rgba(255, 255, 255, 0.68) !important;
+  -webkit-backdrop-filter: blur(var(--lg-dropdown-blur, 20px)) saturate(142%) !important;
+  backdrop-filter: blur(var(--lg-dropdown-blur, 20px)) saturate(142%) !important;
 }
 
-html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-reduced-transparency="1"]) body .el-popper.theme-control-popover {
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) body .el-popper.theme-control-popover {
   background: rgba(17, 25, 43, 0.84) !important;
   border: 1px solid rgba(158, 192, 238, 0.26) !important;
   box-shadow:
@@ -421,6 +453,10 @@ html:is(.dark, [data-theme="dark"]) .theme-control-popover .theme-panel__seg {
 
 .theme-control-popover .theme-panel__seg--4 {
   grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.theme-control-popover .theme-panel__seg--5 {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
 .theme-control-popover .theme-panel__option {

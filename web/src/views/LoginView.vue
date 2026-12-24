@@ -643,16 +643,16 @@ onBeforeUnmount(() => {
 }
 
 :global(html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]) .login-community__copy) {
-  background: rgba(255, 255, 255, 0.66);
-  border-color: rgba(15, 23, 42, 0.16);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  background: linear-gradient(168deg, rgba(236, 245, 255, 0.46) 0%, rgba(224, 239, 255, 0.39) 100%);
+  border-color: rgba(104, 142, 194, 0.24);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.68);
   color: #0f172a;
 }
 
 :global(html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]) .login-community__copy:hover) {
-  background: rgba(255, 255, 255, 0.86);
+  background: linear-gradient(168deg, rgba(242, 248, 255, 0.66) 0%, rgba(230, 242, 255, 0.58) 100%);
   border-color: rgba(37, 99, 235, 0.36);
-  color: #0b3d91;
+  color: #0052b8;
 }
 
 :global(html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-reduced-transparency="1"]) .login-community__copy) {

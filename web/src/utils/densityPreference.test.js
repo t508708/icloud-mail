@@ -16,37 +16,42 @@ import {
   setDensityPreference,
 } from "./densityPreference.js";
 
-test("density constants and normalization cover the four choices", () => {
+test("density constants and normalization cover scale choices and legacy migration", () => {
   assert.equal(DENSITY_STORAGE_KEY, "icloud-admin-density");
   assert.equal(DENSITY_CHANGE_EVENT, "icloud:density-change");
-  assert.deepEqual(DENSITY_CHOICES, ["auto", "compact", "standard", "comfortable"]);
-  assert.equal(normalizeDensityPreference("compact"), "compact");
-  assert.equal(normalizeDensityPreference("standard"), "standard");
-  assert.equal(normalizeDensityPreference("comfortable"), "comfortable");
+  assert.deepEqual(DENSITY_CHOICES, ["auto", "65", "75", "85", "100"]);
+  assert.equal(normalizeDensityPreference("65"), "65");
+  assert.equal(normalizeDensityPreference("75"), "75");
+  assert.equal(normalizeDensityPreference("85"), "85");
+  assert.equal(normalizeDensityPreference("100"), "100");
   assert.equal(normalizeDensityPreference("auto"), "auto");
+  assert.equal(normalizeDensityPreference("compact"), "75");
+  assert.equal(normalizeDensityPreference("standard"), "85");
+  assert.equal(normalizeDensityPreference("comfortable"), "100");
   assert.equal(normalizeDensityPreference("invalid"), "auto");
   assert.equal(normalizeDensityPreference(null), "auto");
 });
 
 test("resolveEffectiveDensity honors explicit overrides and auto thresholds", () => {
-  assert.equal(resolveEffectiveDensity("compact", 2560, 1440), "compact");
-  assert.equal(resolveEffectiveDensity("standard", 1440, 864), "standard");
-  assert.equal(resolveEffectiveDensity("comfortable", 1280, 720), "comfortable");
+  assert.equal(resolveEffectiveDensity("65", 2560, 1440), "65");
+  assert.equal(resolveEffectiveDensity("75", 2560, 1440), "75");
+  assert.equal(resolveEffectiveDensity("85", 1440, 864), "85");
+  assert.equal(resolveEffectiveDensity("100", 1280, 720), "100");
 
-  // 1K & narrow desktop viewports (>= 901px) auto-resolve to compact
-  assert.equal(resolveEffectiveDensity("auto", 1536, 864), "compact");
-  assert.equal(resolveEffectiveDensity("auto", 1680, 1050), "compact");
-  assert.equal(resolveEffectiveDensity("auto", 1920, 1080), "compact");
-  assert.equal(resolveEffectiveDensity("auto", 1921, 860), "compact");
-  assert.equal(resolveEffectiveDensity("auto", 1024, 768), "compact");
-  assert.equal(resolveEffectiveDensity("auto", 901, 900), "compact");
+  // 1K & narrow desktop viewports (>= 901px) auto-resolve to 75%
+  assert.equal(resolveEffectiveDensity("auto", 1536, 864), "75");
+  assert.equal(resolveEffectiveDensity("auto", 1680, 1050), "75");
+  assert.equal(resolveEffectiveDensity("auto", 1920, 1080), "75");
+  assert.equal(resolveEffectiveDensity("auto", 1921, 860), "75");
+  assert.equal(resolveEffectiveDensity("auto", 1024, 768), "75");
+  assert.equal(resolveEffectiveDensity("auto", 901, 900), "75");
 
-  // 2K / tall desktop and mobile/tablet drawer viewports (<= 900px) resolve to standard
-  assert.equal(resolveEffectiveDensity("auto", 1921, 861), "standard");
-  assert.equal(resolveEffectiveDensity("auto", 2048, 982), "standard");
-  assert.equal(resolveEffectiveDensity("auto", 2560, 1440), "standard");
-  assert.equal(resolveEffectiveDensity("auto", 900, 700), "standard");
-  assert.equal(resolveEffectiveDensity("auto", 390, 844), "standard");
+  // 2K / tall desktop resolves to 85%; mobile/tablet drawer viewports (<= 900px) resolve to 100%
+  assert.equal(resolveEffectiveDensity("auto", 1921, 861), "85");
+  assert.equal(resolveEffectiveDensity("auto", 2048, 982), "85");
+  assert.equal(resolveEffectiveDensity("auto", 2560, 1440), "85");
+  assert.equal(resolveEffectiveDensity("auto", 900, 700), "100");
+  assert.equal(resolveEffectiveDensity("auto", 390, 844), "100");
 });
 
 test("setDensityPreference and resize listener sync document dataset and dispatch events", async () => {
@@ -89,33 +94,33 @@ test("setDensityPreference and resize listener sync document dataset and dispatc
 
   try {
     const initResult = initializeDensityPreference();
-    assert.deepEqual(initResult, { preference: "auto", resolved: "compact" });
+    assert.deepEqual(initResult, { preference: "auto", resolved: "75" });
     assert.equal(root.dataset.uiDensity, "auto");
-    assert.equal(root.dataset.uiDensityResolved, "compact");
+    assert.equal(root.dataset.uiDensityResolved, "75");
     assert.equal(getDensityPreference(), "auto");
-    assert.equal(getResolvedDensity(), "compact");
+    assert.equal(getResolvedDensity(), "75");
 
-    // Crossing both thresholds updates resolved density after debounce.
+    // Crossing both thresholds updates resolved scale after debounce.
     globalThis.window.innerWidth = 1921;
     globalThis.window.innerHeight = 861;
     for (const fn of listeners.get("resize") || []) fn();
     await new Promise((resolve) => setTimeout(resolve, 160));
     assert.equal(root.dataset.uiDensity, "auto");
-    assert.equal(root.dataset.uiDensityResolved, "standard");
+    assert.equal(root.dataset.uiDensityResolved, "85");
 
     // Explicit lock persists and overrides viewport size
-    const manual = setDensityPreference("comfortable");
-    assert.deepEqual(manual, { preference: "comfortable", resolved: "comfortable" });
-    assert.equal(store.get(DENSITY_STORAGE_KEY), "comfortable");
-    assert.equal(root.dataset.uiDensity, "comfortable");
-    assert.equal(root.dataset.uiDensityResolved, "comfortable");
-    assert.ok(dispatched.some((e) => e.type === DENSITY_CHANGE_EVENT && e.detail.resolved === "comfortable"));
+    const manual = setDensityPreference("65");
+    assert.deepEqual(manual, { preference: "65", resolved: "65" });
+    assert.equal(store.get(DENSITY_STORAGE_KEY), "65");
+    assert.equal(root.dataset.uiDensity, "65");
+    assert.equal(root.dataset.uiDensityResolved, "65");
+    assert.ok(dispatched.some((e) => e.type === DENSITY_CHANGE_EVENT && e.detail.resolved === "65"));
 
-    // Storage event from another tab re-syncs dataset
+    // Legacy storage value from another tab migrates cleanly
     store.set(DENSITY_STORAGE_KEY, "compact");
     for (const fn of listeners.get("storage") || []) fn({ key: DENSITY_STORAGE_KEY });
-    assert.equal(root.dataset.uiDensity, "compact");
-    assert.equal(root.dataset.uiDensityResolved, "compact");
+    assert.equal(root.dataset.uiDensity, "75");
+    assert.equal(root.dataset.uiDensityResolved, "75");
   } finally {
     globalThis.window = prevWindow;
     globalThis.document = prevDocument;

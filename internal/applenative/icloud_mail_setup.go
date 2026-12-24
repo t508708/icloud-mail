@@ -58,6 +58,13 @@ type NativeEmailSuggestion struct {
 	Email     string `json:"email"`
 }
 
+// CapturedTermsCookie preserves the original Set-Cookie attributes and issuing URL
+// because net/http/cookiejar.Jar.Cookies strips Path/Domain metadata on read.
+type CapturedTermsCookie struct {
+	URL    string
+	Cookie *http.Cookie
+}
+
 // ValidateDesiredICloudEmail validates and normalizes a desired @icloud.com mailbox address or prefix.
 func ValidateDesiredICloudEmail(raw string) (normalizedEmail string, localPart string, reason string, ok bool) {
 	trimmed := strings.ToLower(strings.TrimSpace(raw))
@@ -110,6 +117,10 @@ type ICloudMailSetupClient struct {
 	confirmedTermsStatus      *NativeICloudSetupStatus
 	activationPreWrite        bool
 	postActivateMailConfirmed bool
+	acceptedTermsHeader       string
+	termsCookieJar            http.CookieJar
+	termsCookieURLs           []string
+	termsCookies              []CapturedTermsCookie
 }
 
 func NewICloudMailSetupClient(transport http.RoundTripper, timeout time.Duration, session domain.NativeSessionSecrets, headers map[string]string) *ICloudMailSetupClient {
@@ -149,6 +160,58 @@ func (c *ICloudMailSetupClient) ServiceDataURLs() map[string]string {
 		result[k] = v
 	}
 	return result
+}
+
+// SetupOrigin returns the currently selected native setup origin.
+func (c *ICloudMailSetupClient) SetupOrigin() string {
+	if c == nil {
+		return ""
+	}
+	return c.activeSetupOrigin()
+}
+
+// AcceptedTermsHeader returns the terms receipt captured during the last successful AcceptTerms call.
+func (c *ICloudMailSetupClient) AcceptedTermsHeader() string {
+	if c == nil {
+		return ""
+	}
+	return strings.TrimSpace(c.acceptedTermsHeader)
+}
+
+// TermsCookieJar returns the isolated cookie jar captured during AcceptTerms.
+func (c *ICloudMailSetupClient) TermsCookieJar() http.CookieJar {
+	if c == nil {
+		return nil
+	}
+	return c.termsCookieJar
+}
+
+// TermsCookieURLs returns the URLs that issued terms-flow cookies.
+func (c *ICloudMailSetupClient) TermsCookieURLs() []string {
+	if c == nil {
+		return nil
+	}
+	return append([]string(nil), c.termsCookieURLs...)
+}
+
+// TermsCookies returns deep copies of the raw Set-Cookie entries captured during
+// AcceptTerms along with their issuing URLs so callers can preserve original Path/Domain scope.
+func (c *ICloudMailSetupClient) TermsCookies() []CapturedTermsCookie {
+	if c == nil || len(c.termsCookies) == 0 {
+		return nil
+	}
+	out := make([]CapturedTermsCookie, 0, len(c.termsCookies))
+	for _, entry := range c.termsCookies {
+		if entry.Cookie == nil {
+			continue
+		}
+		cp := *entry.Cookie
+		out = append(out, CapturedTermsCookie{
+			URL:    entry.URL,
+			Cookie: &cp,
+		})
+	}
+	return out
 }
 
 // ConfirmedTermsStatus returns the read-only Inspect snapshot already verified
@@ -328,6 +391,21 @@ type nativeSetupRequestSpec struct {
 	crossOriginPayload  []byte
 	hasCrossOriginBody  bool
 	jar                 http.CookieJar
+	cookieURLs          *[]string
+	capturedCookies     *[]CapturedTermsCookie
+}
+
+func appendUniqueString(values []string, value string) []string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return values
+	}
+	for _, existing := range values {
+		if existing == value {
+			return values
+		}
+	}
+	return append(values, value)
 }
 
 func isDefinitePreWriteStatus(status int) bool {
@@ -349,7 +427,7 @@ func (c *ICloudMailSetupClient) doRequest(ctx context.Context, method, endpoint 
 	return c.doRequestSpec(ctx, method, endpoint, payload, nativeSetupRequestSpec{bridgeOnWebAuth: bridgeOnWebAuth})
 }
 
-func (c *ICloudMailSetupClient) doRequestSpec(ctx context.Context, method, endpoint string, payload []byte, spec nativeSetupRequestSpec) ([]byte, http.Header, int, string, error) {
+func (c *ICloudMailSetupClient) doRequestSpec(ctx context.Context, method, endpoint string, payload []byte, spec nativeSetupRequestSpec) (retBody []byte, retHeader http.Header, retStatus int, retURL string, retErr error) {
 	if numericDSID(c.session.DSID) == "" || c.session.ADSID == "" || c.session.MMEAuthToken == "" {
 		return nil, nil, 0, "", ErrNativeSessionExpired
 	}
@@ -373,6 +451,30 @@ func (c *ICloudMailSetupClient) doRequestSpec(ctx context.Context, method, endpo
 	if contentType == "" {
 		contentType = "application/json"
 	}
+	writeAcceptedTermsHeader := ""
+	fallbackAcceptedTermsHeader := ""
+	defer func() {
+		if writeAcceptedTermsHeader != "" {
+			if retHeader == nil {
+				retHeader = make(http.Header)
+			} else {
+				retHeader = retHeader.Clone()
+			}
+			retHeader.Set("X-Apple-I-Accepted-Terms", writeAcceptedTermsHeader)
+			return
+		}
+		if fallbackAcceptedTermsHeader == "" {
+			return
+		}
+		if retHeader == nil {
+			retHeader = make(http.Header)
+		} else {
+			retHeader = retHeader.Clone()
+		}
+		if strings.TrimSpace(retHeader.Get("X-Apple-I-Accepted-Terms")) == "" {
+			retHeader.Set("X-Apple-I-Accepted-Terms", fallbackAcceptedTermsHeader)
+		}
+	}()
 
 	for hop := 0; ; hop++ {
 		currentOrigin := nativeOriginFromEndpoint(currentURL.String())
@@ -440,9 +542,35 @@ func (c *ICloudMailSetupClient) doRequestSpec(ctx context.Context, method, endpo
 			c.activationPreWrite = false
 		}
 		body, respHeader, status, readErr := plusRead(c.http, req)
-		if spec.jar != nil && respHeader != nil {
+		if respHeader != nil {
+			if received := strings.TrimSpace(respHeader.Get("X-Apple-I-Accepted-Terms")); received != "" {
+				if spec.isWrite && !postWriteRedirect {
+					writeAcceptedTermsHeader = received
+				} else if writeAcceptedTermsHeader == "" {
+					fallbackAcceptedTermsHeader = received
+				}
+			}
+		}
+		if respHeader != nil && (spec.jar != nil || spec.capturedCookies != nil) {
 			if parsedCookies := (&http.Response{Header: respHeader}).Cookies(); len(parsedCookies) > 0 {
-				spec.jar.SetCookies(currentURL, parsedCookies)
+				if spec.jar != nil {
+					spec.jar.SetCookies(currentURL, parsedCookies)
+				}
+				if spec.cookieURLs != nil {
+					*spec.cookieURLs = appendUniqueString(*spec.cookieURLs, currentURL.String())
+				}
+				if spec.capturedCookies != nil {
+					for _, ck := range parsedCookies {
+						if ck == nil || strings.TrimSpace(ck.Name) == "" {
+							continue
+						}
+						cp := *ck
+						*spec.capturedCookies = append(*spec.capturedCookies, CapturedTermsCookie{
+							URL:    currentURL.String(),
+							Cookie: &cp,
+						})
+					}
+				}
 			}
 		}
 		if readErr != nil {
@@ -459,6 +587,7 @@ func (c *ICloudMailSetupClient) doRequestSpec(ctx context.Context, method, endpo
 		// Only the original operation can switch methods. A 303 follow-up has no payload.
 		if spec.termsJSON && status == http.StatusMethodNotAllowed && currentMethod == http.MethodGet && bodyReader != nil {
 			clear(body)
+			writeAcceptedTermsHeader = ""
 			currentMethod = http.MethodPost
 			continue
 		}
@@ -520,6 +649,7 @@ func (c *ICloudMailSetupClient) doRequestSpec(ctx context.Context, method, endpo
 				nextURL.Host = mmeURL.Host
 				if !visited[currentMethod+" "+nextURL.String()] {
 					clear(body)
+					writeAcceptedTermsHeader = ""
 					c.setupOrigin = mmeOrigin
 					currentURL = &nextURL
 					continue
@@ -540,6 +670,7 @@ func (c *ICloudMailSetupClient) doRequestSpec(ctx context.Context, method, endpo
 			if !visitedGlobal && !retriedGlobal && hop < maxNativeSetupRedirects && !visited[currentMethod+" "+fallback.String()] {
 				retriedGlobal = true
 				clear(body)
+				writeAcceptedTermsHeader = ""
 				currentURL = &fallback
 				continue
 			}
@@ -632,6 +763,97 @@ func hasNonEmptySettingsMap(m map[string]any, depth int) bool {
 	return false
 }
 
+func nativeStatusCodeValue(v any) (int64, bool) {
+	switch value := v.(type) {
+	case int:
+		return int64(value), true
+	case int8:
+		return int64(value), true
+	case int16:
+		return int64(value), true
+	case int32:
+		return int64(value), true
+	case int64:
+		return value, true
+	case uint:
+		if uint64(value) <= math.MaxInt64 {
+			return int64(value), true
+		}
+	case uint8:
+		return int64(value), true
+	case uint16:
+		return int64(value), true
+	case uint32:
+		return int64(value), true
+	case uint64:
+		if value <= math.MaxInt64 {
+			return int64(value), true
+		}
+	case float32:
+		f := float64(value)
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && f == math.Trunc(f) && f >= math.MinInt64 && f < float64(uint64(1)<<63) {
+			return int64(f), true
+		}
+	case float64:
+		if !math.IsNaN(value) && !math.IsInf(value, 0) && value == math.Trunc(value) && value >= math.MinInt64 && value < float64(uint64(1)<<63) {
+			return int64(value), true
+		}
+	case json.Number:
+		if n, err := value.Int64(); err == nil {
+			return n, true
+		}
+		if f, err := value.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f == math.Trunc(f) && f >= math.MinInt64 && f < float64(uint64(1)<<63) {
+			return int64(f), true
+		}
+	case string:
+		raw := strings.TrimSpace(value)
+		if raw == "" {
+			return 0, false
+		}
+		for _, r := range raw {
+			if r < '0' || r > '9' {
+				return 0, false
+			}
+		}
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func nativeStatusCodeIs(block map[string]any, key string) bool {
+	value, ok := nativeStatusCodeValue(block[key])
+	return ok && value == 4
+}
+
+func nativeAccountUnactivatedStatus(doc, mobileme map[string]any) bool {
+	checkContainer := func(container map[string]any) bool {
+		if container == nil {
+			return false
+		}
+		if nativeStatusCodeIs(plusMap(container["appleAccountInfo"]), "statusCode") {
+			return true
+		}
+		if account := plusMap(container["com.apple.Dataclass.Account"]); account != nil {
+			if nativeStatusCodeIs(account, "accountStatusCode") || nativeStatusCodeIs(account, "statusCode") {
+				return true
+			}
+		}
+		return false
+	}
+	if checkContainer(doc) || checkContainer(mobileme) || checkContainer(plusMap(doc["com.apple.mobileme"])) {
+		return true
+	}
+	for _, block := range nativeSettingsBlocks(doc) {
+		if checkContainer(block) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasValidNativeAccountSettings(doc map[string]any, extracted map[string]string) bool {
 	if doc == nil {
 		return false
@@ -659,6 +881,9 @@ func hasValidNativeAccountSettings(doc map[string]any, extracted map[string]stri
 		return true
 	}
 	mobileme := plusMap(plusMap(doc["delegates"])["com.apple.mobileme"])
+	if nativeAccountUnactivatedStatus(doc, mobileme) {
+		return true
+	}
 	if nativeInspectHasTermsSignal(doc, mobileme) {
 		return true
 	}
@@ -710,6 +935,7 @@ func (c *ICloudMailSetupClient) Inspect(ctx context.Context) (NativeICloudSetupS
 		}
 		extracted := nativeSettingsCache(doc)
 		c.cache["nativeTermsUpdateNeeded"] = "true"
+		c.cache["nativeAccountActivated"] = "false"
 		mailExplicitlyDisabled := extracted["mailAvailable"] == "false"
 		hasMailbox := false
 		var icloudEmail string
@@ -733,8 +959,6 @@ func (c *ICloudMailSetupClient) Inspect(ctx context.Context) (NativeICloudSetupS
 				if c.cache["mailPrimaryEmail"] == "" {
 					c.cache["mailPrimaryEmail"] = icloudEmail
 				}
-			} else if strings.EqualFold(strings.TrimSpace(c.cache["mailAvailable"]), "false") {
-				c.MarkMailExplicitlyDisabled()
 			} else {
 				priorKnownAddr := ""
 				for _, key := range []string{"nativeICloudAlias", "mailPrimaryEmail"} {
@@ -826,6 +1050,10 @@ func (c *ICloudMailSetupClient) Inspect(ctx context.Context) (NativeICloudSetupS
 	mobileme := plusMap(plusMap(doc["delegates"])["com.apple.mobileme"])
 	mobilemeAccepted := mobileme == nil || delegateAccepted(mobileme)
 	activated := topAccepted && mobilemeAccepted
+	unactivated := nativeAccountUnactivatedStatus(doc, mobileme)
+	if unactivated {
+		activated = false
+	}
 
 	termsNeeded := extracted["nativeTermsUpdateNeeded"] == "true"
 	if isRepair, ok := doc["isRepairNeeded"].(bool); ok && isRepair {
@@ -834,6 +1062,9 @@ func (c *ICloudMailSetupClient) Inspect(ctx context.Context) (NativeICloudSetupS
 		termsNeeded = true
 	}
 	if !activated && extracted["nativeTermsUpdateNeeded"] != "false" {
+		termsNeeded = true
+	}
+	if unactivated {
 		termsNeeded = true
 	}
 	if termsNeeded {
@@ -874,12 +1105,17 @@ func (c *ICloudMailSetupClient) Inspect(ctx context.Context) (NativeICloudSetupS
 		if icloudEmail != "" && c.cache["nativeICloudAlias"] == "" {
 			c.cache["nativeICloudAlias"] = icloudEmail
 		}
-	} else if mailExplicitlyDisabled || (!termsNeeded && activated) || priorExplicitlyDisabled {
+	} else if mailExplicitlyDisabled || (!termsNeeded && activated) {
 		c.MarkMailExplicitlyDisabled()
 	} else if priorKnownMailbox != "" {
 		c.RestoreConfirmedMailbox(priorKnownMailbox, priorURLsSnapshot)
 	} else {
 		delete(c.cache, "mailAvailable")
+	}
+	if activated {
+		c.cache["nativeAccountActivated"] = "true"
+	} else {
+		c.cache["nativeAccountActivated"] = "false"
 	}
 	c.inspected = true
 
@@ -986,7 +1222,17 @@ func (c *ICloudMailSetupClient) setupActionURL(origin, path string) string {
 
 func (c *ICloudMailSetupClient) AcceptTerms(ctx context.Context, locale string) (retErr error) {
 	c.confirmedTermsStatus = nil
+	c.acceptedTermsHeader = ""
+	c.termsCookieJar = nil
+	c.termsCookieURLs = nil
+	c.termsCookies = nil
 	defer func() {
+		if retErr != nil {
+			c.acceptedTermsHeader = ""
+			c.termsCookieJar = nil
+			c.termsCookieURLs = nil
+			c.termsCookies = nil
+		}
 		if retErr == nil && c.confirmedTermsStatus == nil {
 			c.inspected = false
 		}
@@ -1027,6 +1273,10 @@ func (c *ICloudMailSetupClient) AcceptTerms(ctx context.Context, locale string) 
 		if status == http.StatusMethodNotAllowed || !isDefinitePreWriteStatus(status) {
 			return ErrUpstreamService
 		}
+		c.acceptedTermsHeader = ""
+		c.termsCookieJar = nil
+		c.termsCookieURLs = nil
+		c.termsCookies = nil
 		return c.acceptTermsViaIOSBuddy(ctx)
 	}
 
@@ -1113,13 +1363,38 @@ func (c *ICloudMailSetupClient) AcceptTerms(ctx context.Context, locale string) 
 		return ErrUpstreamService
 	}
 	repairRedirected := false
-	doneResp, _, doneStatus, _, err := c.doRequestSpec(ctx, http.MethodGet, c.setupActionURL(origin, nativeRepairDonePath), repairBody, nativeSetupRequestSpec{
+	repairJar, jarErr := cookiejar.New(nil)
+	if jarErr != nil {
+		return ErrUpstreamService
+	}
+	var repairCookieURLs []string
+	var repairCapturedCookies []CapturedTermsCookie
+	doneResp, doneHeader, doneStatus, _, err := c.doRequestSpec(ctx, http.MethodGet, c.setupActionURL(origin, nativeRepairDonePath), repairBody, nativeSetupRequestSpec{
 		bridgeOnWebAuth:     true,
 		termsJSON:           true,
 		isWrite:             true,
 		postWriteRedirected: &repairRedirected,
+		jar:                 repairJar,
+		cookieURLs:          &repairCookieURLs,
+		capturedCookies:     &repairCapturedCookies,
 	})
 	defer clear(doneResp)
+	capturedHeader := ""
+	if doneHeader != nil {
+		capturedHeader = strings.TrimSpace(doneHeader.Get("X-Apple-I-Accepted-Terms"))
+	}
+	publishRepairCapture := func() {
+		if capturedHeader != "" {
+			c.acceptedTermsHeader = capturedHeader
+		}
+		if len(repairCookieURLs) > 0 {
+			c.termsCookieJar = repairJar
+			c.termsCookieURLs = append([]string(nil), repairCookieURLs...)
+		}
+		if len(repairCapturedCookies) > 0 {
+			c.termsCookies = append([]CapturedTermsCookie(nil), repairCapturedCookies...)
+		}
+	}
 	if err != nil {
 		if !repairRedirected && isDefinitePreWriteStatus(doneStatus) && errors.Is(err, ErrNativeSetupBridgeRequired) {
 			return fallbackBuddy(doneStatus)
@@ -1130,29 +1405,50 @@ func (c *ICloudMailSetupClient) AcceptTerms(ctx context.Context, locale string) 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return c.resolveAmbiguousTermsSubmit(ctx, err)
+		if confirmErr := c.resolveAmbiguousTermsSubmit(ctx, err); confirmErr != nil {
+			return confirmErr
+		}
+		publishRepairCapture()
+		return nil
 	}
 	if doneStatus < http.StatusOK || doneStatus >= http.StatusMultipleChoices {
-		return c.resolveAmbiguousTermsSubmit(ctx, ErrUpstreamService)
+		if confirmErr := c.resolveAmbiguousTermsSubmit(ctx, ErrUpstreamService); confirmErr != nil {
+			return confirmErr
+		}
+		publishRepairCapture()
+		return nil
 	}
 	if repairRedirected {
 		// The write already returned 303 See Other and switched to a read-only GET;
 		// never interpret the follow-up GET payload as a pre-write rejection or blindly assume commit.
-		return c.resolveAmbiguousTermsSubmit(ctx, ErrUpstreamService)
+		if confirmErr := c.resolveAmbiguousTermsSubmit(ctx, ErrUpstreamService); confirmErr != nil {
+			return confirmErr
+		}
+		publishRepairCapture()
+		return nil
 	}
 	if trimmed := bytes.TrimSpace(doneResp); len(trimmed) > 0 {
 		doc, ok := plusDocument(trimmed)
 		if !ok {
-			return c.resolveAmbiguousTermsSubmit(ctx, ErrUpstreamService)
+			if confirmErr := c.resolveAmbiguousTermsSubmit(ctx, ErrUpstreamService); confirmErr != nil {
+				return confirmErr
+			}
+			publishRepairCapture()
+			return nil
 		}
 		explicitReject, ambiguousTerms := classifyTermsRepairDoneDoc(doc)
 		if ambiguousTerms {
-			return c.resolveAmbiguousTermsSubmit(ctx, ErrUpstreamService)
+			if confirmErr := c.resolveAmbiguousTermsSubmit(ctx, ErrUpstreamService); confirmErr != nil {
+				return confirmErr
+			}
+			publishRepairCapture()
+			return nil
 		}
 		if explicitReject {
 			return ErrNativeSetupBridgeRequired
 		}
 	}
+	publishRepairCapture()
 	return nil
 }
 
@@ -1206,8 +1502,13 @@ func (c *ICloudMailSetupClient) resolveAmbiguousTermsSubmit(ctx context.Context,
 func (c *ICloudMailSetupClient) confirmTermsAcceptedReadOnly(ctx context.Context) (bool, error) {
 	probe := *c
 	probe.confirmedTermsStatus = nil
+	probe.acceptedTermsHeader = ""
+	probe.termsCookieJar = nil
+	probe.termsCookieURLs = nil
+	probe.termsCookies = nil
 	probe.cache = c.ServiceDataURLs()
 	delete(probe.cache, "nativeTermsUpdateNeeded")
+	delete(probe.cache, "nativeAccountActivated")
 	inspected, inspectErr := probe.Inspect(ctx)
 	if inspectErr != nil {
 		if errors.Is(inspectErr, ErrRateLimited) || errors.Is(inspectErr, ErrNativeSessionExpired) || ctx.Err() != nil {
@@ -1218,6 +1519,7 @@ func (c *ICloudMailSetupClient) confirmTermsAcceptedReadOnly(ctx context.Context
 	if inspected.AccountActivated && !inspected.TermsUpdateNeeded {
 		c.cache = probe.cache
 		c.cache["nativeTermsUpdateNeeded"] = "false"
+		c.cache["nativeAccountActivated"] = "true"
 		c.mccGatewayURL = probe.mccGatewayURL
 		c.setupOrigin = probe.setupOrigin
 		c.inspected = probe.inspected
@@ -1435,7 +1737,7 @@ func resolveIOSBuddyTarget(baseEndpoint, nextRef string) (string, bool) {
 // acceptTermsViaIOSBuddy signs pending iCloud & GCBD/Apple privacy terms via the native
 // iOS/macOS Setup Assistant XMLUI flow (/setup/iosbuddy/ui/genericTermsUI -> choice -> agreeUrl)
 // using pure MMe Basic Auth without requiring web cookies, password re-entry, or 2FA.
-func (c *ICloudMailSetupClient) acceptTermsViaIOSBuddy(ctx context.Context) error {
+func (c *ICloudMailSetupClient) acceptTermsViaIOSBuddy(ctx context.Context) (retErr error) {
 	initPayload, err := plist.Marshal(map[string]any{"format": "plist"}, plist.XMLFormat)
 	if err != nil {
 		return ErrUpstreamService
@@ -1444,6 +1746,24 @@ func (c *ICloudMailSetupClient) acceptTermsViaIOSBuddy(ctx context.Context) erro
 	if err != nil {
 		return ErrUpstreamService
 	}
+	var buddyCookieURLs []string
+	var buddyCapturedCookies []CapturedTermsCookie
+	capturedHeader := ""
+	defer func() {
+		if retErr != nil {
+			return
+		}
+		if capturedHeader != "" {
+			c.acceptedTermsHeader = capturedHeader
+		}
+		if len(buddyCookieURLs) > 0 {
+			c.termsCookieJar = jar
+			c.termsCookieURLs = append([]string(nil), buddyCookieURLs...)
+		}
+		if len(buddyCapturedCookies) > 0 {
+			c.termsCookies = append([]CapturedTermsCookie(nil), buddyCapturedCookies...)
+		}
+	}()
 
 	startOrigin := c.activeSetupOrigin()
 	startURL := startOrigin + "/setup/iosbuddy/ui/genericTermsUI"
@@ -1454,6 +1774,8 @@ func (c *ICloudMailSetupClient) acceptTermsViaIOSBuddy(ctx context.Context) erro
 		contentType:     "application/x-plist",
 		accept:          "application/x-plist, text/xml, */*",
 		jar:             jar,
+		cookieURLs:      &buddyCookieURLs,
+		capturedCookies: &buddyCapturedCookies,
 	}
 	body, _, status, currentURL, reqErr := c.doRequestSpec(ctx, http.MethodPost, startURL, initPayload, spec)
 	if reqErr != nil && !errors.Is(reqErr, ErrNativeSetupBridgeRequired) {
@@ -1549,7 +1871,8 @@ func (c *ICloudMailSetupClient) acceptTermsViaIOSBuddy(ctx context.Context) erro
 				return ErrUpstreamService
 			}
 			agreeRedirected := false
-			body, _, status, currentURL, reqErr = c.doRequestSpec(ctx, http.MethodPost, target, agreePayload, nativeSetupRequestSpec{
+			var agreeHeader http.Header
+			body, agreeHeader, status, currentURL, reqErr = c.doRequestSpec(ctx, http.MethodPost, target, agreePayload, nativeSetupRequestSpec{
 				bridgeOnWebAuth:     true,
 				isWrite:             true,
 				postWriteRedirected: &agreeRedirected,
@@ -1561,7 +1884,14 @@ func (c *ICloudMailSetupClient) acceptTermsViaIOSBuddy(ctx context.Context) erro
 				crossOriginPayload:  safeAgreePayload,
 				hasCrossOriginBody:  true,
 				jar:                 jar,
+				cookieURLs:          &buddyCookieURLs,
+				capturedCookies:     &buddyCapturedCookies,
 			})
+			if agreeHeader != nil {
+				if hdr := strings.TrimSpace(agreeHeader.Get("X-Apple-I-Accepted-Terms")); hdr != "" {
+					capturedHeader = hdr
+				}
+			}
 			if agreeRedirected {
 				clear(body)
 				if reqErr != nil && (errors.Is(reqErr, ErrRateLimited) || errors.Is(reqErr, ErrNativeSessionExpired) || ctx.Err() != nil) {
@@ -1639,6 +1969,8 @@ func (c *ICloudMailSetupClient) acceptTermsViaIOSBuddy(ctx context.Context) erro
 				crossOriginPayload:  safeChoicePayload,
 				hasCrossOriginBody:  method != http.MethodGet,
 				jar:                 jar,
+				cookieURLs:          &buddyCookieURLs,
+				capturedCookies:     &buddyCapturedCookies,
 			})
 			if reqErr != nil {
 				clear(body)
@@ -2250,6 +2582,10 @@ func (c *ICloudMailSetupClient) ActivateEmail(ctx context.Context, email, patter
 			}
 		}
 		probe = *c
+		probe.acceptedTermsHeader = ""
+		probe.termsCookieJar = nil
+		probe.termsCookieURLs = nil
+		probe.termsCookies = nil
 		probe.cache = c.ServiceDataURLs()
 		for _, key := range []string{"mailPrimaryEmail", "mailUsername", "nativeICloudAlias"} {
 			delete(probe.cache, key)
@@ -2282,14 +2618,17 @@ func (c *ICloudMailSetupClient) ActivateEmail(ctx context.Context, email, patter
 		c.postActivateMailConfirmed = readbackAuthoritativeMail
 		c.cache = probe.cache
 		c.cache["nativeTermsUpdateNeeded"] = "true"
+		c.cache["nativeAccountActivated"] = "false"
 		if inspected.HasICloudMailbox {
 			c.cache["nativeICloudAlias"] = inspected.ICloudEmail
 			c.cache["mailPrimaryEmail"] = inspected.ICloudEmail
 			c.cache["mailAvailable"] = "true"
-		} else if inspected.MailExplicitlyDisabled || priorExplicitlyDisabled {
+		} else if inspected.MailExplicitlyDisabled {
 			c.MarkMailExplicitlyDisabled()
 		} else if priorKnownMailbox != "" {
 			c.RestoreConfirmedMailbox(priorKnownMailbox, priorURLsSnapshot)
+		} else {
+			delete(c.cache, "mailAvailable")
 		}
 		return "", ErrICloudTermsStillPending
 	}
@@ -2305,6 +2644,7 @@ func (c *ICloudMailSetupClient) ActivateEmail(ctx context.Context, email, patter
 	c.postActivateMailConfirmed = true
 	activated := inspected.ICloudEmail
 	c.cache = probe.cache
+	c.cache["nativeAccountActivated"] = "true"
 	c.cache["nativeICloudAlias"] = activated
 	c.cache["mailPrimaryEmail"] = activated
 	c.cache["mailAvailable"] = "true"

@@ -342,55 +342,55 @@ html:is(.dark, [data-theme="dark"]) .lg-prism-splash__prism {
     inset 0 1px 1px rgba(255, 255, 255, 0.14);
 }
 
-html[data-lg-intensity="clear"] .lg-prism-splash__backdrop {
+html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) .lg-prism-splash__backdrop {
   background: radial-gradient(
     circle at 50% 44%,
-    rgba(248, 252, 255, 0.28),
-    rgba(224, 238, 252, 0.42) 54%,
-    rgba(208, 226, 246, 0.34) 100%
+    rgba(244, 249, 255, 0.28),
+    rgba(232, 243, 255, 0.40) 54%,
+    rgba(222, 237, 255, 0.34) 100%
   );
-  backdrop-filter: blur(8px) saturate(172%);
-  -webkit-backdrop-filter: blur(8px) saturate(172%);
+  -webkit-backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
+  backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
 }
 
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] .lg-prism-splash__backdrop {
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"]:not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) .lg-prism-splash__backdrop {
   background: radial-gradient(
     circle at 50% 44%,
-    rgba(28, 46, 76, 0.30),
+    rgba(24, 38, 64, 0.30),
     rgba(12, 20, 36, 0.52) 54%,
     rgba(8, 14, 28, 0.44) 100%
   );
-  backdrop-filter: blur(8px) saturate(150%);
-  -webkit-backdrop-filter: blur(8px) saturate(150%);
+  -webkit-backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
+  backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
 }
 
-html[data-lg-intensity="clear"] .lg-prism-splash__prism {
-  border-color: rgba(168, 200, 244, 0.56);
+html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) .lg-prism-splash__prism {
+  border-color: rgba(136, 170, 214, 0.44);
   background: linear-gradient(
     145deg,
-    rgba(255, 255, 255, 0.72),
-    rgba(236, 246, 255, 0.56)
+    rgba(246, 250, 255, 0.64),
+    rgba(234, 244, 255, 0.50)
   );
   box-shadow:
     0 24px 56px -14px rgba(15, 23, 42, 0.18),
-    0 0 0 1px rgba(255, 255, 255, 0.44),
-    inset 0 1px 1px rgba(255, 255, 255, 0.86);
-  backdrop-filter: blur(10px) saturate(176%);
-  -webkit-backdrop-filter: blur(10px) saturate(176%);
+    0 0 0 1px rgba(255, 255, 255, 0.38),
+    inset 0 1px 1px rgba(255, 255, 255, 0.78);
+  -webkit-backdrop-filter: blur(10px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
+  backdrop-filter: blur(10px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
 }
 
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] .lg-prism-splash__prism {
-  border-color: rgba(165, 208, 255, 0.28);
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"]:not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) .lg-prism-splash__prism {
+  border-color: rgba(165, 208, 255, 0.24);
   background: linear-gradient(
     145deg,
-    rgba(22, 36, 62, 0.72),
-    rgba(12, 20, 38, 0.62)
+    rgba(20, 32, 56, 0.68),
+    rgba(12, 20, 38, 0.58)
   );
   box-shadow:
     0 24px 56px -14px rgba(0, 0, 0, 0.56),
-    inset 0 1px 1px rgba(226, 240, 255, 0.24);
-  backdrop-filter: blur(10px) saturate(165%);
-  -webkit-backdrop-filter: blur(10px) saturate(165%);
+    inset 0 1px 1px rgba(226, 240, 255, 0.22);
+  -webkit-backdrop-filter: blur(10px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
+  backdrop-filter: blur(10px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
 }
 
 html[data-lg-intensity="solid"] .lg-prism-splash__backdrop,

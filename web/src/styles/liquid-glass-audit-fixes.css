@@ -54,9 +54,9 @@ html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] {
 /* Default ('tinted') frosted drawer/dialog tokens — strictly scoped away from 'clear' & 'solid' */
 html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) {
   --lg-table-fixed-glass-hover-bg: rgba(219, 234, 254, 0.42);
-  --lg-drawer-glass-bg: rgba(247, 250, 255, 0.76);
-  --lg-drawer-inner-card-bg: rgba(241, 247, 255, 0.68);
-  --lg-drawer-inner-card-rim: rgba(126, 162, 210, 0.34);
+  --lg-drawer-glass-bg: linear-gradient(168deg, rgba(240, 247, 255, 0.50) 0%, rgba(228, 241, 255, 0.44) 100%);
+  --lg-drawer-inner-card-bg: rgba(236, 245, 255, 0.38);
+  --lg-drawer-inner-card-rim: rgba(104, 142, 194, 0.24);
   --lg-overlay-scrim: rgba(15, 23, 42, 0.22);
   --lg-overlay-scrim-blur: blur(0px);
 }
@@ -145,8 +145,8 @@ body :is(.el-drawer, .el-dialog, .el-message-box):not([data-lg-lens-mode="chromi
 }
 
 html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) body :is(.el-drawer, .el-dialog, .el-message-box):not([data-lg-lens-mode="chromium-sdf"]) {
-  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) !important;
-  backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) !important;
+  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 142%)) !important;
+  backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 142%)) !important;
 }
 
 html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) body :is(.el-drawer, .el-dialog, .el-message-box):not([data-lg-lens-mode="chromium-sdf"]) {
@@ -162,8 +162,8 @@ html.lg-fx-sdf:not([data-lg-reduced-transparency="1"]):not([data-lg-intensity="s
 
 html.lg-fx-sdf:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]) body :is(.el-drawer, .el-dialog, .el-message-box)[data-lg-lens-mode="chromium-sdf"] {
   background: var(--lg-glass-tint-modal-refract, var(--lg-drawer-glass-bg)) !important;
-  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-glass-brightness, 100%)) !important;
-  backdrop-filter: var(--lg-sdf-filter) blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 142%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  backdrop-filter: var(--lg-sdf-filter) blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 142%)) brightness(var(--lg-glass-brightness, 100%)) !important;
 }
 
 html.lg-fx-sdf:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-reduced-transparency="1"]) body :is(.el-drawer, .el-dialog, .el-message-box)[data-lg-lens-mode="chromium-sdf"] {
@@ -538,6 +538,12 @@ html:is(.dark, [data-theme="dark"]) body .el-checkbox__input.is-disabled .el-che
 html:not(.dark):not([data-theme="dark"]) :is(.el-table-v2__right, .el-table-fixed-column--right) :is(.icon-action-row, .list-row-actions) .el-button--small:not(.el-button--primary):not(.el-button--danger):not(.is-link):not(.is-text) {
   background: rgba(255, 255, 255, 0.78);
   border-color: rgba(51, 84, 132, 0.22);
+  color: var(--lg-text-body, #1e3a5f);
+}
+
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.el-table-v2__right, .el-table-fixed-column--right) :is(.icon-action-row, .list-row-actions) .el-button--small:not(.el-button--primary):not(.el-button--danger):not(.is-link):not(.is-text) {
+  background: rgba(240, 247, 255, 0.52);
+  border-color: rgba(104, 142, 194, 0.24);
   color: var(--lg-text-body, #1e3a5f);
 }
 

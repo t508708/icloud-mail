@@ -474,97 +474,100 @@ html[data-lg-intensity="clear"] {
   --lg-webkit-focal-blur: 0px;
   --lg-webkit-focal-fill: linear-gradient(
     135deg,
-    rgba(255, 255, 255, 0.08) 0%,
-    rgba(246, 251, 255, 0.02) 50%,
-    rgba(236, 246, 255, 0.045) 100%
+    rgba(244, 249, 255, 0.15) 0%,
+    rgba(236, 245, 255, 0.09) 52%,
+    rgba(234, 244, 255, 0.12) 100%
   );
   --lg-webkit-structural-fill: linear-gradient(
     135deg,
-    rgba(255, 255, 255, 0.08) 0%,
-    rgba(246, 251, 255, 0.025) 50%,
-    rgba(236, 246, 255, 0.045) 100%
+    rgba(244, 249, 255, 0.15) 0%,
+    rgba(236, 245, 255, 0.09) 52%,
+    rgba(234, 244, 255, 0.12) 100%
   );
   --lg-frosted-sm: 0.75px;
   --lg-frosted-md: 1px;
   --lg-frosted-lg: 2px;
   --lg-frosted-overlay: 3px;
   --lg-frosted-chrome: 1.5px;
-  --lg-glass-saturate: 174%;
-  --lg-lens-saturate: 174%;
-  --lg-saturate-1: 174%;
-  --lg-saturate-2: 174%;
-  --lg-saturate-3: 174%;
+  --lg-glass-saturate: 126%;
+  --lg-lens-saturate: 126%;
+  --lg-saturate-1: 126%;
+  --lg-saturate-2: 126%;
+  --lg-saturate-3: 126%;
+  --lg-glass-brightness: 100%;
+  --lg-brightness-1: 100%;
+  --lg-brightness-3: 100%;
   --lg-glass-tint-refract: linear-gradient(
     135deg,
-    rgba(255, 255, 255, 0.08) 0%,
-    rgba(246, 251, 255, 0.02) 50%,
-    rgba(236, 246, 255, 0.045) 100%
+    rgba(244, 249, 255, 0.15) 0%,
+    rgba(236, 245, 255, 0.09) 52%,
+    rgba(234, 244, 255, 0.12) 100%
   );
   --lg-topbar-refract-bg: linear-gradient(
     180deg,
-    rgba(255, 255, 255, 0.18) 0%,
-    rgba(244, 249, 255, 0.13) 56%,
-    rgba(236, 245, 252, 0.09) 100%
+    rgba(244, 249, 255, 0.18) 0%,
+    rgba(236, 245, 255, 0.13) 56%,
+    rgba(232, 243, 255, 0.10) 100%
   );
   --lg-sidebar-refract-bg: linear-gradient(
     165deg,
-    rgba(255, 255, 255, 0.09) 0%,
-    rgba(246, 250, 255, 0.055) 54%,
-    rgba(238, 246, 252, 0.035) 100%
+    rgba(242, 248, 255, 0.16) 0%,
+    rgba(236, 245, 255, 0.11) 54%,
+    rgba(232, 243, 255, 0.09) 100%
   );
   --lg-glass-tint-modal-refract: linear-gradient(
     145deg,
-    rgba(255, 255, 255, 0.28) 0%,
-    rgba(246, 251, 255, 0.22) 54%,
-    rgba(238, 246, 253, 0.18) 100%
+    rgba(244, 249, 255, 0.24) 0%,
+    rgba(236, 245, 255, 0.18) 54%,
+    rgba(232, 243, 255, 0.15) 100%
   );
   --lg-structural-glass-bg: linear-gradient(
     135deg,
-    rgba(255, 255, 255, 0.08) 0%,
-    rgba(246, 251, 255, 0.025) 50%,
-    rgba(236, 246, 255, 0.045) 100%
+    rgba(244, 249, 255, 0.15) 0%,
+    rgba(236, 245, 255, 0.09) 52%,
+    rgba(234, 244, 255, 0.12) 100%
   );
   --lg-chrome-glass-bg-mobile: linear-gradient(
     180deg,
-    rgba(248, 252, 255, 0.24) 0%,
-    rgba(238, 247, 255, 0.16) 100%
+    rgba(242, 248, 255, 0.20) 0%,
+    rgba(234, 244, 255, 0.13) 100%
   );
   --lg-text-carrier-bg: linear-gradient(
     135deg,
-    rgba(255, 255, 255, 0.08) 0%,
-    rgba(246, 251, 255, 0.02) 50%,
-    rgba(236, 246, 255, 0.045) 100%
+    rgba(244, 249, 255, 0.15) 0%,
+    rgba(236, 245, 255, 0.09) 52%,
+    rgba(234, 244, 255, 0.12) 100%
   );
   --lg-text-carrier-sub-bg: linear-gradient(
     135deg,
-    rgba(255, 255, 255, 0.055) 0%,
-    rgba(248, 252, 255, 0.015) 50%,
-    rgba(236, 246, 255, 0.035) 100%
+    rgba(242, 248, 255, 0.12) 0%,
+    rgba(236, 245, 255, 0.07) 52%,
+    rgba(232, 243, 255, 0.10) 100%
   );
-  --lg-crystal-tray-bg: rgba(255, 255, 255, 0.025);
-  --lg-drawer-inner-card-bg: rgba(244, 249, 255, 0.08);
+  --lg-crystal-tray-bg: rgba(236, 245, 255, 0.10);
+  --lg-drawer-inner-card-bg: rgba(240, 247, 255, 0.13);
   --lg-chrome-glass-bg: linear-gradient(
     138deg,
-    rgba(252, 254, 255, 0.18) 0%,
-    rgba(242, 248, 255, 0.13) 48%,
-    rgba(238, 245, 252, 0.09) 100%
+    rgba(244, 249, 255, 0.18) 0%,
+    rgba(236, 245, 255, 0.13) 48%,
+    rgba(232, 243, 255, 0.10) 100%
   );
   --lg-glass-tint-sidebar: linear-gradient(
     165deg,
-    rgba(255, 255, 255, 0.09) 0%,
-    rgba(246, 250, 255, 0.055) 54%,
-    rgba(238, 246, 252, 0.035) 100%
+    rgba(242, 248, 255, 0.16) 0%,
+    rgba(236, 245, 255, 0.11) 54%,
+    rgba(232, 243, 255, 0.09) 100%
   );
   --lg-sticky-bar-glass-bg: linear-gradient(
     180deg,
-    rgba(244, 250, 255, 0.18) 0%,
-    rgba(234, 244, 255, 0.11) 100%
+    rgba(242, 248, 255, 0.18) 0%,
+    rgba(234, 244, 255, 0.12) 100%
   );
   --lg-glass-tint-modal: linear-gradient(
     145deg,
-    rgba(252, 254, 255, 0.28) 0%,
-    rgba(244, 250, 255, 0.22) 54%,
-    rgba(236, 246, 253, 0.18) 100%
+    rgba(244, 249, 255, 0.28) 0%,
+    rgba(236, 245, 255, 0.22) 54%,
+    rgba(232, 243, 255, 0.18) 100%
   );
   --lg-glass-tint-popover: rgba(248, 252, 255, 0.97);
   --lg-directional-rim-gradient: conic-gradient(
@@ -621,40 +624,43 @@ html[data-lg-intensity="clear"] {
 }
 
 html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] {
-  --lg-glass-saturate: 132%;
-  --lg-lens-saturate: 132%;
-  --lg-saturate-1: 132%;
-  --lg-saturate-2: 132%;
-  --lg-saturate-3: 132%;
+  --lg-glass-saturate: 124%;
+  --lg-lens-saturate: 124%;
+  --lg-saturate-1: 124%;
+  --lg-saturate-2: 124%;
+  --lg-saturate-3: 124%;
+  --lg-glass-brightness: 100%;
+  --lg-brightness-1: 100%;
+  --lg-brightness-3: 100%;
   --lg-webkit-focal-fill: linear-gradient(
     135deg,
-    rgba(255, 255, 255, 0.055) 0%,
-    rgba(15, 24, 42, 0.03) 50%,
-    rgba(186, 216, 255, 0.03) 100%
+    rgba(16, 26, 46, 0.24) 0%,
+    rgba(12, 20, 38, 0.16) 52%,
+    rgba(14, 23, 42, 0.20) 100%
   );
   --lg-webkit-structural-fill: linear-gradient(
     135deg,
-    rgba(255, 255, 255, 0.055) 0%,
-    rgba(15, 24, 42, 0.035) 50%,
-    rgba(186, 216, 255, 0.03) 100%
+    rgba(16, 26, 46, 0.24) 0%,
+    rgba(12, 20, 38, 0.16) 52%,
+    rgba(14, 23, 42, 0.20) 100%
   );
   --lg-glass-tint-refract: linear-gradient(
     135deg,
-    rgba(255, 255, 255, 0.055) 0%,
-    rgba(15, 24, 42, 0.03) 50%,
-    rgba(186, 216, 255, 0.03) 100%
+    rgba(16, 26, 46, 0.24) 0%,
+    rgba(12, 20, 38, 0.16) 52%,
+    rgba(14, 23, 42, 0.20) 100%
   );
   --lg-topbar-refract-bg: linear-gradient(
     180deg,
-    rgba(16, 26, 46, 0.22) 0%,
-    rgba(12, 20, 36, 0.17) 56%,
-    rgba(10, 17, 31, 0.13) 100%
+    rgba(16, 26, 46, 0.24) 0%,
+    rgba(12, 20, 38, 0.19) 56%,
+    rgba(10, 17, 32, 0.16) 100%
   );
   --lg-sidebar-refract-bg: linear-gradient(
     165deg,
-    rgba(18, 28, 48, 0.09) 0%,
-    rgba(13, 21, 38, 0.055) 54%,
-    rgba(11, 18, 33, 0.035) 100%
+    rgba(16, 26, 46, 0.22) 0%,
+    rgba(12, 20, 38, 0.17) 54%,
+    rgba(10, 17, 32, 0.15) 100%
   );
   --lg-glass-tint-modal-refract: linear-gradient(
     145deg,
@@ -664,9 +670,9 @@ html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] {
   );
   --lg-structural-glass-bg: linear-gradient(
     135deg,
-    rgba(255, 255, 255, 0.055) 0%,
-    rgba(15, 24, 42, 0.035) 50%,
-    rgba(186, 216, 255, 0.03) 100%
+    rgba(16, 26, 46, 0.24) 0%,
+    rgba(12, 20, 38, 0.16) 52%,
+    rgba(14, 23, 42, 0.20) 100%
   );
   --lg-chrome-glass-bg-mobile: linear-gradient(
     180deg,
@@ -675,34 +681,34 @@ html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] {
   );
   --lg-text-carrier-bg: linear-gradient(
     135deg,
-    rgba(255, 255, 255, 0.055) 0%,
-    rgba(15, 24, 42, 0.03) 50%,
-    rgba(186, 216, 255, 0.03) 100%
+    rgba(16, 26, 46, 0.24) 0%,
+    rgba(12, 20, 38, 0.16) 52%,
+    rgba(14, 23, 42, 0.20) 100%
   );
   --lg-text-carrier-sub-bg: linear-gradient(
     135deg,
-    rgba(232, 244, 255, 0.04) 0%,
-    rgba(15, 24, 42, 0.025) 50%,
-    rgba(186, 216, 255, 0.025) 100%
+    rgba(18, 28, 50, 0.18) 0%,
+    rgba(12, 20, 38, 0.12) 52%,
+    rgba(15, 24, 44, 0.15) 100%
   );
-  --lg-crystal-tray-bg: rgba(176, 210, 250, 0.02);
-  --lg-drawer-inner-card-bg: rgba(18, 30, 54, 0.10);
+  --lg-crystal-tray-bg: rgba(16, 26, 46, 0.16);
+  --lg-drawer-inner-card-bg: rgba(18, 30, 54, 0.18);
   --lg-chrome-glass-bg: linear-gradient(
     138deg,
-    rgba(18, 28, 48, 0.22) 0%,
-    rgba(12, 20, 36, 0.17) 48%,
-    rgba(14, 23, 40, 0.13) 100%
+    rgba(16, 26, 46, 0.24) 0%,
+    rgba(12, 20, 38, 0.19) 48%,
+    rgba(10, 17, 32, 0.16) 100%
   );
   --lg-glass-tint-sidebar: linear-gradient(
     165deg,
-    rgba(18, 28, 48, 0.09) 0%,
-    rgba(13, 21, 38, 0.055) 54%,
-    rgba(11, 18, 33, 0.035) 100%
+    rgba(16, 26, 46, 0.22) 0%,
+    rgba(12, 20, 38, 0.17) 54%,
+    rgba(10, 17, 32, 0.15) 100%
   );
   --lg-sticky-bar-glass-bg: linear-gradient(
     180deg,
-    rgba(16, 26, 46, 0.22) 0%,
-    rgba(11, 19, 36, 0.15) 100%
+    rgba(16, 26, 46, 0.24) 0%,
+    rgba(11, 19, 36, 0.17) 100%
   );
   --lg-glass-tint-modal: linear-gradient(
     145deg,
@@ -777,77 +783,77 @@ html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not(
   --lg-frosted-overlay: 20px;
   --lg-frosted-chrome: 18px;
   --lg-dropdown-blur: 20px;
-  --lg-glass-saturate: 155%;
+  --lg-glass-saturate: 142%;
   --lg-glass-brightness: 100%;
-  --lg-lens-saturate: 155%;
-  --lg-saturate-1: 155%;
-  --lg-saturate-2: 155%;
-  --lg-saturate-3: 155%;
+  --lg-lens-saturate: 142%;
+  --lg-saturate-1: 142%;
+  --lg-saturate-2: 142%;
+  --lg-saturate-3: 142%;
 
   --lg-webkit-focal-blur: 18px;
-  --lg-glass-tint-surface: rgba(246, 250, 255, 0.58);
-  --lg-fill-1: rgba(247, 251, 255, 0.62);
-  --lg-fill-2: rgba(246, 250, 255, 0.58);
-  --lg-fill-3: rgba(244, 249, 255, 0.56);
-  --lg-webkit-focal-fill: linear-gradient(180deg, rgba(249, 252, 255, 0.62) 0%, rgba(242, 248, 255, 0.56) 100%);
-  --lg-webkit-structural-fill: rgba(246, 250, 255, 0.60);
-  --lg-glass-tint-refract: rgba(246, 250, 255, 0.58);
-  --lg-glass-tint-topbar: rgba(246, 250, 255, 0.64);
-  --lg-topbar-refract-bg: rgba(246, 250, 255, 0.64);
-  --lg-sidebar-refract-bg: rgba(244, 249, 255, 0.62);
-  --lg-glass-tint-modal-refract: rgba(248, 251, 255, 0.76);
-  --lg-structural-glass-bg: rgba(246, 250, 255, 0.60);
-  --lg-chrome-glass-bg: rgba(246, 250, 255, 0.64);
-  --lg-chrome-glass-bg-mobile: rgba(246, 250, 255, 0.66);
-  --lg-sticky-bar-glass-bg: rgba(245, 249, 255, 0.64);
-  --lg-glass-tint-sidebar: rgba(244, 249, 255, 0.62);
-  --lg-chrome-seam: rgba(140, 174, 218, 0.34);
-  --lg-chrome-bottom-rim: rgba(255, 255, 255, 0.56);
+  --lg-glass-tint-surface: linear-gradient(168deg, rgba(236, 245, 255, 0.32) 0%, rgba(224, 239, 255, 0.27) 100%);
+  --lg-fill-1: rgba(232, 243, 255, 0.32);
+  --lg-fill-2: linear-gradient(168deg, rgba(236, 245, 255, 0.32) 0%, rgba(224, 239, 255, 0.27) 100%);
+  --lg-fill-3: linear-gradient(168deg, rgba(240, 247, 255, 0.52) 0%, rgba(228, 241, 255, 0.46) 100%);
+  --lg-webkit-focal-fill: linear-gradient(168deg, rgba(236, 245, 255, 0.32) 0%, rgba(224, 239, 255, 0.27) 100%);
+  --lg-webkit-structural-fill: linear-gradient(168deg, rgba(236, 245, 255, 0.32) 0%, rgba(224, 239, 255, 0.27) 100%);
+  --lg-glass-tint-refract: linear-gradient(168deg, rgba(236, 245, 255, 0.32) 0%, rgba(224, 239, 255, 0.27) 100%);
+  --lg-glass-tint-topbar: linear-gradient(180deg, rgba(236, 245, 255, 0.34) 0%, rgba(224, 239, 255, 0.29) 100%);
+  --lg-topbar-refract-bg: linear-gradient(180deg, rgba(236, 245, 255, 0.34) 0%, rgba(224, 239, 255, 0.29) 100%);
+  --lg-sidebar-refract-bg: linear-gradient(180deg, rgba(236, 245, 255, 0.34) 0%, rgba(224, 239, 255, 0.29) 100%);
+  --lg-glass-tint-modal-refract: linear-gradient(168deg, rgba(240, 247, 255, 0.52) 0%, rgba(228, 241, 255, 0.46) 100%);
+  --lg-structural-glass-bg: linear-gradient(168deg, rgba(236, 245, 255, 0.32) 0%, rgba(224, 239, 255, 0.27) 100%);
+  --lg-chrome-glass-bg: linear-gradient(180deg, rgba(236, 245, 255, 0.34) 0%, rgba(224, 239, 255, 0.29) 100%);
+  --lg-chrome-glass-bg-mobile: linear-gradient(180deg, rgba(236, 245, 255, 0.34) 0%, rgba(224, 239, 255, 0.29) 100%);
+  --lg-sticky-bar-glass-bg: linear-gradient(180deg, rgba(236, 245, 255, 0.34) 0%, rgba(224, 239, 255, 0.29) 100%);
+  --lg-glass-tint-sidebar: linear-gradient(180deg, rgba(236, 245, 255, 0.34) 0%, rgba(224, 239, 255, 0.29) 100%);
+  --lg-chrome-seam: rgba(104, 142, 194, 0.26);
+  --lg-chrome-bottom-rim: rgba(255, 255, 255, 0.68);
   --lg-chrome-shadow:
     0 10px 26px -8px rgb(15 23 42 / 0.09),
     0 2px 8px -2px rgb(15 23 42 / 0.045),
     inset 0 1px 0 rgba(255, 255, 255, 0.68),
-    inset 0 -1px 0 rgba(140, 174, 218, 0.24);
-  --lg-glass-tint-modal: rgba(248, 251, 255, 0.76);
-  --lg-glass-tint-popover: rgba(248, 251, 255, 0.84);
-  --lg-drawer-glass-bg: rgba(247, 250, 255, 0.76);
-  --lg-login-card-bg: rgba(246, 250, 255, 0.58);
+    inset 0 -1px 0 rgba(104, 142, 194, 0.26);
+  --lg-glass-tint-modal: linear-gradient(168deg, rgba(240, 247, 255, 0.52) 0%, rgba(228, 241, 255, 0.46) 100%);
+  --lg-glass-tint-popover: rgba(240, 247, 255, 0.62);
+  --lg-drawer-glass-bg: linear-gradient(168deg, rgba(240, 247, 255, 0.52) 0%, rgba(228, 241, 255, 0.46) 100%);
+  --lg-login-card-bg: linear-gradient(168deg, rgba(236, 245, 255, 0.32) 0%, rgba(224, 239, 255, 0.27) 100%);
   --lg-login-card-blur: 18px;
   --lg-mist-rim-opacity: 0.84;
-  --lg-text-surface-bg: rgba(245, 249, 255, 0.50);
-  --lg-drawer-inner-card-bg: rgba(241, 247, 255, 0.68);
-  --lg-drawer-inner-card-rim: rgba(136, 170, 214, 0.34);
-  --lg-text-carrier-bg: linear-gradient(180deg, rgba(249, 252, 255, 0.62) 0%, rgba(242, 248, 255, 0.56) 100%);
-  --lg-text-carrier-sub-bg: rgba(240, 247, 255, 0.50);
-  --lg-crystal-tray-bg: rgba(236, 244, 254, 0.44);
-  --lg-crystal-tray-rim: rgba(136, 170, 214, 0.28);
-  --lg-crystal-subrow-rim: rgba(140, 174, 218, 0.26);
+  --lg-text-surface-bg: rgba(234, 244, 255, 0.32);
+  --lg-drawer-inner-card-bg: rgba(236, 245, 255, 0.38);
+  --lg-drawer-inner-card-rim: rgba(104, 142, 194, 0.26);
+  --lg-text-carrier-bg: linear-gradient(168deg, rgba(236, 245, 255, 0.32) 0%, rgba(224, 239, 255, 0.27) 100%);
+  --lg-text-carrier-sub-bg: linear-gradient(180deg, rgba(234, 244, 255, 0.28) 0%, rgba(220, 236, 255, 0.22) 100%);
+  --lg-crystal-tray-bg: linear-gradient(180deg, rgba(234, 244, 255, 0.28) 0%, rgba(220, 236, 255, 0.22) 100%);
+  --lg-crystal-tray-rim: rgba(104, 142, 194, 0.26);
+  --lg-crystal-subrow-rim: rgba(104, 142, 194, 0.26);
   --lg-crystal-subrow-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.52),
-    inset 0 -1px 0 rgba(132, 166, 210, 0.14);
+    inset 0 1px 0 rgba(255, 255, 255, 0.68),
+    inset 0 -1px 0 rgba(104, 142, 194, 0.14);
   --lg-table-head-bg: linear-gradient(
     180deg,
-    rgba(232, 241, 254, 0.56) 0%,
-    rgba(224, 236, 252, 0.50) 100%
+    rgba(232, 243, 255, 0.38) 0%,
+    rgba(222, 237, 255, 0.32) 100%
   );
-  --lg-table-head-rim: rgba(136, 170, 214, 0.32);
-  --lg-row-bg: rgba(255, 255, 255, 0.14);
-  --lg-row-hover-bg: rgba(59, 130, 246, 0.10);
-  --lg-table-row-bg: rgba(255, 255, 255, 0.12);
-  --lg-table-row-stripe-bg: rgba(232, 242, 254, 0.34);
+  --lg-table-head-rim: rgba(104, 142, 194, 0.26);
+  --lg-row-bg: rgba(236, 245, 255, 0.17);
+  --lg-row-hover-bg: rgba(59, 130, 246, 0.11);
+  --lg-table-row-bg: rgba(238, 246, 255, 0.17);
+  --lg-table-row-stripe-bg: rgba(228, 240, 255, 0.24);
   --lg-table-row-hover-bg: rgba(59, 130, 246, 0.11);
-  --lg-table-fixed-glass-bg: linear-gradient(180deg, rgba(244, 248, 253, 0.994), rgba(238, 244, 251, 0.996));
+  --lg-table-fixed-glass-bg: linear-gradient(180deg, rgba(238, 246, 255, 0.994), rgba(230, 241, 254, 0.996));
   --lg-table-fixed-glass-hover-bg: rgba(191, 219, 254, 0.62);
   --lg-table-fixed-cell-bg: var(--lg-table-fixed-glass-bg);
   --lg-table-fixed-cell-hover-bg: linear-gradient(
     180deg,
-    rgba(218, 233, 252, 0.995) 0%,
-    rgba(209, 226, 249, 0.997) 100%
+    rgba(226, 239, 255, 0.995) 0%,
+    rgba(216, 233, 253, 0.997) 100%
   );
   --lg-table-fixed-cell-selected-bg: linear-gradient(
     180deg,
-    rgba(208, 226, 250, 0.996) 0%,
-    rgba(198, 218, 246, 0.998) 100%
+    rgba(216, 233, 254, 0.996) 0%,
+    rgba(206, 226, 252, 0.998) 100%
   );
 
   --lg-directional-rim-gradient: conic-gradient(
@@ -901,10 +907,10 @@ html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not(
     inset 0 2.5px 3.5px -2px rgba(255, 255, 255, 0.38),
     inset 0 -1px 0 rgba(15, 23, 42, 0.08),
     inset -1px 0 0 rgba(15, 23, 42, 0.05);
-  --lg-webkit-focal-border-color: rgba(255, 255, 255, 0.56) rgba(132, 168, 212, 0.24) rgba(124, 158, 204, 0.26) rgba(196, 218, 244, 0.28);
-  --lg-webkit-structural-border-color: rgba(255, 255, 255, 0.50) rgba(132, 168, 212, 0.22) rgba(124, 158, 204, 0.24) rgba(196, 218, 244, 0.24);
-  --lg-token-border: rgba(15, 23, 42, 0.11);
-  --lg-carrier-border: rgba(15, 23, 42, 0.12);
+  --lg-webkit-focal-border-color: rgba(255, 255, 255, 0.68) rgba(104, 142, 194, 0.24) rgba(104, 142, 194, 0.24) rgba(186, 212, 242, 0.34);
+  --lg-webkit-structural-border-color: rgba(255, 255, 255, 0.62) rgba(104, 142, 194, 0.24) rgba(104, 142, 194, 0.24) rgba(186, 212, 242, 0.30);
+  --lg-token-border: rgba(104, 142, 194, 0.24);
+  --lg-carrier-border: rgba(104, 142, 194, 0.24);
   --lg-shell-frame-shadow:
     0 0 0 24px var(--lg-canvas-bg, #bdd5f0),
     0 12px 32px rgb(15 23 42 / 0.08),
@@ -1261,9 +1267,9 @@ html .admin-shell {
 }
 
 html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) .admin-shell {
-  --surface: rgba(246, 250, 255, 0.58);
-  --surface-subtle: rgba(240, 247, 255, 0.52);
-  --surface-muted: rgba(234, 242, 253, 0.46);
+  --surface: rgba(234, 244, 255, 0.30);
+  --surface-subtle: rgba(230, 242, 255, 0.25);
+  --surface-muted: rgba(226, 239, 255, 0.21);
 }
 
 html[data-lg-intensity="solid"] .admin-shell {
@@ -1716,8 +1722,9 @@ html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-
 }
 
 html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) .admin-topbar .topbar-cmdk-trigger {
-  background: rgba(240, 246, 255, 0.58) !important;
-  border: 1px solid rgba(136, 170, 214, 0.30) !important;
+  background: rgba(240, 247, 255, 0.40) !important;
+  border: 1px solid rgba(104, 142, 194, 0.24) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.68) !important;
 }
 
 html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) .admin-topbar .topbar-cmdk-trigger {
@@ -1770,11 +1777,11 @@ html:is(.dark, [data-theme="dark"]) {
 }
 
 html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) {
-  --lg-static-overlay: rgba(246, 250, 255, 0.90);
-  --lg-dropdown-glass-bg: rgba(248, 251, 255, 0.84);
-  --lg-dropdown-glass-border: rgba(136, 170, 214, 0.36);
-  --lg-dropdown-arrow-bg: rgba(248, 251, 255, 0.88);
-  --lg-popper-elevation: 0 14px 32px -10px rgba(15, 23, 42, 0.15), 0 4px 10px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+  --lg-static-overlay: rgba(240, 247, 255, 0.90);
+  --lg-dropdown-glass-bg: rgba(240, 247, 255, 0.60);
+  --lg-dropdown-glass-border: rgba(104, 142, 194, 0.24);
+  --lg-dropdown-arrow-bg: rgba(238, 246, 255, 0.68);
+  --lg-popper-elevation: 0 14px 32px -10px rgba(15, 23, 42, 0.15), 0 4px 10px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.68);
 }
 
 html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) {
@@ -1813,7 +1820,14 @@ html[data-lg-intensity="clear"]:not([data-lg-reduced-transparency="1"]) body :is
   border-color: var(--lg-carrier-border, var(--lg-popper-rim)) !important;
 }
 
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]) body :is(.el-popper.el-popper.el-popper:not(.is-dark):not(.theme-control-popover), .el-dropdown__popper:not(.theme-control-popover), .alias-shared-popover),
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]) body :is(.el-popper.el-popper.el-popper:not(.is-dark):not(.theme-control-popover), .el-dropdown__popper:not(.theme-control-popover), .alias-shared-popover) {
+  background: var(--lg-dropdown-glass-bg) !important;
+  border: 1px solid var(--lg-dropdown-glass-border) !important;
+  box-shadow: var(--lg-popper-elevation) !important;
+  -webkit-backdrop-filter: blur(var(--lg-dropdown-blur, 20px)) saturate(var(--lg-glass-saturate, 142%)) !important;
+  backdrop-filter: blur(var(--lg-dropdown-blur, 20px)) saturate(var(--lg-glass-saturate, 142%)) !important;
+}
+
 html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-reduced-transparency="1"]) body :is(.el-popper.el-popper.el-popper:not(.is-dark):not(.theme-control-popover), .el-dropdown__popper:not(.theme-control-popover), .alias-shared-popover) {
   background: var(--lg-dropdown-glass-bg) !important;
   border: 1px solid var(--lg-dropdown-glass-border) !important;
@@ -1841,7 +1855,10 @@ html:not([data-lg-reduced-transparency="1"]):not([data-lg-intensity="solid"]) bo
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]) body .el-popper.is-dark,
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]) body .el-popper.is-dark {
+  -webkit-backdrop-filter: blur(16px) saturate(var(--lg-glass-saturate, 142%)) !important;
+  backdrop-filter: blur(16px) saturate(var(--lg-glass-saturate, 142%)) !important;
+}
 html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-reduced-transparency="1"]) body .el-popper.is-dark {
   -webkit-backdrop-filter: blur(16px) saturate(var(--lg-glass-saturate, 155%)) !important;
   backdrop-filter: blur(16px) saturate(var(--lg-glass-saturate, 155%)) !important;
@@ -2671,9 +2688,13 @@ html[data-lg-intensity="clear"]:not([data-lg-reduced-transparency="1"]) body :is
 html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] body :is(.login-panel, .login-community) {
   --lg-spec-opacity: 0.86;
 }
-html[data-lg-intensity="clear"]:not([data-lg-reduced-transparency="1"]) body :is(.login-panel, .login-community):not([data-lg-lens-mode="chromium-sdf"]) {
-  -webkit-backdrop-filter: blur(var(--lg-gpu-glass-blur, var(--lg-refract-clear-blur, 1.5px))) saturate(var(--lg-glass-saturate, 172%)) brightness(var(--lg-glass-brightness, 102%)) !important;
-  backdrop-filter: blur(var(--lg-gpu-glass-blur, var(--lg-refract-clear-blur, 1.5px))) saturate(var(--lg-glass-saturate, 172%)) brightness(var(--lg-glass-brightness, 102%)) !important;
+html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]) body :is(.login-panel, .login-community):not([data-lg-lens-mode="chromium-sdf"]) {
+  -webkit-backdrop-filter: blur(var(--lg-gpu-glass-blur, var(--lg-refract-clear-blur, 0px))) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  backdrop-filter: blur(var(--lg-gpu-glass-blur, var(--lg-refract-clear-blur, 0px))) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+}
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"]:not([data-lg-reduced-transparency="1"]) body :is(.login-panel, .login-community):not([data-lg-lens-mode="chromium-sdf"]) {
+  -webkit-backdrop-filter: blur(var(--lg-gpu-glass-blur, var(--lg-refract-clear-blur, 0px))) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  backdrop-filter: blur(var(--lg-gpu-glass-blur, var(--lg-refract-clear-blur, 0px))) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%)) !important;
 }
 
 /* Explicit SDF previews and ordinary GPU surfaces share the same mist palette. */
@@ -2717,7 +2738,15 @@ html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not(
   .loading-panel, .lg-glass-skeleton, .el-skeleton, .list-sticky-toolbar,
   .admin-topbar, .admin-sidebar, .el-dialog, .el-drawer, .el-message-box, .cmdk-panel,
   .login-panel, .login-community, .not-found-panel
-)),
+)) {
+  box-shadow:
+    inset 1px 1px 0 var(--lg-gpu-bevel-light, rgba(255, 255, 255, 0.68)),
+    inset -1px -1px 0 var(--lg-gpu-bevel-shade, rgba(124, 158, 206, 0.20)),
+    var(--lg-token-shadow) !important;
+  -webkit-backdrop-filter: blur(var(--lg-gpu-glass-blur, var(--lg-refract-clear-blur, 18px))) saturate(var(--lg-glass-saturate, 142%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  backdrop-filter: blur(var(--lg-gpu-glass-blur, var(--lg-refract-clear-blur, 18px))) saturate(var(--lg-glass-saturate, 142%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+}
+
 html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-reduced-transparency="1"]) body [data-lg-lens-mode="gpu-glass"]:where(:not(
   .lg-crystal-tray, .lg-crystal-subrow, .river-item, .mobile-record, .telemetry-pill,
   table, .el-table, .el-table-v2, .virtual-data-table, .alias-rows-table, .alias-mobile-list,
@@ -2740,7 +2769,16 @@ html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not(
   .login-community[data-lg-lens-mode="gpu-glass"],
   .not-found-panel,
   .not-found-panel[data-lg-lens-mode="gpu-glass"]
-):not([data-lg-lens-mode="chromium-sdf"]),
+):not([data-lg-lens-mode="chromium-sdf"]) {
+  background: var(--lg-login-card-bg) !important;
+  box-shadow:
+    inset 1px 1px 0 var(--lg-gpu-bevel-light, rgba(255, 255, 255, 0.68)),
+    inset -1px -1px 0 var(--lg-gpu-bevel-shade, rgba(124, 158, 206, 0.20)),
+    var(--lg-token-shadow) !important;
+  -webkit-backdrop-filter: blur(var(--lg-login-card-blur, 18px)) saturate(var(--lg-glass-saturate, 142%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  backdrop-filter: blur(var(--lg-login-card-blur, 18px)) saturate(var(--lg-glass-saturate, 142%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+}
+
 html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-reduced-transparency="1"]) body :is(
   .login-panel,
   .login-panel[data-lg-lens-mode="gpu-glass"],
@@ -3484,8 +3522,8 @@ html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawer, bo
   html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) {
     --lg-table-fixed-glass-bg: linear-gradient(
       180deg,
-      rgba(242, 246, 252, 0.994) 0%,
-      rgba(235, 241, 249, 0.996) 100%
+      rgba(238, 246, 255, 0.994) 0%,
+      rgba(230, 241, 254, 0.996) 100%
     );
     --lg-refract-blur: 14px;
     --lg-refract-sdf-blur: 14px;
@@ -3500,10 +3538,10 @@ html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawer, bo
     --lg-login-card-blur: 14px;
     --lg-webkit-focal-blur: 14px;
     --lg-frosted-overlay: 16px;
-    --lg-glass-tint-modal: rgba(248, 251, 255, 0.78);
-    --lg-glass-tint-modal-refract: rgba(248, 251, 255, 0.78);
+    --lg-glass-tint-modal: linear-gradient(168deg, rgba(240, 247, 255, 0.50) 0%, rgba(228, 241, 255, 0.44) 100%);
+    --lg-glass-tint-modal-refract: linear-gradient(168deg, rgba(240, 247, 255, 0.50) 0%, rgba(228, 241, 255, 0.44) 100%);
     --lg-topbar-mobile-blur: 14px;
-    --lg-chrome-glass-bg-mobile: rgba(246, 250, 255, 0.64);
+    --lg-chrome-glass-bg-mobile: linear-gradient(180deg, rgba(236, 245, 255, 0.34) 0%, rgba(224, 239, 255, 0.29) 100%);
   }
 
   html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) {
@@ -3597,6 +3635,18 @@ html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawer, bo
     background: var(--lg-chrome-glass-bg-mobile) !important;
     -webkit-backdrop-filter: blur(var(--lg-topbar-mobile-blur, 5.5px)) saturate(185%) brightness(102%) !important;
     backdrop-filter: blur(var(--lg-topbar-mobile-blur, 5.5px)) saturate(185%) brightness(102%) !important;
+  }
+
+  html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]) .admin-shell .admin-topbar:not([data-lg-lens-mode="chromium-sdf"]) {
+    background: var(--lg-chrome-glass-bg-mobile) !important;
+    -webkit-backdrop-filter: blur(var(--lg-topbar-mobile-blur, 4px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+    backdrop-filter: blur(var(--lg-topbar-mobile-blur, 4px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  }
+
+  html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"]:not([data-lg-reduced-transparency="1"]) .admin-shell .admin-topbar:not([data-lg-lens-mode="chromium-sdf"]) {
+    background: var(--lg-chrome-glass-bg-mobile) !important;
+    -webkit-backdrop-filter: blur(var(--lg-topbar-mobile-blur, 4px)) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+    backdrop-filter: blur(var(--lg-topbar-mobile-blur, 4px)) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%)) !important;
   }
 
   /* Blink SDF mobile: keep real translucent SDF refraction + enhanced mobile preBlur (zero milky fallback) */
@@ -3806,6 +3856,29 @@ html:is(.dark, [data-theme="dark"]) .lg-segmented__thumb::before {
     0 3px 12px -2px rgba(2, 6, 15, 0.42),
     inset 0 1px 0 rgba(240, 246, 255, 0.22),
     inset -0.8px -0.8px 0.7px rgba(148, 163, 184, 0.16);
+}
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) .lg-segmented__thumb::before {
+  background: linear-gradient(
+    155deg,
+    rgba(242, 248, 255, 0.78) 0%,
+    rgba(232, 243, 255, 0.60) 56%,
+    rgba(226, 239, 255, 0.70) 100%
+  );
+  border: 1px solid rgba(104, 142, 194, 0.24);
+  box-shadow:
+    0 3px 10px -2px rgba(15, 23, 42, 0.10),
+    inset 0 1px 0 rgba(255, 255, 255, 0.68),
+    inset -0.8px -0.8px 0.7px rgba(148, 163, 184, 0.20);
+  -webkit-backdrop-filter: blur(6px) saturate(var(--lg-glass-saturate, 142%));
+  backdrop-filter: blur(6px) saturate(var(--lg-glass-saturate, 142%));
+}
+html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) .lg-segmented__thumb::before {
+  -webkit-backdrop-filter: blur(6px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
+  backdrop-filter: blur(6px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
+}
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] .lg-segmented__thumb::before {
+  -webkit-backdrop-filter: blur(6px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
+  backdrop-filter: blur(6px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
 }
 
 /* Sync Element Plus el-segmented into the same restrained damped glide family; hide redundant el-tabs active-bar under pill tabs */

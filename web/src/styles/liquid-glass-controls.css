@@ -61,6 +61,32 @@ html:is(.dark, [data-theme="dark"]) :is(.admin-shell .admin-content, .el-dialog,
   opacity: 0.78;
 }
 
+/* Light tinted / clear tiers only (strictly leaves light-solid and dark-tinted untouched): lift disabled button readability on frosted/clear backdrops */
+html:is([data-lg-intensity="tinted"], [data-lg-intensity="clear"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading):not(.is-text):not(.is-link),
+html:is([data-lg-intensity="tinted"], [data-lg-intensity="clear"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading):not(.is-text):not(.is-link):is(:hover, :focus, :active) {
+  --el-button-disabled-bg-color: rgba(203, 213, 225, 0.36);
+  --el-button-disabled-border-color: rgba(71, 85, 105, 0.38);
+  --el-button-disabled-text-color: rgba(30, 41, 59, 0.78);
+  background: rgba(203, 213, 225, 0.36) !important;
+  border-color: rgba(71, 85, 105, 0.38) !important;
+  color: rgba(30, 41, 59, 0.78) !important;
+  box-shadow: none !important;
+  text-shadow: none !important;
+  opacity: 0.90;
+}
+
+html:is([data-lg-intensity="tinted"], [data-lg-intensity="clear"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info):not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled):not(.is-loading),
+html:is([data-lg-intensity="tinted"], [data-lg-intensity="clear"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info):not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled):not(.is-loading):is(:hover, :focus, :active) {
+  --el-button-disabled-bg-color: rgba(203, 213, 225, 0.40);
+  --el-button-disabled-border-color: rgba(71, 85, 105, 0.42);
+  --el-button-disabled-text-color: rgba(30, 41, 59, 0.82);
+  background: rgba(203, 213, 225, 0.40) !important;
+  border-color: rgba(71, 85, 105, 0.42) !important;
+  color: rgba(30, 41, 59, 0.82) !important;
+  box-shadow: none !important;
+  opacity: 0.90;
+}
+
 :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.is-text, .is-link):is(:disabled, .is-disabled):not(.is-loading),
 :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.is-text, .is-link):is(:disabled, .is-disabled):not(.is-loading):is(:hover, :focus, :active) {
   color: rgba(100, 116, 139, 0.50) !important;
@@ -98,6 +124,30 @@ html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, 
 html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.is-text, .is-link):is(:disabled, .is-disabled):not(.is-loading),
 html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.is-text, .is-link):is(:disabled, .is-disabled):not(.is-loading):is(:hover, :focus, :active) {
   color: rgba(148, 163, 184, 0.44) !important;
+}
+
+/* Dark clear tier only (strictly leaves dark+tinted frozen): lift disabled button readability on dim desaturated wallpaper */
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading):not(.is-text):not(.is-link),
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading):not(.is-text):not(.is-link):is(:hover, :focus, :active) {
+  --el-button-disabled-bg-color: rgba(148, 163, 184, 0.16);
+  --el-button-disabled-border-color: rgba(148, 163, 184, 0.34);
+  --el-button-disabled-text-color: rgba(203, 213, 225, 0.74);
+  background: rgba(148, 163, 184, 0.16) !important;
+  border-color: rgba(148, 163, 184, 0.34) !important;
+  color: rgba(203, 213, 225, 0.74) !important;
+  opacity: 0.88;
+}
+
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info):not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled):not(.is-loading),
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info):not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled):not(.is-loading):is(:hover, :focus, :active) {
+  --el-button-disabled-bg-color: rgba(148, 163, 184, 0.20);
+  --el-button-disabled-border-color: rgba(148, 163, 184, 0.36);
+  --el-button-disabled-text-color: rgba(203, 213, 225, 0.78);
+  background: rgba(148, 163, 184, 0.20) !important;
+  border-color: rgba(148, 163, 184, 0.36) !important;
+  color: rgba(203, 213, 225, 0.78) !important;
+  box-shadow: none !important;
+  opacity: 0.88;
 }
 
 :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading)::after {
@@ -390,6 +440,82 @@ html:is(.dark, [data-theme="dark"]) :is(
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
 }
 
+/* 3.2a-light 浅色雾透档（tinted）下独立外层卡片降饱和 + 内嵌子块去乳白冷冰蓝收口 */
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.td-card, .egress-panel, .lglab-shell, .journey-card, .wizard-progress-card) {
+  -webkit-backdrop-filter: blur(14px) saturate(var(--lg-glass-saturate, 142%));
+  backdrop-filter: blur(14px) saturate(var(--lg-glass-saturate, 142%));
+}
+
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(
+  .intent-code-panel,
+  .pool-lease-summary,
+  .pool-concentration-bar,
+  .pool-project-chip,
+  .sandbox-pane,
+  .sandbox-sig-box,
+  .sandbox-code,
+  .billing-empty,
+  .webhook-kpi-pill,
+  .roi-row,
+  .accounts-count-pill,
+  .cap-filter-pill,
+  .account-alias-search,
+  .account-detail-portal-link,
+  .account-paused-notice,
+  .status-strip__badge,
+  .status-strip__pill,
+  .forwarding-panel__box,
+  .apple-connection-panel__auto-card,
+  .apple-family-panel__mutations,
+  .apple-family-panel__snapshot,
+  .apple-family-panel__member-row,
+  .apple-family-panel__metrics > div,
+  .apple-family-panel__invitations,
+  .apple-family-panel__invitation-row,
+  .apple-family-panel__empty,
+  .icloud-plus-panel__section,
+  .icloud-plus-panel__attempt-row,
+  .mailbox-route-summary,
+  .onboard-advanced,
+  .proxy-card--compact,
+  .td-code-stage,
+  .td-pairing-banner,
+  .td-page__empty,
+  .td-mobile-switcher-toggle,
+  .td-vault-form,
+  .td-vault-row,
+  .td-vault-card__rbac-note,
+  .td-vault-card__value-row,
+  .td-vault-card__degraded,
+  .td-vault-card__empty,
+  .td-posture-card__degraded,
+  .doctor-layer,
+  .doctor-formula,
+  .inbox-pane-header,
+  .inbox-view-toolbar,
+  .inbox-segmented,
+  .inbox-otp-banner__code,
+  .inbox-attachment-pill,
+  .inbox-global-remark,
+  .inbox-global-account-btn,
+  .inbox-recent-chip,
+  .journey-stage-row,
+  .journey-msg-chip,
+  .pacing-pill,
+  .cutover-step,
+  .cutover-advanced,
+  .wizard-code-box,
+  .wizard-rollback-box,
+  .challenges-inbox-view__toolbar,
+  .sync-count-pill,
+  .audit-count-pill,
+  .login-panel .el-alert
+) {
+  background: linear-gradient(180deg, rgba(234, 244, 255, 0.28) 0%, rgba(220, 236, 255, 0.22) 100%);
+  border-color: rgba(104, 142, 194, 0.24);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.68);
+}
+
 /* 3.2a 暗色雾透档（tinted）下内嵌子块柔和深石墨蓝收口 */
 html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) :is(
   .intent-code-panel,
@@ -602,10 +728,15 @@ html:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"] :is(
   box-shadow: none;
 }
 
-/* 3.3 清透档（clear）下子容器同步更清透 */
-html[data-lg-intensity="clear"] :is(.td-card, .egress-panel, .lglab-shell, .journey-card, .wizard-progress-card) {
-  backdrop-filter: blur(8px) saturate(168%);
-  -webkit-backdrop-filter: blur(8px) saturate(168%);
+/* 3.3 清透档（clear）下子容器同步更清透且护眼降饱和 */
+html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) :is(.td-card, .egress-panel, .lglab-shell, .journey-card, .wizard-progress-card) {
+  -webkit-backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
+  backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
+}
+
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] :is(.td-card, .egress-panel, .lglab-shell, .journey-card, .wizard-progress-card) {
+  -webkit-backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
+  backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
 }
 
 /* 4. 无障碍兜底（减少透明度 / 高对比 / 强制色；lite 性能档保留清透静态玻璃，不再剥离为白板） */

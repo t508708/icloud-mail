@@ -211,45 +211,49 @@ html:not(.dark):not([data-theme="dark"]) {
 
 /* Default ('tinted') soft frosted mist — strictly scoped away from 'clear' & 'solid' */
 html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) {
-  --surface: #f6f9fd;
-  --surface-subtle: #eff4fb;
-  --glass-solid-fallback: #f6f8fc;
-  --border: #d5dfec;
-  --border-strong: #b6c4d6;
+  --surface: #edf5ff;
+  --surface-subtle: #e4f0ff;
+  --glass-solid-fallback: #eff6ff;
+  --border: #c5d4e8;
+  --border-strong: #9fb5d0;
+  --text-muted: #24344c;
+  --success: #14532d;
+  --warning: #713f12;
   --sidebar-hover: rgba(15, 23, 42, 0.055);
-  --glass-bg: rgba(246, 250, 255, 0.58);
-  --glass-border: rgba(126, 162, 210, 0.34);
-  --active-glass: rgba(255, 255, 255, 0.66);
-  --loading-mask: rgba(240, 246, 255, 0.64);
-  --table-header: #edf2f9;
-  --row-hover: rgba(174, 207, 250, 0.42);
+  --glass-bg: linear-gradient(168deg, rgba(236, 245, 255, 0.32) 0%, rgba(224, 239, 255, 0.27) 100%);
+  --glass-border: rgba(104, 142, 194, 0.26);
+  --active-glass: rgba(240, 247, 255, 0.48);
+  --loading-mask: rgba(238, 246, 255, 0.48);
+  --table-header: #e8f3ff;
+  --row-hover: rgba(174, 207, 250, 0.38);
   --glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.68), 0 10px 28px rgba(15, 23, 42, 0.09), 0 2px 6px rgba(15, 23, 42, 0.05);
-  --control-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.70), 0 2px 8px rgba(15, 23, 42, 0.06);
+  --control-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.68), 0 2px 8px rgba(15, 23, 42, 0.06);
   --panel-shadow: 0 4px 14px rgba(15, 23, 42, 0.06);
-  --lg-topbar-bg: rgba(246, 250, 255, 0.64);
-  --lg-topbar-rim: rgba(126, 162, 210, 0.40);
+  --lg-topbar-bg: linear-gradient(180deg, rgba(236, 245, 255, 0.34) 0%, rgba(224, 239, 255, 0.29) 100%);
+  --lg-topbar-rim: rgba(104, 142, 194, 0.26);
   --lg-topbar-blur: 18px;
-  --lg-sticky-toolbar-bg: rgba(245, 249, 255, 0.64);
-  --lg-control-bg: linear-gradient(180deg, rgba(250, 252, 255, 0.68) 0%, rgba(238, 245, 255, 0.56) 100%);
-  --lg-control-rim: rgba(122, 158, 206, 0.42);
+  --lg-sticky-toolbar-bg: linear-gradient(180deg, rgba(236, 245, 255, 0.34) 0%, rgba(224, 239, 255, 0.29) 100%);
+  --lg-control-bg: linear-gradient(180deg, rgba(240, 247, 255, 0.40) 0%, rgba(228, 241, 255, 0.33) 100%);
+  --lg-control-rim: rgba(104, 142, 194, 0.26);
   --lg-control-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.68), inset 0 -1px 1px rgba(15, 23, 42, 0.06), 0 6px 18px rgba(15, 23, 42, 0.07);
-  --lg-table-frame-bg: rgba(246, 250, 255, 0.58);
-  --lg-table-head-bg: rgba(235, 243, 254, 0.56);
-  --lg-table-head-rim: rgba(126, 162, 210, 0.34);
-  --lg-table-row-bg: rgba(255, 255, 255, 0.12);
-  --lg-table-row-stripe-bg: rgba(232, 241, 253, 0.34);
-  --lg-table-row-hover-bg: rgba(196, 222, 255, 0.36);
-  --lg-table-fixed-cell-bg: linear-gradient(180deg, rgba(244, 248, 253, 0.994) 0%, rgba(238, 244, 251, 0.996) 100%);
-  --lg-table-fixed-cell-hover-bg: linear-gradient(180deg, rgba(224, 236, 252, 0.995) 0%, rgba(214, 230, 250, 0.997) 100%);
-  --lg-table-fixed-cell-selected-bg: linear-gradient(180deg, rgba(212, 229, 251, 0.996) 0%, rgba(202, 222, 249, 0.998) 100%);
-  --lg-selected-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.80) 0%, rgba(224, 238, 255, 0.68) 100%);
+  --lg-table-frame-bg: linear-gradient(168deg, rgba(236, 245, 255, 0.32) 0%, rgba(224, 239, 255, 0.27) 100%);
+  --lg-table-head-bg: linear-gradient(180deg, rgba(232, 243, 255, 0.38) 0%, rgba(222, 237, 255, 0.32) 100%);
+  --lg-table-head-rim: rgba(104, 142, 194, 0.26);
+  --lg-table-row-bg: rgba(238, 246, 255, 0.17);
+  --lg-table-row-stripe-bg: rgba(228, 240, 255, 0.24);
+  --lg-table-row-hover-bg: rgba(196, 222, 255, 0.32);
+  --lg-table-fixed-cell-bg: linear-gradient(180deg, rgba(238, 246, 255, 0.994) 0%, rgba(230, 241, 254, 0.996) 100%);
+  --lg-table-fixed-cell-hover-bg: linear-gradient(180deg, rgba(226, 239, 255, 0.995) 0%, rgba(216, 233, 253, 0.997) 100%);
+  --lg-table-fixed-cell-selected-bg: linear-gradient(180deg, rgba(216, 233, 254, 0.996) 0%, rgba(206, 226, 252, 0.998) 100%);
+  --lg-selected-bg: linear-gradient(180deg, rgba(242, 248, 255, 0.62) 0%, rgba(226, 239, 255, 0.50) 100%);
   --lg-selected-border: rgba(59, 130, 246, 0.44);
-  --lg-selected-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 3px 10px rgba(37, 99, 235, 0.11);
-  --lg-drawer-bg: rgba(247, 250, 255, 0.76);
-  --lg-cmdk-bg: rgba(248, 251, 255, 0.78);
-  --lg-popper-bg: rgba(248, 251, 255, 0.84);
-  --lg-popper-rim: rgba(126, 162, 210, 0.44);
-  --lg-popper-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 14px 32px rgba(15, 23, 42, 0.14), 0 4px 10px rgba(15, 23, 42, 0.06);
+  --lg-selected-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.68), 0 3px 10px rgba(37, 99, 235, 0.11);
+  --lg-selected-text: #0047a3;
+  --lg-drawer-bg: linear-gradient(168deg, rgba(240, 247, 255, 0.50) 0%, rgba(228, 241, 255, 0.44) 100%);
+  --lg-cmdk-bg: linear-gradient(168deg, rgba(240, 247, 255, 0.50) 0%, rgba(228, 241, 255, 0.44) 100%);
+  --lg-popper-bg: rgba(240, 247, 255, 0.60);
+  --lg-popper-rim: rgba(104, 142, 194, 0.24);
+  --lg-popper-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.68), 0 14px 32px rgba(15, 23, 42, 0.14), 0 4px 10px rgba(15, 23, 42, 0.06);
 }
 
 html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) {
@@ -294,10 +298,14 @@ html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-
 }
 
 html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) {
-  --lg-table-frame-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.13) 0%, rgba(246, 251, 255, 0.05) 50%, rgba(236, 246, 255, 0.08) 100%);
+  --text-muted: #2b3d57;
+  --success: #14532d;
+  --warning: #713f12;
+  --lg-selected-text: #0047a3;
+  --lg-table-frame-bg: linear-gradient(135deg, rgba(244, 249, 255, 0.20) 0%, rgba(238, 246, 255, 0.14) 52%, rgba(236, 245, 255, 0.17) 100%);
 }
 html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] {
-  --lg-table-frame-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.08) 0%, rgba(15, 24, 42, 0.07) 50%, rgba(186, 216, 255, 0.05) 100%);
+  --lg-table-frame-bg: linear-gradient(135deg, rgba(16, 26, 46, 0.24) 0%, rgba(12, 20, 38, 0.16) 52%, rgba(14, 23, 42, 0.20) 100%);
 }
 html[data-lg-intensity="solid"]:not(.dark):not([data-theme="dark"]) {
   --glass-bg: rgba(246, 248, 252, 0.985);

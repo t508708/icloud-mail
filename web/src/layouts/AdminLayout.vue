@@ -914,29 +914,29 @@ onBeforeUnmount(() => {
     14px 0 40px -8px rgba(0, 0, 0, 0.56) !important;
 }
 
-:global(html[data-lg-intensity="clear"] body .el-drawer.admin-mobile-nav-drawer),
-:global(html[data-lg-intensity="clear"] body .el-overlay .el-drawer.mobile-drawer.admin-mobile-nav-drawer.ltr) {
+:global(html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) body .el-drawer.admin-mobile-nav-drawer),
+:global(html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) body .el-overlay .el-drawer.mobile-drawer.admin-mobile-nav-drawer.ltr) {
   background:
-    linear-gradient(155deg, rgba(250, 253, 255, 0.38) 0%, rgba(238, 247, 255, 0.34) 56%, rgba(234, 245, 253, 0.36) 100%) !important;
-  -webkit-backdrop-filter: blur(5px) saturate(176%) !important;
-  backdrop-filter: blur(5px) saturate(176%) !important;
+    linear-gradient(155deg, rgba(244, 249, 255, 0.34) 0%, rgba(236, 245, 255, 0.30) 56%, rgba(232, 243, 255, 0.32) 100%) !important;
+  -webkit-backdrop-filter: blur(5px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  backdrop-filter: blur(5px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%)) !important;
 }
 
-:global(html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] body .el-drawer.admin-mobile-nav-drawer),
-:global(html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] body .el-overlay .el-drawer.mobile-drawer.admin-mobile-nav-drawer.ltr) {
+:global(html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"]:not([data-lg-quality="lite"]) body .el-drawer.admin-mobile-nav-drawer),
+:global(html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"]:not([data-lg-quality="lite"]) body .el-overlay .el-drawer.mobile-drawer.admin-mobile-nav-drawer.ltr) {
   background:
-    linear-gradient(155deg, rgba(18, 32, 58, 0.38) 0%, rgba(10, 18, 36, 0.34) 56%, rgba(16, 26, 48, 0.36) 100%) !important;
-  -webkit-backdrop-filter: blur(5px) saturate(165%) !important;
-  backdrop-filter: blur(5px) saturate(165%) !important;
+    linear-gradient(155deg, rgba(16, 28, 52, 0.36) 0%, rgba(10, 18, 36, 0.32) 56%, rgba(14, 24, 46, 0.34) 100%) !important;
+  -webkit-backdrop-filter: blur(5px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  backdrop-filter: blur(5px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%)) !important;
 }
 
 :global(html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) body .el-drawer.admin-mobile-nav-drawer),
 :global(html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) body .el-overlay .el-drawer.mobile-drawer.admin-mobile-nav-drawer.ltr) {
-  border: 1px solid rgba(140, 174, 218, 0.36) !important;
+  border: 1px solid rgba(104, 142, 194, 0.24) !important;
   border-left: 0 !important;
-  background: var(--lg-drawer-glass-bg, rgba(247, 250, 255, 0.76)) !important;
-  -webkit-backdrop-filter: blur(16px) saturate(155%) !important;
-  backdrop-filter: blur(16px) saturate(155%) !important;
+  background: var(--lg-drawer-glass-bg, rgba(240, 247, 255, 0.56)) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(142%) !important;
+  backdrop-filter: blur(16px) saturate(142%) !important;
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.68),
     inset -1px 0 0 rgba(255, 255, 255, 0.44),

@@ -1201,10 +1201,12 @@ func (s *Service) bootstrapRecoveredNativeMailboxBestEffort(mailCtx context.Cont
 		}
 		if termsClean {
 			nextURLs["nativeTermsUpdateNeeded"] = "false"
+			nextURLs["nativeAccountActivated"] = "true"
 			delete(nextURLs, "nativeTermsNeeded")
 			stampNativeSetupConfirmedAt(nextURLs, readbackTS)
 		} else if !mailDisabled && claimedEmail == "" {
 			nextURLs["nativeTermsUpdateNeeded"] = "true"
+			nextURLs["nativeAccountActivated"] = "false"
 			stampNativeSetupConfirmedAt(nextURLs, readbackTS)
 		}
 		if mailDisabled {
@@ -1217,10 +1219,17 @@ func (s *Service) bootstrapRecoveredNativeMailboxBestEffort(mailCtx context.Cont
 			for _, staleKey := range []string{
 				domain.NativeIMAPDeniedDigestKey,
 				"nativeIMAPATokenUnavailable",
-				"nativeHMEUnavailable",
-				"nativeHMEUnavailableScope",
 			} {
 				delete(nextURLs, staleKey)
+			}
+			if nativeURLsActivatedAndTermsAccepted(nextURLs) {
+				for _, staleKey := range []string{
+					"nativeHMEUnavailable",
+					"nativeHMEUnavailableAt",
+					"nativeHMEUnavailableScope",
+				} {
+					delete(nextURLs, staleKey)
+				}
 			}
 			stampNativeMailConfirmedAt(nextURLs, readbackTS)
 		}
@@ -1261,6 +1270,7 @@ func (s *Service) bootstrapRecoveredNativeMailboxBestEffort(mailCtx context.Cont
 				"mailPrimaryEmail",
 				"mailAvailable",
 				"nativeTermsUpdateNeeded",
+				"nativeAccountActivated",
 				nativeSetupConfirmedAtKey,
 				nativeMailConfirmedAtKey,
 			} {

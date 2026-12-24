@@ -10,6 +10,9 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -359,6 +362,751 @@ func alignHeadersPlatformUUID(headers map[string]string, platformUUID, expectedP
 	return clean, nil
 }
 
+func isStrongTermsReceipt(value string) bool {
+	trimmed := strings.TrimSpace(value)
+	return trimmed != "" && !strings.EqualFold(trimmed, "true")
+}
+
+func dstHasNonEmptyCookie(dst http.CookieJar, target *url.URL, name string) bool {
+	if dst == nil || target == nil {
+		return false
+	}
+	for _, existing := range dst.Cookies(target) {
+		if existing != nil && strings.EqualFold(strings.TrimSpace(existing.Name), name) && strings.TrimSpace(existing.Value) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+type cookieSlotKey struct {
+	domain string
+	path   string
+	name   string
+}
+
+func defaultCookiePath(uriPath string) string {
+	if !strings.HasPrefix(uriPath, "/") {
+		return "/"
+	}
+	lastSlash := strings.LastIndexByte(uriPath, '/')
+	if lastSlash <= 0 {
+		return "/"
+	}
+	return uriPath[:lastSlash]
+}
+
+func canonicalCookieSlot(u *url.URL, c *http.Cookie) (cookieSlotKey, bool) {
+	if u == nil || c == nil {
+		return cookieSlotKey{}, false
+	}
+	name := strings.ToLower(strings.TrimSpace(c.Name))
+	if name == "" {
+		return cookieSlotKey{}, false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return cookieSlotKey{}, false
+	}
+	domainAttr := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(c.Domain), "."), "."))
+	effectiveDomain := host
+	if domainAttr != "" {
+		if host != domainAttr && !strings.HasSuffix(host, "."+domainAttr) {
+			return cookieSlotKey{}, false
+		}
+		effectiveDomain = domainAttr
+	}
+	effectivePath := strings.TrimSpace(c.Path)
+	if effectivePath == "" || !strings.HasPrefix(effectivePath, "/") {
+		effectivePath = defaultCookiePath(u.Path)
+	}
+	return cookieSlotKey{
+		domain: effectiveDomain,
+		path:   effectivePath,
+		name:   name,
+	}, true
+}
+
+func cookiePathPrefixes(p string) []string {
+	cleaned := strings.TrimSpace(p)
+	if cleaned == "" || !strings.HasPrefix(cleaned, "/") {
+		return []string{"/"}
+	}
+	out := []string{"/"}
+	seen := map[string]struct{}{"/": {}}
+	add := func(v string) {
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	trimmed := strings.TrimRight(cleaned, "/")
+	if trimmed == "" {
+		return out
+	}
+	parts := strings.Split(strings.TrimPrefix(trimmed, "/"), "/")
+	cur := ""
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		cur += "/" + part
+		add(cur)
+		add(cur + "/")
+	}
+	return out
+}
+
+func cookieDomainMatchesHost(domain, host string) bool {
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(domain), "."), "."))
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if d == "" || h == "" {
+		return false
+	}
+	return h == d || strings.HasSuffix(h, "."+d)
+}
+
+func hostParentDomains(host string) []string {
+	parts := strings.Split(strings.ToLower(strings.TrimSuffix(host, ".")), ".")
+	if len(parts) < 3 {
+		return nil
+	}
+	out := make([]string, 0, len(parts)-2)
+	for i := 1; i <= len(parts)-2; i++ {
+		out = append(out, strings.Join(parts[i:], "."))
+	}
+	return out
+}
+
+func revokeTermsCookieInJar(dst http.CookieJar, u *url.URL, rawCookie *http.Cookie, slot cookieSlotKey) {
+	if dst == nil || u == nil {
+		return
+	}
+	scopeURL := *u
+	scopeURL.Path = slot.path
+	if scopeURL.Path == "" || !strings.HasPrefix(scopeURL.Path, "/") {
+		scopeURL.Path = "/"
+	}
+	scopeURL.RawPath = ""
+	scopeURL.RawQuery = ""
+	scopeURL.Fragment = ""
+
+	nameSet := make(map[string]struct{}, 2)
+	if rawCookie != nil {
+		if n := strings.TrimSpace(rawCookie.Name); n != "" {
+			nameSet[n] = struct{}{}
+		}
+	}
+	for _, existing := range dst.Cookies(&scopeURL) {
+		if existing != nil && strings.EqualFold(strings.TrimSpace(existing.Name), "termsAccepted") {
+			nameSet[existing.Name] = struct{}{}
+		}
+	}
+	if len(nameSet) == 0 {
+		nameSet["termsAccepted"] = struct{}{}
+	}
+
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	domains := []string{""}
+	if slot.domain == host {
+		domains = []string{"", host}
+	} else if slot.domain != "" {
+		domains = []string{"." + slot.domain}
+	}
+
+	expired := time.Unix(0, 0).UTC()
+	var removals []*http.Cookie
+	for name := range nameSet {
+		for _, dom := range domains {
+			removals = append(removals, &http.Cookie{
+				Name:    name,
+				Value:   "",
+				Path:    scopeURL.Path,
+				Domain:  dom,
+				MaxAge:  -1,
+				Expires: expired,
+			})
+		}
+	}
+	dst.SetCookies(&scopeURL, removals)
+}
+
+func mergeCapturedTermsCookies(dst http.CookieJar, captured []applenative.CapturedTermsCookie, extraOrigins ...string) {
+	if dst == nil || len(captured) == 0 {
+		return
+	}
+	type parsedEntry struct {
+		url    *url.URL
+		cookie *http.Cookie
+	}
+	entries := make([]parsedEntry, 0, len(captured))
+	for _, raw := range captured {
+		if raw.Cookie == nil || strings.TrimSpace(raw.Cookie.Name) == "" {
+			continue
+		}
+		u, err := url.Parse(strings.TrimSpace(raw.URL))
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			continue
+		}
+		cp := *raw.Cookie
+		entries = append(entries, parsedEntry{url: u, cookie: &cp})
+	}
+	if len(entries) == 0 {
+		return
+	}
+
+	// Snapshot pre-existing dst cookies before mutating dst so same-flow Set-Cookie updates
+	// can supersede earlier cookies from the same capture while never overwriting prior dst sessions.
+	skipNonTerms := make([]bool, len(entries))
+	for i, entry := range entries {
+		name := strings.TrimSpace(entry.cookie.Name)
+		if strings.EqualFold(name, "termsAccepted") {
+			continue
+		}
+		if dstHasNonEmptyCookie(dst, entry.url, name) {
+			skipNonTerms[i] = true
+			continue
+		}
+		if p := strings.TrimSpace(entry.cookie.Path); strings.HasPrefix(p, "/") {
+			scopeURL := *entry.url
+			scopeURL.Path = p
+			scopeURL.RawPath = ""
+			scopeURL.RawQuery = ""
+			scopeURL.Fragment = ""
+			if dstHasNonEmptyCookie(dst, &scopeURL, name) {
+				skipNonTerms[i] = true
+			}
+		}
+	}
+
+	type liveTermsEntry struct {
+		originKey string
+		sourceURL *url.URL
+		root      *url.URL
+		slot      cookieSlotKey
+		cookie    *http.Cookie
+		seq       int
+	}
+	liveTermsSlots := make(map[cookieSlotKey]liveTermsEntry)
+	now := time.Now()
+	for i, entry := range entries {
+		name := strings.TrimSpace(entry.cookie.Name)
+		if strings.EqualFold(name, "termsAccepted") {
+			slot, ok := canonicalCookieSlot(entry.url, entry.cookie)
+			if !ok {
+				continue
+			}
+			val := strings.TrimSpace(entry.cookie.Value)
+			expiredByTime := entry.cookie.MaxAge == 0 && !entry.cookie.Expires.IsZero() && !entry.cookie.Expires.After(now)
+			deleted := val == "" || entry.cookie.MaxAge < 0 || expiredByTime
+			if deleted {
+				delete(liveTermsSlots, slot)
+				revokeTermsCookieInJar(dst, entry.url, entry.cookie, slot)
+				continue
+			}
+			originKey := strings.ToLower(entry.url.Scheme + "://" + entry.url.Host)
+			r := *entry.url
+			r.Path, r.RawPath, r.RawQuery, r.Fragment = "/", "", "", ""
+			cp := *entry.cookie
+			liveTermsSlots[slot] = liveTermsEntry{
+				originKey: originKey,
+				sourceURL: entry.url,
+				root:      &r,
+				slot:      slot,
+				cookie:    &cp,
+				seq:       i,
+			}
+			continue
+		}
+		if skipNonTerms[i] {
+			continue
+		}
+		cp := *entry.cookie
+		dst.SetCookies(entry.url, []*http.Cookie{&cp})
+	}
+
+	liveTermsList := make([]liveTermsEntry, 0, len(liveTermsSlots))
+	for _, item := range liveTermsSlots {
+		liveTermsList = append(liveTermsList, item)
+	}
+	if len(liveTermsList) == 0 {
+		return
+	}
+
+	delegatePaths := []string{
+		"/setup/signin/v2/login",
+		"/setup/prefpane/loginDelegates",
+		"/setup/iosbuddy/loginDelegates",
+	}
+	defaultDelegateHosts := []string{
+		"setup.icloud.com",
+		"setup.icloud.com.cn",
+	}
+
+	isDomainCookieEntry := func(item liveTermsEntry) bool {
+		if item.root == nil || item.cookie == nil {
+			return false
+		}
+		return strings.TrimSpace(item.cookie.Domain) != "" && item.slot.domain != ""
+	}
+	termsEntryCoversHost := func(item liveTermsEntry, targetScheme, targetHost string) bool {
+		if item.root == nil || item.cookie == nil {
+			return false
+		}
+		if !strings.EqualFold(item.root.Scheme, targetScheme) {
+			return false
+		}
+		itemHost := strings.ToLower(strings.TrimSuffix(item.root.Hostname(), "."))
+		if strings.TrimSpace(item.cookie.Domain) == "" {
+			return itemHost == targetHost
+		}
+		return cookieDomainMatchesHost(item.slot.domain, targetHost)
+	}
+
+	// Phase 1: discover every target host covered by surviving liveTermsSlots and
+	// resolve each host's own winning receipt independently before mutating dst.
+	targetRootsByKey := make(map[string]*url.URL)
+	addTargetRoot := func(u *url.URL) {
+		if u == nil || u.Scheme == "" || u.Host == "" {
+			return
+		}
+		key := strings.ToLower(u.Scheme + "://" + u.Host)
+		if _, exists := targetRootsByKey[key]; exists {
+			return
+		}
+		cp := *u
+		cp.Path, cp.RawPath, cp.RawQuery, cp.Fragment = "/", "", "", ""
+		targetRootsByKey[key] = &cp
+	}
+	for _, item := range liveTermsList {
+		addTargetRoot(item.root)
+		if !isDomainCookieEntry(item) {
+			continue
+		}
+		for _, h := range defaultDelegateHosts {
+			if cookieDomainMatchesHost(item.slot.domain, h) {
+				addTargetRoot(&url.URL{Scheme: item.root.Scheme, Host: h, Path: "/"})
+			}
+		}
+		for _, rawOrigin := range extraOrigins {
+			if u, err := url.Parse(strings.TrimSpace(rawOrigin)); err == nil && u.Scheme != "" && u.Host != "" {
+				if strings.EqualFold(u.Scheme, item.root.Scheme) && cookieDomainMatchesHost(item.slot.domain, u.Hostname()) {
+					addTargetRoot(u)
+				}
+			}
+		}
+		for _, entry := range entries {
+			if entry.url != nil && strings.EqualFold(entry.url.Scheme, item.root.Scheme) && cookieDomainMatchesHost(item.slot.domain, entry.url.Hostname()) {
+				addTargetRoot(entry.url)
+			}
+		}
+	}
+
+	orderedTargetKeys := make([]string, 0, len(targetRootsByKey))
+	for key := range targetRootsByKey {
+		orderedTargetKeys = append(orderedTargetKeys, key)
+	}
+	sort.Strings(orderedTargetKeys)
+
+	type hostTermsDecision struct {
+		originKey string
+		root      *url.URL
+		host      string
+		winner    liveTermsEntry
+		hasWinner bool
+		skip      bool
+	}
+	probePaths := append([]string{"/"}, delegatePaths...)
+	decisions := make([]hostTermsDecision, 0, len(orderedTargetKeys))
+	decisionByKey := make(map[string]hostTermsDecision, len(orderedTargetKeys))
+	for _, key := range orderedTargetKeys {
+		targetRoot := targetRootsByKey[key]
+		targetHost := strings.ToLower(strings.TrimSuffix(targetRoot.Hostname(), "."))
+		var best liveTermsEntry
+		found := false
+		for _, item := range liveTermsList {
+			if !termsEntryCoversHost(item, targetRoot.Scheme, targetHost) {
+				continue
+			}
+			if !found {
+				best = item
+				found = true
+				continue
+			}
+			itemStrong := isStrongTermsReceipt(item.cookie.Value)
+			bestStrong := isStrongTermsReceipt(best.cookie.Value)
+			if (itemStrong && !bestStrong) || (itemStrong == bestStrong && item.seq > best.seq) {
+				best = item
+			}
+		}
+		dec := hostTermsDecision{
+			originKey: key,
+			root:      targetRoot,
+			host:      targetHost,
+			winner:    best,
+			hasWinner: found,
+		}
+		if found {
+			hasExistingStrong := false
+			for _, p := range probePaths {
+				probeURL := *targetRoot
+				probeURL.Path = p
+				for _, existing := range dst.Cookies(&probeURL) {
+					if existing != nil && strings.EqualFold(existing.Name, "termsAccepted") && isStrongTermsReceipt(existing.Value) {
+						hasExistingStrong = true
+						break
+					}
+				}
+				if hasExistingStrong {
+					break
+				}
+			}
+			if hasExistingStrong && !isStrongTermsReceipt(best.cookie.Value) {
+				dec.skip = true
+			}
+		}
+		decisions = append(decisions, dec)
+		decisionByKey[key] = dec
+	}
+
+	// Determine whether a shared-domain winner is unanimous across all covered target hosts.
+	// If any covered host selects a different receipt (e.g., a newer host-only receipt) or skips
+	// due to strong-receipt protection, emit per-host host-only cookies instead so no host receives
+	// duplicate termsAccepted cookies or loses its winning receipt.
+	canEmitShared := func(item liveTermsEntry) bool {
+		if !isDomainCookieEntry(item) {
+			return false
+		}
+		for _, dec := range decisions {
+			if !strings.EqualFold(dec.root.Scheme, item.root.Scheme) || !cookieDomainMatchesHost(item.slot.domain, dec.host) {
+				continue
+			}
+			if dec.skip || !dec.hasWinner || dec.winner.slot != item.slot || dec.winner.seq != item.seq {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Phase 2a: snapshot any unaffected sibling delegate hosts that currently rely on a parent-domain
+	// termsAccepted cookie in dst, then perform ALL stale-slot cleanup before ANY writes.
+	activeUpdates := make([]hostTermsDecision, 0, len(decisions))
+	for _, dec := range decisions {
+		if dec.hasWinner && !dec.skip {
+			activeUpdates = append(activeUpdates, dec)
+		}
+	}
+	if len(activeUpdates) == 0 {
+		return
+	}
+
+	clearPathsByKey := make(map[string]map[string]struct{}, len(activeUpdates))
+	for _, dec := range activeUpdates {
+		clearPaths := map[string]struct{}{"/": {}}
+		for _, dp := range delegatePaths {
+			for _, prefix := range cookiePathPrefixes(dp) {
+				clearPaths[prefix] = struct{}{}
+			}
+		}
+		for _, item := range liveTermsList {
+			if termsEntryCoversHost(item, dec.root.Scheme, dec.host) {
+				for _, prefix := range cookiePathPrefixes(item.slot.path) {
+					clearPaths[prefix] = struct{}{}
+				}
+			}
+		}
+		clearPathsByKey[dec.originKey] = clearPaths
+	}
+
+	// Collect sibling hosts that are NOT being updated so parent-domain cleanup never strips
+	// a pre-existing parent-domain receipt they still rely on.
+	preservedRootsByKey := make(map[string]*url.URL)
+	addPreservedCandidate := func(u *url.URL) {
+		if u == nil || u.Scheme == "" || u.Host == "" {
+			return
+		}
+		key := strings.ToLower(u.Scheme + "://" + u.Host)
+		if dec, exists := decisionByKey[key]; exists && dec.hasWinner && !dec.skip {
+			return
+		}
+		if _, exists := preservedRootsByKey[key]; exists {
+			return
+		}
+		cp := *u
+		cp.Path, cp.RawPath, cp.RawQuery, cp.Fragment = "/", "", "", ""
+		preservedRootsByKey[key] = &cp
+	}
+	for _, dec := range decisions {
+		if dec.skip {
+			addPreservedCandidate(dec.root)
+		}
+	}
+	for _, dec := range activeUpdates {
+		for _, parent := range hostParentDomains(dec.host) {
+			for _, h := range defaultDelegateHosts {
+				if cookieDomainMatchesHost(parent, h) {
+					addPreservedCandidate(&url.URL{Scheme: dec.root.Scheme, Host: h, Path: "/"})
+				}
+			}
+			for _, rawOrigin := range extraOrigins {
+				if u, err := url.Parse(strings.TrimSpace(rawOrigin)); err == nil && u.Scheme != "" && u.Host != "" {
+					if strings.EqualFold(u.Scheme, dec.root.Scheme) && cookieDomainMatchesHost(parent, u.Hostname()) {
+						addPreservedCandidate(u)
+					}
+				}
+			}
+			for _, entry := range entries {
+				if entry.url != nil && strings.EqualFold(entry.url.Scheme, dec.root.Scheme) && cookieDomainMatchesHost(parent, entry.url.Hostname()) {
+					addPreservedCandidate(entry.url)
+				}
+			}
+		}
+	}
+
+	type preservedHostReceipt struct {
+		root           *url.URL
+		cookie         *http.Cookie
+		expectedByPath map[string]string
+	}
+	preservedSnapshots := make(map[string]preservedHostReceipt)
+	for key, otherRoot := range preservedRootsByKey {
+		var bestExisting *http.Cookie
+		expectedByPath := make(map[string]string)
+		for _, p := range probePaths {
+			probeURL := *otherRoot
+			probeURL.Path = p
+			var pathBest *http.Cookie
+			for _, ck := range dst.Cookies(&probeURL) {
+				if ck == nil || !strings.EqualFold(ck.Name, "termsAccepted") || strings.TrimSpace(ck.Value) == "" {
+					continue
+				}
+				if pathBest == nil || (isStrongTermsReceipt(ck.Value) && !isStrongTermsReceipt(pathBest.Value)) {
+					cp := *ck
+					pathBest = &cp
+				}
+			}
+			if pathBest != nil {
+				expectedByPath[p] = strings.TrimSpace(pathBest.Value)
+				if bestExisting == nil || (isStrongTermsReceipt(pathBest.Value) && !isStrongTermsReceipt(bestExisting.Value)) {
+					cp := *pathBest
+					bestExisting = &cp
+				}
+			}
+		}
+		if bestExisting != nil {
+			preservedSnapshots[key] = preservedHostReceipt{
+				root:           otherRoot,
+				cookie:         bestExisting,
+				expectedByPath: expectedByPath,
+			}
+		}
+	}
+
+	// Execute all cleanup across every host scheduled for update.
+	for _, dec := range activeUpdates {
+		clearPaths := clearPathsByKey[dec.originKey]
+		parentDomains := hostParentDomains(dec.host)
+		for p := range clearPaths {
+			revokeTermsCookieInJar(dst, dec.root, dec.winner.cookie, cookieSlotKey{
+				domain: dec.winner.slot.domain,
+				path:   p,
+				name:   dec.winner.slot.name,
+			})
+			if dec.host != "" && dec.winner.slot.domain != dec.host {
+				revokeTermsCookieInJar(dst, dec.root, dec.winner.cookie, cookieSlotKey{
+					domain: dec.host,
+					path:   p,
+					name:   dec.winner.slot.name,
+				})
+			}
+			for _, parent := range parentDomains {
+				if parent == dec.winner.slot.domain {
+					continue
+				}
+				probeURL := *dec.root
+				probeURL.Path = p
+				stillHasTerms := false
+				for _, ck := range dst.Cookies(&probeURL) {
+					if ck != nil && strings.EqualFold(ck.Name, "termsAccepted") {
+						stillHasTerms = true
+						break
+					}
+				}
+				if !stillHasTerms {
+					break
+				}
+				revokeTermsCookieInJar(dst, dec.root, dec.winner.cookie, cookieSlotKey{
+					domain: parent,
+					path:   p,
+					name:   dec.winner.slot.name,
+				})
+			}
+		}
+	}
+
+	// Phase 2b: restore any preserved non-updated host receipt that lost its parent-domain backing
+	// (comparing each pre-existing path's best value/strength before vs after cleanup so a leftover
+	// weak "true" cannot mask a stripped strong parent receipt, while untouched hosts stay intact),
+	// then emit every active host's final winning receipt.
+	orderedPreservedKeys := make([]string, 0, len(preservedSnapshots))
+	for key := range preservedSnapshots {
+		orderedPreservedKeys = append(orderedPreservedKeys, key)
+	}
+	sort.Strings(orderedPreservedKeys)
+	restoreClearPaths := map[string]struct{}{"/": {}}
+	for _, dp := range delegatePaths {
+		for _, prefix := range cookiePathPrefixes(dp) {
+			restoreClearPaths[prefix] = struct{}{}
+		}
+	}
+	for _, key := range orderedPreservedKeys {
+		snap := preservedSnapshots[key]
+		needsRestore := false
+		for p, expectedVal := range snap.expectedByPath {
+			probeURL := *snap.root
+			probeURL.Path = p
+			wantStrong := isStrongTermsReceipt(expectedVal)
+			pathStillHasExpected := false
+			for _, ck := range dst.Cookies(&probeURL) {
+				if ck == nil || !strings.EqualFold(ck.Name, "termsAccepted") {
+					continue
+				}
+				val := strings.TrimSpace(ck.Value)
+				if val == expectedVal && (!wantStrong || isStrongTermsReceipt(val)) {
+					pathStillHasExpected = true
+					break
+				}
+			}
+			if !pathStillHasExpected {
+				needsRestore = true
+				break
+			}
+		}
+		if needsRestore {
+			snapHost := strings.ToLower(strings.TrimSuffix(snap.root.Hostname(), "."))
+			for p := range restoreClearPaths {
+				revokeTermsCookieInJar(dst, snap.root, snap.cookie, cookieSlotKey{
+					domain: snapHost,
+					path:   p,
+					name:   strings.ToLower(strings.TrimSpace(snap.cookie.Name)),
+				})
+			}
+			restored := *snap.cookie
+			restored.Domain = ""
+			restored.Path = "/"
+			dst.SetCookies(snap.root, []*http.Cookie{&restored})
+		}
+	}
+
+	emittedShared := make(map[string]struct{})
+	for _, dec := range activeUpdates {
+		if canEmitShared(dec.winner) {
+			sharedKey := strings.ToLower(dec.winner.root.Scheme) + "://" + dec.winner.slot.domain
+			if _, already := emittedShared[sharedKey]; already {
+				continue
+			}
+			emittedShared[sharedKey] = struct{}{}
+			candidate := *dec.winner.cookie
+			candidate.Path = "/"
+			dst.SetCookies(dec.winner.root, []*http.Cookie{&candidate})
+			continue
+		}
+		candidate := *dec.winner.cookie
+		candidate.Domain = ""
+		candidate.Path = "/"
+		dst.SetCookies(dec.root, []*http.Cookie{&candidate})
+	}
+}
+
+func mergeCookieJars(dst, src http.CookieJar, rawURLs []string) {
+	if dst == nil || src == nil {
+		return
+	}
+	seen := make(map[string]struct{}, len(rawURLs))
+	parsedURLs := make([]*url.URL, 0, len(rawURLs))
+	for _, raw := range rawURLs {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			continue
+		}
+		key := u.String()
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		parsedURLs = append(parsedURLs, u)
+	}
+	// Preserve path scope for regular cookies and never overwrite existing dst session cookies.
+	// Promote only termsAccepted to origin root so /setup/signin/v2/login and /setup/prefpane/loginDelegates
+	// can reuse server-issued receipts without letting a generic "true" clobber a signed receipt.
+	bestTermsByOrigin := make(map[string]*http.Cookie)
+	rootByOrigin := make(map[string]*url.URL)
+	for _, u := range parsedURLs {
+		cookies := src.Cookies(u)
+		if len(cookies) == 0 {
+			continue
+		}
+		existingNames := make(map[string]struct{})
+		for _, existing := range dst.Cookies(u) {
+			if existing != nil && strings.TrimSpace(existing.Name) != "" && strings.TrimSpace(existing.Value) != "" {
+				existingNames[strings.ToLower(strings.TrimSpace(existing.Name))] = struct{}{}
+			}
+		}
+		originKey := strings.ToLower(u.Scheme + "://" + u.Host)
+		root := rootByOrigin[originKey]
+		if root == nil {
+			r := *u
+			r.Path, r.RawPath, r.RawQuery, r.Fragment = "/", "", "", ""
+			root = &r
+			rootByOrigin[originKey] = root
+		}
+		scopedNonTerms := make([]*http.Cookie, 0, len(cookies))
+		for _, cookie := range cookies {
+			if cookie == nil || strings.TrimSpace(cookie.Name) == "" {
+				continue
+			}
+			if strings.EqualFold(cookie.Name, "termsAccepted") {
+				val := strings.TrimSpace(cookie.Value)
+				if val == "" {
+					continue
+				}
+				prev := bestTermsByOrigin[originKey]
+				if prev == nil || (isStrongTermsReceipt(val) && !isStrongTermsReceipt(prev.Value)) {
+					copyCookie := *cookie
+					copyCookie.Path = "/"
+					bestTermsByOrigin[originKey] = &copyCookie
+				}
+				continue
+			}
+			if _, exists := existingNames[strings.ToLower(strings.TrimSpace(cookie.Name))]; exists {
+				continue
+			}
+			copyCookie := *cookie
+			scopedNonTerms = append(scopedNonTerms, &copyCookie)
+		}
+		if len(scopedNonTerms) > 0 {
+			dst.SetCookies(u, scopedNonTerms)
+		}
+	}
+	for originKey, candidate := range bestTermsByOrigin {
+		root := rootByOrigin[originKey]
+		if root == nil || candidate == nil {
+			continue
+		}
+		var existingRoot *http.Cookie
+		for _, existing := range dst.Cookies(root) {
+			if existing != nil && strings.EqualFold(existing.Name, "termsAccepted") && strings.TrimSpace(existing.Value) != "" {
+				existingRoot = existing
+				break
+			}
+		}
+		if existingRoot != nil && isStrongTermsReceipt(existingRoot.Value) && !isStrongTermsReceipt(candidate.Value) {
+			continue
+		}
+		dst.SetCookies(root, []*http.Cookie{candidate})
+	}
+}
+
 func (s *Service) acceptNativeTermsAndActivateDelegates(ctx context.Context, input nativeAccountTermsActivationInput) (nativeAccountTermsActivationResult, error) {
 	var out nativeAccountTermsActivationResult
 	appleID := strings.TrimSpace(input.AppleID)
@@ -475,6 +1223,39 @@ func (s *Service) acceptNativeTermsAndActivateDelegates(ctx context.Context, inp
 		if input.AllowGenericFallback && input.Session != nil && strings.TrimSpace(input.Session.DSID) != "" && strings.TrimSpace(input.Session.MMEAuthToken) != "" {
 			setupClient := applenative.NewICloudMailSetupClient(input.Transport, s.cfg.NativeTimeout, *input.Session, headers)
 			fallbackErr := setupClient.AcceptTerms(ctx, input.Locale)
+			if fallbackErr == nil {
+				if hdr := strings.TrimSpace(setupClient.AcceptedTermsHeader()); hdr != "" {
+					acceptedTermsHdr = hdr
+				}
+				capturedCookies := setupClient.TermsCookies()
+				fallbackJar := setupClient.TermsCookieJar()
+				if len(capturedCookies) > 0 || fallbackJar != nil {
+					if planJar == nil {
+						if newJar, jarErr := cookiejar.New(nil); jarErr == nil {
+							planJar = newJar
+						}
+					}
+					if planJar != nil {
+						if len(capturedCookies) > 0 {
+							extraOrigins := []string{setupClient.SetupOrigin()}
+							if plan != nil && strings.TrimSpace(plan.Origin) != "" {
+								extraOrigins = append(extraOrigins, plan.Origin)
+							}
+							mergeCapturedTermsCookies(planJar, capturedCookies, extraOrigins...)
+						} else if fallbackJar != nil {
+							cookieURLs := setupClient.TermsCookieURLs()
+							cookieURLs = append(cookieURLs, setupClient.SetupOrigin(), "https://setup.icloud.com", "https://setup.icloud.com.cn")
+							for _, endpoint := range setupClient.ServiceDataURLs() {
+								if parsed, parseErr := url.Parse(strings.TrimSpace(endpoint)); parseErr == nil && parsed.Scheme != "" && parsed.Host != "" {
+									parsed.Path, parsed.RawQuery, parsed.Fragment = "", "", ""
+									cookieURLs = append(cookieURLs, parsed.String())
+								}
+							}
+							mergeCookieJars(planJar, fallbackJar, cookieURLs)
+						}
+					}
+				}
+			}
 			setupClient.Close()
 			if fallbackErr == nil {
 				out.TermsAccepted = true
@@ -514,6 +1295,7 @@ func (s *Service) acceptNativeTermsAndActivateDelegates(ctx context.Context, inp
 			tok.ServiceDataURLs = make(map[string]string)
 		}
 		tok.ServiceDataURLs["nativeTermsUpdateNeeded"] = "false"
+		tok.ServiceDataURLs["nativeAccountActivated"] = "true"
 		delete(tok.ServiceDataURLs, "nativeTermsNeeded")
 	}
 
@@ -833,6 +1615,7 @@ func (s *Service) tryNativeDualTermsForConnection(ctx context.Context, conn *fam
 		s.applyActivatedDelegateTokensToConn(conn, res.Tokens)
 		if res.TermsAccepted && !upstreamStillNeedsTerms {
 			conn.secrets.ServiceDataURLs["nativeTermsUpdateNeeded"] = "false"
+			conn.secrets.ServiceDataURLs["nativeAccountActivated"] = "true"
 			delete(conn.secrets.ServiceDataURLs, "nativeTermsNeeded")
 		}
 		persistErr := s.withAccountLock(ctx, conn.account.ID, func() error {
@@ -1283,6 +2066,7 @@ func (s *Service) bootstrapFirstICloudMailboxForNativeLogin(
 		}
 		delegate.ServiceDataURLs["mailAvailable"] = "true"
 		delegate.ServiceDataURLs["nativeTermsUpdateNeeded"] = "false"
+		delegate.ServiceDataURLs["nativeAccountActivated"] = "true"
 		delete(delegate.ServiceDataURLs, "nativeTermsNeeded")
 		stampNativeMailConfirmedAt(delegate.ServiceDataURLs, confirmedAt)
 		stampNativeSetupConfirmedAt(delegate.ServiceDataURLs, confirmedAt)
