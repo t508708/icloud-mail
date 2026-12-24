@@ -30,9 +30,33 @@ services:
       SIDECAR_MAX_ADI_WORKERS: ${SIDECAR_MAX_ADI_WORKERS:-16}
       SIDECAR_MAX_PROVISION_CONCURRENCY: ${SIDECAR_MAX_PROVISION_CONCURRENCY:-2}
       SIDECAR_IDLE_TTL_SECONDS: ${SIDECAR_IDLE_TTL_SECONDS:-900}
+      # Pure-Go open-source NAC engine (default: pure; zero proprietary binaries required).
+      # Recommended: mount your own Mac's OABS export as a read-only file instead of inline env vars
+      # so secrets are not exposed in `docker inspect`, and make the host file readable by container
+      # uid 10002 (sidecar), e.g.:
+      #   chown 10002:10002 ./.local/nac/mac.oabs && chmod 0600 ./.local/nac/mac.oabs  # or chmod 0644
+      SIDECAR_NAC_MODE: ${SIDECAR_NAC_MODE:-pure}
+      SIDECAR_NAC_OABS_FILE: ${SIDECAR_NAC_OABS_FILE:-}
+      SIDECAR_NAC_OABS_CODE_FILE: ${SIDECAR_NAC_OABS_CODE_FILE:-}
+      SIDECAR_NAC_OABS_EXPORT: ${SIDECAR_NAC_OABS_EXPORT:-}
+      SIDECAR_NAC_OABS_CODE: ${SIDECAR_NAC_OABS_CODE:-}
+      # Optional single or comma-separated account_key allowlist for process-level OABS (e.g. account-23,account-24).
+      # Unset auto-binds to the first successful account; for multi-account sharing set NAC_ALLOW_SHARED_HARDWARE_FALLBACK=1
+      # or mount a multi-entry SIDECAR_NAC_HARDWARE_FILE pool.
+      SIDECAR_NAC_OABS_ACCOUNT_KEY: ${SIDECAR_NAC_OABS_ACCOUNT_KEY:-}
+      SIDECAR_NAC_HARDWARE_FILE: ${SIDECAR_NAC_HARDWARE_FILE:-}
+      SIDECAR_NAC_XNU_LIB_PATH: ${SIDECAR_NAC_XNU_LIB_PATH:-}
+      SIDECAR_NAC_BINARY_PATH: ${SIDECAR_NAC_BINARY_PATH:-}
+      NAC_ALLOW_SHARED_HARDWARE_FALLBACK: ${NAC_ALLOW_SHARED_HARDWARE_FALLBACK:-}
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - device_sidecar_data:/data/profiles
+      # Optional read-only OABS / hardware file mounts (host file must be readable by uid 10002):
+      # - ./.local/nac/mac.oabs:/run/nac/mac.oabs:ro
+      # - ./.local/nac/oabs.code:/run/nac/oabs.code:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     healthcheck:

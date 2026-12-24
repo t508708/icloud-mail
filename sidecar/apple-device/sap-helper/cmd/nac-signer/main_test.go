@@ -85,6 +85,10 @@ func TestSelectConfiguredIntelHardwarePrefersAccountHardware(t *testing.T) {
 func TestBuildHardwareFailClosedNoBaselineFallback(t *testing.T) {
 	t.Setenv("SIDECAR_NAC_HARDWARE_JSON", "")
 	t.Setenv("SIDECAR_NAC_HARDWARE_FILE", "")
+	t.Setenv("SIDECAR_NAC_OABS_EXPORT", "")
+	t.Setenv("SIDECAR_NAC_OABS_FILE", "")
+	t.Setenv("SIDECAR_NAC_OABS_CODE", "")
+	t.Setenv("SIDECAR_NAC_OABS_CODE_FILE", "")
 	t.Setenv("NAC_ALLOW_SHARED_HARDWARE_FALLBACK", "")
 	t.Setenv("SIDECAR_ALLOW_UNSAFE_BASELINE_FALLBACK", "")
 
@@ -97,31 +101,48 @@ func TestBuildHardwareFailClosedNoBaselineFallback(t *testing.T) {
 		return testFakeEncryptor, true
 	})
 	if err == nil {
-		t.Fatalf("expected NAC_HARDWARE_REQUIRED error, got hw serial=%s", hw.Serial)
+		t.Fatalf("expected nac_hardware_enc_unavailable error, got hw serial=%s", hw.Serial)
 	}
-	if !strings.Contains(err.Error(), "NAC_HARDWARE_REQUIRED") {
+	if err.Error() != "nac_hardware_enc_unavailable" {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if hw.Serial == "FVFYL0E8JK78" || hw.Serial == "C02POOL1JHCC" {
+	if hw.Serial == "C02POOL1JHCC" || hw.Serial != "" {
 		t.Fatalf("refused shared hardware leaked: %s", hw.Serial)
 	}
 
-	// Explicit opt-in with empty pool allows baseline fallback.
+	// Even with explicit fallback opt-in, an empty pool MUST fail closed (no hardcoded real-Mac baseline).
 	t.Setenv("SIDECAR_NAC_HARDWARE_FILE", "")
 	t.Setenv("NAC_ALLOW_SHARED_HARDWARE_FALLBACK", "1")
 	base, err := buildHardwareWithEncryptor("account-99", nil, func() (func([]byte) ([17]byte, error), bool) {
 		return testFakeEncryptor, true
 	})
-	if err != nil {
-		t.Fatalf("expected fallback with explicit env, got err=%v", err)
+	if err == nil {
+		t.Fatalf("expected fail-closed error when pool is empty, got serial=%s", base.Serial)
 	}
-	if base.Serial != "FVFYL0E8JK78" {
-		t.Fatalf("expected baseline serial FVFYL0E8JK78, got %s", base.Serial)
+	if err.Error() != "nac_hardware_enc_unavailable" {
+		t.Fatalf("expected nac_hardware_enc_unavailable, got %v", err)
+	}
+
+	// Explicit opt-in with valid shared pool and encryptor selects from pool.
+	t.Setenv("SIDECAR_NAC_HARDWARE_FILE", poolFile)
+	pooled, err := buildHardwareWithEncryptor("account-99", nil, func() (func([]byte) ([17]byte, error), bool) {
+		return testFakeEncryptor, true
+	})
+	if err != nil {
+		t.Fatalf("expected shared pool hardware with explicit fallback flag, got err=%v", err)
+	}
+	if pooled.Serial != "C02POOL1JHCC" {
+		t.Fatalf("expected pool serial C02POOL1JHCC, got %s", pooled.Serial)
 	}
 }
 
 func TestBuildHardwareXNUEncryptErrorsFailClosed(t *testing.T) {
 	t.Setenv("SIDECAR_ALLOW_UNSAFE_BASELINE_FALLBACK", "")
+	t.Setenv("SIDECAR_NAC_OABS_EXPORT", "")
+	t.Setenv("SIDECAR_NAC_OABS_FILE", "")
+	t.Setenv("SIDECAR_NAC_OABS_CODE", "")
+	t.Setenv("SIDECAR_NAC_OABS_CODE_FILE", "")
+	t.Setenv("NAC_ALLOW_SHARED_HARDWARE_FALLBACK", "")
 	acct := &nacHardwareJSON{
 		SerialNumber:    "C02ACCT1JHCC",
 		DeviceID:        "11111111-2222-3333-4444-555555555555",
@@ -134,8 +155,8 @@ func TestBuildHardwareXNUEncryptErrorsFailClosed(t *testing.T) {
 
 	if _, err := buildHardwareWithEncryptor("account-1", acct, func() (func([]byte) ([17]byte, error), bool) {
 		return nil, false
-	}); err == nil || !strings.Contains(err.Error(), "NAC_XNU_ENCRYPT_UNAVAILABLE") {
-		t.Fatalf("expected NAC_XNU_ENCRYPT_UNAVAILABLE, got %v", err)
+	}); err == nil || err.Error() != "nac_hardware_enc_unavailable" {
+		t.Fatalf("expected nac_hardware_enc_unavailable, got %v", err)
 	}
 
 	callCount := 0
@@ -147,8 +168,8 @@ func TestBuildHardwareXNUEncryptErrorsFailClosed(t *testing.T) {
 			}
 			return testFakeEncryptor(b)
 		}, true
-	}); err == nil || !strings.Contains(err.Error(), "NAC_XNU_ENCRYPT_FAILED") {
-		t.Fatalf("expected NAC_XNU_ENCRYPT_FAILED, got %v", err)
+	}); err == nil || err.Error() != "nac_xnu_encrypt_failed" {
+		t.Fatalf("expected nac_xnu_encrypt_failed, got %v", err)
 	}
 }
 
@@ -172,7 +193,7 @@ func TestBuildHardwareV2VsV3MACAndROM(t *testing.T) {
 	if hw2.MAC[0]&3 != 2 {
 		t.Fatalf("v2 MAC must remain LAA unicast, got %x", hw2.MAC)
 	}
-	if hw2.ROM != hw2.MAC {
+	if !bytes.Equal(hw2.ROM, hw2.MAC[:]) {
 		t.Fatalf("v2 ROM must match MAC for zero drift, mac=%x rom=%x", hw2.MAC, hw2.ROM)
 	}
 
@@ -201,7 +222,7 @@ func TestBuildHardwareV2VsV3MACAndROM(t *testing.T) {
 	if !foundOUI {
 		t.Fatalf("v3 MAC OUI %x not in appleMACOUIs", hw3.MAC[0:3])
 	}
-	if hw3.ROM == hw3.MAC {
+	if bytes.Equal(hw3.ROM, hw3.MAC[:]) {
 		t.Fatalf("v3 ROM must be independent from MAC, both=%x", hw3.MAC)
 	}
 	// Check cross-language reference vector when explicit MAC is supplied.

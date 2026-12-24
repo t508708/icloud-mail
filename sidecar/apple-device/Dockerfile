@@ -4,8 +4,10 @@ WORKDIR /src
 COPY sap-helper/go.mod sap-helper/go.sum ./
 RUN go mod download
 COPY sap-helper/ ./
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /build/sap-signer . \
-    && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /build/nac-signer ./cmd/nac-signer
+RUN GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+        go build -trimpath -ldflags="-s -w" -o /build/sap-signer . \
+    && GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+        go build -trimpath -ldflags="-s -w" -o /build/nac-signer ./cmd/nac-signer
 
 FROM debian:bookworm-slim AS fence-builder
 
@@ -46,6 +48,7 @@ COPY --chmod=0644 THIRD_PARTY_NOTICES.md /usr/share/licenses/icloud-mail/sidecar
 
 ARG SIDECAR_LIBRARY_SHA256=""
 ARG SIDECAR_UNICORN_LIBRARY_PATH=""
+ARG SIDECAR_NAC_MODE="pure"
 
 ENV SIDECAR_LISTEN_ADDR=0.0.0.0:7979 \
     SIDECAR_DATA_DIR=/data/profiles \
@@ -55,6 +58,7 @@ ENV SIDECAR_LISTEN_ADDR=0.0.0.0:7979 \
     SIDECAR_FENCE_PATH=/app/libfence.so \
     SIDECAR_SAP_SIGNER_PATH=/app/sap-signer \
     SIDECAR_NAC_HELPER_BIN=/app/nac-signer \
+    SIDECAR_NAC_MODE=${SIDECAR_NAC_MODE} \
     XDG_CACHE_HOME=/app/sap-cache \
     SIDECAR_SAP_MAX_WORKERS=4 \
     SIDECAR_SAP_MAX_SIGNERS_PER_WORKER=8 \

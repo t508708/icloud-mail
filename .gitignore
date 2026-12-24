@@ -45,3 +45,11 @@
 /AGENTS.md
 /CLAUDE.md
 /GEMINI.md
+*.so
+IMDAppleServices
+nac-cache/
+**/.local/
+hardware_pool.json
+*.oabs
+/sidecar/apple-device/nac-signer
+/sidecar/apple-device/sap-helper/nac-signer

@@ -2,6 +2,7 @@
 .env
 .env.*
 .local
+**/.local
 .cache
 .pytest_cache
 __pycache__
@@ -10,6 +11,19 @@ __pycache__
 *.log
 *.har
 *.zip
+*.so
+**/*.so
+!librust_lib_bluebubbles.so
+IMDAppleServices
+**/IMDAppleServices
+nac-cache
+**/nac-cache
+hardware_pool.json
+**/hardware_pool.json
+*.oabs
+**/*.oabs
+/nac-signer
+sap-helper/nac-signer
 test_*.py
 sap-helper/.gocache
 sap-helper/*_test.go

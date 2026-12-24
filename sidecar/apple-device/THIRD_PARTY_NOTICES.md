@@ -1,12 +1,17 @@
 # Apple device sidecar third-party notices
 
 This repository **does not bundle or redistribute** third-party native
-binaries or Apple proprietary framework files. Deployers fetch and verify the
+binaries, Apple proprietary framework files (`IMDAppleServices`,
+`libxnu_io_enc.so`, `CommerceKit`, `CommerceCore`, `CoreFP`, `CoreFP.icxs`),
+or third-party disassembled assembly extracts (such as `Smoothstep/apple-gen`'s
+`encrypt.s`). Deployers fetch and verify the
 pinned Linux x86_64 runtime artifacts directly from official public upstreams
 via `bash scripts/stage-and-build-sidecar.sh --fetch --build` (powered by
 `scripts/fetch-sidecar-assets.sh` and `sidecar/apple-device/sap-helper/cmd/fetch-assets`),
 or compile the open-source native libraries independently from source via
-`sidecar/apple-device/build-upstream/`. Each third party retains its own
+`sidecar/apple-device/build-upstream/`. The pure-Go NAC engine (`nac-signer`)
+is compiled directly from open-source Go code in this repository with zero
+proprietary binary dependencies. Each third party retains its own
 copyright and license terms below.
 
 ## ipatool SAP source
@@ -85,16 +90,54 @@ FRB content hash `-208244658`).
   the sidecar as a network service to third parties remain responsible for
   compliance with SSPL-1.0 terms.
 
+## fenleon/open-madrid pure-Go NAC port (`v0.2.0`)
+
+The built-in pure-Go NAC attestation engine under
+`sidecar/apple-device/sap-helper/internal/nacpure/` (compiled into
+`/app/nac-signer` with `GOPROXY=off GOSUMDB=off CGO_ENABLED=0`) is a clean-room
+Go port derived from **open-madrid** (`v0.2.0`,
+`https://github.com/fenleon/open-madrid`), specifically porting its
+`PearAes`, `PearTablesData`, `NacPTable`, `NacMerge`, `NacSign`,
+`NacSignTablesData`, `NacRequestBlob`, `NacValidation`,
+`HardwareConfiguration.toBin`, and `MacHardwareInfoExport` implementations.
+
+- **Upstream repository & version**: `https://github.com/fenleon/open-madrid` (`v0.2.0`)
+- **License**: Apache License, Version 2.0 (`Apache-2.0`)
+- **Clean-room & exclusion notice**: This repository **does not include or
+  redistribute** any Apple proprietary NAC binaries (`IMDAppleServices`,
+  `libxnu_io_enc.so`) or any third-party disassembled assembly extracts (such as
+  `Smoothstep/apple-gen`'s `encrypt.s`).
+
+```text
+Copyright (c) fenleon / open-madrid contributors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+```
+
 ## Apple framework materials
 
 - `sap-linux/ipatool/sap/apple-assets-v2/{CommerceKit,CommerceCore,CoreFP,CoreFP.icxs}`
-  (plus the optional NAC component `IMDAppleServices` if mounted locally) are
-  Apple Inc. proprietary materials and are **not bundled** in this repository.
-  They are extracted locally by the deployer directly from Apple's public
-  software update CDN (`OSXUpd10.9.pkg`).
-- `sap-helper/cmd/fetch-assets` reproduces the exact extraction and SHA-256
-  verification directly from Apple's CDN. All rights to these files belong to
-  Apple Inc.
+  are Apple Inc. proprietary materials and are **not bundled** in this
+  repository. They are extracted locally by the deployer directly from Apple's
+  public software update CDN (`OSXUpd10.9.pkg`).
+- This repository likewise **contains no Apple proprietary NAC binaries**
+  (`IMDAppleServices`, `libxnu_io_enc.so`) and **no third-party disassembled
+  assembly** (such as `Smoothstep/apple-gen`'s `encrypt.s`). Optional local
+  native-mode files, if supplied by an operator on their own host, remain
+  strictly external to this repository and its container images.
+- `sap-helper/cmd/fetch-assets` reproduces the exact SAP extraction and SHA-256
+  verification directly from Apple's CDN. All rights to Apple framework files
+  belong to Apple Inc.
 
 ## Build and runtime dependencies
 

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -30,12 +31,129 @@ type SidecarNACHardware struct {
 // SidecarNACAttestation bundles the signed X-Mme-Nas-Qualify payload together
 // with the Intel Mac hardware persona attested inside the NAC blob.
 type SidecarNACAttestation struct {
-	Validation   []byte
-	ProductName  string
-	BoardID      string
-	OSBuild      string
-	SerialNumber string
-	PlatformUUID string
+	Validation     []byte
+	ProductName    string
+	BoardID        string
+	OSBuild        string
+	SerialNumber   string
+	PlatformUUID   string
+	Engine         string
+	HardwareSource string
+}
+
+type nacResponse struct {
+	Available      bool   `json:"available"`
+	Reason         string `json:"reason"`
+	Engine         string `json:"engine"`
+	HardwareSource string `json:"hardware_source"`
+	ValidationB64  string `json:"validation_b64"`
+	ProductName    string `json:"product_name"`
+	BoardID        string `json:"board_id"`
+	OSBuild        string `json:"os_build"`
+	SerialNumber   string `json:"serial_number"`
+	PlatformUUID   string `json:"platform_uuid"`
+}
+
+const (
+	NACReasonOABSAccountMismatch = "nac_oabs_account_mismatch"
+	NACReasonOABSSharedDisabled  = "nac_oabs_shared_disabled"
+)
+
+var allowedNACReasons = map[string]struct{}{
+	"nac_asset_not_mounted":          {},
+	"nac_binary_hash_mismatch":       {},
+	"nac_hardware_required":          {},
+	"nac_hardware_enc_unavailable":   {},
+	"nac_oabs_code_required":         {},
+	"nac_oabs_invalid":               {},
+	"nac_oabs_invalid_magic":         {},
+	"nac_oabs_decrypt_failed":        {},
+	"nac_oabs_invalid_protobuf":      {},
+	"nac_oabs_missing_required_field": {},
+	NACReasonOABSAccountMismatch:     {},
+	NACReasonOABSSharedDisabled:      {},
+	"nac_mode_invalid":               {},
+	"nac_unavailable":                {},
+	"nac_stdin_read_failed":          {},
+	"nac_invalid_request_json":       {},
+	"nac_proxy_config_failed":        {},
+	"nac_cert_fetch_failed":          {},
+	"nac_request_blob_failed":        {},
+	"nac_session_init_failed":        {},
+	"nac_key_establish_failed":       {},
+	"nac_mint_failed":                {},
+	"nac_native_open_failed":         {},
+	"nac_native_init_failed":         {},
+	"nac_native_establish_failed":    {},
+	"nac_native_sign_failed":         {},
+	"nac_xnu_encrypt_failed":         {},
+	"nac_helper_failed":              {},
+	"nac_sidecar_unconfigured":       {},
+	"nac_account_key_missing":        {},
+	"nac_sidecar_proxy_required":     {},
+	"nac_sidecar_request_failed":     {},
+	"nac_sidecar_response_failed":    {},
+	"nac_sidecar_response_invalid":   {},
+	"nac_sidecar_validation_invalid": {},
+	"nac_account_unavailable":        {},
+	"nac_not_requested":              {},
+}
+
+func isAllowedNACSidecarHTTPReason(reason string) bool {
+	if !strings.HasPrefix(reason, "nac_sidecar_http_") {
+		return false
+	}
+	codeStr := strings.TrimPrefix(reason, "nac_sidecar_http_")
+	if len(codeStr) != 3 {
+		return false
+	}
+	for _, c := range codeStr {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeNACToken(value string) string {
+	if len(value) < 1 || len(value) > 64 {
+		return ""
+	}
+	for _, c := range value {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' && c != '-' {
+			return ""
+		}
+	}
+	return value
+}
+
+func sanitizeNACReason(reason string) string {
+	clean := sanitizeNACToken(reason)
+	if clean == "" {
+		return "nac_unavailable"
+	}
+	if _, ok := allowedNACReasons[clean]; ok || isAllowedNACSidecarHTTPReason(clean) {
+		return clean
+	}
+	return "nac_unavailable"
+}
+
+func FetchSidecarNACAttestation(ctx context.Context, client *http.Client, endpoint, token, accountKey, proxyURL string, hw *SidecarNACHardware) (*SidecarNACAttestation, error) {
+	att, _, err := FetchSidecarNACAttestationWithDiag(ctx, client, endpoint, token, accountKey, proxyURL, hw)
+	return att, err
+}
+
+// FetchSidecarNACAttestationWithDiag accepts the sidecar base URL and preserves
+// a bounded reason independently of optional attestation data and transport errors.
+func FetchSidecarNACAttestationWithDiag(ctx context.Context, client *http.Client, endpoint, token, accountKey, proxyURL string, hw *SidecarNACHardware) (*SidecarNACAttestation, string, error) {
+	c := NewDeviceSidecarClient(endpoint, token, nil, 45*time.Second)
+	if client != nil {
+		c.client = client
+	}
+	if strings.TrimSpace(proxyURL) != "" {
+		c = c.WithDeviceOptions(SidecarDeviceOptions{ProxyURL: proxyURL, RequireProxy: true})
+	}
+	return c.GenerateNACAttestationWithDiag(ctx, accountKey, hw)
 }
 
 // GenerateNAC requests optional Network Attestation Certificate (NAC) validation
@@ -55,12 +173,17 @@ func (c *DeviceSidecarClient) GenerateNACWithHardware(ctx context.Context, accou
 }
 
 func (c *DeviceSidecarClient) GenerateNACAttestation(ctx context.Context, accountKey string, hw *SidecarNACHardware) (*SidecarNACAttestation, error) {
+	att, _, err := c.GenerateNACAttestationWithDiag(ctx, accountKey, hw)
+	return att, err
+}
+
+func (c *DeviceSidecarClient) GenerateNACAttestationWithDiag(ctx context.Context, accountKey string, hw *SidecarNACHardware) (*SidecarNACAttestation, string, error) {
 	if c == nil || c.baseURL == "" {
-		return nil, nil
+		return nil, "nac_sidecar_unconfigured", nil
 	}
 	cleanKey := strings.TrimSpace(accountKey)
 	if cleanKey == "" {
-		return nil, nil
+		return nil, "nac_account_key_missing", nil
 	}
 	timeout := c.timeouts.Headers
 	if timeout <= 0 {
@@ -75,7 +198,7 @@ func (c *DeviceSidecarClient) GenerateNACAttestation(ctx context.Context, accoun
 		p := strings.TrimSpace(c.deviceOptions.ProxyURL)
 		if c.deviceOptions.RequireProxy {
 			if p == "" {
-				return nil, ErrSidecarProxyRequired
+				return nil, "nac_sidecar_proxy_required", ErrSidecarProxyRequired
 			}
 			reqBody["require_proxy"] = true
 		}
@@ -114,7 +237,7 @@ func (c *DeviceSidecarClient) GenerateNACAttestation(ctx context.Context, accoun
 
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil, ErrSidecarFailed
+		return nil, "nac_sidecar_request_failed", ErrSidecarFailed
 	}
 	defer clear(payload)
 
@@ -122,7 +245,7 @@ func (c *DeviceSidecarClient) GenerateNACAttestation(ctx context.Context, accoun
 	var data []byte
 	for attempt := 0; attempt < 2; attempt++ {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, "nac_sidecar_request_failed", ctx.Err()
 		}
 		attemptCtx := ctx
 		var cancel context.CancelFunc
@@ -134,7 +257,7 @@ func (c *DeviceSidecarClient) GenerateNACAttestation(ctx context.Context, accoun
 			if cancel != nil {
 				cancel()
 			}
-			return nil, ErrSidecarFailed
+			return nil, "nac_sidecar_request_failed", ErrSidecarFailed
 		}
 		req.Header.Set("Content-Type", "application/json")
 		if c.token != "" {
@@ -146,12 +269,12 @@ func (c *DeviceSidecarClient) GenerateNACAttestation(ctx context.Context, accoun
 				cancel()
 			}
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, "nac_sidecar_request_failed", ctx.Err()
 			}
 			if attempt == 0 {
 				continue
 			}
-			return nil, ErrSidecarFailed
+			return nil, "nac_sidecar_request_failed", ErrSidecarFailed
 		}
 		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusNotImplemented {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -159,7 +282,7 @@ func (c *DeviceSidecarClient) GenerateNACAttestation(ctx context.Context, accoun
 			if cancel != nil {
 				cancel()
 			}
-			return nil, nil
+			return nil, "nac_sidecar_http_" + strconv.Itoa(resp.StatusCode), nil
 		}
 		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
 		resp.Body.Close()
@@ -171,14 +294,14 @@ func (c *DeviceSidecarClient) GenerateNACAttestation(ctx context.Context, accoun
 			if attempt == 0 {
 				continue
 			}
-			return nil, ErrSidecarFailed
+			return nil, "nac_sidecar_response_failed", ErrSidecarFailed
 		}
 		if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout {
 			clear(bodyBytes)
 			if attempt == 0 {
 				continue
 			}
-			return nil, ErrSidecarFailed
+			return nil, "nac_sidecar_http_" + strconv.Itoa(resp.StatusCode), ErrSidecarFailed
 		}
 		if resp.StatusCode/100 != 2 {
 			var failure struct {
@@ -187,41 +310,34 @@ func (c *DeviceSidecarClient) GenerateNACAttestation(ctx context.Context, accoun
 			isProxyRequired := json.Unmarshal(bodyBytes, &failure) == nil && failure.Error == "SIDECAR_PROXY_REQUIRED"
 			clear(bodyBytes)
 			if isProxyRequired {
-				return nil, ErrSidecarProxyRequired
+				return nil, "nac_sidecar_proxy_required", ErrSidecarProxyRequired
 			}
-			return nil, ErrSidecarFailed
+			return nil, "nac_sidecar_http_" + strconv.Itoa(resp.StatusCode), ErrSidecarFailed
 		}
 		data = bodyBytes
 		break
 	}
 	defer clear(data)
 
-	var result struct {
-		Available     bool   `json:"available"`
-		Reason        string `json:"reason"`
-		ValidationB64 string `json:"validation_b64"`
-		ProductName   string `json:"product_name"`
-		BoardID       string `json:"board_id"`
-		OSBuild       string `json:"os_build"`
-		SerialNumber  string `json:"serial_number"`
-		PlatformUUID  string `json:"platform_uuid"`
-	}
+	var result nacResponse
 	if err := json.Unmarshal(data, &result); err != nil {
-		return nil, ErrSidecarFailed
+		return nil, "nac_sidecar_response_invalid", ErrSidecarFailed
 	}
 	if !result.Available || strings.TrimSpace(result.ValidationB64) == "" {
-		return nil, nil
+		return nil, sanitizeNACReason(result.Reason), nil
 	}
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(result.ValidationB64))
 	if err != nil || len(raw) == 0 {
-		return nil, ErrSidecarFailed
+		return nil, "nac_sidecar_validation_invalid", ErrSidecarFailed
 	}
 	return &SidecarNACAttestation{
-		Validation:   raw,
-		ProductName:  strings.TrimSpace(result.ProductName),
-		BoardID:      strings.TrimSpace(result.BoardID),
-		OSBuild:      strings.TrimSpace(result.OSBuild),
-		SerialNumber: strings.TrimSpace(result.SerialNumber),
-		PlatformUUID: strings.TrimSpace(result.PlatformUUID),
-	}, nil
+		Validation:     raw,
+		ProductName:    strings.TrimSpace(result.ProductName),
+		BoardID:        strings.TrimSpace(result.BoardID),
+		OSBuild:        strings.TrimSpace(result.OSBuild),
+		SerialNumber:   strings.TrimSpace(result.SerialNumber),
+		PlatformUUID:   strings.TrimSpace(result.PlatformUUID),
+		Engine:         sanitizeNACToken(result.Engine),
+		HardwareSource: sanitizeNACToken(result.HardwareSource),
+	}, "", nil
 }

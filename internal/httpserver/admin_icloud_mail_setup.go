@@ -55,6 +55,8 @@ func classifyAdminUpstreamErrorCategory(err error) string {
 		return "native_setup_bridge_required"
 	case errors.Is(err, applenative.ErrNativeSessionExpired):
 		return "native_session_expired"
+	case applenative.IsNACRefreshFailedDelegateError(err):
+		return "native_delegate_nac_refresh_failed"
 	case errors.Is(err, applenative.ErrDelegateRejected):
 		return "native_delegate_rejected"
 	case errors.Is(err, applenative.ErrFamilyWriteUnconfirmed):
@@ -146,6 +148,19 @@ func (s *Server) logAdminUpstreamError(c *gin.Context, scope string, status int,
 	if delegateRejected {
 		if diagnostic := applenative.DelegateDiagnosticCode(err); diagnostic != "" {
 			attrs = append(attrs, "diagnostic_code", diagnostic)
+		}
+		if reason := applenative.DelegateUpstreamReason(err); reason != "" {
+			attrs = append(attrs, "upstream_reason", reason)
+		}
+		hasNAC, reason, source := applenative.DelegateNACDiagnostics(err)
+		if hasNAC != nil {
+			attrs = append(attrs, "has_nac", *hasNAC)
+		}
+		if reason != "" {
+			attrs = append(attrs, "nac_reason", reason)
+		}
+		if source != "" {
+			attrs = append(attrs, "nac_source", source)
 		}
 	}
 	if c != nil {

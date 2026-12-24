@@ -370,21 +370,21 @@ func TestOptionalAccountNACProxyFailClosed(t *testing.T) {
 
 func TestAlignHeadersPlatformUUIDRejectsForeignUUID(t *testing.T) {
 	headers := map[string]string{"X-Mme-Device-Id": "11111111-1111-1111-1111-111111111111"}
-	got := alignHeadersPlatformUUID(headers, "99999999-9999-9999-9999-999999999999", "11111111-1111-1111-1111-111111111111")
-	if got != "11111111-1111-1111-1111-111111111111" || headers["X-Mme-Device-Id"] != "11111111-1111-1111-1111-111111111111" {
+	got, err := alignHeadersPlatformUUID(headers, "99999999-9999-9999-9999-999999999999", "11111111-1111-1111-1111-111111111111", "account_xnu")
+	if !errors.Is(err, errNACPlatformUUIDMismatch) || got != "" || headers["X-Mme-Device-Id"] != "11111111-1111-1111-1111-111111111111" {
 		t.Fatalf("expected foreign NAC UUID rejected, got %q header=%q", got, headers["X-Mme-Device-Id"])
 	}
 
 	// Empty header without expected UUID accepts the supplied UUID.
 	emptyHeaders := map[string]string{}
-	got = alignHeadersPlatformUUID(emptyHeaders, "22222222-2222-2222-2222-222222222222")
-	if got != "22222222-2222-2222-2222-222222222222" || emptyHeaders["X-Apple-I-MD-LU"] == "" {
+	got, err = alignHeadersPlatformUUID(emptyHeaders, "22222222-2222-2222-2222-222222222222", "", "")
+	if err != nil || got != "22222222-2222-2222-2222-222222222222" || emptyHeaders["X-Apple-I-MD-LU"] == "" {
 		t.Fatalf("expected empty header aligned, got %q lu=%q", got, emptyHeaders["X-Apple-I-MD-LU"])
 	}
 
 	// Non-empty header without expected UUID rejects mismatch.
-	got = alignHeadersPlatformUUID(emptyHeaders, "33333333-3333-3333-3333-333333333333")
-	if got != "22222222-2222-2222-2222-222222222222" {
+	got, err = alignHeadersPlatformUUID(emptyHeaders, "33333333-3333-3333-3333-333333333333", "", "")
+	if !errors.Is(err, errNACPlatformUUIDMismatch) || got != "" {
 		t.Fatalf("expected mismatch rejected, got %q", got)
 	}
 }

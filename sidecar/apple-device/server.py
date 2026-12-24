@@ -211,6 +211,232 @@ def _proxy_target_addresses(proxy_url: str) -> str:
     return ",".join(addresses[:32])
 
 
+_NAC_VALID_MODES = ("pure", "native", "auto")
+_NAC_UNAVAILABLE_REASONS = frozenset({
+    "nac_asset_not_mounted",
+    "nac_binary_hash_mismatch",
+    "nac_hardware_required",
+    "nac_hardware_enc_unavailable",
+    "nac_oabs_code_required",
+    "nac_oabs_invalid",
+    "nac_oabs_account_mismatch",
+    "nac_oabs_shared_disabled",
+    "nac_mode_invalid",
+    "nac_unavailable",
+})
+_NAC_SAFE_STDERR_CODES = _NAC_UNAVAILABLE_REASONS | frozenset({
+    "nac_stdin_read_failed",
+    "nac_stdin_too_large",
+    "nac_invalid_request_json",
+    "nac_proxy_config_failed",
+    "nac_cert_fetch_failed",
+    "nac_request_blob_failed",
+    "nac_session_init_failed",
+    "nac_key_establish_failed",
+    "nac_mint_failed",
+    "nac_native_open_failed",
+    "nac_native_init_failed",
+    "nac_native_establish_failed",
+    "nac_native_sign_failed",
+    "nac_xnu_encrypt_failed",
+    "nac_helper_failed",
+})
+_NAC_SAFE_REASON_RE = re.compile(r"^[a-z0-9_]{1,48}$")
+_NAC_MAX_SECRET_FILE_BYTES = 2 * 1024 * 1024
+_NAC_MAX_STDIN_BYTES = 5 * 1024 * 1024
+
+_PROCESS_OABS_OWNER_LOCK = threading.Lock()
+_PROCESS_OABS_OWNERS: dict[str, str] = {}
+
+
+def _normalize_nac_mode(raw: str | None, *, default: str = "pure") -> str | None:
+    val = str(raw or "").strip().lower()
+    if not val:
+        return default
+    if val == "legacy":
+        return "native"
+    if val in _NAC_VALID_MODES:
+        return val
+    return None
+
+
+def _resolve_nac_mode() -> str | None:
+    raw = os.environ.get("SIDECAR_NAC_MODE", "").strip()
+    if not raw:
+        raw = os.environ.get("SIDECAR_NAC_ENGINE", "").strip()
+    return _normalize_nac_mode(raw, default="pure")
+
+
+def _is_exec_file(path_str: str) -> pathlib.Path | None:
+    if not path_str:
+        return None
+    p = pathlib.Path(path_str)
+    if p.is_file() and os.access(p, os.X_OK):
+        return p
+    return None
+
+
+def _resolve_nac_runtime() -> tuple[str, str, pathlib.Path | None, str | None]:
+    """Return (configured_mode, effective_engine, exec_file, unavailable_reason)."""
+    mode = _resolve_nac_mode()
+    if mode is None:
+        return "invalid", "", None, "nac_mode_invalid"
+
+    helper_bin = os.environ.get("SIDECAR_NAC_HELPER_BIN", "").strip()
+    nac_bin = os.environ.get("SIDECAR_NAC_BINARY_PATH", "").strip()
+    nac_bin_exists = bool(nac_bin) and pathlib.Path(nac_bin).is_file()
+
+    if mode == "pure":
+        exec_file = _is_exec_file(helper_bin)
+        if exec_file is None:
+            return "pure", "pure", None, "nac_asset_not_mounted"
+        return "pure", "pure", exec_file, None
+
+    if mode == "native":
+        if not nac_bin_exists:
+            return "native", "native", None, "nac_asset_not_mounted"
+        exec_path = helper_bin if helper_bin else nac_bin
+        exec_file = _is_exec_file(exec_path)
+        if exec_file is None:
+            return "native", "native", None, "nac_asset_not_mounted"
+        return "native", "native", exec_file, None
+
+    # mode == "auto": choose native when nac_bin exists, otherwise pure.
+    if nac_bin_exists:
+        exec_path = helper_bin if helper_bin else nac_bin
+        exec_file = _is_exec_file(exec_path)
+        if exec_file is None:
+            return "auto", "native", None, "nac_asset_not_mounted"
+        return "auto", "native", exec_file, None
+
+    exec_file = _is_exec_file(helper_bin)
+    if exec_file is None:
+        return "auto", "pure", None, "nac_asset_not_mounted"
+    return "auto", "pure", exec_file, None
+
+
+def _read_bounded_text_file(path_str: str, *, max_bytes: int = _NAC_MAX_SECRET_FILE_BYTES) -> str | None:
+    try:
+        p = pathlib.Path(path_str)
+        if not p.is_file():
+            return None
+        with p.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None
+        return raw.decode("utf-8").strip()
+    except Exception:
+        return None
+
+
+def _nac_health_status() -> dict[str, object]:
+    """Safe NAC readiness metadata for /healthz (never leaks paths, serials, or hardware content)."""
+    configured_mode, _engine, exec_file, unavailable_reason = _resolve_nac_runtime()
+    ready = unavailable_reason is None and exec_file is not None
+    if ready:
+        oabs_file = os.environ.get("SIDECAR_NAC_OABS_FILE", "").strip()
+        if oabs_file and not _read_bounded_text_file(oabs_file):
+            ready = False
+        code_file = os.environ.get("SIDECAR_NAC_OABS_CODE_FILE", "").strip()
+        if ready and code_file and _read_bounded_text_file(code_file) is None:
+            ready = False
+    return {
+        "nac_mode": configured_mode,
+        "nac_ready": bool(ready),
+    }
+
+
+def _load_nac_sensitive_inputs() -> tuple[dict, str | None]:
+    """Read OABS / activation code / hardware pool in memory for stdin delivery (never env/argv)."""
+    extras: dict = {}
+
+    oabs_file = os.environ.get("SIDECAR_NAC_OABS_FILE", "").strip()
+    oabs_export = ""
+    if oabs_file:
+        loaded = _read_bounded_text_file(oabs_file)
+        if loaded is None or not loaded:
+            return {}, "nac_oabs_invalid"
+        oabs_export = loaded
+    else:
+        oabs_export = os.environ.get("SIDECAR_NAC_OABS_EXPORT", "").strip()
+
+    code_file = os.environ.get("SIDECAR_NAC_OABS_CODE_FILE", "").strip()
+    oabs_code = ""
+    if code_file:
+        loaded_code = _read_bounded_text_file(code_file, max_bytes=4096)
+        if loaded_code is None:
+            if oabs_export:
+                return {}, "nac_oabs_code_required"
+        else:
+            oabs_code = loaded_code
+    else:
+        oabs_code = os.environ.get("SIDECAR_NAC_OABS_CODE", "").strip()
+
+    if oabs_export:
+        extras["oabs_export"] = oabs_export
+    if oabs_code:
+        extras["oabs_code"] = oabs_code
+
+    hw_file = os.environ.get("SIDECAR_NAC_HARDWARE_FILE", "").strip()
+    raw_pool = ""
+    if hw_file:
+        loaded_pool = _read_bounded_text_file(hw_file)
+        if loaded_pool:
+            raw_pool = loaded_pool
+    else:
+        raw_pool = os.environ.get("SIDECAR_NAC_HARDWARE_JSON", "").strip()
+
+    if raw_pool:
+        try:
+            parsed = json.loads(raw_pool)
+        except Exception:
+            parsed = None
+        pool_items: list[dict] = []
+        if isinstance(parsed, list):
+            pool_items = [item for item in parsed if isinstance(item, dict)]
+        elif isinstance(parsed, dict):
+            pool_items = [parsed]
+        if pool_items:
+            extras["hardware_pool"] = pool_items
+
+    return extras, None
+
+
+def _sanitize_nac_stderr(raw: str) -> str:
+    """Strictly extract a whitelisted NAC reason/error code from stderr/error strings."""
+    cleaned = " ".join(str(raw or "").strip().split())
+    if not cleaned:
+        return "nac_helper_failed"
+    if cleaned in _NAC_SAFE_STDERR_CODES:
+        return cleaned
+    for token in cleaned.replace(":", " ").replace(",", " ").split():
+        if token in _NAC_SAFE_STDERR_CODES:
+            return token
+    return "nac_helper_failed"
+
+
+def _extract_nac_unavailable_reason(stdout: str, stderr: str) -> tuple[str | None, str]:
+    """Detect structured unavailable reason codes from stdout JSON or whitelisted stderr tokens."""
+    lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    if lines:
+        try:
+            parsed = json.loads(lines[-1])
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("available") is False:
+            reason = str(parsed.get("reason") or "").strip()
+            engine = str(parsed.get("engine") or "").strip().lower()
+            if engine not in ("pure", "native"):
+                engine = ""
+            if reason in _NAC_UNAVAILABLE_REASONS:
+                return reason, engine
+
+    for token in " ".join((stderr or "").strip().split()).replace(":", " ").replace(",", " ").split():
+        if token in _NAC_UNAVAILABLE_REASONS:
+            return token, ""
+    return None, ""
+
+
 def generate_account_nac(
     account_key: str,
     body: dict | None = None,
@@ -218,7 +444,7 @@ def generate_account_nac(
     timeout: float | None = None,
     bridge_pool: SocksBridgePool | None = None,
 ) -> dict:
-    """Optional NAC attestation hook backed by SIDECAR_NAC_BINARY_PATH / SIDECAR_NAC_HELPER_BIN."""
+    """Optional NAC attestation hook supporting pure Go and native IMDAppleServices modes."""
     if not ACCOUNT_KEY_RE.match(account_key):
         raise ValueError("invalid account_key")
     raw_proxy, raw_upstream = resolve_proxy_chain(
@@ -235,117 +461,212 @@ def generate_account_nac(
         if not os_version and isinstance(hp.get("os_version"), str):
             os_version = _validate_optional_string_field(hp, "os_version", max_len=64)
 
-    nac_bin = os.environ.get("SIDECAR_NAC_BINARY_PATH", "").strip()
-    helper_bin = os.environ.get("SIDECAR_NAC_HELPER_BIN", "").strip()
+    _configured_mode, effective_engine, exec_file, unavailable_reason = _resolve_nac_runtime()
+    if unavailable_reason is not None or exec_file is None:
+        resp_unavail: dict = {"available": False, "reason": unavailable_reason or "nac_asset_not_mounted"}
+        if effective_engine:
+            resp_unavail["engine"] = effective_engine
+        return resp_unavail
 
-    if not nac_bin and not helper_bin:
-        return {"available": False, "reason": "nac_asset_not_mounted"}
-    if nac_bin and not pathlib.Path(nac_bin).is_file():
-        return {"available": False, "reason": "nac_asset_not_mounted"}
+    sensitive_inputs, input_err = _load_nac_sensitive_inputs()
+    if input_err is not None:
+        return {"available": False, "reason": input_err, "engine": effective_engine}
 
-    exec_path = helper_bin if helper_bin else nac_bin
-    exec_file = pathlib.Path(exec_path)
-    if not exec_file.is_file() or not os.access(exec_file, os.X_OK):
-        return {"available": False, "reason": "nac_asset_not_mounted"}
+    nac_bin = os.environ.get("SIDECAR_NAC_BINARY_PATH", "").strip() if effective_engine == "native" else ""
 
     run_timeout = NAC_TIMEOUT_SECONDS if timeout is None else max(1.0, min(NAC_TIMEOUT_SECONDS, timeout))
     wait_start = time.monotonic()
     slot_deadline = wait_start + min(QUEUE_TIMEOUT_SECONDS, run_timeout)
     bridge_lease: SocksBridgeLease | None = None
     with _nac_slot(account_key, slot_deadline):
+        process_oabs_export = str(sensitive_inputs.get("oabs_export") or "").strip()
+        oabs_digest = ""
+        oabs_blocked_reason = ""
+        oabs_reserved_by_me = False
+        allowed_oabs_accounts_raw = os.environ.get("SIDECAR_NAC_OABS_ACCOUNT_KEY", "").strip()
+        allowed_oabs_accounts = {
+            item.strip() for item in allowed_oabs_accounts_raw.split(",") if item.strip()
+        }
+        allow_shared_hw_val = os.environ.get("NAC_ALLOW_SHARED_HARDWARE_FALLBACK", "").strip()
+        allow_shared_hw = allow_shared_hw_val == "1"
+        if process_oabs_export:
+            oabs_digest = hashlib.sha256(process_oabs_export.encode("utf-8")).hexdigest()
+            if allowed_oabs_accounts:
+                if account_key not in allowed_oabs_accounts:
+                    sensitive_inputs.pop("oabs_export", None)
+                    sensitive_inputs.pop("oabs_code", None)
+                    oabs_blocked_reason = "nac_oabs_account_mismatch"
+            elif not allow_shared_hw:
+                with _PROCESS_OABS_OWNER_LOCK:
+                    existing_owner = _PROCESS_OABS_OWNERS.get(oabs_digest)
+                    if existing_owner is None:
+                        _PROCESS_OABS_OWNERS[oabs_digest] = account_key
+                        oabs_reserved_by_me = True
+                    elif existing_owner != account_key:
+                        sensitive_inputs.pop("oabs_export", None)
+                        sensitive_inputs.pop("oabs_code", None)
+                        oabs_blocked_reason = "nac_oabs_shared_disabled"
+
+        def _release_oabs_reservation() -> None:
+            nonlocal oabs_reserved_by_me
+            if not oabs_reserved_by_me or not oabs_digest:
+                return
+            with _PROCESS_OABS_OWNER_LOCK:
+                if _PROCESS_OABS_OWNERS.get(oabs_digest) == account_key:
+                    _PROCESS_OABS_OWNERS.pop(oabs_digest, None)
+            oabs_reserved_by_me = False
+
         try:
-            if raw_proxy or raw_upstream:
-                pool = bridge_pool or DEFAULT_SOCKS_BRIDGE_POOL
-                try:
-                    bridge_lease = pool.acquire(
-                        raw_proxy,
-                        upstream_proxy_url=raw_upstream or None,
-                    )
-                except StoreBusyError as exc:
-                    raise PoolBusyError(str(exc)) from exc
-            effective_proxy = bridge_lease.proxy_url if bridge_lease is not None else ""
-
-            env = build_worker_env(with_fence=False, proxy_url=effective_proxy)
-            env["XDG_CACHE_HOME"] = os.environ.get("XDG_CACHE_HOME", "/app/sap-cache")
-            env["NAC_ACCOUNT_KEY"] = account_key
-            if nac_bin:
-                env["NAC_BINARY_PATH"] = nac_bin
-            xnu_lib = os.environ.get("SIDECAR_NAC_XNU_LIB_PATH", "").strip()
-            if xnu_lib:
-                env["SIDECAR_NAC_XNU_LIB_PATH"] = xnu_lib
-            nac_hw_json = os.environ.get("SIDECAR_NAC_HARDWARE_JSON", "").strip()
-            if nac_hw_json:
-                env["SIDECAR_NAC_HARDWARE_JSON"] = nac_hw_json
-            nac_hw_file = os.environ.get("SIDECAR_NAC_HARDWARE_FILE", "").strip()
-            if nac_hw_file:
-                env["SIDECAR_NAC_HARDWARE_FILE"] = nac_hw_file
-            allow_shared_hw = os.environ.get("NAC_ALLOW_SHARED_HARDWARE_FALLBACK", "").strip()
-            if allow_shared_hw:
-                env["NAC_ALLOW_SHARED_HARDWARE_FALLBACK"] = allow_shared_hw
-
-            req_payload = {
-                "account_key": account_key,
-                "binary_path": nac_bin,
-            }
-            if xnu_lib:
-                req_payload["xnu_lib_path"] = xnu_lib
-            if effective_proxy:
-                req_payload["proxy_url"] = effective_proxy
-            if user_agent:
-                req_payload["user_agent"] = user_agent
-            if os_version:
-                req_payload["os_version"] = os_version
-            if isinstance(body, dict):
-                if body.get("challenge_b64"):
-                    req_payload["challenge_b64"] = str(body["challenge_b64"])
-                if isinstance(body.get("hardware"), dict):
-                    req_payload["hardware"] = body["hardware"]
-
-            run_timeout = max(1.0, run_timeout - (time.monotonic() - wait_start))
             try:
-                proc = subprocess.run(
-                    [str(exec_file)],
-                    input=json.dumps(req_payload, separators=(",", ":")),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    env=env,
-                    timeout=run_timeout,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise WorkerTimeoutError("NAC helper timed out") from exc
+                if raw_proxy or raw_upstream:
+                    pool = bridge_pool or DEFAULT_SOCKS_BRIDGE_POOL
+                    try:
+                        bridge_lease = pool.acquire(
+                            raw_proxy,
+                            upstream_proxy_url=raw_upstream or None,
+                        )
+                    except StoreBusyError as exc:
+                        raise PoolBusyError(str(exc)) from exc
+                effective_proxy = bridge_lease.proxy_url if bridge_lease is not None else ""
+
+                env = build_worker_env(with_fence=False, proxy_url=effective_proxy)
+                env["XDG_CACHE_HOME"] = os.environ.get("XDG_CACHE_HOME", "/app/sap-cache")
+                env["NAC_ACCOUNT_KEY"] = account_key
+                env["SIDECAR_NAC_MODE"] = effective_engine
+                xnu_lib = ""
+                if effective_engine == "native":
+                    if nac_bin:
+                        env["NAC_BINARY_PATH"] = nac_bin
+                    xnu_lib = os.environ.get("SIDECAR_NAC_XNU_LIB_PATH", "").strip()
+                    if xnu_lib:
+                        env["SIDECAR_NAC_XNU_LIB_PATH"] = xnu_lib
+                else:
+                    env.pop("SIDECAR_NAC_XNU_LIB_PATH", None)
+                if allow_shared_hw_val:
+                    env["NAC_ALLOW_SHARED_HARDWARE_FALLBACK"] = allow_shared_hw_val
+
+                req_payload: dict = {
+                    "account_key": account_key,
+                    "nac_mode": effective_engine,
+                    "binary_path": nac_bin,
+                }
+                if effective_engine == "native" and xnu_lib:
+                    req_payload["xnu_lib_path"] = xnu_lib
+                if effective_proxy:
+                    req_payload["proxy_url"] = effective_proxy
+                if user_agent:
+                    req_payload["user_agent"] = user_agent
+                if os_version:
+                    req_payload["os_version"] = os_version
+                if sensitive_inputs:
+                    req_payload.update(sensitive_inputs)
+                if isinstance(body, dict):
+                    if body.get("challenge_b64"):
+                        req_payload["challenge_b64"] = str(body["challenge_b64"])
+                    if isinstance(body.get("hardware"), dict):
+                        req_payload["hardware"] = body["hardware"]
+
+                payload_json = json.dumps(req_payload, separators=(",", ":"))
+                if len(payload_json.encode("utf-8")) > _NAC_MAX_STDIN_BYTES:
+                    return {
+                        "available": False,
+                        "reason": "nac_oabs_invalid",
+                        "engine": effective_engine,
+                    }
+
+                run_timeout = max(1.0, run_timeout - (time.monotonic() - wait_start))
+                try:
+                    proc = subprocess.run(
+                        [str(exec_file)],
+                        input=payload_json,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        env=env,
+                        timeout=run_timeout,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise WorkerTimeoutError("NAC helper timed out") from exc
+            finally:
+                if bridge_lease is not None:
+                    bridge_lease.release()
+
+            if proc.returncode != 0:
+                unavail_code, parsed_engine = _extract_nac_unavailable_reason(proc.stdout or "", proc.stderr or "")
+                if unavail_code is not None:
+                    if unavail_code == "nac_hardware_enc_unavailable" and oabs_blocked_reason:
+                        unavail_code = oabs_blocked_reason
+                    return {
+                        "available": False,
+                        "reason": unavail_code,
+                        "engine": parsed_engine or effective_engine,
+                    }
+                err_tail = _sanitize_nac_stderr(proc.stderr or "")
+                raise RuntimeError(f"NAC helper exited with status {proc.returncode}: {err_tail}")
+
+            lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+            if not lines:
+                raise RuntimeError("NAC helper returned empty output")
+            resp = json.loads(lines[-1])
+            if not isinstance(resp, dict):
+                raise RuntimeError("NAC helper returned malformed JSON")
+            resp_engine = str(resp.get("engine") or "").strip().lower()
+            if resp_engine not in ("pure", "native"):
+                resp_engine = effective_engine
+            if resp.get("available") is False:
+                raw_reason = str(resp.get("reason") or "nac_unavailable").strip()
+                if raw_reason == "nac_hardware_enc_unavailable" and oabs_blocked_reason:
+                    raw_reason = oabs_blocked_reason
+                if raw_reason not in _NAC_UNAVAILABLE_REASONS and not _NAC_SAFE_REASON_RE.match(raw_reason):
+                    raw_reason = "nac_unavailable"
+                return {
+                    "available": False,
+                    "reason": raw_reason,
+                    "engine": resp_engine,
+                }
+
+            validation_b64 = str(resp.get("validation_b64") or "").strip()
+            if not validation_b64:
+                raise RuntimeError("NAC helper missing validation_b64")
+            try:
+                decoded = base64.b64decode(validation_b64, validate=True)
+            except Exception as exc:
+                raise RuntimeError("NAC helper returned invalid validation_b64") from exc
+            if not decoded:
+                raise RuntimeError("NAC helper returned empty validation payload")
+            hw_source = str(resp.get("hardware_source") or "").strip()
+            if (
+                hw_source == "oabs_export"
+                and oabs_digest
+                and not oabs_blocked_reason
+                and not allowed_oabs_accounts
+                and not allow_shared_hw
+            ):
+                with _PROCESS_OABS_OWNER_LOCK:
+                    existing_owner = _PROCESS_OABS_OWNERS.get(oabs_digest)
+                    if existing_owner is None or existing_owner == account_key:
+                        _PROCESS_OABS_OWNERS[oabs_digest] = account_key
+                        oabs_reserved_by_me = False
+                    else:
+                        return {
+                            "available": False,
+                            "reason": "nac_oabs_shared_disabled",
+                            "engine": resp_engine or effective_engine,
+                        }
+            out: dict = {
+                "available": True,
+                "validation_b64": validation_b64,
+                "engine": resp_engine,
+            }
+            if hw_source:
+                out["hardware_source"] = hw_source
+            for meta_key in ("product_name", "board_id", "os_build", "serial_number", "platform_uuid"):
+                meta_val = str(resp.get(meta_key) or "").strip()
+                if meta_val:
+                    out[meta_key] = meta_val
+            return out
         finally:
-            if bridge_lease is not None:
-                bridge_lease.release()
-
-    if proc.returncode != 0:
-        err_tail = " ".join((proc.stderr or "").strip().split())[:160]
-        raise RuntimeError(f"NAC helper exited with status {proc.returncode}: {err_tail}")
-
-    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
-    if not lines:
-        raise RuntimeError("NAC helper returned empty output")
-    resp = json.loads(lines[-1])
-    if not isinstance(resp, dict):
-        raise RuntimeError("NAC helper returned malformed JSON")
-    if resp.get("available") is False:
-        return {"available": False, "reason": str(resp.get("reason") or "nac_unavailable")}
-
-    validation_b64 = str(resp.get("validation_b64") or "").strip()
-    if not validation_b64:
-        raise RuntimeError("NAC helper missing validation_b64")
-    try:
-        decoded = base64.b64decode(validation_b64, validate=True)
-    except Exception as exc:
-        raise RuntimeError("NAC helper returned invalid validation_b64") from exc
-    if not decoded:
-        raise RuntimeError("NAC helper returned empty validation payload")
-    out = {"available": True, "validation_b64": validation_b64}
-    for meta_key in ("product_name", "board_id", "os_build", "serial_number", "platform_uuid"):
-        meta_val = str(resp.get(meta_key) or "").strip()
-        if meta_val:
-            out[meta_key] = meta_val
-    return out
+            _release_oabs_reservation()
 
 
 def build_worker_env(
@@ -355,7 +676,7 @@ def build_worker_env(
     block_non_loopback: bool = False,
     allow_5223: bool = False,
 ) -> dict[str, str]:
-    """Build a strict allowlist environment for worker subprocesses (never leaks SIDECAR_TOKEN or mutates os.environ)."""
+    """Build a strict allowlist environment for worker subprocesses (never leaks SIDECAR_TOKEN or sensitive NAC secrets)."""
     env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "LANG": os.environ.get("LANG", "C.UTF-8"),
@@ -367,10 +688,16 @@ def build_worker_env(
         "SIDECAR_LIBRARY_SHA256",
         "SIDECAR_UNICORN_LIBRARY_PATH",
         "SIDECAR_NAC_XNU_LIB_PATH",
+        "NAC_ALLOW_SHARED_HARDWARE_FALLBACK",
     ):
         val = os.environ.get(passthrough_key, "").strip()
         if val:
             env[passthrough_key] = val
+    raw_nac_mode = os.environ.get("SIDECAR_NAC_MODE", "").strip() or os.environ.get("SIDECAR_NAC_ENGINE", "").strip()
+    if raw_nac_mode:
+        norm_nac_mode = _normalize_nac_mode(raw_nac_mode, default="")
+        if norm_nac_mode:
+            env["SIDECAR_NAC_MODE"] = norm_nac_mode
     proxy_url = EGRESS_PROXY if proxy_url is None else proxy_url
     parse_proxy_url(proxy_url)
     if with_fence:
@@ -1064,12 +1391,15 @@ class SidecarManager:
             provisions = self.provisions_total
         total_rss = sum(w.rss_bytes() for w in workers)
         bridge_stats = self._bridge_pool.snapshot_stats()
+        nac_health = _nac_health_status()
         return {
             "status": "ok",
             "node_instance_id": NODE_INSTANCE_ID,
             "content_hash": EXPECTED_CONTENT_HASH,
             "library_sha256": expected_linux_sha256(),
             "egress_proxy_configured": bool(EGRESS_PROXY),
+            "nac_mode": nac_health["nac_mode"],
+            "nac_ready": nac_health["nac_ready"],
             "adi_workers_active": len(workers),
             "adi_workers_busy": busy_workers,
             "adi_workers_reserved": reserved,
@@ -1623,6 +1953,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         req_start = time.monotonic()
         if self.path == "/healthz":
+            nac_health = _nac_health_status()
             self._send_json(
                 200,
                 {
@@ -1630,6 +1961,8 @@ class Handler(BaseHTTPRequestHandler):
                     "node_instance_id": NODE_INSTANCE_ID,
                     "content_hash": EXPECTED_CONTENT_HASH,
                     "token_configured": len(SHARED_TOKEN) >= MIN_TOKEN_LENGTH,
+                    "nac_mode": nac_health["nac_mode"],
+                    "nac_ready": nac_health["nac_ready"],
                 },
             )
             return
@@ -1763,7 +2096,7 @@ class Handler(BaseHTTPRequestHandler):
             except (WorkerTimeoutError, TimeoutError) as exc:
                 self._send_json(504, {"error": str(exc)})
             except Exception as exc:
-                self._send_json(502, {"error": str(exc)})
+                self._send_json(502, {"error": _sanitize_nac_stderr(str(exc))})
             return
         if len(parts) != 4 or parts[0] != "v1" or parts[1] != "profiles" or not PROFILE_KEY_RE.match(parts[2]):
             self._send_json(404, {"error": "not found"})

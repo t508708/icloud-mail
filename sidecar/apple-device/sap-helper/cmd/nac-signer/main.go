@@ -28,6 +28,7 @@ import (
 	"github.com/ebitengine/purego"
 	"howett.net/plist"
 
+	"sidecar-sap-helper/internal/nacpure"
 	"sidecar-sap-helper/internal/sap"
 	"sidecar-sap-helper/internal/sap/machimage"
 	"sidecar-sap-helper/internal/sap/unicorn"
@@ -64,41 +65,57 @@ const (
 	maxCertBodyBytes    = int64(2 << 20)
 	maxBagBodyBytes     = int64(1 << 20)
 	maxCacheRecordBytes = int64(3<<20) + 4096
+	maxNACStdinBytes    = int64(6 << 20)
 )
 
 type nacRequest struct {
-	AccountKey string           `json:"account_key"`
-	BinaryPath string           `json:"binary_path"`
-	XNULibPath string           `json:"xnu_lib_path"`
-	ProxyURL   string           `json:"proxy_url"`
-	UserAgent  string           `json:"user_agent,omitempty"`
-	OSVersion  string           `json:"os_version,omitempty"`
-	Hardware   *nacHardwareJSON `json:"hardware,omitempty"`
+	AccountKey   string            `json:"account_key"`
+	NACMode      string            `json:"nac_mode,omitempty"`
+	BinaryPath   string            `json:"binary_path"`
+	XNULibPath   string            `json:"xnu_lib_path"`
+	ProxyURL     string            `json:"proxy_url"`
+	UserAgent    string            `json:"user_agent,omitempty"`
+	OSVersion    string            `json:"os_version,omitempty"`
+	Hardware     *nacHardwareJSON  `json:"hardware,omitempty"`
+	OABSExport   string            `json:"oabs_export,omitempty"`
+	OABSCode     string            `json:"oabs_code,omitempty"`
+	HardwarePool []nacHardwareJSON `json:"hardware_pool,omitempty"`
 }
 
 type nacHardwareJSON struct {
-	SerialNumber    string `json:"serial_number"`
-	DeviceID        string `json:"device_id"`
-	IdentityVersion int    `json:"identity_version"`
-	ProductName     string `json:"product_name"`
-	BoardID         string `json:"board_id"`
-	OSBuild         string `json:"os_build"`
-	OSVersion       string `json:"os_version,omitempty"`
-	UserAgent       string `json:"user_agent,omitempty"`
-	MACAddressHex   string `json:"mac_address_hex"`
-	MLB             string `json:"mlb"`
-	ROMHex          string `json:"rom_hex"`
+	SerialNumber       string `json:"serial_number"`
+	DeviceID           string `json:"device_id"`
+	PlatformUUID       string `json:"platform_uuid,omitempty"`
+	RootDiskUUID       string `json:"root_disk_uuid,omitempty"`
+	IdentityVersion    int    `json:"identity_version"`
+	ProductName        string `json:"product_name"`
+	BoardID            string `json:"board_id"`
+	OSBuild            string `json:"os_build"`
+	OSVersion          string `json:"os_version,omitempty"`
+	UserAgent          string `json:"user_agent,omitempty"`
+	MACAddressHex      string `json:"mac_address_hex"`
+	MLB                string `json:"mlb"`
+	ROMHex             string `json:"rom_hex"`
+	SerialEncHex       string `json:"serial_enc_hex,omitempty"`
+	PlatformUUIDEncHex string `json:"platform_uuid_enc_hex,omitempty"`
+	RootDiskUUIDEncHex string `json:"root_disk_uuid_enc_hex,omitempty"`
+	ROMEncHex          string `json:"rom_enc_hex,omitempty"`
+	MLBEncHex          string `json:"mlb_enc_hex,omitempty"`
+	OABSExport         string `json:"oabs_export,omitempty"`
+	OABSCode           string `json:"oabs_code,omitempty"`
 }
 
 type nacResponse struct {
-	Available     bool   `json:"available"`
-	Reason        string `json:"reason,omitempty"`
-	ValidationB64 string `json:"validation_b64,omitempty"`
-	ProductName   string `json:"product_name,omitempty"`
-	BoardID       string `json:"board_id,omitempty"`
-	OSBuild       string `json:"os_build,omitempty"`
-	SerialNumber  string `json:"serial_number,omitempty"`
-	PlatformUUID  string `json:"platform_uuid,omitempty"`
+	Available      bool   `json:"available"`
+	Reason         string `json:"reason,omitempty"`
+	Engine         string `json:"engine,omitempty"`
+	HardwareSource string `json:"hardware_source,omitempty"`
+	ValidationB64  string `json:"validation_b64,omitempty"`
+	ProductName    string `json:"product_name,omitempty"`
+	BoardID        string `json:"board_id,omitempty"`
+	OSBuild        string `json:"os_build,omitempty"`
+	SerialNumber   string `json:"serial_number,omitempty"`
+	PlatformUUID   string `json:"platform_uuid,omitempty"`
 }
 
 type resolvedHardware struct {
@@ -110,12 +127,182 @@ type resolvedHardware struct {
 	RootDiskUUID    string
 	MLB             string
 	MAC             [6]byte
-	ROM             [6]byte
-	SerialEnc       [17]byte
-	PlatformUUIDEnc [17]byte
-	RootDiskUUIDEnc [17]byte
-	ROMEnc          [17]byte
-	MLBEnc          [17]byte
+	ROM             []byte
+	SerialEnc       []byte
+	PlatformUUIDEnc []byte
+	RootDiskUUIDEnc []byte
+	ROMEnc          []byte
+	MLBEnc          []byte
+}
+
+type resolvedHardwareResult struct {
+	Hardware      resolvedHardware
+	Source        string // "account_xnu" | "oabs_export" | "shared_pool"
+	OABSUserAgent string
+	OABSOSVersion string
+}
+
+type nacReasonError struct {
+	Code string
+}
+
+func (e *nacReasonError) Error() string {
+	return e.Code
+}
+
+var unavailableReasonCodes = map[string]struct{}{
+	"nac_mode_invalid":             {},
+	"nac_asset_not_mounted":        {},
+	"nac_binary_hash_mismatch":     {},
+	"nac_hardware_required":        {},
+	"nac_hardware_enc_unavailable": {},
+	"nac_oabs_code_required":       {},
+	"nac_oabs_invalid":             {},
+}
+
+var safeStderrCodes = map[string]struct{}{
+	"nac_stdin_read_failed":        {},
+	"nac_stdin_too_large":          {},
+	"nac_invalid_request_json":     {},
+	"nac_mode_invalid":             {},
+	"nac_asset_not_mounted":        {},
+	"nac_binary_hash_mismatch":     {},
+	"nac_hardware_required":        {},
+	"nac_hardware_enc_unavailable": {},
+	"nac_oabs_code_required":       {},
+	"nac_oabs_invalid":             {},
+	"nac_xnu_encrypt_failed":       {},
+	"nac_proxy_config_failed":      {},
+	"nac_cert_fetch_failed":        {},
+	"nac_request_blob_failed":      {},
+	"nac_session_init_failed":      {},
+	"nac_key_establish_failed":     {},
+	"nac_mint_failed":              {},
+	"nac_native_open_failed":       {},
+	"nac_native_init_failed":       {},
+	"nac_native_establish_failed":  {},
+	"nac_native_sign_failed":       {},
+	"nac_helper_failed":            {},
+}
+
+func isUnavailableReasonCode(code string) bool {
+	_, ok := unavailableReasonCodes[code]
+	return ok
+}
+
+func writeSafeStderr(w io.Writer, code string) {
+	if w == nil {
+		return
+	}
+	if _, ok := safeStderrCodes[code]; !ok {
+		code = "nac_helper_failed"
+	}
+	_, _ = fmt.Fprintln(w, code)
+}
+
+func resolveNACMode(reqMode string) (string, error) {
+	raw := strings.TrimSpace(reqMode)
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("SIDECAR_NAC_MODE"))
+	}
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("SIDECAR_NAC_ENGINE"))
+	}
+	if raw == "" {
+		return "pure", nil
+	}
+	switch strings.ToLower(raw) {
+	case "pure":
+		return "pure", nil
+	case "native", "legacy":
+		return "native", nil
+	case "auto":
+		return "auto", nil
+	default:
+		return "", &nacReasonError{Code: "nac_mode_invalid"}
+	}
+}
+
+func resolveNACBinaryPath(reqBinPath string) string {
+	binPath := strings.TrimSpace(reqBinPath)
+	if binPath == "" {
+		binPath = strings.TrimSpace(os.Getenv("NAC_BINARY_PATH"))
+	}
+	if binPath == "" {
+		binPath = strings.TrimSpace(os.Getenv("SIDECAR_NAC_BINARY_PATH"))
+	}
+	return binPath
+}
+
+func selectNACEngine(mode, binPath string) string {
+	switch mode {
+	case "pure":
+		return "pure"
+	case "native":
+		return "native"
+	default:
+		if binPath != "" {
+			if st, err := os.Stat(binPath); err == nil && !st.IsDir() {
+				return "native"
+			}
+		}
+		return "pure"
+	}
+}
+
+func (h resolvedHardware) toPureHardware() *nacpure.HardwareConfig {
+	return &nacpure.HardwareConfig{
+		ProductName:     h.ProductName,
+		OSBuildNumber:   h.OSBuild,
+		PlatformSerial:  h.Serial,
+		PlatformUUID:    h.PlatformUUID,
+		RootDiskUUID:    h.RootDiskUUID,
+		BoardID:         h.BoardID,
+		MACAddress:      append([]byte(nil), h.MAC[:]...),
+		ROM:             append([]byte(nil), h.ROM...),
+		MLB:             h.MLB,
+		SerialEnc:       append([]byte(nil), h.SerialEnc...),
+		PlatformUUIDEnc: append([]byte(nil), h.PlatformUUIDEnc...),
+		RootDiskUUIDEnc: append([]byte(nil), h.RootDiskUUIDEnc...),
+		ROMEnc:          append([]byte(nil), h.ROMEnc...),
+		MLBEnc:          append([]byte(nil), h.MLBEnc...),
+	}
+}
+
+func resolvedHardwareFromPure(cfg *nacpure.HardwareConfig) (resolvedHardware, error) {
+	if cfg == nil {
+		return resolvedHardware{}, &nacReasonError{Code: "nac_oabs_invalid"}
+	}
+	if err := cfg.Validate(); err != nil {
+		return resolvedHardware{}, &nacReasonError{Code: "nac_oabs_invalid"}
+	}
+	var hw resolvedHardware
+	hw.ProductName = strings.TrimSpace(cfg.ProductName)
+	hw.BoardID = strings.TrimSpace(cfg.BoardID)
+	hw.OSBuild = strings.TrimSpace(cfg.OSBuildNumber)
+	hw.Serial = strings.TrimSpace(cfg.PlatformSerial)
+	hw.PlatformUUID = strings.TrimSpace(cfg.PlatformUUID)
+	hw.RootDiskUUID = strings.TrimSpace(cfg.RootDiskUUID)
+	hw.MLB = strings.TrimSpace(cfg.MLB)
+	copy(hw.MAC[:], cfg.MACAddress)
+	hw.ROM = append([]byte(nil), cfg.ROM...)
+	hw.SerialEnc = append([]byte(nil), cfg.SerialEnc...)
+	hw.PlatformUUIDEnc = append([]byte(nil), cfg.PlatformUUIDEnc...)
+	hw.RootDiskUUIDEnc = append([]byte(nil), cfg.RootDiskUUIDEnc...)
+	hw.ROMEnc = append([]byte(nil), cfg.ROMEnc...)
+	hw.MLBEnc = append([]byte(nil), cfg.MLBEnc...)
+	return hw, nil
+}
+
+type nacRuntimeOptions struct {
+	HTTPClient    *http.Client
+	ProxyKey      string
+	CertCache     *certBagCache
+	CertURL       string
+	IDSBagURL     string
+	InitURL       string
+	LoadEncryptor func() (func([]byte) ([17]byte, error), bool)
+	Stderr        io.Writer
 }
 
 func writeOutput(resp nacResponse) {
@@ -127,58 +314,123 @@ func main() {
 	os.Exit(run())
 }
 
-func run() int {
-	rawIn, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+func readNACRequest(r io.Reader) (nacRequest, string) {
+	rawIn, err := io.ReadAll(io.LimitReader(r, maxNACStdinBytes+1))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "read stdin failed")
-		return 1
+		return nacRequest{}, "nac_stdin_read_failed"
+	}
+	if int64(len(rawIn)) > maxNACStdinBytes {
+		return nacRequest{}, "nac_stdin_too_large"
 	}
 	var req nacRequest
 	if trimmed := bytes.TrimSpace(rawIn); len(trimmed) > 0 {
 		if err := json.Unmarshal(trimmed, &req); err != nil {
-			fmt.Fprintln(os.Stderr, "invalid request json")
-			return 1
+			return nacRequest{}, "nac_invalid_request_json"
 		}
 	}
+	return req, ""
+}
 
-	binPath := strings.TrimSpace(req.BinaryPath)
-	if binPath == "" {
-		binPath = strings.TrimSpace(os.Getenv("NAC_BINARY_PATH"))
-	}
-	if binPath == "" {
-		binPath = strings.TrimSpace(os.Getenv("SIDECAR_NAC_BINARY_PATH"))
-	}
-	if binPath == "" {
-		writeOutput(nacResponse{Available: false, Reason: "nac_asset_not_mounted"})
-		return 0
-	}
-	rawBin, err := os.ReadFile(binPath)
-	if err != nil {
-		writeOutput(nacResponse{Available: false, Reason: "nac_asset_not_mounted"})
-		return 0
-	}
-	sum := sha1.Sum(rawBin)
-	if hex.EncodeToString(sum[:]) != expectedNACBinarySHA1 {
-		writeOutput(nacResponse{Available: false, Reason: "nac_binary_hash_mismatch"})
-		return 0
-	}
-
-	xnuPath := strings.TrimSpace(req.XNULibPath)
-	if xnuPath == "" {
-		xnuPath = strings.TrimSpace(os.Getenv("SIDECAR_NAC_XNU_LIB_PATH"))
-	}
-	if xnuPath == "" {
-		xnuPath = filepath.Join(filepath.Dir(binPath), "libxnu_io_enc.so")
-	}
-
-	hw, err := buildHardware(req.AccountKey, req.Hardware, xnuPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "build hardware failed: %v\n", err)
+func run() int {
+	req, errCode := readNACRequest(os.Stdin)
+	if errCode != "" {
+		writeSafeStderr(os.Stderr, errCode)
 		return 1
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
+
+	resp, code := executeRequest(ctx, req, &nacRuntimeOptions{
+		Stderr: os.Stderr,
+	})
+	if code == 0 {
+		writeOutput(resp)
+	}
+	return code
+}
+
+func executeRequest(ctx context.Context, req nacRequest, opts *nacRuntimeOptions) (nacResponse, int) {
+	stderrW := io.Writer(os.Stderr)
+	if opts != nil && opts.Stderr != nil {
+		stderrW = opts.Stderr
+	}
+
+	mode, err := resolveNACMode(req.NACMode)
+	if err != nil {
+		return nacResponse{Available: false, Reason: "nac_mode_invalid"}, 0
+	}
+	binPath := resolveNACBinaryPath(req.BinaryPath)
+	engine := selectNACEngine(mode, binPath)
+
+	var rawBin []byte
+	if engine == "native" {
+		if binPath == "" {
+			return nacResponse{Available: false, Reason: "nac_asset_not_mounted", Engine: "native"}, 0
+		}
+		rawBin, err = os.ReadFile(binPath)
+		if err != nil {
+			return nacResponse{Available: false, Reason: "nac_asset_not_mounted", Engine: "native"}, 0
+		}
+		sum := sha1.Sum(rawBin)
+		if hex.EncodeToString(sum[:]) != expectedNACBinarySHA1 {
+			return nacResponse{Available: false, Reason: "nac_binary_hash_mismatch", Engine: "native"}, 0
+		}
+	}
+
+	var xnuPath string
+	if engine == "native" {
+		xnuPath = strings.TrimSpace(req.XNULibPath)
+		if xnuPath == "" {
+			xnuPath = strings.TrimSpace(os.Getenv("SIDECAR_NAC_XNU_LIB_PATH"))
+		}
+		if xnuPath == "" && binPath != "" {
+			xnuPath = filepath.Join(filepath.Dir(binPath), "libxnu_io_enc.so")
+		}
+	}
+
+	var releaseXNU func()
+	defer func() {
+		if releaseXNU != nil {
+			releaseXNU()
+		}
+	}()
+	loadEnc := func() (func([]byte) ([17]byte, error), bool) {
+		if opts != nil && opts.LoadEncryptor != nil {
+			return opts.LoadEncryptor()
+		}
+		if engine == "pure" {
+			return nil, false
+		}
+		enc, closeLib, ok := loadXNUEncryptor(xnuPath)
+		releaseXNU = closeLib
+		return enc, ok
+	}
+
+	hwRes, err := resolveHardwareForRequest(&req, loadEnc)
+	if err != nil {
+		var reasonErr *nacReasonError
+		if errors.As(err, &reasonErr) {
+			if isUnavailableReasonCode(reasonErr.Code) {
+				return nacResponse{Available: false, Reason: reasonErr.Code, Engine: engine}, 0
+			}
+			writeSafeStderr(stderrW, reasonErr.Code)
+			return nacResponse{}, 1
+		}
+		writeSafeStderr(stderrW, "nac_hardware_enc_unavailable")
+		return nacResponse{}, 1
+	}
+
+	hw := hwRes.Hardware
+	if engine == "pure" {
+		if err := hw.toPureHardware().Validate(); err != nil {
+			reason := "nac_hardware_enc_unavailable"
+			if hwRes.Source == "oabs_export" {
+				reason = "nac_oabs_invalid"
+			}
+			return nacResponse{Available: false, Reason: reason, Engine: engine}, 0
+		}
+	}
 
 	reqUA := req.UserAgent
 	reqOSVer := req.OSVersion
@@ -190,71 +442,145 @@ func run() int {
 			reqOSVer = req.Hardware.OSVersion
 		}
 	}
+	if strings.TrimSpace(reqUA) == "" {
+		reqUA = hwRes.OABSUserAgent
+	}
+	if strings.TrimSpace(reqOSVer) == "" {
+		reqOSVer = hwRes.OABSOSVersion
+	}
 	userAgent := resolveNACUserAgent(reqUA, reqOSVer, hw.OSBuild)
 
-	httpClient, effectiveProxyKey, err := buildHTTPClientWithProxyKey(req.ProxyURL)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "proxy config failed\n")
-		return 1
+	var (
+		httpClient        *http.Client
+		effectiveProxyKey string
+		closeClient       bool
+	)
+	if opts != nil && opts.HTTPClient != nil {
+		httpClient = opts.HTTPClient
+		effectiveProxyKey = opts.ProxyKey
+	} else {
+		httpClient, effectiveProxyKey, err = buildHTTPClientWithProxyKey(req.ProxyURL)
+		if err != nil {
+			writeSafeStderr(stderrW, "nac_proxy_config_failed")
+			return nacResponse{}, 1
+		}
+		closeClient = true
 	}
-	defer httpClient.CloseIdleConnections()
+	if closeClient {
+		defer httpClient.CloseIdleConnections()
+	}
 
-	certCache := newCertBagCache(defaultCertCacheDir(), configuredCertCacheTTL())
+	certURL := defaultCertURL
+	bagURL := defaultIDSBagURL
+	fallbackInitURL := defaultInitURL
+	var certCache *certBagCache
+	if opts != nil {
+		if opts.CertURL != "" {
+			certURL = opts.CertURL
+		}
+		if opts.IDSBagURL != "" {
+			bagURL = opts.IDSBagURL
+		}
+		if opts.InitURL != "" {
+			fallbackInitURL = opts.InitURL
+		}
+		certCache = opts.CertCache
+	}
+	if certCache == nil && (opts == nil || opts.HTTPClient == nil) {
+		certCache = newCertBagCache(defaultCertCacheDir(), configuredCertCacheTTL())
+	}
+
 	certBytes, initURL, err := fetchValidationCertWithCache(
 		ctx,
 		httpClient,
 		effectiveProxyKey,
 		userAgent,
 		certCache,
-		defaultCertURL,
-		defaultIDSBagURL,
-		defaultInitURL,
+		certURL,
+		bagURL,
+		fallbackInitURL,
 	)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "fetch validation cert failed: %v\n", err)
-		return 1
+		writeSafeStderr(stderrW, "nac_cert_fetch_failed")
+		return nacResponse{}, 1
 	}
 
+	if engine == "pure" {
+		blob, seed16, err := nacpure.BuildRequestBlob(certBytes, nil, nil)
+		if err != nil {
+			writeSafeStderr(stderrW, "nac_request_blob_failed")
+			return nacResponse{}, 1
+		}
+		sessionInfoBytes, err := fetchSessionInfo(ctx, httpClient, initURL, blob, userAgent)
+		if err != nil {
+			writeSafeStderr(stderrW, "nac_session_init_failed")
+			return nacResponse{}, 1
+		}
+		est, err := nacpure.EstablishKeys(sessionInfoBytes, seed16)
+		if err != nil {
+			writeSafeStderr(stderrW, "nac_key_establish_failed")
+			return nacResponse{}, 1
+		}
+		stamp517, err := nacpure.Mint(est, hw.toPureHardware(), nil)
+		if err != nil || len(stamp517) != nacpure.StampBytes {
+			writeSafeStderr(stderrW, "nac_mint_failed")
+			return nacResponse{}, 1
+		}
+		return nacResponse{
+			Available:      true,
+			Engine:         "pure",
+			HardwareSource: hwRes.Source,
+			ValidationB64:  base64.StdEncoding.EncodeToString(stamp517),
+			ProductName:    hw.ProductName,
+			BoardID:        hw.BoardID,
+			OSBuild:        hw.OSBuild,
+			SerialNumber:   hw.Serial,
+			PlatformUUID:   hw.PlatformUUID,
+		}, 0
+	}
+
+	// Native IMDAppleServices + Unicorn engine (never silently falls back to pure).
 	vm, err := openNACMachine(ctx, rawBin, hw)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "open nac machine failed: %v\n", err)
-		return 1
+		writeSafeStderr(stderrW, "nac_native_open_failed")
+		return nacResponse{}, 1
 	}
 	defer vm.close()
 
 	ctxPtr, sessionReqBytes, err := vm.nacInit(certBytes)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "nac init failed: %v\n", err)
-		return 1
+		writeSafeStderr(stderrW, "nac_native_init_failed")
+		return nacResponse{}, 1
 	}
 
 	sessionInfoBytes, err := fetchSessionInfo(ctx, httpClient, initURL, sessionReqBytes, userAgent)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "initialize validation failed: %v\n", err)
-		return 1
+		writeSafeStderr(stderrW, "nac_session_init_failed")
+		return nacResponse{}, 1
 	}
 
 	if err := vm.nacKeyEstablishment(ctxPtr, sessionInfoBytes); err != nil {
-		fmt.Fprintf(os.Stderr, "nac key establishment failed: %v\n", err)
-		return 1
+		writeSafeStderr(stderrW, "nac_native_establish_failed")
+		return nacResponse{}, 1
 	}
 
 	valBytes, err := vm.nacSign(ctxPtr)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "nac sign failed: %v\n", err)
-		return 1
+		writeSafeStderr(stderrW, "nac_native_sign_failed")
+		return nacResponse{}, 1
 	}
 
-	writeOutput(nacResponse{
-		Available:     true,
-		ValidationB64: base64.StdEncoding.EncodeToString(valBytes),
-		ProductName:   hw.ProductName,
-		BoardID:       hw.BoardID,
-		OSBuild:       hw.OSBuild,
-		SerialNumber:  hw.Serial,
-		PlatformUUID:  hw.PlatformUUID,
-	})
-	return 0
+	return nacResponse{
+		Available:      true,
+		Engine:         "native",
+		HardwareSource: hwRes.Source,
+		ValidationB64:  base64.StdEncoding.EncodeToString(valBytes),
+		ProductName:    hw.ProductName,
+		BoardID:        hw.BoardID,
+		OSBuild:        hw.OSBuild,
+		SerialNumber:   hw.Serial,
+		PlatformUUID:   hw.PlatformUUID,
+	}, 0
 }
 
 func resolveNACUserAgent(userAgent, osVersion, osBuild string) string {
@@ -459,11 +785,12 @@ type certBagCacheRecord struct {
 }
 
 type certBagCache struct {
-	mu       sync.Mutex
-	cacheDir string
-	ttl      time.Duration
-	nowFn    func() time.Time
-	mem      map[string]certBagCacheRecord
+	mu          sync.Mutex
+	cacheDir    string
+	fallbackDir string
+	ttl         time.Duration
+	nowFn       func() time.Time
+	mem         map[string]certBagCacheRecord
 }
 
 func defaultCertCacheDir() string {
@@ -472,6 +799,10 @@ func defaultCertCacheDir() string {
 		base = os.TempDir()
 	}
 	return filepath.Join(base, "nac-cert-cache")
+}
+
+func defaultCertCacheFallbackDir() string {
+	return filepath.Join(os.TempDir(), "icloud-mail-nac-cache")
 }
 
 func configuredCertCacheTTL() time.Duration {
@@ -490,12 +821,44 @@ func configuredCertCacheTTL() time.Duration {
 }
 
 func newCertBagCache(cacheDir string, ttl time.Duration) *certBagCache {
-	return &certBagCache{
-		cacheDir: strings.TrimSpace(cacheDir),
-		ttl:      ttl,
-		nowFn:    time.Now,
-		mem:      make(map[string]certBagCacheRecord),
+	primary := strings.TrimSpace(cacheDir)
+	fallback := ""
+	if primary != "" {
+		fb := defaultCertCacheFallbackDir()
+		if filepath.Clean(fb) != filepath.Clean(primary) {
+			fallback = fb
+		}
 	}
+	return &certBagCache{
+		cacheDir:    primary,
+		fallbackDir: fallback,
+		ttl:         ttl,
+		nowFn:       time.Now,
+		mem:         make(map[string]certBagCacheRecord),
+	}
+}
+
+func (c *certBagCache) readFreshDiskRecord(dir, digest string, now time.Time) (certBagCacheRecord, bool) {
+	if dir == "" {
+		return certBagCacheRecord{}, false
+	}
+	path := filepath.Join(dir, digest+".json")
+	raw, err := readCacheRecord(path)
+	if err != nil {
+		return certBagCacheRecord{}, false
+	}
+	var diskRec certBagCacheRecord
+	if err := json.Unmarshal(raw, &diskRec); err != nil {
+		return certBagCacheRecord{}, false
+	}
+	if diskRec.CertB64 == "" || diskRec.InitURL == "" || diskRec.FetchedAtUnix <= 0 {
+		return certBagCacheRecord{}, false
+	}
+	age := now.Sub(time.Unix(diskRec.FetchedAtUnix, 0))
+	if age < 0 || age >= c.ttl {
+		return certBagCacheRecord{}, false
+	}
+	return diskRec, true
 }
 
 func (c *certBagCache) get(proxyKey string) ([]byte, string, bool) {
@@ -507,28 +870,25 @@ func (c *certBagCache) get(proxyKey string) ([]byte, string, bool) {
 
 	c.mu.Lock()
 	rec, ok := c.mem[digest]
+	if ok {
+		age := now.Sub(time.Unix(rec.FetchedAtUnix, 0))
+		if rec.CertB64 == "" || rec.InitURL == "" || rec.FetchedAtUnix <= 0 || age < 0 || age >= c.ttl {
+			delete(c.mem, digest)
+			ok = false
+		}
+	}
 	c.mu.Unlock()
 
-	if !ok && c.cacheDir != "" {
-		path := filepath.Join(c.cacheDir, digest+".json")
-		if raw, err := readCacheRecord(path); err == nil {
-			var diskRec certBagCacheRecord
-			if err := json.Unmarshal(raw, &diskRec); err == nil {
-				rec = diskRec
-				ok = true
-			}
+	if !ok {
+		if diskRec, hit := c.readFreshDiskRecord(c.cacheDir, digest, now); hit {
+			rec = diskRec
+			ok = true
+		} else if diskRec, hit := c.readFreshDiskRecord(c.fallbackDir, digest, now); hit {
+			rec = diskRec
+			ok = true
 		}
 	}
 	if !ok || rec.CertB64 == "" || rec.InitURL == "" || rec.FetchedAtUnix <= 0 {
-		return nil, "", false
-	}
-	age := now.Sub(time.Unix(rec.FetchedAtUnix, 0))
-	if age < 0 || age >= c.ttl {
-		c.mu.Lock()
-		if c.mem[digest] == rec {
-			delete(c.mem, digest)
-		}
-		c.mu.Unlock()
 		return nil, "", false
 	}
 	if int64(len(rec.CertB64)) > maxCertBodyBytes*4/3+4 {
@@ -542,6 +902,31 @@ func (c *certBagCache) get(proxyKey string) ([]byte, string, bool) {
 	c.rememberLocked(digest, rec)
 	c.mu.Unlock()
 	return cert, rec.InitURL, true
+}
+
+func (c *certBagCache) writeDiskRecordLocked(dir, digest string, raw []byte) (written bool, dirUnwritable bool) {
+	if dir == "" {
+		return false, false
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return false, true
+	}
+	tmpFile, err := os.CreateTemp(dir, digest+".*.tmp")
+	if err != nil {
+		return false, true
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+	_, wErr := tmpFile.Write(raw)
+	cErr := tmpFile.Close()
+	if wErr != nil || cErr != nil {
+		return false, false
+	}
+	if err := os.Rename(tmpPath, filepath.Join(dir, digest+".json")); err != nil {
+		return false, false
+	}
+	c.pruneDiskDirLocked(dir)
+	return true, false
 }
 
 func (c *certBagCache) put(proxyKey string, cert []byte, initURL string) {
@@ -561,26 +946,12 @@ func (c *certBagCache) put(proxyKey string, cert []byte, initURL string) {
 	if c.cacheDir == "" {
 		return
 	}
-	if err := os.MkdirAll(c.cacheDir, 0o700); err != nil {
-		return
-	}
 	raw, err := json.Marshal(rec)
 	if err != nil || int64(len(raw)) > maxCacheRecordBytes {
 		return
 	}
-	tmpFile, err := os.CreateTemp(c.cacheDir, digest+".*.tmp")
-	if err != nil {
-		return
-	}
-	tmpPath := tmpFile.Name()
-	defer os.Remove(tmpPath)
-	_, wErr := tmpFile.Write(raw)
-	cErr := tmpFile.Close()
-	if wErr != nil || cErr != nil {
-		return
-	}
-	if err := os.Rename(tmpPath, filepath.Join(c.cacheDir, digest+".json")); err == nil {
-		c.pruneDiskLocked()
+	if _, unwritable := c.writeDiskRecordLocked(c.cacheDir, digest, raw); unwritable && c.fallbackDir != "" {
+		_, _ = c.writeDiskRecordLocked(c.fallbackDir, digest, raw)
 	}
 }
 
@@ -613,8 +984,8 @@ func (c *certBagCache) rememberLocked(key string, rec certBagCacheRecord) {
 	}
 }
 
-func (c *certBagCache) pruneDiskLocked() {
-	entries, err := os.ReadDir(c.cacheDir)
+func (c *certBagCache) pruneDiskDirLocked(dir string) {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
@@ -637,7 +1008,7 @@ func (c *certBagCache) pruneDiskLocked() {
 	}
 	sort.Slice(records, func(i, j int) bool { return records[i].mtime.Before(records[j].mtime) })
 	for len(records) > maxCertCacheEntries {
-		_ = os.Remove(filepath.Join(c.cacheDir, records[0].name))
+		_ = os.Remove(filepath.Join(dir, records[0].name))
 		records = records[1:]
 	}
 }
@@ -850,28 +1221,151 @@ func uuidV5(ns [16]byte, name string) ([16]byte, string) {
 	return out, formatted
 }
 
-func fallbackBaselineHardware() resolvedHardware {
-	var hw resolvedHardware
-	hw.ProductName = "MacBookAir8,1"
-	hw.BoardID = "Mac-827FAC58A8FDFA22"
-	hw.OSBuild = "22F8"
-	hw.Serial = "FVFYL0E8JK78"
-	hw.PlatformUUID = "79463C0B-E460-53A1-AB04-B16E4BF99F1C"
-	hw.RootDiskUUID = "E5F0081D-1456-404C-B0E5-9D088F59483A"
-	hw.MLB = "FV9902207HVKN2RA1"
-	mustCopyHex(hw.MAC[:], "38f9d36ca832")
-	mustCopyHex(hw.ROM[:], "9f3dfcb227bf")
-	mustCopyHex(hw.SerialEnc[:], "aee8442c6a442d785a228d5304484546fe")
-	mustCopyHex(hw.PlatformUUIDEnc[:], "6318ca2c2abfb2eef4f797b1a85b9631e9")
-	mustCopyHex(hw.RootDiskUUIDEnc[:], "c603ddceb4f311d4689ae968ada5926151")
-	mustCopyHex(hw.ROMEnc[:], "8fff9b448348de204659b8107e693cf459")
-	mustCopyHex(hw.MLBEnc[:], "df8f11fa526a73058cef2fd144cdbbc115")
-	return hw
+func parseEncHexBytes(raw string) ([]byte, bool) {
+	clean := strings.TrimSpace(strings.ReplaceAll(raw, " ", ""))
+	if len(clean) < 2 || len(clean) > 510 || len(clean)%2 != 0 {
+		return nil, false
+	}
+	b, err := hex.DecodeString(clean)
+	if err != nil || len(b) == 0 || len(b) > 0xff {
+		return nil, false
+	}
+	return b, true
 }
 
-func mustCopyHex(dst []byte, hexStr string) {
-	b, _ := hex.DecodeString(hexStr)
-	copy(dst, b)
+func parseAllEncryptedFields(in *nacHardwareJSON) (serialEnc, platEnc, rootEnc, romEnc, mlbEnc []byte, ok bool) {
+	if in == nil {
+		return nil, nil, nil, nil, nil, false
+	}
+	var ok1, ok2, ok3, ok4, ok5 bool
+	serialEnc, ok1 = parseEncHexBytes(in.SerialEncHex)
+	platEnc, ok2 = parseEncHexBytes(in.PlatformUUIDEncHex)
+	rootEnc, ok3 = parseEncHexBytes(in.RootDiskUUIDEncHex)
+	romEnc, ok4 = parseEncHexBytes(in.ROMEncHex)
+	mlbEnc, ok5 = parseEncHexBytes(in.MLBEncHex)
+	ok = ok1 && ok2 && ok3 && ok4 && ok5
+	return
+}
+
+func readBoundedTrimmedFile(path string, maxBytes int64) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	raw, err := readBounded(f, maxBytes)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(raw)), nil
+}
+
+func resolveOABSCode(reqCode string) (string, error) {
+	if c := strings.TrimSpace(reqCode); c != "" {
+		return c, nil
+	}
+	if path := strings.TrimSpace(os.Getenv("SIDECAR_NAC_OABS_CODE_FILE")); path != "" {
+		loaded, err := readBoundedTrimmedFile(path, 4096)
+		if err != nil {
+			return "", &nacReasonError{Code: "nac_oabs_code_required"}
+		}
+		return loaded, nil
+	}
+	return strings.TrimSpace(os.Getenv("SIDECAR_NAC_OABS_CODE")), nil
+}
+
+func resolveOABSInput(req *nacRequest) (text string, code string, configured bool, err error) {
+	if req != nil {
+		text = strings.TrimSpace(req.OABSExport)
+	}
+	if text == "" {
+		if path := strings.TrimSpace(os.Getenv("SIDECAR_NAC_OABS_FILE")); path != "" {
+			loaded, rErr := readBoundedTrimmedFile(path, 2<<20)
+			if rErr != nil || loaded == "" {
+				return "", "", true, &nacReasonError{Code: "nac_oabs_invalid"}
+			}
+			text = loaded
+		} else {
+			text = strings.TrimSpace(os.Getenv("SIDECAR_NAC_OABS_EXPORT"))
+		}
+	}
+	if text == "" {
+		return "", "", false, nil
+	}
+	reqCode := ""
+	if req != nil {
+		reqCode = req.OABSCode
+	}
+	code, err = resolveOABSCode(reqCode)
+	if err != nil {
+		return "", "", true, err
+	}
+	return text, code, true, nil
+}
+
+func classifyOABSError(err error, codeProvided bool) error {
+	if err == nil {
+		return nil
+	}
+	var reasonErr *nacReasonError
+	if errors.As(err, &reasonErr) {
+		return reasonErr
+	}
+	var pureErr *nacpure.Error
+	if errors.As(err, &pureErr) {
+		if pureErr.Code == "nac_oabs_code_required" {
+			return &nacReasonError{Code: "nac_oabs_code_required"}
+		}
+		return &nacReasonError{Code: "nac_oabs_invalid"}
+	}
+	lower := strings.ToLower(err.Error())
+	if !codeProvided && (strings.Contains(lower, "code_required") || strings.Contains(lower, "activation code")) {
+		return &nacReasonError{Code: "nac_oabs_code_required"}
+	}
+	return &nacReasonError{Code: "nac_oabs_invalid"}
+}
+
+func parseOABSHardware(oabsText, oabsCode string) (resolvedHardware, string, string, error) {
+	exp, err := nacpure.ParseOABS(oabsText, oabsCode)
+	if err != nil {
+		return resolvedHardware{}, "", "", classifyOABSError(err, strings.TrimSpace(oabsCode) != "")
+	}
+	if exp == nil {
+		return resolvedHardware{}, "", "", &nacReasonError{Code: "nac_oabs_invalid"}
+	}
+	hw, err := resolvedHardwareFromPure(&exp.Hardware)
+	if err != nil {
+		return resolvedHardware{}, "", "", err
+	}
+	return hw, strings.TrimSpace(exp.ICloudHelperUA), strings.TrimSpace(exp.MacOSProductVersion), nil
+}
+
+func resolveHardwarePool(req *nacRequest) []nacHardwareJSON {
+	if req != nil && len(req.HardwarePool) > 0 {
+		return req.HardwarePool
+	}
+	var rawPool string
+	if path := strings.TrimSpace(os.Getenv("SIDECAR_NAC_HARDWARE_FILE")); path != "" {
+		if loaded, err := readBoundedTrimmedFile(path, 4<<20); err == nil {
+			rawPool = loaded
+		}
+	}
+	if rawPool == "" {
+		rawPool = strings.TrimSpace(os.Getenv("SIDECAR_NAC_HARDWARE_JSON"))
+	}
+	if rawPool == "" {
+		return nil
+	}
+	var list []nacHardwareJSON
+	if strings.HasPrefix(rawPool, "[") {
+		_ = json.Unmarshal([]byte(rawPool), &list)
+	} else {
+		var single nacHardwareJSON
+		if err := json.Unmarshal([]byte(rawPool), &single); err == nil {
+			list = []nacHardwareJSON{single}
+		}
+	}
+	return list
 }
 
 func loadXNUEncryptor(libPath string) (func([]byte) ([17]byte, error), func(), bool) {
@@ -1141,39 +1635,7 @@ func selectConfiguredIntelHardware(seed string, in *nacHardwareJSON) *nacHardwar
 	return nil
 }
 
-func buildHardware(accountKey string, in *nacHardwareJSON, xnuPath string) (resolvedHardware, error) {
-	var release func()
-	defer func() {
-		if release != nil {
-			release()
-		}
-	}()
-	return buildHardwareWithEncryptor(accountKey, in, func() (func([]byte) ([17]byte, error), bool) {
-		enc, closeLibrary, ok := loadXNUEncryptor(xnuPath)
-		release = closeLibrary
-		return enc, ok
-	})
-}
-
-func buildHardwareWithEncryptor(accountKey string, in *nacHardwareJSON, loadEnc func() (func([]byte) ([17]byte, error), bool)) (resolvedHardware, error) {
-	seed := strings.TrimSpace(accountKey)
-	if seed == "" {
-		seed = "default-account"
-	}
-
-	chosen := selectConfiguredIntelHardware(seed, in)
-	if chosen == nil {
-		if allowSharedHardwareFallback() || os.Getenv("SIDECAR_ALLOW_UNSAFE_BASELINE_FALLBACK") == "1" {
-			return fallbackBaselineHardware(), nil
-		}
-		return resolvedHardware{}, errors.New("NAC_HARDWARE_REQUIRED: refusing shared hardware pool and baseline fallback")
-	}
-
-	encFn, ok := loadEnc()
-	if !ok || encFn == nil {
-		return resolvedHardware{}, errors.New("NAC_XNU_ENCRYPT_UNAVAILABLE: libxnu_io_enc.so unavailable")
-	}
-
+func buildIntelHardwareBase(seed string, chosen *nacHardwareJSON) (resolvedHardware, [16]byte, [16]byte) {
 	var hw resolvedHardware
 	hw.ProductName = "MacBookAir8,1"
 	hw.BoardID = "Mac-827FAC58A8FDFA22"
@@ -1211,13 +1673,23 @@ func buildHardwareWithEncryptor(accountKey string, in *nacHardwareJSON, loadEnc 
 	}
 
 	var platBytes, rootBytes [16]byte
-	if idVer >= 2 {
+	if parsedBytes, parsedStr, err := parseUUID16(chosen.PlatformUUID); err == nil {
+		platBytes = parsedBytes
+		hw.PlatformUUID = parsedStr
+	} else if idVer >= 2 {
 		platBytes, hw.PlatformUUID = uuidV5(devBytes, "icloud-mail-platform-v2")
-		rootBytes, hw.RootDiskUUID = uuidV5(devBytes, "icloud-mail-root-v2")
 	} else {
 		platBytes = devBytes
-		rootBytes = devBytes
 		hw.PlatformUUID = devStr
+	}
+
+	if parsedBytes, parsedStr, err := parseUUID16(chosen.RootDiskUUID); err == nil {
+		rootBytes = parsedBytes
+		hw.RootDiskUUID = parsedStr
+	} else if idVer >= 2 {
+		rootBytes, hw.RootDiskUUID = uuidV5(devBytes, "icloud-mail-root-v2")
+	} else {
+		rootBytes = devBytes
 		hw.RootDiskUUID = devStr
 	}
 
@@ -1235,12 +1707,13 @@ func buildHardwareWithEncryptor(accountKey string, in *nacHardwareJSON, loadEnc 
 		hw.MAC[0] = (hw.MAC[0] & 0xfe) | 0x02
 	}
 
-	if b, err := hex.DecodeString(strings.ReplaceAll(rawROM, ":", "")); err == nil && len(b) == 6 {
-		copy(hw.ROM[:], b)
+	if b, err := hex.DecodeString(strings.ReplaceAll(rawROM, ":", "")); err == nil && len(b) > 0 && len(b) <= 0xff {
+		hw.ROM = b
 	} else if idVer >= 3 {
-		hw.ROM = deriveDeterministicROM(devStr, hw.Serial, hw.MAC)
+		rom6 := deriveDeterministicROM(devStr, hw.Serial, hw.MAC)
+		hw.ROM = append([]byte(nil), rom6[:]...)
 	} else {
-		hw.ROM = hw.MAC
+		hw.ROM = append([]byte(nil), hw.MAC[:]...)
 	}
 
 	if len(rawMLB) == 17 {
@@ -1248,24 +1721,231 @@ func buildHardwareWithEncryptor(accountKey string, in *nacHardwareJSON, loadEnc 
 	} else {
 		hw.MLB = deriveOpenCoreMLB(hw.ProductName, hw.Serial)
 	}
+	return hw, platBytes, rootBytes
+}
 
-	var err error
-	if hw.SerialEnc, err = encFn([]byte(hw.Serial)); err != nil {
-		return resolvedHardware{}, fmt.Errorf("NAC_XNU_ENCRYPT_FAILED: serial: %w", err)
+func encryptIntelHardwareWithXNU(hw resolvedHardware, platBytes, rootBytes [16]byte, encFn func([]byte) ([17]byte, error)) (resolvedHardware, error) {
+	if encFn == nil {
+		return resolvedHardware{}, &nacReasonError{Code: "nac_hardware_enc_unavailable"}
 	}
-	if hw.PlatformUUIDEnc, err = encFn(platBytes[:]); err != nil {
-		return resolvedHardware{}, fmt.Errorf("NAC_XNU_ENCRYPT_FAILED: platform_uuid: %w", err)
+	enc, err := encFn([]byte(hw.Serial))
+	if err != nil {
+		return resolvedHardware{}, &nacReasonError{Code: "nac_xnu_encrypt_failed"}
 	}
-	if hw.RootDiskUUIDEnc, err = encFn(rootBytes[:]); err != nil {
-		return resolvedHardware{}, fmt.Errorf("NAC_XNU_ENCRYPT_FAILED: root_disk_uuid: %w", err)
+	hw.SerialEnc = append([]byte(nil), enc[:]...)
+
+	if enc, err = encFn(platBytes[:]); err != nil {
+		return resolvedHardware{}, &nacReasonError{Code: "nac_xnu_encrypt_failed"}
 	}
-	if hw.ROMEnc, err = encFn(hw.ROM[:]); err != nil {
-		return resolvedHardware{}, fmt.Errorf("NAC_XNU_ENCRYPT_FAILED: rom: %w", err)
+	hw.PlatformUUIDEnc = append([]byte(nil), enc[:]...)
+
+	if enc, err = encFn(rootBytes[:]); err != nil {
+		return resolvedHardware{}, &nacReasonError{Code: "nac_xnu_encrypt_failed"}
 	}
-	if hw.MLBEnc, err = encFn([]byte(hw.MLB)); err != nil {
-		return resolvedHardware{}, fmt.Errorf("NAC_XNU_ENCRYPT_FAILED: mlb: %w", err)
+	hw.RootDiskUUIDEnc = append([]byte(nil), enc[:]...)
+
+	if enc, err = encFn(hw.ROM); err != nil {
+		return resolvedHardware{}, &nacReasonError{Code: "nac_xnu_encrypt_failed"}
 	}
+	hw.ROMEnc = append([]byte(nil), enc[:]...)
+
+	if enc, err = encFn([]byte(hw.MLB)); err != nil {
+		return resolvedHardware{}, &nacReasonError{Code: "nac_xnu_encrypt_failed"}
+	}
+	hw.MLBEnc = append([]byte(nil), enc[:]...)
 	return hw, nil
+}
+
+func resolveHardwareForRequest(req *nacRequest, loadEnc func() (func([]byte) ([17]byte, error), bool)) (resolvedHardwareResult, error) {
+	seed := "default-account"
+	if req != nil {
+		if s := strings.TrimSpace(req.AccountKey); s != "" {
+			seed = s
+		}
+	}
+
+	var encLoaded bool
+	var encFn func([]byte) ([17]byte, error)
+	var encOK bool
+	getEnc := func() (func([]byte) ([17]byte, error), bool) {
+		if !encLoaded {
+			encLoaded = true
+			if loadEnc != nil {
+				encFn, encOK = loadEnc()
+			}
+		}
+		return encFn, encOK && encFn != nil
+	}
+
+	// Priority 1 & 2: Complete per-account Intel hardware with either embedded 5 *_enc_hex
+	// or a live local libxnu_io_enc.so encryptor. If neither is available, do NOT block
+	// explicit OABS configured in Priority 3.
+	if req != nil && hasCompleteIntelHardware(req.Hardware) {
+		if sEnc, pEnc, rEnc, romEnc, mEnc, ok := parseAllEncryptedFields(req.Hardware); ok {
+			hw, _, _ := buildIntelHardwareBase(seed, req.Hardware)
+			hw.SerialEnc = sEnc
+			hw.PlatformUUIDEnc = pEnc
+			hw.RootDiskUUIDEnc = rEnc
+			hw.ROMEnc = romEnc
+			hw.MLBEnc = mEnc
+			return resolvedHardwareResult{
+				Hardware: hw,
+				Source:   "account_xnu",
+			}, nil
+		}
+		if fn, ok := getEnc(); ok {
+			hw, platBytes, rootBytes := buildIntelHardwareBase(seed, req.Hardware)
+			hw, err := encryptIntelHardwareWithXNU(hw, platBytes, rootBytes, fn)
+			if err != nil {
+				return resolvedHardwareResult{}, err
+			}
+			return resolvedHardwareResult{
+				Hardware: hw,
+				Source:   "account_xnu",
+			}, nil
+		}
+	}
+
+	// Priority 3: Explicit real-Mac OABS export (stdin > file > env).
+	oabsText, oabsCode, hasOABS, oabsErr := resolveOABSInput(req)
+	if oabsErr != nil {
+		return resolvedHardwareResult{}, oabsErr
+	}
+	if hasOABS {
+		hw, ua, osVer, err := parseOABSHardware(oabsText, oabsCode)
+		if err != nil {
+			return resolvedHardwareResult{}, err
+		}
+		return resolvedHardwareResult{
+			Hardware:      hw,
+			Source:        "oabs_export",
+			OABSUserAgent: ua,
+			OABSOSVersion: osVer,
+		}, nil
+	}
+
+	// Priority 4: Shared hardware pool (ONLY when NAC_ALLOW_SHARED_HARDWARE_FALLBACK=1).
+	if allowSharedHardwareFallback() {
+		pool := resolveHardwarePool(req)
+		if len(pool) > 0 {
+			type poolCandidate struct {
+				fromOABS bool
+				oabsRes  resolvedHardwareResult
+				item     nacHardwareJSON
+				hasEnc   bool
+				sEnc     []byte
+				pEnc     []byte
+				rEnc     []byte
+				romEnc   []byte
+				mEnc     []byte
+			}
+			var fallbackCode string
+			if req != nil {
+				fallbackCode, _ = resolveOABSCode(req.OABSCode)
+			} else {
+				fallbackCode, _ = resolveOABSCode("")
+			}
+			var candidates []poolCandidate
+			for _, rawItem := range pool {
+				item := rawItem
+				if strings.TrimSpace(item.OABSExport) != "" {
+					code := strings.TrimSpace(item.OABSCode)
+					if code == "" {
+						code = fallbackCode
+					}
+					if hw, ua, osVer, err := parseOABSHardware(item.OABSExport, code); err == nil {
+						candidates = append(candidates, poolCandidate{
+							fromOABS: true,
+							oabsRes: resolvedHardwareResult{
+								Hardware:      hw,
+								Source:        "shared_pool",
+								OABSUserAgent: ua,
+								OABSOSVersion: osVer,
+							},
+						})
+					}
+					continue
+				}
+				if !hasCompleteIntelHardware(&item) {
+					continue
+				}
+				if sEnc, pEnc, rEnc, romEnc, mEnc, ok := parseAllEncryptedFields(&item); ok {
+					candidates = append(candidates, poolCandidate{
+						item:   item,
+						hasEnc: true,
+						sEnc:   sEnc,
+						pEnc:   pEnc,
+						rEnc:   rEnc,
+						romEnc: romEnc,
+						mEnc:   mEnc,
+					})
+					continue
+				}
+				if _, ok := getEnc(); ok {
+					candidates = append(candidates, poolCandidate{
+						item: item,
+					})
+				}
+			}
+			if len(candidates) > 0 {
+				sum := sha256.Sum256([]byte("nac-pool:" + seed))
+				idx := int(binary.BigEndian.Uint32(sum[:4]) % uint32(len(candidates)))
+				picked := candidates[idx]
+				if picked.fromOABS {
+					return picked.oabsRes, nil
+				}
+				hw, platBytes, rootBytes := buildIntelHardwareBase(seed, &picked.item)
+				if picked.hasEnc {
+					hw.SerialEnc = picked.sEnc
+					hw.PlatformUUIDEnc = picked.pEnc
+					hw.RootDiskUUIDEnc = picked.rEnc
+					hw.ROMEnc = picked.romEnc
+					hw.MLBEnc = picked.mEnc
+					return resolvedHardwareResult{
+						Hardware: hw,
+						Source:   "shared_pool",
+					}, nil
+				}
+				fn, _ := getEnc()
+				hw, err := encryptIntelHardwareWithXNU(hw, platBytes, rootBytes, fn)
+				if err != nil {
+					return resolvedHardwareResult{}, err
+				}
+				return resolvedHardwareResult{
+					Hardware: hw,
+					Source:   "shared_pool",
+				}, nil
+			}
+		}
+	}
+
+	// Priority 5: Strict fail-closed (no hardcoded real-Mac baseline fallback).
+	return resolvedHardwareResult{}, &nacReasonError{Code: "nac_hardware_enc_unavailable"}
+}
+
+func buildHardware(accountKey string, in *nacHardwareJSON, xnuPath string) (resolvedHardware, error) {
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	return buildHardwareWithEncryptor(accountKey, in, func() (func([]byte) ([17]byte, error), bool) {
+		enc, closeLibrary, ok := loadXNUEncryptor(xnuPath)
+		release = closeLibrary
+		return enc, ok
+	})
+}
+
+func buildHardwareWithEncryptor(accountKey string, in *nacHardwareJSON, loadEnc func() (func([]byte) ([17]byte, error), bool)) (resolvedHardware, error) {
+	res, err := resolveHardwareForRequest(&nacRequest{
+		AccountKey: accountKey,
+		Hardware:   in,
+	}, loadEnc)
+	if err != nil {
+		return resolvedHardware{}, err
+	}
+	return res.Hardware, nil
 }
 
 type cfObjectKind int

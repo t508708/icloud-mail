@@ -17,6 +17,83 @@ import (
 	"icloud-api/internal/store"
 )
 
+func nacMissingGuidanceMessage(nacReason string) string {
+	switch nacReason {
+	case applenative.NACReasonOABSAccountMismatch:
+		return "进程级真机 OABS 硬件导出码已绑定其他账号（原因码：" + nacReason + "）；请通过 SIDECAR_NAC_OABS_ACCOUNT_KEY 指定该账号归属、开启多账号共享开关 NAC_ALLOW_SHARED_HARDWARE_FALLBACK=1，或配置多机 SIDECAR_NAC_HARDWARE_FILE 硬件池"
+	case applenative.NACReasonOABSSharedDisabled:
+		return "进程级真机 OABS 硬件导出码未开启多账号共享开关 NAC_ALLOW_SHARED_HARDWARE_FALLBACK=1（原因码：" + nacReason + "）；请通过 SIDECAR_NAC_OABS_ACCOUNT_KEY 指定账号归属、开启共享开关 NAC_ALLOW_SHARED_HARDWARE_FALLBACK=1，或配置多机 SIDECAR_NAC_HARDWARE_FILE 硬件池"
+	default:
+		reasonText := nacReason
+		if reasonText == "" {
+			reasonText = "nac_unavailable"
+		}
+		return "当前侧车未提供有效 NAC 硬件证明（原因码：" + reasonText + "）；请通过 bash scripts/stage-and-build-sidecar.sh --fetch --build 构建纯 Go NAC 引擎，并导入真机 Mac-Hardware-Info（OABS）导出码"
+	}
+}
+
+func nativeDelegateRejectionMessage(err error) (string, gin.H) {
+	code := applenative.DelegateDiagnosticCode(err)
+	msg := "iCloud 原生令牌交换未通过"
+	details := gin.H{}
+	if code == "" {
+		return msg, details
+	}
+	msg += "（诊断码：" + code + "）"
+	details["diagnostic_code"] = code
+	if detail := applenative.DelegateDiagnosticDetail(err); detail != "" {
+		details["diagnostic_detail"] = detail
+	}
+	upstreamReason := applenative.DelegateUpstreamReason(err)
+	if upstreamReason != "" {
+		details["upstream_reason"] = upstreamReason
+	}
+	hasNAC, nacReason, nacSource := applenative.DelegateNACDiagnostics(err)
+	if hasNAC != nil {
+		details["has_nac"] = *hasNAC
+	}
+	if nacReason != "" {
+		details["nac_reason"] = nacReason
+	}
+	if nacSource != "" {
+		details["nac_source"] = nacSource
+	}
+	switch {
+	case applenative.IsNACRefreshFailedDelegateError(err):
+		if nacReason == applenative.NACReasonOABSAccountMismatch || nacReason == applenative.NACReasonOABSSharedDisabled {
+			msg = "条款确认后重新签发 NAC 硬件证明失败，已终止后续无证明请求（诊断码：" + code + "）；" + nacMissingGuidanceMessage(nacReason)
+		} else {
+			reasonText := nacReason
+			if reasonText == "" {
+				reasonText = "nac_unavailable"
+			}
+			msg = "条款确认后重新签发 NAC 硬件证明失败，已终止后续无证明请求（诊断码：" + code + "，原因码：" + reasonText + "）；请检查侧车 NAC 引擎及真机 OABS 硬件配置后重试"
+		}
+	case applenative.IsInvalidMacIdentityDelegateError(err):
+		msg = "Apple 返回 invalid_mac_identity / 3005（诊断码：" + code + "）"
+		if hasNAC == nil {
+			msg += "，本次 NAC 携带状态未知"
+		} else if !*hasNAC {
+			msg += "，" + nacMissingGuidanceMessage(nacReason)
+		} else {
+			source := nacSource
+			if source == "" {
+				source = "unknown"
+			}
+			msg += "，本次已携带 NAC 证明（nac_source=" + source + "），但上游仍拒绝设备身份；请检查所用真机 OABS 硬件导出码的完整性或有效性"
+		}
+	case strings.Contains(code, "ICLOUD_UNSUPPORTED_DEVICE"):
+		if upstreamReason == "device_account_limit" {
+			msg = "Apple 明确返回 device_account_limit，该设备免费 iCloud 激活配额已满（诊断码：" + code + "）；请使用仍有激活配额的真机设备"
+		} else {
+			msg = "Apple 返回设备不受支持（诊断码：" + code + "），可能与硬件资格、设备激活配额或未提供有效真机 OABS 有关"
+		}
+	case hasNAC != nil && !*hasNAC && (nacReason == applenative.NACReasonOABSAccountMismatch || nacReason == applenative.NACReasonOABSSharedDisabled):
+		msg += "；" + nacMissingGuidanceMessage(nacReason)
+	}
+	return msg, details
+}
+
 func (s *Server) adminFamilyAccount(c *gin.Context) (int64, bool) {
 	return s.adminICloudAccount(c, false)
 }
@@ -911,20 +988,8 @@ func (s *Server) writeAppleOperationError(c *gin.Context, scope string, err erro
 		writeAdminAPIError(c, http.StatusBadGateway, "ANISETTE_UNAVAILABLE", "Anisette 服务暂不可用，请稍后重试")
 	case errors.Is(err, applenative.ErrDelegateRejected):
 		s.logAdminUpstreamError(c, scope, http.StatusConflict, "NATIVE_DELEGATE_REJECTED", err)
-		if code := applenative.DelegateDiagnosticCode(err); code != "" {
-			msg := "iCloud 原生令牌交换未通过（诊断码：" + code + "）"
-			if code == "DELEGATE_HTTP_409_ICLOUD_UNSUPPORTED_DEVICE" || code == "DELEGATE_ERR_ICLOUD_UNSUPPORTED_DEVICE" {
-				msg = "该 Apple ID 尚未激活原生 iCloud，且当前设备五码已达 Apple 单机 3 账号免费激活上限或不在出厂白名单中；请先在真机登录激活 iCloud，或在设备侧车配置可用真机五码池后重试"
-			}
-			details := gin.H{"diagnostic_code": code}
-			if detail := applenative.DelegateDiagnosticDetail(err); detail != "" {
-				details["diagnostic_detail"] = detail
-			}
-			writeAdminAPIErrorDetails(c, http.StatusConflict, "NATIVE_DELEGATE_REJECTED",
-				msg, details)
-			return
-		}
-		writeAdminAPIError(c, http.StatusConflict, "NATIVE_DELEGATE_REJECTED", "iCloud 原生令牌交换未通过")
+		msg, details := nativeDelegateRejectionMessage(err)
+		writeAdminAPIErrorDetails(c, http.StatusConflict, "NATIVE_DELEGATE_REJECTED", msg, details)
 	case errors.Is(err, applenative.ErrAppTokenMissing):
 		s.logAdminUpstreamError(c, scope, http.StatusBadGateway, "APPLE_APP_TOKEN_MISSING", err)
 		writeAdminAPIError(c, http.StatusBadGateway, "APPLE_APP_TOKEN_MISSING", "Apple 未返回所需的原生服务令牌")

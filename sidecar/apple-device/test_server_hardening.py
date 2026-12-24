@@ -919,5 +919,751 @@ class CustomSidecarBuildEnvTest(unittest.TestCase):
         )
 
 
+class NacDualEngineAndHardeningTest(unittest.TestCase):
+    def setUp(self):
+        server._PROCESS_OABS_OWNERS.clear()
+        self.addCleanup(server._PROCESS_OABS_OWNERS.clear)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.helper = pathlib.Path(self.tmp.name) / "nac-signer"
+        self.helper.write_text("#!/bin/sh\n")
+        self.helper.chmod(0o755)
+        self.native_bin = pathlib.Path(self.tmp.name) / "IMDAppleServices"
+        self.native_bin.write_bytes(b"fake-macho")
+
+    def _clean_nac_env(self, overrides: dict[str, str]):
+        base = {
+            "SIDECAR_NAC_HELPER_BIN": str(self.helper),
+            "SIDECAR_NAC_BINARY_PATH": "",
+            "SIDECAR_NAC_MODE": "",
+            "SIDECAR_NAC_ENGINE": "",
+            "SIDECAR_NAC_OABS_FILE": "",
+            "SIDECAR_NAC_OABS_EXPORT": "",
+            "SIDECAR_NAC_OABS_CODE_FILE": "",
+            "SIDECAR_NAC_OABS_CODE": "",
+            "SIDECAR_NAC_OABS_ACCOUNT_KEY": "",
+            "SIDECAR_NAC_HARDWARE_FILE": "",
+            "SIDECAR_NAC_HARDWARE_JSON": "",
+            "SIDECAR_NAC_XNU_LIB_PATH": "",
+            "NAC_ALLOW_SHARED_HARDWARE_FALLBACK": "",
+        }
+        base.update(overrides)
+        return mock.patch.dict(os.environ, base, clear=False)
+
+    def test_pure_mode_ignores_missing_binary_path_and_forwards_metadata(self):
+        captured: list[tuple[list[str], dict, dict]] = []
+
+        def fake_run(cmd, input=None, env=None, **kw):
+            captured.append((list(cmd), json.loads(input), dict(env)))
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({
+                    "available": True,
+                    "engine": "pure",
+                    "hardware_source": "oabs_export",
+                    "validation_b64": base64.b64encode(b"\x01" * 517).decode("ascii"),
+                    "product_name": "MacBookPro16,2",
+                    "board_id": "Mac-5F9802EFE386AA28",
+                    "os_build": "23G93",
+                    "serial_number": "C02TEST1JHCC",
+                    "platform_uuid": "11111111-2222-3333-4444-555555555555",
+                }) + "\n",
+                stderr="",
+            )
+
+        for mode_env in (
+            {"SIDECAR_NAC_BINARY_PATH": "/nonexistent/IMDAppleServices"},  # default pure
+            {"SIDECAR_NAC_MODE": "pure", "SIDECAR_NAC_BINARY_PATH": "/nonexistent/IMDAppleServices"},
+            {"SIDECAR_NAC_ENGINE": "pure", "SIDECAR_NAC_BINARY_PATH": "/nonexistent/IMDAppleServices"},
+        ):
+            captured.clear()
+            with self._clean_nac_env(mode_env), mock.patch.object(server.subprocess, "run", side_effect=fake_run):
+                res = server.generate_account_nac("acct-pure", {})
+            self.assertTrue(res["available"])
+            self.assertEqual(res["engine"], "pure")
+            self.assertEqual(res["hardware_source"], "oabs_export")
+            self.assertEqual(res["platform_uuid"], "11111111-2222-3333-4444-555555555555")
+            self.assertEqual(len(captured), 1)
+            cmd, payload, env = captured[0]
+            self.assertEqual(cmd, [str(self.helper)])
+            self.assertEqual(payload["nac_mode"], "pure")
+            self.assertEqual(payload["binary_path"], "")
+            self.assertEqual(env["SIDECAR_NAC_MODE"], "pure")
+            self.assertNotIn("NAC_BINARY_PATH", env)
+
+    def test_native_and_legacy_never_fallback_silently_when_asset_missing(self):
+        for env_overrides in (
+            {"SIDECAR_NAC_MODE": "native", "SIDECAR_NAC_BINARY_PATH": ""},
+            {"SIDECAR_NAC_MODE": "native", "SIDECAR_NAC_BINARY_PATH": "/missing/IMDAppleServices"},
+            {"SIDECAR_NAC_MODE": "legacy", "SIDECAR_NAC_BINARY_PATH": "/missing/IMDAppleServices"},
+            {"SIDECAR_NAC_ENGINE": "legacy", "SIDECAR_NAC_BINARY_PATH": ""},
+        ):
+            with self._clean_nac_env(env_overrides), \
+                    mock.patch.object(server.subprocess, "run", side_effect=AssertionError("must not run")):
+                res = server.generate_account_nac("acct-native-miss", {})
+            self.assertEqual(res, {"available": False, "reason": "nac_asset_not_mounted", "engine": "native"})
+
+        # Invalid mode fails closed without running helper.
+        with self._clean_nac_env({"SIDECAR_NAC_MODE": "bogus"}), \
+                mock.patch.object(server.subprocess, "run", side_effect=AssertionError("must not run")):
+            res = server.generate_account_nac("acct-invalid-mode", {})
+        self.assertEqual(res, {"available": False, "reason": "nac_mode_invalid"})
+
+        # Native mode with asset mounted calls helper once; failure raises without falling back to pure.
+        calls = 0
+
+        def fail_native(cmd, input=None, env=None, **kw):
+            nonlocal calls
+            calls += 1
+            payload = json.loads(input)
+            self.assertEqual(payload["nac_mode"], "native")
+            self.assertEqual(payload["binary_path"], str(self.native_bin))
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="nac_native_sign_failed\n")
+
+        with self._clean_nac_env({"SIDECAR_NAC_MODE": "native", "SIDECAR_NAC_BINARY_PATH": str(self.native_bin)}), \
+                mock.patch.object(server.subprocess, "run", side_effect=fail_native):
+            with self.assertRaises(RuntimeError) as cm:
+                server.generate_account_nac("acct-native-fail", {})
+        self.assertEqual(calls, 1)
+        self.assertIn("nac_native_sign_failed", str(cm.exception))
+
+    def test_auto_mode_switches_by_binary_existence(self):
+        seen_modes: list[tuple[str, str]] = []
+
+        def fake_run(cmd, input=None, env=None, **kw):
+            payload = json.loads(input)
+            seen_modes.append((payload["nac_mode"], payload["binary_path"]))
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({
+                    "available": True,
+                    "engine": payload["nac_mode"],
+                    "hardware_source": "oabs_export",
+                    "validation_b64": base64.b64encode(b"\x02" * 517).decode("ascii"),
+                }) + "\n",
+                stderr="",
+            )
+
+        with self._clean_nac_env({"SIDECAR_NAC_MODE": "auto", "SIDECAR_NAC_BINARY_PATH": "/missing/IMD"}), \
+                mock.patch.object(server.subprocess, "run", side_effect=fake_run):
+            res_pure = server.generate_account_nac("acct-auto-pure", {})
+        self.assertTrue(res_pure["available"])
+        self.assertEqual(res_pure["engine"], "pure")
+
+        with self._clean_nac_env({"SIDECAR_NAC_MODE": "auto", "SIDECAR_NAC_BINARY_PATH": str(self.native_bin)}), \
+                mock.patch.object(server.subprocess, "run", side_effect=fake_run):
+            res_native = server.generate_account_nac("acct-auto-native", {})
+        self.assertTrue(res_native["available"])
+        self.assertEqual(res_native["engine"], "native")
+        self.assertEqual(seen_modes, [("pure", ""), ("native", str(self.native_bin))])
+
+    def test_sensitive_oabs_code_and_pool_only_via_stdin_never_env_or_argv(self):
+        oabs_secret = "OABS_SUPER_SECRET_EXPORT_BLOB_1234567890"
+        code_secret = "ABCD-9876-EFGH-5432"
+        pool_secret = json.dumps([{"serial_number": "C02POOL99999", "mlb": "C02901100J9L12345"}])
+
+        oabs_file = pathlib.Path(self.tmp.name) / "oabs.txt"
+        code_file = pathlib.Path(self.tmp.name) / "code.txt"
+        pool_file = pathlib.Path(self.tmp.name) / "pool.json"
+        oabs_file.write_text("OABS_FILE_OVERRIDE_BLOB_9999999999\n", encoding="utf-8")
+        code_file.write_text("FILE-1111-CODE-2222\n", encoding="utf-8")
+        pool_file.write_text(json.dumps({"serial_number": "C02FILE88888", "mlb": "C02901100J9L54321"}), encoding="utf-8")
+
+        captured: list[tuple[list[str], dict, dict]] = []
+
+        def fake_run(cmd, input=None, env=None, **kw):
+            captured.append((list(cmd), json.loads(input), dict(env)))
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout='{"available": false, "reason": "nac_oabs_invalid", "engine": "pure"}\n', stderr=""
+            )
+
+        forbidden_env_keys = (
+            "SIDECAR_NAC_OABS_EXPORT",
+            "SIDECAR_NAC_OABS_CODE",
+            "SIDECAR_NAC_OABS_ACCOUNT_KEY",
+            "SIDECAR_NAC_HARDWARE_JSON",
+            "SIDECAR_NAC_OABS_FILE",
+            "SIDECAR_NAC_OABS_CODE_FILE",
+            "SIDECAR_NAC_HARDWARE_FILE",
+            "SIDECAR_TOKEN",
+        )
+
+        # Case 1: env sources
+        with self._clean_nac_env({
+            "SIDECAR_NAC_MODE": "pure",
+            "SIDECAR_NAC_OABS_EXPORT": oabs_secret,
+            "SIDECAR_NAC_OABS_CODE": code_secret,
+            "SIDECAR_NAC_OABS_ACCOUNT_KEY": "acct-stdin-env",
+            "SIDECAR_NAC_HARDWARE_JSON": pool_secret,
+            "SIDECAR_NAC_XNU_LIB_PATH": "/app/nac-cache/libxnu_io_enc.so",
+            "NAC_ALLOW_SHARED_HARDWARE_FALLBACK": "1",
+            "SIDECAR_TOKEN": "top-secret-token-value-123456",
+        }), mock.patch.object(server.subprocess, "run", side_effect=fake_run):
+            worker_env = server.build_worker_env(with_fence=False)
+            for k in forbidden_env_keys:
+                self.assertNotIn(k, worker_env)
+            self.assertEqual(worker_env.get("SIDECAR_NAC_MODE"), "pure")
+            self.assertEqual(worker_env.get("NAC_ALLOW_SHARED_HARDWARE_FALLBACK"), "1")
+            server.generate_account_nac("acct-stdin-env", {})
+
+        cmd1, payload1, env1 = captured[-1]
+        self.assertEqual(cmd1, [str(self.helper)])
+        self.assertEqual(payload1["oabs_export"], oabs_secret)
+        self.assertEqual(payload1["oabs_code"], code_secret)
+        self.assertEqual(payload1["hardware_pool"], [{"serial_number": "C02POOL99999", "mlb": "C02901100J9L12345"}])
+        for k in forbidden_env_keys:
+            self.assertNotIn(k, env1)
+        env1_joined = "\n".join(f"{k}={v}" for k, v in env1.items())
+        for needle in (oabs_secret, code_secret, "C02POOL99999", "top-secret-token-value-123456"):
+            self.assertNotIn(needle, env1_joined)
+
+        # Case 2: *_FILE overrides env and still stays stdin-only
+        with self._clean_nac_env({
+            "SIDECAR_NAC_MODE": "pure",
+            "SIDECAR_NAC_OABS_FILE": str(oabs_file),
+            "SIDECAR_NAC_OABS_EXPORT": oabs_secret,
+            "SIDECAR_NAC_OABS_CODE_FILE": str(code_file),
+            "SIDECAR_NAC_OABS_CODE": code_secret,
+            "SIDECAR_NAC_HARDWARE_FILE": str(pool_file),
+            "SIDECAR_NAC_HARDWARE_JSON": pool_secret,
+        }), mock.patch.object(server.subprocess, "run", side_effect=fake_run):
+            server.generate_account_nac("acct-stdin-file", {})
+
+        _cmd2, payload2, env2 = captured[-1]
+        self.assertEqual(payload2["oabs_export"], "OABS_FILE_OVERRIDE_BLOB_9999999999")
+        self.assertEqual(payload2["oabs_code"], "FILE-1111-CODE-2222")
+        self.assertEqual(payload2["hardware_pool"], [{"serial_number": "C02FILE88888", "mlb": "C02901100J9L54321"}])
+        for k in forbidden_env_keys:
+            self.assertNotIn(k, env2)
+
+    def test_unavailable_reasons_return_200_and_stderr_is_redacted(self):
+        # Structured unavailable reasons via stdout (rc=0) or stderr (rc=1) map cleanly to available=False.
+        for code in (
+            "nac_hardware_enc_unavailable",
+            "nac_oabs_code_required",
+            "nac_oabs_invalid",
+            "nac_asset_not_mounted",
+        ):
+            proc_zero = subprocess.CompletedProcess(
+                [str(self.helper)],
+                0,
+                stdout=json.dumps({"available": False, "reason": code, "engine": "pure"}) + "\n",
+                stderr="",
+            )
+            with self._clean_nac_env({"SIDECAR_NAC_MODE": "pure"}), \
+                    mock.patch.object(server.subprocess, "run", return_value=proc_zero):
+                res = server.generate_account_nac("acct-unavail", {})
+            self.assertEqual(res, {"available": False, "reason": code, "engine": "pure"})
+
+            proc_nz = subprocess.CompletedProcess([str(self.helper)], 1, stdout="", stderr=code + "\n")
+            with self._clean_nac_env({"SIDECAR_NAC_MODE": "pure"}), \
+                    mock.patch.object(server.subprocess, "run", return_value=proc_nz):
+                res_nz = server.generate_account_nac("acct-unavail-nz", {})
+            self.assertEqual(res_nz, {"available": False, "reason": code, "engine": "pure"})
+
+        # Sensitive stderr tokens must be stripped before raising / sending 502.
+        leaky_stderr = (
+            "nac_cert_fetch_failed OABS:YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo= "
+            "activation_code=ABCD-1234-EFGH-5678 serial=C02ZQ123MD6R "
+            "mlb=C02901100J9L12345 11111111-2222-3333-4444-555555555555 "
+            "socks5h://proxyuser:proxypass@198.51.100.9:1080 /secret/oabs.txt"
+        )
+        proc_fail = subprocess.CompletedProcess([str(self.helper)], 1, stdout="", stderr=leaky_stderr)
+        with self._clean_nac_env({"SIDECAR_NAC_MODE": "pure"}), \
+                mock.patch.object(server.subprocess, "run", return_value=proc_fail):
+            with self.assertRaises(RuntimeError) as cm:
+                server.generate_account_nac("acct-redact", {})
+        msg = str(cm.exception)
+        self.assertIn("nac_cert_fetch_failed", msg)
+        for sensitive in (
+            "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=",
+            "ABCD-1234-EFGH-5678",
+            "C02ZQ123MD6R",
+            "C02901100J9L12345",
+            "11111111-2222-3333-4444-555555555555",
+            "proxyuser:proxypass",
+            "/secret/oabs.txt",
+        ):
+            self.assertNotIn(sensitive, msg)
+
+        # Whitelisted codes up to 28 chars must survive sanitization intact; non-whitelisted text collapses to nac_helper_failed.
+        self.assertEqual(server._sanitize_nac_stderr("nac_hardware_enc_unavailable"), "nac_hardware_enc_unavailable")
+        self.assertEqual(server._sanitize_nac_stderr("err: nac_hardware_enc_unavailable"), "nac_hardware_enc_unavailable")
+        self.assertEqual(server._sanitize_nac_stderr("nac_stdin_too_large"), "nac_stdin_too_large")
+        self.assertEqual(server._sanitize_nac_stderr("/mac.oabs"), "nac_helper_failed")
+        self.assertEqual(server._sanitize_nac_stderr("shortpass123"), "nac_helper_failed")
+        self.assertEqual(server._sanitize_nac_stderr("open /mac.oabs failed: mysecret123"), "nac_helper_failed")
+
+    def test_healthz_exposes_only_safe_nac_mode_and_ready_booleans(self):
+        srv = server.BoundedThreadingHTTPServer(("127.0.0.1", 0), server.Handler, max_workers=2)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+
+        def fetch_healthz() -> dict:
+            s = socket.create_connection(srv.server_address, timeout=5)
+            try:
+                s.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                chunks = []
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
+                _, _, body = raw.partition(b"\r\n\r\n")
+                return json.loads(body.decode("utf-8"))
+            finally:
+                s.close()
+
+        oabs_file = pathlib.Path(self.tmp.name) / "secret-oabs.txt"
+        oabs_file.write_text("OABS_SECRET_TEXT\n", encoding="utf-8")
+
+        cases = (
+            (
+                {
+                    "SIDECAR_NAC_MODE": "pure",
+                    "SIDECAR_NAC_BINARY_PATH": "/missing/IMDAppleServices",
+                    "SIDECAR_NAC_OABS_FILE": str(oabs_file),
+                },
+                "pure",
+                True,
+            ),
+            (
+                {
+                    "SIDECAR_NAC_MODE": "pure",
+                    "SIDECAR_NAC_OABS_FILE": "/missing/secret-oabs.txt",
+                },
+                "pure",
+                False,
+            ),
+            (
+                {
+                    "SIDECAR_NAC_MODE": "native",
+                    "SIDECAR_NAC_BINARY_PATH": "/missing/IMDAppleServices",
+                },
+                "native",
+                False,
+            ),
+            (
+                {
+                    "SIDECAR_NAC_MODE": "legacy",
+                    "SIDECAR_NAC_BINARY_PATH": str(self.native_bin),
+                },
+                "native",
+                True,
+            ),
+            (
+                {
+                    "SIDECAR_NAC_MODE": "auto",
+                    "SIDECAR_NAC_BINARY_PATH": "/missing/IMDAppleServices",
+                },
+                "auto",
+                True,
+            ),
+            (
+                {
+                    "SIDECAR_NAC_MODE": "unknown_mode",
+                },
+                "invalid",
+                False,
+            ),
+        )
+
+        for env_overrides, want_mode, want_ready in cases:
+            with self.subTest(env=env_overrides), self._clean_nac_env(env_overrides):
+                data = fetch_healthz()
+                self.assertEqual(data.get("nac_mode"), want_mode)
+                self.assertIs(data.get("nac_ready"), want_ready)
+                serialized = json.dumps(data)
+                for forbidden in (
+                    str(self.helper),
+                    str(self.native_bin),
+                    str(oabs_file),
+                    "OABS_SECRET_TEXT",
+                    "IMDAppleServices",
+                ):
+                    self.assertNotIn(forbidden, serialized)
+
+    def test_http_nac_endpoint_returns_200_unavailable_and_502_redacted(self):
+        srv = server.BoundedThreadingHTTPServer(("127.0.0.1", 0), server.Handler, max_workers=2)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+
+        def post_nac(account_key: str, body: dict) -> tuple[int, dict]:
+            raw_body = json.dumps(body).encode("utf-8")
+            s = socket.create_connection(srv.server_address, timeout=5)
+            try:
+                req = (
+                    f"POST /v1/accounts/{account_key}/nac HTTP/1.1\r\n"
+                    f"Host: localhost\r\n"
+                    f"X-Sidecar-Token: test-shared-token-123456\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(raw_body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii") + raw_body
+                s.sendall(req)
+                chunks = []
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                head, _, payload = b"".join(chunks).partition(b"\r\n\r\n")
+                status = int(head.split(b"\r\n", 1)[0].split()[1])
+                return status, json.loads(payload.decode("utf-8"))
+            finally:
+                s.close()
+
+        with mock.patch.object(server, "SHARED_TOKEN", "test-shared-token-123456"), \
+                self._clean_nac_env({"SIDECAR_NAC_MODE": "pure"}):
+            proc_unavail = subprocess.CompletedProcess(
+                [str(self.helper)],
+                0,
+                stdout='{"available": false, "reason": "nac_oabs_code_required", "engine": "pure"}\n',
+                stderr="",
+            )
+            with mock.patch.object(server.subprocess, "run", return_value=proc_unavail):
+                status, data = post_nac("acct-http-200", {})
+            self.assertEqual(status, 200)
+            self.assertEqual(data, {"available": False, "reason": "nac_oabs_code_required", "engine": "pure"})
+
+            proc_err = subprocess.CompletedProcess(
+                [str(self.helper)],
+                1,
+                stdout="",
+                stderr="nac_cert_fetch_failed OABS:SECRETBLOB12345678901234567890 serial=C02ZQ123MD6R socks5h://u:p@1.2.3.4:1080",
+            )
+            with mock.patch.object(server.subprocess, "run", return_value=proc_err):
+                status, data = post_nac("acct-http-502", {})
+            self.assertEqual(status, 502)
+            self.assertEqual(data["error"], "nac_cert_fetch_failed")
+            self.assertNotIn("SECRETBLOB", data["error"])
+            self.assertNotIn("C02ZQ123MD6R", data["error"])
+            self.assertNotIn("u:p@", data["error"])
+
+            for raw_leak in ("/mac.oabs", "shortpass123"):
+                proc_leak = subprocess.CompletedProcess([str(self.helper)], 1, stdout="", stderr=raw_leak)
+                with mock.patch.object(server.subprocess, "run", return_value=proc_leak):
+                    status, data = post_nac("acct-http-502-strict", {})
+                self.assertEqual(status, 502)
+                self.assertEqual(data, {"error": "nac_helper_failed"})
+                self.assertNotIn(raw_leak, json.dumps(data))
+
+    def test_pure_mode_never_forwards_xnu_lib_path_while_native_does(self):
+        captured: list[tuple[dict, dict]] = []
+
+        def fake_run(cmd, input=None, env=None, **kw):
+            payload = json.loads(input)
+            captured.append((payload, dict(env)))
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({
+                    "available": True,
+                    "engine": payload["nac_mode"],
+                    "hardware_source": "oabs_export" if payload["nac_mode"] == "pure" else "account_xnu",
+                    "validation_b64": base64.b64encode(b"\x03" * 517).decode("ascii"),
+                }) + "\n",
+                stderr="",
+            )
+
+        bare_hw = {
+            "serial_number": "C02BARE00001",
+            "device_id": "11111111-2222-3333-4444-555555555555",
+            "product_name": "MacBookPro16,2",
+            "board_id": "Mac-5F9802EFE386AA28",
+            "os_build": "23G93",
+            "mlb": "C02901100J9L12345",
+        }
+        with self._clean_nac_env({
+            "SIDECAR_NAC_MODE": "pure",
+            "SIDECAR_NAC_XNU_LIB_PATH": "/app/nac-cache/libxnu_io_enc.so",
+            "SIDECAR_NAC_OABS_EXPORT": "OABS_PURE_EXPORT_BLOB",
+        }), mock.patch.object(server.subprocess, "run", side_effect=fake_run):
+            res_pure = server.generate_account_nac("acct-pure-noxnu", {"hardware": bare_hw})
+        self.assertTrue(res_pure["available"])
+        self.assertEqual(res_pure["hardware_source"], "oabs_export")
+        pure_payload, pure_env = captured[-1]
+        self.assertNotIn("xnu_lib_path", pure_payload)
+        self.assertNotIn("SIDECAR_NAC_XNU_LIB_PATH", pure_env)
+        self.assertEqual(pure_payload["oabs_export"], "OABS_PURE_EXPORT_BLOB")
+
+        with self._clean_nac_env({
+            "SIDECAR_NAC_MODE": "native",
+            "SIDECAR_NAC_BINARY_PATH": str(self.native_bin),
+            "SIDECAR_NAC_XNU_LIB_PATH": "/app/nac-cache/libxnu_io_enc.so",
+        }), mock.patch.object(server.subprocess, "run", side_effect=fake_run):
+            res_native = server.generate_account_nac("acct-native-xnu", {"hardware": bare_hw})
+        self.assertTrue(res_native["available"])
+        native_payload, native_env = captured[-1]
+        self.assertEqual(native_payload.get("xnu_lib_path"), "/app/nac-cache/libxnu_io_enc.so")
+        self.assertEqual(native_env.get("SIDECAR_NAC_XNU_LIB_PATH"), "/app/nac-cache/libxnu_io_enc.so")
+
+    def test_nac_stdin_payload_over_5mib_returns_unavailable_without_502(self):
+        oversized_challenge = "A" * (5 * 1024 * 1024 + 1024)
+        with self._clean_nac_env({"SIDECAR_NAC_MODE": "pure"}), \
+                mock.patch.object(server.subprocess, "run", side_effect=AssertionError("must not invoke helper")):
+            res = server.generate_account_nac("acct-oversize", {"challenge_b64": oversized_challenge})
+        self.assertEqual(res, {"available": False, "reason": "nac_oabs_invalid", "engine": "pure"})
+
+    def test_process_oabs_account_binding_and_cross_account_protection(self):
+        valid_b64 = base64.b64encode(b"\x04" * 517).decode("ascii")
+        oabs_blob = "OABS_PROCESS_SHARED_GUARD_BLOB_001"
+        oabs_code = "CODE-1111-2222-3333"
+
+        def mock_nac_helper(cmd, input=None, env=None, **kw):
+            payload = json.loads(input)
+            self.assertNotIn("SIDECAR_NAC_OABS_ACCOUNT_KEY", env)
+            hw = payload.get("hardware") or {}
+            # Simulate Priority 1: per-account hardware with embedded 5 *_enc_hex
+            if hw.get("serial_enc_hex"):
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({
+                        "available": True,
+                        "engine": "pure",
+                        "hardware_source": "account_xnu",
+                        "validation_b64": valid_b64,
+                    }) + "\n",
+                    stderr="",
+                )
+            # Simulate Priority 3: OABS export
+            if payload.get("oabs_export"):
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({
+                        "available": True,
+                        "engine": "pure",
+                        "hardware_source": "oabs_export",
+                        "validation_b64": valid_b64,
+                    }) + "\n",
+                    stderr="",
+                )
+            # Fail closed when neither account hardware nor OABS is present
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({
+                    "available": False,
+                    "engine": "pure",
+                    "reason": "nac_hardware_enc_unavailable",
+                }) + "\n",
+                stderr="",
+            )
+
+        # 1) Single account binds process OABS on first success and reuses it on second call.
+        # 2) Different account is rejected with nac_oabs_shared_disabled when fallback flag is unset.
+        with self._clean_nac_env({
+            "SIDECAR_NAC_MODE": "pure",
+            "SIDECAR_NAC_OABS_EXPORT": oabs_blob,
+            "SIDECAR_NAC_OABS_CODE": oabs_code,
+        }), mock.patch.object(server.subprocess, "run", side_effect=mock_nac_helper):
+            r1 = server.generate_account_nac("account-23", {})
+            self.assertTrue(r1["available"])
+            self.assertEqual(r1["hardware_source"], "oabs_export")
+
+            r2 = server.generate_account_nac("account-23", {})
+            self.assertTrue(r2["available"])
+            self.assertEqual(r2["hardware_source"], "oabs_export")
+
+            r_other = server.generate_account_nac("account-24", {})
+            self.assertEqual(r_other, {"available": False, "reason": "nac_oabs_shared_disabled", "engine": "pure"})
+
+            # 5a) account-24 with its own usable account_xnu hardware is NOT blocked by oabs_blocked_reason.
+            r_own_hw = server.generate_account_nac("account-24", {"hardware": {"serial_enc_hex": "aa" * 17}})
+            self.assertTrue(r_own_hw["available"])
+            self.assertEqual(r_own_hw["hardware_source"], "account_xnu")
+
+        # 3) Explicit NAC_ALLOW_SHARED_HARDWARE_FALLBACK=1 allows second account to share process OABS.
+        with self._clean_nac_env({
+            "SIDECAR_NAC_MODE": "pure",
+            "SIDECAR_NAC_OABS_EXPORT": oabs_blob,
+            "SIDECAR_NAC_OABS_CODE": oabs_code,
+            "NAC_ALLOW_SHARED_HARDWARE_FALLBACK": "1",
+        }), mock.patch.object(server.subprocess, "run", side_effect=mock_nac_helper):
+            r_shared = server.generate_account_nac("account-24", {})
+            self.assertTrue(r_shared["available"])
+            self.assertEqual(r_shared["hardware_source"], "oabs_export")
+
+        # 4) Explicit SIDECAR_NAC_OABS_ACCOUNT_KEY allowlist (single & comma-separated).
+        server._PROCESS_OABS_OWNERS.clear()
+        with self._clean_nac_env({
+            "SIDECAR_NAC_MODE": "pure",
+            "SIDECAR_NAC_OABS_EXPORT": oabs_blob,
+            "SIDECAR_NAC_OABS_CODE": oabs_code,
+            "SIDECAR_NAC_OABS_ACCOUNT_KEY": "account-23, account-25",
+        }), mock.patch.object(server.subprocess, "run", side_effect=mock_nac_helper):
+            self.assertTrue(server.generate_account_nac("account-23", {})["available"])
+            self.assertTrue(server.generate_account_nac("account-25", {})["available"])
+            r_mismatch = server.generate_account_nac("account-24", {})
+            self.assertEqual(r_mismatch, {"available": False, "reason": "nac_oabs_account_mismatch", "engine": "pure"})
+
+            # 5b) account-24 with own account_xnu hardware still succeeds despite allowlist mismatch.
+            r_own_hw2 = server.generate_account_nac("account-24", {"hardware": {"serial_enc_hex": "bb" * 17}})
+            self.assertTrue(r_own_hw2["available"])
+            self.assertEqual(r_own_hw2["hardware_source"], "account_xnu")
+
+        # 6) Concurrent race: ownership is atomically reserved BEFORE delivering oabs_export to subprocess;
+        # only one account ever receives oabs_export in stdin JSON, the other gets nac_oabs_shared_disabled.
+        server._PROCESS_OABS_OWNERS.clear()
+        start_gate = threading.Barrier(2)
+        delivered_oabs_accounts: list[str] = []
+        delivered_lock = threading.Lock()
+        results: dict[str, dict] = {}
+
+        def racing_helper(cmd, input=None, env=None, **kw):
+            payload = json.loads(input)
+            if payload.get("oabs_export"):
+                with delivered_lock:
+                    delivered_oabs_accounts.append(payload["account_key"])
+                time.sleep(0.05)
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({
+                        "available": True,
+                        "engine": "pure",
+                        "hardware_source": "oabs_export",
+                        "validation_b64": valid_b64,
+                    }) + "\n",
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({
+                    "available": False,
+                    "engine": "pure",
+                    "reason": "nac_hardware_enc_unavailable",
+                }) + "\n",
+                stderr="",
+            )
+
+        def run_race(acct: str) -> None:
+            start_gate.wait(timeout=5)
+            results[acct] = server.generate_account_nac(acct, {})
+
+        with self._clean_nac_env({
+            "SIDECAR_NAC_MODE": "pure",
+            "SIDECAR_NAC_OABS_EXPORT": "OABS_CONCURRENT_RACE_BLOB",
+        }), mock.patch.object(server.subprocess, "run", side_effect=racing_helper):
+            t1 = threading.Thread(target=run_race, args=("race-a",))
+            t2 = threading.Thread(target=run_race, args=("race-b",))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+        self.assertEqual(len(delivered_oabs_accounts), 1)
+        winner = delivered_oabs_accounts[0]
+        loser = "race-b" if winner == "race-a" else "race-a"
+        self.assertTrue(results[winner]["available"])
+        self.assertEqual(
+            results[loser],
+            {"available": False, "reason": "nac_oabs_shared_disabled", "engine": "pure"},
+        )
+
+        # 7) If the first reserving account fails or uses its own account_xnu, the reservation is released.
+        server._PROCESS_OABS_OWNERS.clear()
+        with self._clean_nac_env({
+            "SIDECAR_NAC_MODE": "pure",
+            "SIDECAR_NAC_OABS_EXPORT": "OABS_RELEASE_BLOB",
+        }), mock.patch.object(server.subprocess, "run", side_effect=mock_nac_helper):
+            r_xnu = server.generate_account_nac("acct-xnu", {"hardware": {"serial_enc_hex": "cc" * 17}})
+            self.assertTrue(r_xnu["available"])
+            self.assertEqual(r_xnu["hardware_source"], "account_xnu")
+            r_oabs = server.generate_account_nac("acct-real-oabs", {})
+            self.assertTrue(r_oabs["available"])
+            self.assertEqual(r_oabs["hardware_source"], "oabs_export")
+
+        # 8) Same-account concurrent A1 + A2 serialized inside _nac_slot while B races:
+        # A1 fails and releases; then between queued A2 and racing B, ONLY ONE ever receives oabs_export in subprocess.
+        server._PROCESS_OABS_OWNERS.clear()
+        a1_entered = threading.Event()
+        a1_release = threading.Event()
+        second_wave_delivered: list[str] = []
+        second_wave_lock = threading.Lock()
+        a1_done = {"count": 0}
+        wave_results: dict[str, dict] = {}
+
+        def same_acct_race_helper(cmd, input=None, env=None, **kw):
+            payload = json.loads(input)
+            acct = payload["account_key"]
+            has_oabs = bool(payload.get("oabs_export"))
+            if acct == "acct-a" and a1_done["count"] == 0:
+                a1_done["count"] = 1
+                a1_entered.set()
+                a1_release.wait(timeout=5)
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({
+                        "available": False,
+                        "engine": "pure",
+                        "reason": "nac_unavailable",
+                    }) + "\n",
+                    stderr="",
+                )
+            if has_oabs:
+                with second_wave_lock:
+                    second_wave_delivered.append(acct)
+                time.sleep(0.05)
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({
+                        "available": True,
+                        "engine": "pure",
+                        "hardware_source": "oabs_export",
+                        "validation_b64": valid_b64,
+                    }) + "\n",
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({
+                    "available": False,
+                    "engine": "pure",
+                    "reason": "nac_hardware_enc_unavailable",
+                }) + "\n",
+                stderr="",
+            )
+
+        with self._clean_nac_env({
+            "SIDECAR_NAC_MODE": "pure",
+            "SIDECAR_NAC_OABS_EXPORT": "OABS_SAME_ACCOUNT_SERIAL_BLOB",
+        }), mock.patch.object(server.subprocess, "run", side_effect=same_acct_race_helper):
+            t_a1 = threading.Thread(target=lambda: wave_results.setdefault("a1", server.generate_account_nac("acct-a", {})))
+            t_a2 = threading.Thread(target=lambda: wave_results.setdefault("a2", server.generate_account_nac("acct-a", {})))
+            t_b = threading.Thread(target=lambda: wave_results.setdefault("b", server.generate_account_nac("acct-b", {})))
+            t_a1.start()
+            self.assertTrue(a1_entered.wait(timeout=5))
+            # Queue A2 on acct-a's _nac_slot while A1 holds it.
+            t_a2.start()
+            time.sleep(0.03)
+            # Release A1 (fails -> releases reservation), and launch B concurrently.
+            a1_release.set()
+            t_b.start()
+            t_a1.join(timeout=5)
+            t_a2.join(timeout=5)
+            t_b.join(timeout=5)
+
+        self.assertEqual(wave_results["a1"]["available"], False)
+        self.assertEqual(len(second_wave_delivered), 1)
+        winner_acct = second_wave_delivered[0]
+        if winner_acct == "acct-a":
+            self.assertTrue(wave_results["a2"]["available"])
+            self.assertEqual(wave_results["b"], {"available": False, "reason": "nac_oabs_shared_disabled", "engine": "pure"})
+        else:
+            self.assertTrue(wave_results["b"]["available"])
+            self.assertEqual(wave_results["a2"], {"available": False, "reason": "nac_oabs_shared_disabled", "engine": "pure"})
+
+
 if __name__ == "__main__":
     unittest.main()

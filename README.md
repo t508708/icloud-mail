@@ -59,9 +59,11 @@ docker compose up -d --wait
 
 > 如需开启虚拟设备自动验证与满速产号，先运行：
 > `bash scripts/stage-and-build-sidecar.sh --fetch --build`
-> （自动从官方公开上游拉取并逐字节 SHA-256 校验全部 7 个运行组件，在本地构建 `apple-device-sidecar:local`，公开仓库本身不打包专有或大体积二进制；如需从上游开源仓库完全独立编译动态库详见 [sidecar/apple-device/build-upstream/README.md](sidecar/apple-device/build-upstream/README.md)）。
+> （自动从官方公开上游拉取并逐字节 SHA-256 校验全部 7 个运行组件，并离线编译内置的**纯 Go 开源 NAC 引擎**——基于 Apache-2.0 [`fenleon/open-madrid`](https://github.com/fenleon/open-madrid) 纯净室移植，零闭源 NAC 二进制依赖——在本地构建 `apple-device-sidecar:local`；公开仓库本身不打包专有或大体积二进制，源码独立编译说明见 [sidecar/apple-device/build-upstream/README.md](sidecar/apple-device/build-upstream/README.md)）。
 > 随后在 `.env` 中填入 `ICLOUD_API_DEVICE_SIDECAR_TOKEN`，执行：
 > `docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait`
+>
+> **可选原生登录 NAC 硬件证明**：如需启用真实 Mac NAC 硬件证明，可在自有真机 Mac 上使用 `OpenBubbles/Mac-Hardware-Info` 导出 `OABS` 硬件导出码，以只读文件方式挂载进容器（宿主机文件需让容器内 uid `10002` 可读，如 `chown 10002:10002 && chmod 0600`，再设置 `SIDECAR_NAC_OABS_FILE` / `SIDECAR_NAC_OABS_CODE_FILE`，详见 [sidecar/apple-device/build-upstream/README.md](sidecar/apple-device/build-upstream/README.md)）。可通过 `SIDECAR_NAC_OABS_ACCOUNT_KEY`（单个或逗号分隔账号 key）限定进程级 OABS 归属账号；未设置时默认自动绑定首个成功账号以防跨号串用，多账号共用需显式设置 `NAC_ALLOW_SHARED_HARDWARE_FALLBACK=1` 或配置 `SIDECAR_NAC_HARDWARE_FILE` 硬件池。请注意，Apple 服务端会严格校验真实 Mac 出厂硬件资格，且单台真实设备的免费 iCloud 激活名额存在上限（约 3 个），软件本身无法凭空突破该限制。
 >
 > **注意**：仅单独挂载公开 `dadoum/anisette-v3-server:latest` 时，Apple `midFinishProvisioning` 会返回 `-29003`（`environment mismatch`）导致新设备原生登录初始化报 502，必须配合本机自建的 `device-sidecar` 使用。
 

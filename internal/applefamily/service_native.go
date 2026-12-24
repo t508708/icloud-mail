@@ -455,7 +455,7 @@ func (s *Service) newObservedStoreClient(ctx context.Context, account domain.Acc
 			UpstreamProxyURL: upstreamProxyURL,
 			UserAgent:        persona.HardwareProfile.AKDUserAgent,
 			OSVersion:        persona.HardwareProfile.OSVersion,
-			RequireProxy:     account.Proxy != nil && account.Proxy.Enabled,
+			RequireProxy:     (account.Proxy != nil && account.Proxy.Enabled) || proxyURL != "",
 			IdentityVersion:  identity.IdentityVersion,
 		})
 	}

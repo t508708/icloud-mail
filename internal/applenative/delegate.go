@@ -49,6 +49,8 @@ type DelegateV2Input struct {
 	NACOSBuild            string
 	NACSerialNumber       string
 	NACPlatformUUID       string
+	NACReason             string
+	NACSource             string
 	RefreshNAC            func(context.Context) ([]byte, error)
 	RefreshNACAttestation func(context.Context) (*SidecarNACAttestation, error)
 	CookieJar             http.CookieJar
@@ -57,12 +59,89 @@ type DelegateV2Input struct {
 var ErrDelegateRejected = errors.New("NATIVE_DELEGATE_REJECTED")
 
 type DelegateError struct {
-	Code   string
-	Detail string
+	Code           string
+	Detail         string
+	UpstreamReason string
+	HasNAC         *bool
+	NACReason      string
+	NACSource      string
 }
 
 func (e *DelegateError) Error() string { return e.Code }
 func (e *DelegateError) Unwrap() error { return ErrDelegateRejected }
+
+// DelegateUpstreamReason returns Apple's classified reason independently of NAC status.
+func DelegateUpstreamReason(err error) string {
+	var de *DelegateError
+	if !errors.As(err, &de) || de == nil {
+		return ""
+	}
+	if reason := sanitizeNACToken(de.UpstreamReason); reason != "" {
+		return reason
+	}
+	for _, part := range strings.FieldsFunc(de.Detail, func(r rune) bool { return r == ';' || r == ' ' }) {
+		key, value, ok := strings.Cut(part, "=")
+		if ok && (key == "reason" || key == "mme_reason") && sanitizeNACToken(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+const DelegateCodeNACRefreshFailed = "DELEGATE_ERR_NAC_REFRESH_FAILED"
+
+func IsNACRefreshFailedDelegateError(err error) bool {
+	return DelegateDiagnosticCode(err) == DelegateCodeNACRefreshFailed
+}
+
+func IsInvalidMacIdentityDelegateError(err error) bool {
+	code := DelegateDiagnosticCode(err)
+	for _, suffix := range []string{"_3005", "_INVALID_MAC_IDENTITY"} {
+		if strings.HasSuffix(code, suffix) {
+			return true
+		}
+	}
+	if DelegateUpstreamReason(err) == "invalid_mac_identity" {
+		return true
+	}
+	var de *DelegateError
+	if errors.As(err, &de) && de != nil {
+		for _, part := range strings.FieldsFunc(de.Detail, func(r rune) bool { return r == ';' || r == ' ' }) {
+			key, value, ok := strings.Cut(part, "=")
+			if ok && value == "3005" && (key == "status" || key == "err_id" || key == "mme_status" || key == "mme_err") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// AttachDelegateNACDiagnostics records the proof carried by the rejected request.
+func AttachDelegateNACDiagnostics(err error, hasNAC bool, reason, source string) error {
+	var de *DelegateError
+	if errors.As(err, &de) && de != nil {
+		de.UpstreamReason = DelegateUpstreamReason(err)
+		de.HasNAC = new(bool)
+		*de.HasNAC = hasNAC
+		de.NACReason = ""
+		if !hasNAC {
+			de.NACReason = sanitizeNACReason(reason)
+		}
+		de.NACSource = sanitizeNACToken(source)
+	}
+	return err
+}
+
+func DelegateNACDiagnostics(err error) (hasNAC *bool, reason, source string) {
+	var de *DelegateError
+	if !errors.As(err, &de) || de == nil {
+		return nil, "", ""
+	}
+	if de.HasNAC != nil && !*de.HasNAC {
+		reason = sanitizeNACReason(de.NACReason)
+	}
+	return de.HasNAC, reason, sanitizeNACToken(de.NACSource)
+}
 
 // DelegateDiagnosticCode exposes only bounded codes accepted by native session storage.
 func DelegateDiagnosticCode(err error) string {
@@ -99,6 +178,8 @@ func delegateErrorPriority(err error) int {
 	case code == "":
 		return 0
 	case code == "DELEGATE_HTTP_409_ICLOUD_UNSUPPORTED_DEVICE" || code == "DELEGATE_ERR_ICLOUD_UNSUPPORTED_DEVICE":
+		return 6
+	case IsInvalidMacIdentityDelegateError(err):
 		return 5
 	case strings.HasPrefix(code, "DELEGATE_HTTP_401"):
 		return 1
@@ -355,6 +436,7 @@ func LoginDelegatesPrefpane(ctx context.Context, input DelegateV2Input) (Delegat
 	activeModel := input.NACProductName
 	activeOSBuild := input.NACOSBuild
 	activeSerial := input.NACSerialNumber
+	activeSource := input.NACSource
 	activePlatformUUID := strings.TrimSpace(input.NACPlatformUUID)
 	alignPlatformUUID := activePlatformUUID != ""
 	var lastErr error
@@ -370,6 +452,9 @@ func LoginDelegatesPrefpane(ctx context.Context, input DelegateV2Input) (Delegat
 			if input.RefreshNACAttestation != nil {
 				att, nErr := input.RefreshNACAttestation(ctx)
 				if nErr != nil || att == nil || len(att.Validation) == 0 {
+					if errors.Is(nErr, ErrNativeTermsMismatch) {
+						return DelegateTokens{}, nErr
+					}
 					if ctx.Err() != nil {
 						return DelegateTokens{}, ctx.Err()
 					}
@@ -379,6 +464,7 @@ func LoginDelegatesPrefpane(ctx context.Context, input DelegateV2Input) (Delegat
 				activeModel = att.ProductName
 				activeOSBuild = att.OSBuild
 				activeSerial = att.SerialNumber
+				activeSource = att.HardwareSource
 				if alignPlatformUUID && strings.TrimSpace(att.PlatformUUID) != "" {
 					activePlatformUUID = strings.TrimSpace(att.PlatformUUID)
 				}
@@ -470,7 +556,7 @@ func LoginDelegatesPrefpane(ctx context.Context, input DelegateV2Input) (Delegat
 				origins = append(origins, next)
 				hasRedirect = true
 			}
-			lastErr = PreferDelegateError(lastErr, &DelegateError{Code: code, Detail: detail})
+			lastErr = PreferDelegateError(lastErr, AttachDelegateNACDiagnostics(&DelegateError{Code: code, Detail: detail}, len(activeNAC) > 0, input.NACReason, activeSource))
 			crossPartitionFirstHop := idx == 0 && len(origins) > 1 && ((preferChina && !china) || (!preferChina && china))
 			if hasRedirect || crossPartitionFirstHop || statusCode == http.StatusUnauthorized || statusCode == 330 || statusCode == http.StatusFound || statusCode == http.StatusMovedPermanently {
 				continue
@@ -486,7 +572,7 @@ func LoginDelegatesPrefpane(ctx context.Context, input DelegateV2Input) (Delegat
 		result, dErr := delegateTokens(doc)
 		if dErr != nil {
 			if errors.Is(dErr, ErrDelegateRejected) {
-				lastErr = PreferDelegateError(lastErr, dErr)
+				lastErr = PreferDelegateError(lastErr, AttachDelegateNACDiagnostics(dErr, len(activeNAC) > 0, input.NACReason, activeSource))
 				continue
 			}
 			return DelegateTokens{}, dErr
@@ -539,6 +625,7 @@ func LoginDelegatesV2(ctx context.Context, input DelegateV2Input) (DelegateToken
 	activeModel := input.NACProductName
 	activeOSBuild := input.NACOSBuild
 	activeSerial := input.NACSerialNumber
+	activeSource := input.NACSource
 	activePlatformUUID := strings.TrimSpace(input.NACPlatformUUID)
 	alignPlatformUUID := activePlatformUUID != ""
 	var lastErr error
@@ -554,6 +641,9 @@ func LoginDelegatesV2(ctx context.Context, input DelegateV2Input) (DelegateToken
 			if input.RefreshNACAttestation != nil {
 				att, nErr := input.RefreshNACAttestation(ctx)
 				if nErr != nil || att == nil || len(att.Validation) == 0 {
+					if errors.Is(nErr, ErrNativeTermsMismatch) {
+						return DelegateTokens{}, nErr
+					}
 					if ctx.Err() != nil {
 						return DelegateTokens{}, ctx.Err()
 					}
@@ -563,6 +653,7 @@ func LoginDelegatesV2(ctx context.Context, input DelegateV2Input) (DelegateToken
 				activeModel = att.ProductName
 				activeOSBuild = att.OSBuild
 				activeSerial = att.SerialNumber
+				activeSource = att.HardwareSource
 				if alignPlatformUUID && strings.TrimSpace(att.PlatformUUID) != "" {
 					activePlatformUUID = strings.TrimSpace(att.PlatformUUID)
 				}
@@ -673,7 +764,7 @@ func LoginDelegatesV2(ctx context.Context, input DelegateV2Input) (DelegateToken
 				origins = append(origins, next)
 				hasRedirect = true
 			}
-			lastErr = PreferDelegateError(lastErr, &DelegateError{Code: code, Detail: detail})
+			lastErr = PreferDelegateError(lastErr, AttachDelegateNACDiagnostics(&DelegateError{Code: code, Detail: detail}, len(activeNAC) > 0, input.NACReason, activeSource))
 			crossPartitionFirstHop := idx == 0 && len(origins) > 1 && ((preferChina && !china) || (!preferChina && china))
 			if hasRedirect || crossPartitionFirstHop || statusCode == http.StatusUnauthorized || statusCode == 330 || statusCode == http.StatusFound || statusCode == http.StatusMovedPermanently {
 				continue
@@ -689,7 +780,7 @@ func LoginDelegatesV2(ctx context.Context, input DelegateV2Input) (DelegateToken
 		result, dErr := delegateTokens(doc)
 		if dErr != nil {
 			if errors.Is(dErr, ErrDelegateRejected) {
-				lastErr = PreferDelegateError(lastErr, dErr)
+				lastErr = PreferDelegateError(lastErr, AttachDelegateNACDiagnostics(dErr, len(activeNAC) > 0, input.NACReason, activeSource))
 				continue
 			}
 			return DelegateTokens{}, dErr
@@ -830,7 +921,8 @@ func classifyDelegateReason(raw string) string {
 	case strings.Contains(lower, "not an icloud account"):
 		return "not_icloud_account"
 	case strings.Contains(lower, "verify the identity of this mac"),
-		strings.Contains(lower, "validation data"):
+		strings.Contains(lower, "validation data"),
+		strings.Contains(lower, "invalid_mac_identity"):
 		return "invalid_mac_identity"
 	case strings.Contains(lower, "server problem is blocking"):
 		return "server_blocking_signin"

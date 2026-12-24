@@ -108,12 +108,17 @@ func buildAccountNACHardware(identity domain.NativeDeviceSecrets) *applenative.S
 }
 
 func (s *Service) optionalAccountNACAttestation(ctx context.Context, accountID int64) *applenative.SidecarNACAttestation {
+	att, _ := s.optionalAccountNACAttestationWithDiag(ctx, accountID)
+	return att
+}
+
+func (s *Service) optionalAccountNACAttestationWithDiag(ctx context.Context, accountID int64) (*applenative.SidecarNACAttestation, string) {
 	if s == nil || s.repo == nil || accountID <= 0 {
-		return nil
+		return nil, "nac_account_unavailable"
 	}
 	account, err := s.repo.GetAccount(ctx, accountID)
 	if err != nil {
-		return nil
+		return nil, "nac_account_unavailable"
 	}
 	requireProxy := account.Proxy != nil && account.Proxy.Enabled
 	var client *applenative.DeviceSidecarClient
@@ -154,11 +159,11 @@ func (s *Service) optionalAccountNACAttestation(ctx context.Context, accountID i
 					"account_id", accountID,
 					"has_upstream", proxy.Upstream != "",
 					"proxy_err", errMsg)
-				return nil
+				return nil, "nac_sidecar_proxy_required"
 			}
 			c, cErr := s.selectedSidecar(ctx, account)
 			if cErr != nil || c == nil {
-				return nil
+				return nil, "nac_sidecar_unconfigured"
 			}
 			client = c.WithDeviceOptions(applenative.SidecarDeviceOptions{
 				ProxyURL:         proxy.Endpoint,
@@ -170,7 +175,7 @@ func (s *Service) optionalAccountNACAttestation(ctx context.Context, accountID i
 		} else {
 			c, cErr := s.selectedSidecar(ctx, account)
 			if cErr != nil || c == nil {
-				return nil
+				return nil, "nac_sidecar_unconfigured"
 			}
 			if proxy, pErr := s.accountProxy(account); pErr == nil && strings.TrimSpace(proxy.Endpoint) != "" {
 				c = c.WithDeviceOptions(applenative.SidecarDeviceOptions{
@@ -178,6 +183,7 @@ func (s *Service) optionalAccountNACAttestation(ctx context.Context, accountID i
 					UpstreamProxyURL: proxy.Upstream,
 					UserAgent:        hwProfile.AKDUserAgent,
 					OSVersion:        hwProfile.OSVersion,
+					RequireProxy:     true,
 				})
 			} else {
 				c = c.WithDeviceOptions(applenative.SidecarDeviceOptions{
@@ -188,12 +194,12 @@ func (s *Service) optionalAccountNACAttestation(ctx context.Context, accountID i
 			client = c
 		}
 	}
-	att, err := client.GenerateNACAttestation(ctx, "account-"+strconv.FormatInt(accountID, 10), nacHW)
+	att, reason, err := client.GenerateNACAttestationWithDiag(ctx, "account-"+strconv.FormatInt(accountID, 10), nacHW)
 	if err != nil {
-		slog.WarnContext(ctx, "apple_native_optional_nac_failed", "account_id", accountID, "error", err.Error())
-		return nil
+		slog.WarnContext(ctx, "apple_native_optional_nac_failed", "account_id", accountID, "nac_reason", reason)
+		return nil, reason
 	}
-	return att
+	return att, reason
 }
 
 func (s *Service) expectedAccountPlatformUUID(ctx context.Context, accountID int64) string {
@@ -238,7 +244,24 @@ func (s *Service) optionalAccountAPSTokenHex(ctx context.Context, accountID int6
 }
 
 func stopDelegateActivation(err error) bool {
-	return isSetupRateLimitedError(err) || errors.Is(err, applenative.ErrNativeTermsMismatch) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	return isSetupRateLimitedError(err) ||
+		errors.Is(err, applenative.ErrNativeTermsMismatch) ||
+		applenative.IsNACRefreshFailedDelegateError(err) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+var errNACPlatformUUIDMismatch = fmt.Errorf("%w: NAC_PLATFORM_UUID_MISMATCH", applenative.ErrNativeTermsMismatch)
+
+func maskUUIDForLog(u string) string {
+	u = strings.TrimSpace(u)
+	if u == "" {
+		return ""
+	}
+	if len(u) <= 8 {
+		return "****"
+	}
+	return u[:4] + "****" + u[len(u)-4:]
 }
 
 func (s *Service) loginNativeDelegates(ctx context.Context, account domain.Account, state *applenative.GSALogin, transport http.RoundTripper, headers map[string]string, client *applenative.GSAClient) (applenative.DelegateTokens, error) {
@@ -267,7 +290,7 @@ func (s *Service) loginNativeDelegates(ctx context.Context, account domain.Accou
 	if activation.HasTokens {
 		return activation.Tokens, nil
 	}
-	if stopDelegateActivation(actErr) || isHardwareQualificationUnsupportedError(actErr) {
+	if stopDelegateActivation(actErr) || isHardwareQualificationUnsupportedError(actErr) || applenative.IsInvalidMacIdentityDelegateError(actErr) || applenative.IsNACRefreshFailedDelegateError(actErr) {
 		if isHardwareQualificationUnsupportedError(actErr) {
 			slog.WarnContext(ctx, "apple_native_dual_terms_activation_fallback",
 				"account_id", account.ID, "stage", "delegate_rejected",
@@ -283,40 +306,57 @@ func (s *Service) loginNativeDelegates(ctx context.Context, account domain.Accou
 	return delegate, applenative.PreferDelegateError(err, actErr)
 }
 
-func alignHeadersPlatformUUID(headers map[string]string, platformUUID string, expectedPlatformUUID ...string) string {
+func isExternalHardwareSource(source string) bool {
+	return source == "oabs_export" || source == "shared_pool"
+}
+
+func alignHeadersPlatformUUID(headers map[string]string, platformUUID, expectedPlatformUUID, hardwareSource string, accountIDs ...int64) (string, error) {
+	var accountID int64
+	if len(accountIDs) > 0 {
+		accountID = accountIDs[0]
+	}
 	existing := strings.TrimSpace(lookupHeader(headers, "X-Mme-Device-Id"))
 	clean := strings.TrimSpace(platformUUID)
 	if clean == "" {
-		return existing
+		return existing, nil
 	}
-	expected := ""
-	if len(expectedPlatformUUID) > 0 {
-		expected = strings.TrimSpace(expectedPlatformUUID[0])
-	}
-	if expected != "" {
-		if !strings.EqualFold(clean, expected) {
-			slog.Warn("apple_native_nac_platform_uuid_mismatch",
-				"nac_uuid", clean,
-				"expected_uuid", expected,
-				"existing_uuid", existing)
-			return existing
-		}
-	} else if existing != "" && !strings.EqualFold(clean, existing) {
+	expected := strings.TrimSpace(expectedPlatformUUID)
+	if !isExternalHardwareSource(hardwareSource) && ((expected != "" && !strings.EqualFold(clean, expected)) ||
+		(expected == "" && existing != "" && !strings.EqualFold(clean, existing))) {
 		slog.Warn("apple_native_nac_platform_uuid_mismatch",
-			"nac_uuid", clean,
-			"existing_uuid", existing)
-		return existing
+			"account_id", accountID,
+			"conflict_type", "foreign_platform_uuid",
+			"hardware_source", hardwareSource,
+			"nac_uuid", maskUUIDForLog(clean),
+			"expected_uuid", maskUUIDForLog(expected),
+			"existing_uuid", maskUUIDForLog(existing))
+		return "", errNACPlatformUUIDMismatch
+	}
+	if isExternalHardwareSource(hardwareSource) && !strings.EqualFold(clean, existing) {
+		slog.Info("apple_native_nac_external_platform_uuid_selected",
+			"account_id", accountID,
+			"hardware_source", hardwareSource, "nac_uuid", maskUUIDForLog(clean),
+			"existing_uuid", maskUUIDForLog(existing))
 	}
 	if headers != nil {
+		var hasLegacyLU bool
+		for key := range headers {
+			if strings.EqualFold(key, "X-Apple-MD-LU") {
+				hasLegacyLU = true
+				delete(headers, key)
+			} else if strings.EqualFold(key, "X-Mme-Device-Id") || strings.EqualFold(key, "X-Apple-I-MD-LU") {
+				delete(headers, key)
+			}
+		}
 		headers["X-Mme-Device-Id"] = clean
 		sum := sha256.Sum256([]byte(strings.ToUpper(clean)))
 		lu := hex.EncodeToString(sum[:])
 		headers["X-Apple-I-MD-LU"] = lu
-		if _, ok := headers["X-Apple-MD-LU"]; ok {
+		if hasLegacyLU {
 			headers["X-Apple-MD-LU"] = lu
 		}
 	}
-	return clean
+	return clean, nil
 }
 
 func (s *Service) acceptNativeTermsAndActivateDelegates(ctx context.Context, input nativeAccountTermsActivationInput) (nativeAccountTermsActivationResult, error) {
@@ -338,10 +378,34 @@ func (s *Service) acceptNativeTermsAndActivateDelegates(ctx context.Context, inp
 	}
 
 	expectedPlatformUUID := s.expectedAccountPlatformUUID(ctx, input.AccountID)
-	accountNAC := s.optionalAccountNACAttestation(ctx, input.AccountID)
+	accountNAC, nacReason := s.optionalAccountNACAttestationWithDiag(ctx, input.AccountID)
 	alignedDeviceID := strings.TrimSpace(input.DeviceID)
-	if accountNAC != nil && strings.TrimSpace(accountNAC.PlatformUUID) != "" {
-		alignedDeviceID = alignHeadersPlatformUUID(headers, accountNAC.PlatformUUID, expectedPlatformUUID)
+	var nacPlatformUUID string
+	nacAligned := false
+	applyNACHeaders := func(target map[string]string, att *applenative.SidecarNACAttestation) error {
+		if att == nil || len(att.Validation) == 0 || strings.TrimSpace(att.PlatformUUID) == "" {
+			return nil
+		}
+		clean := strings.TrimSpace(att.PlatformUUID)
+		if nacPlatformUUID != "" && !strings.EqualFold(nacPlatformUUID, clean) {
+			slog.WarnContext(ctx, "apple_native_nac_platform_uuid_mismatch", "account_id", input.AccountID,
+				"conflict_type", "proof_identity_changed", "hardware_source", att.HardwareSource,
+				"nac_uuid", maskUUIDForLog(clean), "expected_uuid", maskUUIDForLog(nacPlatformUUID))
+			return errNACPlatformUUIDMismatch
+		}
+		aligned, err := alignHeadersPlatformUUID(target, clean, expectedPlatformUUID, att.HardwareSource, input.AccountID)
+		if err != nil {
+			return err
+		}
+		nacPlatformUUID = aligned
+		alignedDeviceID = aligned
+		nacAligned = true
+		return nil
+	}
+	if accountNAC != nil && len(accountNAC.Validation) > 0 && strings.TrimSpace(accountNAC.PlatformUUID) != "" {
+		if err := applyNACHeaders(headers, accountNAC); err != nil {
+			return out, err
+		}
 	} else if alignedDeviceID == "" {
 		alignedDeviceID = strings.TrimSpace(lookupHeader(headers, "X-Mme-Device-Id"))
 	}
@@ -377,14 +441,15 @@ func (s *Service) acceptNativeTermsAndActivateDelegates(ctx context.Context, inp
 		if plan != nil && strings.TrimSpace(plan.NASQualify) == "" {
 			att := accountNAC
 			if att == nil {
-				att = s.optionalAccountNACAttestation(ctx, input.AccountID)
-			} else {
-				termsNACConsumed = true
+				att, nacReason = s.optionalAccountNACAttestationWithDiag(ctx, input.AccountID)
 			}
 			if att != nil {
-				if strings.TrimSpace(att.PlatformUUID) != "" {
-					termsInput.DeviceID = alignHeadersPlatformUUID(headers, att.PlatformUUID, expectedPlatformUUID)
+				if err := applyNACHeaders(headers, att); err != nil {
+					return out, err
 				}
+				accountNAC = att
+				termsNACConsumed = true
+				termsInput.DeviceID = alignedDeviceID
 				termsInput.NACValidation = att.Validation
 				termsInput.NACProductName = att.ProductName
 				termsInput.NACOSBuild = att.OSBuild
@@ -432,8 +497,8 @@ func (s *Service) acceptNativeTermsAndActivateDelegates(ctx context.Context, inp
 			return out, hErr
 		} else if hErr == nil && len(fresh) > 0 {
 			activeHeaders = maps.Clone(fresh)
-			if alignedDeviceID != "" {
-				alignHeadersPlatformUUID(activeHeaders, alignedDeviceID, expectedPlatformUUID)
+			if err := applyNACHeaders(activeHeaders, accountNAC); err != nil {
+				return out, err
 			}
 		}
 	}
@@ -467,28 +532,43 @@ func (s *Service) acceptNativeTermsAndActivateDelegates(ctx context.Context, inp
 
 	v2NAC := accountNAC
 	if v2NAC == nil || termsNACConsumed {
-		v2NAC = s.optionalAccountNACAttestation(ctx, input.AccountID)
+		v2NAC, nacReason = s.optionalAccountNACAttestationWithDiag(ctx, input.AccountID)
+	}
+	if (termsNACConsumed || nacAligned) && (v2NAC == nil || len(v2NAC.Validation) == 0) {
+		slog.WarnContext(ctx, "apple_native_delegate_v2_nac_refresh_failed",
+			"account_id", input.AccountID,
+			"nac_reason", nacReason)
+		refreshErr := applenative.AttachDelegateNACDiagnostics(
+			&applenative.DelegateError{Code: applenative.DelegateCodeNACRefreshFailed, Detail: "nac_refresh_failed"},
+			false, nacReason, "",
+		)
+		return out, refreshErr
 	}
 	var v2NACValidation []byte
 	var v2NACModel, v2NACOSBuild, v2NACSerial, v2NACPlatformUUID string
 	if v2NAC != nil {
+		accountNAC = v2NAC
 		v2NACValidation = v2NAC.Validation
 		v2NACModel = v2NAC.ProductName
 		v2NACOSBuild = v2NAC.OSBuild
 		v2NACSerial = v2NAC.SerialNumber
 		v2NACPlatformUUID = strings.TrimSpace(v2NAC.PlatformUUID)
-		if v2NACPlatformUUID != "" {
-			alignedDeviceID = alignHeadersPlatformUUID(activeHeaders, v2NACPlatformUUID, expectedPlatformUUID)
+		if err := applyNACHeaders(activeHeaders, v2NAC); err != nil {
+			return out, err
 		}
 	}
 	refreshNACAttestation := func(callCtx context.Context) (*applenative.SidecarNACAttestation, error) {
 		if callCtx.Err() != nil {
 			return nil, callCtx.Err()
 		}
-		att := s.optionalAccountNACAttestation(callCtx, input.AccountID)
+		att, _ := s.optionalAccountNACAttestationWithDiag(callCtx, input.AccountID)
 		if att == nil || len(att.Validation) == 0 {
 			return nil, applenative.ErrSidecarFailed
 		}
+		if err := applyNACHeaders(maps.Clone(activeHeaders), att); err != nil {
+			return nil, err
+		}
+		accountNAC = att
 		return att, nil
 	}
 	refreshNAC := func(callCtx context.Context) ([]byte, error) {
@@ -515,9 +595,13 @@ func (s *Service) acceptNativeTermsAndActivateDelegates(ctx context.Context, inp
 		NACOSBuild:            v2NACOSBuild,
 		NACSerialNumber:       v2NACSerial,
 		NACPlatformUUID:       v2NACPlatformUUID,
+		NACReason:             nacReason,
 		RefreshNAC:            refreshNAC,
 		RefreshNACAttestation: refreshNACAttestation,
 		CookieJar:             planJar,
+	}
+	if v2NAC != nil {
+		delegateInput.NACSource = v2NAC.HardwareSource
 	}
 
 	completeV2Tokens := func(tok applenative.DelegateTokens) (nativeAccountTermsActivationResult, error) {
@@ -525,7 +609,10 @@ func (s *Service) acceptNativeTermsAndActivateDelegates(ctx context.Context, inp
 		if expectCN && !delegateTokensInChina(tok) {
 			if input.RefreshHeaders != nil {
 				if fresh, hErr := input.RefreshHeaders(ctx); hErr == nil && len(fresh) > 0 {
-					activeHeaders = fresh
+					activeHeaders = maps.Clone(fresh)
+					if err := applyNACHeaders(activeHeaders, accountNAC); err != nil {
+						return out, err
+					}
 				}
 			}
 			if v1Tokens, v1Err := applenative.LoginDelegates(ctx, input.Transport, s.cfg.NativeTimeout, activeHeaders, appleID, adsid, pet); v1Err == nil && v1Tokens.DSID != "" && v1Tokens.MMEAuthToken != "" {
@@ -582,17 +669,36 @@ func (s *Service) acceptNativeTermsAndActivateDelegates(ctx context.Context, inp
 	var bestErr = v2Err
 	if v2Code != "DELEGATE_HTTP_409_ICLOUD_UNSUPPORTED_DEVICE" && v2Code != "DELEGATE_ERR_ICLOUD_UNSUPPORTED_DEVICE" {
 		if deadline, hasDeadline := ctx.Deadline(); !hasDeadline || time.Until(deadline) > 25*time.Second {
-			prefNAC := s.optionalAccountNACAttestation(ctx, input.AccountID)
-			if prefNAC != nil {
+			prefNAC, prefReason := s.optionalAccountNACAttestationWithDiag(ctx, input.AccountID)
+			nacReason = prefReason
+			delegateInput.NACReason = prefReason
+			delegateInput.NACSource = ""
+			if prefNAC != nil && len(prefNAC.Validation) > 0 {
+				accountNAC = prefNAC
+				delegateInput.NACSource = prefNAC.HardwareSource
 				delegateInput.NACValidation = prefNAC.Validation
 				delegateInput.NACProductName = prefNAC.ProductName
 				delegateInput.NACOSBuild = prefNAC.OSBuild
 				delegateInput.NACSerialNumber = prefNAC.SerialNumber
 				delegateInput.NACPlatformUUID = strings.TrimSpace(prefNAC.PlatformUUID)
-				if delegateInput.NACPlatformUUID != "" {
-					delegateInput.DeviceID = alignHeadersPlatformUUID(delegateInput.Headers, delegateInput.NACPlatformUUID, expectedPlatformUUID)
+				if err := applyNACHeaders(delegateInput.Headers, prefNAC); err != nil {
+					return out, err
 				}
+				delegateInput.DeviceID = alignedDeviceID
 			} else {
+				if len(v2NACValidation) > 0 || nacAligned {
+					slog.WarnContext(ctx, "apple_native_delegate_prefpane_nac_refresh_failed",
+						"account_id", input.AccountID,
+						"nac_reason", prefReason)
+					refreshErr := applenative.AttachDelegateNACDiagnostics(
+						&applenative.DelegateError{
+							Code:   applenative.DelegateCodeNACRefreshFailed,
+							Detail: "nac_refresh_failed",
+						},
+						false, prefReason, "",
+					)
+					return out, refreshErr
+				}
 				delegateInput.NACValidation = nil
 				delegateInput.NACPlatformUUID = ""
 			}
@@ -602,7 +708,10 @@ func (s *Service) acceptNativeTermsAndActivateDelegates(ctx context.Context, inp
 				if expectCN && !delegateTokensInChina(prefTokens) {
 					if input.RefreshHeaders != nil {
 						if fresh, hErr := input.RefreshHeaders(ctx); hErr == nil && len(fresh) > 0 {
-							activeHeaders = fresh
+							activeHeaders = maps.Clone(fresh)
+							if err := applyNACHeaders(activeHeaders, accountNAC); err != nil {
+								return out, err
+							}
 						}
 					}
 					if v1Tokens, v1Err := applenative.LoginDelegates(ctx, input.Transport, s.cfg.NativeTimeout, activeHeaders, appleID, adsid, pet); v1Err == nil && v1Tokens.DSID != "" && v1Tokens.MMEAuthToken != "" {
@@ -642,10 +751,17 @@ func (s *Service) acceptNativeTermsAndActivateDelegates(ctx context.Context, inp
 		if fresh, hErr := input.RefreshHeaders(ctx); stopDelegateActivation(hErr) {
 			return out, hErr
 		} else if hErr == nil && len(fresh) > 0 {
-			activeHeaders = fresh
+			activeHeaders = maps.Clone(fresh)
+			if err := applyNACHeaders(activeHeaders, accountNAC); err != nil {
+				return out, err
+			}
 		}
 	}
 	v1Tokens, v1Err := applenative.LoginDelegates(ctx, input.Transport, s.cfg.NativeTimeout, activeHeaders, appleID, adsid, pet)
+	if nacReason == "" {
+		nacReason = "nac_not_requested"
+	}
+	v1Err = applenative.AttachDelegateNACDiagnostics(v1Err, false, nacReason, "")
 	if v1Err == nil && v1Tokens.DSID != "" && v1Tokens.MMEAuthToken != "" {
 		markTermsClean(&v1Tokens)
 		out.Tokens = v1Tokens

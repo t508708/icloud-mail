@@ -17,6 +17,13 @@ import (
 	"icloud-api/internal/store"
 )
 
+func shouldRetryNativeDelegateTermsViaWeb(err error) bool {
+	return errors.Is(err, applenative.ErrDelegateRejected) &&
+		!isUnsupportedDeviceDelegateError(err) &&
+		!applenative.IsInvalidMacIdentityDelegateError(err) &&
+		!applenative.IsNACRefreshFailedDelegateError(err)
+}
+
 func sameNativeRootCheckpoint(a, b domain.NativeSessionSecrets) bool {
 	return a.ADSID != "" &&
 		a.ADSID == b.ADSID &&
@@ -358,7 +365,7 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 				"apple_service_code", appleServiceCode)
 		}
 	}
-	if errors.Is(err, applenative.ErrDelegateRejected) && !isUnsupportedDeviceDelegateError(err) {
+	if shouldRetryNativeDelegateTermsViaWeb(err) {
 		if repairBridge := s.accountRepairBridge(); repairBridge != nil {
 			if len(plainPassword) == 0 && ch.passwordBox != "" && s.cipher != nil {
 				if dec, decErr := s.cipher.DecryptNativeChallengePassword(ch.passwordBinding(), ch.passwordBox); decErr == nil {
@@ -374,6 +381,8 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 					delegate, retryErr = s.loginNativeDelegates(ctx, account, state, ch.transport, freshHeaders, ch.client)
 					if retryErr == nil {
 						err = nil
+					} else if stopDelegateActivation(retryErr) {
+						err = retryErr
 					} else {
 						err = applenative.PreferDelegateError(err, retryErr)
 					}

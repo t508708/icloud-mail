@@ -15,6 +15,8 @@ Options:
   --build                       Stage and build the local apple-device-sidecar Docker image (default if omitted)
   --tag IMAGE:TAG               Output Docker image tag (default: apple-device-sidecar:local)
   --from-base-image BASE_IMAGE  Overlay sidecar source & assets onto an existing local base image
+                                (both full and --from-base-image builds compile pure-Go nac-signer
+                                offline with GOPROXY=off GOSUMDB=off CGO_ENABLED=0)
   --custom-openbubbles-so PATH  Use a source-built librust_lib_bluebubbles.so (sets SIDECAR_LIBRARY_SHA256)
   --custom-unicorn-so PATH      Use a source-built libunicorn.so.2 (sets SIDECAR_UNICORN_LIBRARY_PATH)
   --network=none|--offline      Pass --network=none to docker build
@@ -22,6 +24,7 @@ Options:
 
 Environment overrides:
   SIDECAR_VENDOR_DIR   Vendor root override (auto-detects /opt/icloud-mail-vendor/sidecar, then <repo>/.local)
+  SIDECAR_NAC_MODE     Default NAC engine baked into image: pure (default), native, or auto
   PROJECT_HEAVY_LOCK   Heavy task flock file (default: <repo>/.local/project-heavy.lock)
   SIDECAR_MIN_MEM_KIB  Minimum MemAvailable in KiB for --build (default: 2097152 = 2 GiB)
   SIDECAR_MAX_LOAD1    Maximum 1-min loadavg for --build (default: 8)
@@ -112,6 +115,16 @@ if [[ -z "$image_tag" || ! "$image_tag" =~ ^[a-zA-Z0-9._/-]+(:[a-zA-Z0-9._-]+)?$
     printf 'Invalid image tag: %s\n' "$image_tag" >&2
     exit 1
 fi
+
+nac_mode="${SIDECAR_NAC_MODE:-pure}"
+case "$nac_mode" in
+    pure|native|auto)
+        ;;
+    *)
+        printf 'Invalid SIDECAR_NAC_MODE value: %s (allowed: pure, native, auto)\n' "$nac_mode" >&2
+        exit 1
+        ;;
+esac
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 sidecar_src_dir="$project_dir/sidecar/apple-device"
@@ -325,7 +338,17 @@ tar -C "$sidecar_src_dir" \
     --exclude='./librust_lib_bluebubbles.so' \
     --exclude='./libfence.so' \
     --exclude='./sap-signer' \
+    --exclude='./nac-signer' \
+    --exclude='./sap-helper/nac-signer' \
     --exclude='./sap-cache' \
+    --exclude='./nac-cache' \
+    --exclude='*/nac-cache' \
+    --exclude='./.local' \
+    --exclude='*/.local' \
+    --exclude='*.so' \
+    --exclude='IMDAppleServices' \
+    --exclude='hardware_pool.json' \
+    --exclude='*.oabs' \
     --exclude='./build-upstream' \
     --exclude='./vendor' \
     -cf - . | tar -C "$context_dir" -xf -
@@ -383,12 +406,17 @@ for item in "${staged_checks[@]}"; do
     }
 done
 
-for src_py in bridge.py worker_provision.py worker_adi.py store_http.py store_sap.py server.py fence.c sap-helper/main.go sap-helper/go.mod; do
+for src_py in bridge.py worker_provision.py worker_adi.py store_http.py store_sap.py server.py fence.c sap-helper/main.go sap-helper/go.mod sap-helper/cmd/nac-signer/main.go; do
     [[ -f "$context_dir/$src_py" ]] || {
         printf 'Staged source missing: %s\n' "$src_py" >&2
         exit 1
     }
 done
+nacpure_go=$(find "$context_dir/sap-helper/internal/nacpure" -maxdepth 2 -type f -name '*.go' -print -quit 2>/dev/null || true)
+[[ -d "$context_dir/sap-helper/internal/nacpure" && -n "$nacpure_go" ]] || {
+    printf 'Staged pure-Go NAC source missing: sap-helper/internal/nacpure/\n' >&2
+    exit 1
+}
 printf '[sidecar-stage] Staging layout verification: OK\n'
 
 if [[ "$mode" == "verify" ]]; then
@@ -424,6 +452,7 @@ if [[ -n "$base_image_override" ]]; then
         printf 'go toolchain is required for --from-base-image sap-signer rebuild\n' >&2
         exit 1
     }
+    # Pure-offline Go builds (GOPROXY=off GOSUMDB=off CGO_ENABLED=0) for sap-signer and pure-Go nac-signer
     (
         cd "$context_dir/sap-helper"
         GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
@@ -435,6 +464,10 @@ if [[ -n "$base_image_override" ]]; then
         exit 1
     }
     chmod 0755 "$context_dir/sap-signer" "$context_dir/nac-signer"
+    # Allow staged overlay binaries inside the temporary build context despite source .dockerignore
+    if [[ -f "$context_dir/.dockerignore" ]]; then
+        printf '\n!/sap-signer\n!/nac-signer\n!/librust_lib_bluebubbles.so\n' >> "$context_dir/.dockerignore"
+    fi
     find "$context_dir/sap-cache" -type d -exec chmod 0755 {} +
     find "$context_dir/sap-cache" -type f -exec chmod 0644 {} +
     find "$context_dir/sap-cache" -name 'libunicorn.so*' -exec chmod 0755 {} +
@@ -456,18 +489,23 @@ if [[ -n "$base_image_override" ]]; then
         fi
         printf 'ENV SIDECAR_SAP_MAX_WORKERS=4 \\\n'
         printf '    SIDECAR_SAP_MAX_SIGNERS_PER_WORKER=8 \\\n'
-        printf '    SIDECAR_LIBRARY_SHA256=%s \\\n' "${custom_openbubbles_sha}"
+        printf '    SIDECAR_NAC_HELPER_BIN=/app/nac-signer \\\n'
+        printf '    SIDECAR_NAC_MODE=%s\n' "$nac_mode"
+        if [[ -n "$custom_openbubbles_sha" ]]; then
+            printf 'ENV SIDECAR_LIBRARY_SHA256=%s\n' "$custom_openbubbles_sha"
+        fi
         if [[ -n "$custom_unicorn_so" ]]; then
-            printf '    SIDECAR_UNICORN_LIBRARY_PATH=/app/sap-cache/custom/libunicorn.so.2\n'
-        else
-            printf '    SIDECAR_UNICORN_LIBRARY_PATH=\n'
+            printf 'ENV SIDECAR_UNICORN_LIBRARY_PATH=/app/sap-cache/custom/libunicorn.so.2\n'
         fi
         printf 'USER sidecar\n'
     } > "$dockerfile_to_use"
 fi
 
-printf '[sidecar-stage] Building %s (MemAvailable=%s KiB, load1=%s, network=%s)...\n' "$image_tag" "$available_kib" "$load_one" "${docker_network_flag:-default}"
+printf '[sidecar-stage] Building %s (MemAvailable=%s KiB, load1=%s, nac_mode=%s, network=%s)...\n' "$image_tag" "$available_kib" "$load_one" "$nac_mode" "${docker_network_flag:-default}"
 build_args=(--pull=false)
+if [[ -z "$base_image_override" ]]; then
+    build_args+=(--build-arg "SIDECAR_NAC_MODE=$nac_mode")
+fi
 if [[ -n "$custom_openbubbles_sha" ]]; then
     build_args+=(--build-arg "SIDECAR_LIBRARY_SHA256=$custom_openbubbles_sha")
 fi
