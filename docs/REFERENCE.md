@@ -25,7 +25,7 @@
 - 通过密码或 XOAUTH2 登录只读 IMAPS，读取完整 MIME、稳定本地 UID 和归档占位邮件。
 - 活跃主号共享 IDLE 通知和增量收件；10 分钟无人取件后休眠，多个隐藏邮箱共用归档结果，不重复向 Apple 搜索。
 - 原始 MIME 按 SHA-256 去重保存到独立卷，容量超限时只淘汰最早正文，永久保留邮件元数据。
-- 管理界面支持配置为 `/admin/`；未配置时使用首次启动生成的随机路径。管理 API 保留固定 `/admin/api/v1` 兼容入口。
+- 管理界面支持配置为 `/admin/`；未配置时使用首次启动生成的随机路径。管理 API 默认仅挂载在 `<admin-path>/api/v1`，旧固定 `/admin/api/v1` 兼容入口默认关闭（仅在显式设置 `ICLOUD_API_ENABLE_LEGACY_ADMIN_API_COMPAT=true` 时应急保留至 `2027-01-05`）。
 
 Apple Account 新通道可独立登录，不要求先登录 iCloud Web 旧通道；等待中的批量任务不阻挡重新登录。新通道会话单独加密保存，旧通道退出或过期不清除新通道会话。停用的主号仍可登录配置，但保持暂停分配和创建。隐藏邮箱只读目录同步优先使用旧通道；旧通道登录缺失或认证失效时，可尝试已保存的新通道并严格核对转发归属。创建前转发目标校验、创建后目录确认、停用与删除仍使用既有旧通道流程。目录缺少隐藏邮箱服务入口时保留登录状态并单独说明原因，不绕过限流或服务故障。
 
@@ -62,7 +62,7 @@ docker compose exec -T icloud-api cat /app/keys/oauth-token
 docker compose exec -T icloud-api cat /app/keys/public-imap-cert.pem
 ```
 
-`admin-path` 支持 `/admin/` 或 `/<32位小写十六进制>/admin/`。新安装可通过 `ICLOUD_API_ADMIN_PATH=/admin` 指定短路径；未设置时生成随机路径。现有安装切换路径需先备份并停止应用，同时更新环境设置和 keys 卷中的 `admin-path` 文件，保留文件权限与属主，再启动。管理界面、静态资源和前端路由跟随配置路径，管理 API 的入口是去掉该值结尾 `/` 后再拼接 `/api/v1`。OpenAPI 的 `{admin_path}` 变量使用去掉首尾 `/` 的值。随机路径模式仍保留 `/admin/api/v1` 兼容 API；短路径模式使用同一个管理入口。两种模式均执行登录限流、会话认证和 CSRF 校验，Cookie 受管理路径限制。管理响应默认使用 `Cache-Control: no-store, private`，返回明文凭证的处理器会覆盖为 `no-store`。
+`admin-path` 支持 `/admin/` 或 `/<32位小写十六进制>/admin/`。新安装可通过 `ICLOUD_API_ADMIN_PATH=/admin` 指定短路径；未设置时生成随机路径。现有安装切换路径需先备份并停止应用，同时更新环境设置和 keys 卷中的 `admin-path` 文件，保留文件权限与属主，再启动。管理界面、静态资源和前端路由跟随配置路径，管理 API 的入口是去掉该值结尾 `/` 后再拼接 `/api/v1`。OpenAPI 的 `{admin_path}` 变量使用去掉首尾 `/` 的值。随机路径模式下默认仅开放 `<admin-path>/api/v1`（旧固定 `/admin/api/v1` 兼容路由默认关闭，仅在显式配置 `ICLOUD_API_ENABLE_LEGACY_ADMIN_API_COMPAT=true` 时临时保留至 `2027-01-05`）；短路径模式本身即使用 `/admin/api/v1`。两种模式均执行登录限流、会话认证和 CSRF 校验，Cookie 受管理路径限制。管理响应默认使用 `Cache-Control: no-store, private`，返回明文凭证的处理器会覆盖为 `no-store`。
 
 使用 `admin` 和首次生成的密码登录管理路径，添加 iCloud 主号后同步或手动登记隐私邮箱。管理端支持创建邮箱分组，并在“全部隐私邮箱”或主号详情中把单个、勾选的隐私邮箱移动到所选分组；删除分组不会删除邮箱，只会将其恢复为未分组。对已完成 Apple 登录且主号没有同步错误的 iCloud 隐私邮箱，可以在“全部隐私邮箱”中勾选后执行“从 Apple 删除”：服务会先调用 Apple 的停用/永久删除流程，只有 Apple 确认删除成功后才清理本地记录；明确失败的项目会保留对应项并返回逐项错误。批量操作支持后台任务及状态轮询；任务中断后尚无结果的项目，其远端结果待核查，详见下方“批量 Apple 删除后台任务”。自定义邮箱不走此 Apple 删除流程。公开接口说明位于 <http://127.0.0.1:8788/docs/>，机器可读契约见 [`docs/openapi.yaml`](openapi.yaml)。
 
@@ -86,7 +86,7 @@ docker compose exec -T icloud-api cat /app/keys/public-imap-cert.pem
 
 列表接口 `GET /aliases` 支持 `enabled=true|false`，省略或留空返回全部状态，可与 `account_id`、`query` 和分页参数组合；总数按筛选后的记录计算。该状态是本项目记录的启用状态，核对 Apple 端是否停用请先同步 Apple 目录。主号自身的隐私邮箱总计保留未筛选总数。
 
-以下路径均相对于 `<admin-path>/api/v1`，固定兼容入口为 `/admin/api/v1`。提交和轮询都需要有效管理 Session；`DELETE` 还需 `X-CSRF-Token` 及同源校验。后台任务只脱离提交请求的连接生命周期，不免除管理会话和凭据轮换保护。
+以下路径均相对于 `<admin-path>/api/v1`（旧固定 `/admin/api/v1` 兼容入口默认关闭，仅在开启 `ICLOUD_API_ENABLE_LEGACY_ADMIN_API_COMPAT=true` 时临时可用）。提交和轮询都需要有效管理 Session；`DELETE` 还需 `X-CSRF-Token` 及同源校验。后台任务只脱离提交请求的连接生命周期，不免除管理会话和凭据轮换保护。
 
 | 请求 | 成功响应 | 用途 |
 | --- | --- | --- |
@@ -218,7 +218,7 @@ curl --fail-with-body -X POST \
   'https://HOST/api/v1/aliases'
 ```
 
-自动创建的 pending Key 仍通过管理 API 的 `GET` `<admin-path>/api/v1/accounts/{id}/aliases/auto-create/keys` 领取，并用同一路径的 `DELETE` 请求、提交 `alias_ids` 确认保存；读取不会删除队列，确认操作才会删除对应行。管理端兼容接口 `POST <admin-path>/api/v1/aliases/{id}/rotate-key` 只轮换 API Key；`POST <admin-path>/api/v1/aliases/{id}/rotate-credentials` 只用于 v2 alias 的整套凭证轮换。两者都只在显式调用后使对应旧凭据失效。上述 `<admin-path>/api/v1` 均可替换为固定兼容入口 `/admin/api/v1`。
+自动创建的 pending Key 仍通过管理 API 的 `GET` `<admin-path>/api/v1/accounts/{id}/aliases/auto-create/keys` 领取，并用同一路径的 `DELETE` 请求、提交 `alias_ids` 确认保存；读取不会删除队列，确认操作才会删除对应行。管理端兼容接口 `POST <admin-path>/api/v1/aliases/{id}/rotate-key` 只轮换 API Key；`POST <admin-path>/api/v1/aliases/{id}/rotate-credentials` 只用于 v2 alias 的整套凭证轮换。两者都只在显式调用后使对应旧凭据失效。上述路径默认仅通过 `<admin-path>/api/v1` 访问（旧固定 `/admin/api/v1` 兼容路由默认关闭，需显式开启 `ICLOUD_API_ENABLE_LEGACY_ADMIN_API_COMPAT=true`）。
 
 ## IMAPS 与令牌接口
 
@@ -339,6 +339,8 @@ location / {
 | `ICLOUD_API_TRUSTED_PROXIES` | 私有网段 | 受信反向代理 IP/CIDR，生产环境应收紧 |
 | `ICLOUD_API_ALLOW_WEAK_RECIPIENT_HEADERS` | `false` | 是否接受弱收件人头；保持默认值 |
 | `ICLOUD_API_APPLE_TLS_PROFILE` | `apple_safari` | 敏感 Apple 节点 TLS 指纹配置；默认模拟 Safari / NSURLSession，遇到兼容异常可设为 `stdlib` 一键回退标准连接 |
+| `ICLOUD_API_DEFAULT_PROXY_URL` | 空（直连） | 可选全局默认兜底出口代理（未配独立代理的账号默认走此出口，账号独立代理始终优先；也可在后台免重启热配置） |
+| `ICLOUD_API_DEFAULT_UPSTREAM_PROXY_URL` | 空 | 可选全局默认兜底前置中转代理（与 `ICLOUD_API_DEFAULT_PROXY_URL` 组成两跳链式出口） |
 | `ICLOUD_API_DEVICE_SIDECAR_URL` | 空（叠加 `compose.sidecar.yaml` 时为 `http://device-sidecar:7979`） | Apple 原生设备证明 Sidecar 服务地址（每号独立虚拟设备 ADI / SAP / NAC 签名） |
 | `ICLOUD_API_DEVICE_SIDECAR_TOKEN` | 空（开启 Sidecar 时必填） | 与 `device-sidecar` 通信的共享鉴权令牌 |
 | `ICLOUD_API_ANISETTE_SERVERS` | 空（叠加 `compose.sidecar.yaml` 时为 `http://anisette:6969`） | Anisette v3 服务地址，多个以英文逗号分隔 |
@@ -352,7 +354,7 @@ location / {
 
 | 环境变量 | 默认值 | 说明 |
 | --- | ---: | --- |
-| `SIDECAR_MAX_ADI_WORKERS` | `8`（宝塔编排 `16`） | ADI 常驻工作进程上限（1–64） |
+| `SIDECAR_MAX_ADI_WORKERS` | `8`（`compose.sidecar.yaml` 默认 `16`） | ADI 常驻工作进程上限（1–64） |
 | `SIDECAR_MAX_PROVISION_CONCURRENCY` | `2` | 新设备初始化并发上限（1–8） |
 | `SIDECAR_MAX_HTTP_CONCURRENCY` | `32` | Sidecar HTTP 并发处理上限（1–256） |
 | `SIDECAR_HTTP_QUEUE_SIZE` | `64` | Sidecar HTTP 请求队列上限（8–1024） |
@@ -364,6 +366,10 @@ location / {
 | `SIDECAR_STORE_MAX_IDLE_PER_KEY` | `2` | 商店单路由最大空闲连接（1–16） |
 | `SIDECAR_STORE_CONN_IDLE_TTL_SEC` | `30` | 商店空闲连接保活秒数 |
 | `SIDECAR_FENCE_BLOCK_NON_LOOPBACK` | 空（带代理自动开启） | 设为 `1` 时对所有边车子进程强制禁止非回环直连 |
+| `SIDECAR_NAC_MODE` | `pure` | NAC 硬件证明引擎模式；默认内置纯 Go 开源 `open-madrid` 实现（零闭源二进制依赖） |
+| `SIDECAR_NAC_OABS_FILE` / `SIDECAR_NAC_OABS_CODE_FILE` | 空 | 可选真机 Mac OABS 硬件导出码与口令只读挂载路径（宿主机需对容器 uid `10002` 可读，避免明文环境变量暴露于 `docker inspect`） |
+| `SIDECAR_NAC_OABS_ACCOUNT_KEY` | 空（默认首号自动绑定） | 进程级 OABS 允许使用的单个或逗号分隔账号 key，防止跨号串用 |
+| `SIDECAR_NAC_HARDWARE_FILE` | 空 | 可选多设备 NAC 硬件池 JSON 文件路径 |
 | `NAC_ALLOW_SHARED_HARDWARE_FALLBACK` | `0` | 是否允许公用硬件回退；生产环境务必保持 `0` |
 
 ## 系统版本更新与停用账号治理（v0.3.0-rc.1）

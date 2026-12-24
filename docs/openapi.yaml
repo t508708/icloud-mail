@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
-  title: 隐私邮箱外部取件与管理 API v2 (iCloud Mail v0.3.0-rc.5)
-  version: 0.3.0-rc.5
+  title: 隐私邮箱外部取件与管理 API v2 (iCloud Mail v0.3.0-rc.6)
+  version: 0.3.0-rc.6
   description: |
-    对应发行版：v0.3.0-rc.5（API v2 协议完全向后兼容）。
+    对应发行版：v0.3.0-rc.6（API v2 协议完全向后兼容）。
     本文档主要描述外部取件接口与管理端核心编排接口（含 Device-First 原生设备、家庭共享、iCloud+ 礼品卡兑换及系统版本更新中心）。服务提供两种
     取件能力：标准只读 IMAPS，以及使用 API Key 或派生取码 URL 读取验证码历史。
 
@@ -5060,6 +5060,114 @@ paths:
         "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
         "403": {$ref: "#/components/responses/AdminPermissionForbidden"}
         "500": {$ref: "#/components/responses/AdminInternalError"}
+
+  /api/v1/system/antiban/default-proxy:
+    servers: *icloudPlusAdminServers
+    get:
+      tags: [Administration]
+      operationId: getSystemDefaultProxy
+      summary: 读取全局默认兜底出口代理脱敏配置与当前生效来源（admin/env/direct）。需要全局 view 权限。
+      security: [{adminSession: []}]
+      responses:
+        "200":
+          description: 成功返回全局默认兜底代理脱敏配置与生效状态。
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      enabled: {type: boolean}
+                      configured: {type: boolean}
+                      upstream_configured: {type: boolean}
+                      endpoint_masked: {type: string}
+                      endpoint_has_auth: {type: boolean}
+                      upstream_masked: {type: string}
+                      upstream_has_auth: {type: boolean}
+                      effective_source: {type: string, enum: [admin, env, direct]}
+                      effective_summary: {type: string}
+                      env_configured: {type: boolean}
+                      env_summary: {type: string}
+                      revision: {type: integer}
+                      updated_by: {type: string}
+                      updated_at: {type: string}
+                      sidecar_synced: {type: boolean}
+                      anisette_env_only: {type: boolean}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403":
+          description: 当前管理员缺少全局 `view` 权限（`PERMISSION_DENIED`）。
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIErrorEnvelope"
+    put:
+      tags: [Administration]
+      operationId: updateSystemDefaultProxy
+      summary: 保存并免重启热生效全局默认兜底出口代理，或清空恢复环境变量/直连。需要全局 manage_keys 权限。
+      security: [{adminSession: []}]
+      parameters:
+        - $ref: "#/components/parameters/AdminCSRFToken"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                enabled: {type: boolean}
+                endpoint: {type: string}
+                upstream: {type: string}
+                clear_upstream: {type: boolean}
+                clear_all: {type: boolean}
+      responses:
+        "200":
+          description: 成功更新并返回最新脱敏配置与生效状态。
+        "400": {$ref: "#/components/responses/AdminBadRequest"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403":
+          description: 当前管理员缺少全局 `manage_keys` 权限（`PERMISSION_DENIED`），或 CSRF token / 同源校验失败（`CSRF_INVALID`）。
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIErrorEnvelope"
+
+  /api/v1/system/antiban/default-proxy/test:
+    servers: *icloudPlusAdminServers
+    post:
+      tags: [Administration]
+      operationId: testSystemDefaultProxy
+      summary: 通过全局默认兜底代理探测 iCloud、Apple GSA 连通性与五维出口画像。需要全局 manage_keys 权限。
+      security: [{adminSession: []}]
+      parameters:
+        - $ref: "#/components/parameters/AdminCSRFToken"
+      requestBody:
+        required: true
+        description: 必须提交 JSON 对象（检测当前生效配置且无额外参数时传 `{}`）。
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                enabled: {type: boolean}
+                endpoint: {type: string}
+                upstream: {type: string}
+                clear_upstream: {type: boolean}
+                use_current_effective: {type: boolean}
+      responses:
+        "200":
+          description: 返回连通性探测延迟、状态码与五维出口画像结果。
+        "400": {$ref: "#/components/responses/AdminBadRequest"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403":
+          description: 当前管理员缺少全局 `manage_keys` 权限（`PERMISSION_DENIED`），或 CSRF token / 同源校验失败（`CSRF_INVALID`）。
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIErrorEnvelope"
 
   /api/v1/system/version:
     servers: *icloudPlusAdminServers

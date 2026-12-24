@@ -1,6 +1,6 @@
 # 安装与交付
 
-官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.5**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
+官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.6**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
 ## 1. 标准镜像安装（GHCR / 私有镜像仓库）
 
@@ -42,7 +42,7 @@ HTTP 默认监听 `127.0.0.1:8788`，只读 IMAPS 监听 `127.0.0.1:1993`。默�
 
 ## 3. 首次登录与接入
 
-首次空库启动自动生成管理员密码、随机管理路径、OAuth Token、HKDF v2 主密钥环与 IMAPS 自签证书并保存在 `icloud_api_keys` 卷：
+首次空库启动会自动读取 `.env` 中的后台路径（`.env.example` 默认设为 `/admin/`；首次启动前留空 `ICLOUD_API_ADMIN_PATH` 才会自动生成随机管理路径），并生成管理员随机密码、OAuth Token、HKDF v2 主密钥环与 IMAPS 自签证书保存在 `icloud_api_keys` 卷：
 
 ```sh
 docker compose exec -T icloud-api cat /app/keys/admin-path
@@ -62,9 +62,17 @@ docker compose pull
 docker compose up -d --wait
 ```
 
+若已叠加启用 `compose.sidecar.yaml`（边车镜像固定本地 `pull_policy: never`），请先重建本地边车镜像再使用双编排更新（或在 `.env` 中持久化 `COMPOSE_FILE=compose.yaml:compose.sidecar.yaml`），避免沿用旧边车或丢失 Sidecar / Anisette 配置：
+
+```sh
+bash scripts/stage-and-build-sidecar.sh --fetch --build
+docker compose -f compose.yaml -f compose.sidecar.yaml pull
+docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait
+```
+
 ### 后台在线版本更新中心
 
-管理后台内置系统版本更新面板（接口 `GET/PUT /{admin_path}/api/v1/system/version`）：
+管理后台内置系统版本更新面板（接口 `GET /{admin_path}/api/v1/system/version` 与 `PUT /{admin_path}/api/v1/system/version/config`）：
 - **可配置远端源**：支持在后台设置并持久化自定义公网 HTTPS 更新地址（支持 GitHub / Gitea / Forgejo 仓库地址或私有预发布 JSON 清单 URL），未设置时自动使用默认官方仓库地址。
 - **安全校验与热升级**：内置公网 IP 解析钉死防 SSRF、`SHA256SUMS` 摘要强校验；二进制部署支持在线原子替换与一键回滚，Docker 部署自动生成带目标镜像标签的 `docker compose up -d --pull always --no-deps icloud-api` 升级命令。
 
@@ -74,8 +82,8 @@ docker compose up -d --wait
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-unzip icloud-mail-v0.3.0-rc.5-linux-amd64.zip
-cd icloud-mail-v0.3.0-rc.5
+unzip icloud-mail-v0.3.0-rc.6-linux-amd64.zip
+cd icloud-mail-v0.3.0-rc.6
 cp -n .env.example .env
 chmod 600 .env
 docker load -i images/linux-amd64.tar.gz
@@ -83,6 +91,13 @@ docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull n
 ```
 
 ## 发布记录
+
+### v0.3.0-rc.6（2026-12-24 · 预发布候选版）
+
+- **纯 Go 开源 NAC 引擎、OABS 账号隔离与原生登录/条款协议修复**：基于 Apache-2.0 [`fenleon/open-madrid`](https://github.com/fenleon/open-madrid) 纯净室移植内置纯 Go `nac-signer`（默认 `SIDECAR_NAC_MODE=pure`，零闭源 NAC 二进制依赖），接入 `scripts/stage-and-build-sidecar.sh --fetch --build` 一键离线编译与 OABS 只读挂载/单号绑定隔离；修复 `apple_native_nac_platform_uuid_mismatch` 假告警与 Apple `3005` / `invalid_mac_identity` 诊断提示，完善原生未激活态识别与跨 Host 条款 Cookie 合并保护。
+- **全局默认兜底出口代理**：支持通过管理后台安全页热配置（`GET/PUT /system/antiban/default-proxy`、`POST /system/antiban/default-proxy/test`）或环境变量 `ICLOUD_API_DEFAULT_PROXY_URL` / `ICLOUD_API_DEFAULT_UPSTREAM_PROXY_URL` 统一托管未配独立代理账号的出站流量，单账号独立代理始终优先，支持两跳链式转发与一键连通/五维出口体检。
+- **Liquid Glass 2026 视觉升级与真正的桌面百分比缩放**：升级低眩光双主题背景与三档玻璃护眼层次（浅色雾透通透度再调优），新增登录/登出双向棱镜转场与专属品牌 SVG / Favicon；将原界面密度重做为直观的 5 档百分比缩放（`自动 / 65% / 75% / 85% / 100%`，1K 屏默认 `75%`、2K+ 屏默认 `85%`，彻底告别浏览器 `Ctrl+滚轮`，并兼容迁移旧缓存）。
+- **文档与发布规范同步**：全面重写中英双语 `README.md` / `README.en.md`（渐进式部署结构与清晰能力导航），同步更新 `CHANGELOG.md`、`docs/REFERENCE.md`、`docs/openapi.yaml` 与内置 `/docs/` 页面。
 
 ### v0.3.0-rc.5（2026-12-23 · 预发布候选版）
 

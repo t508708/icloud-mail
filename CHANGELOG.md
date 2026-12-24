@@ -2,6 +2,13 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.6 - 2026-12-24
+
+- **纯 Go 开源 NAC 引擎、OABS 账号隔离与原生激活/条款协议加固**：基于 Apache-2.0 [`fenleon/open-madrid`](https://github.com/fenleon/open-madrid) 纯净室移植纯 Go `nac-signer`（默认 `SIDECAR_NAC_MODE=pure`，零闭源 NAC 二进制依赖），无缝融入 `scripts/stage-and-build-sidecar.sh --fetch --build` 一键离线构建与 `compose.sidecar.yaml` 只读 OABS 文件挂载；新增 `SIDECAR_NAC_OABS_ACCOUNT_KEY` 进程级账号绑定与首号自动隔离机制，防止跨号串用硬件证明；修复 `apple_native_nac_platform_uuid_mismatch` 假告警与 Apple `3005` / `invalid_mac_identity` 报错定位，强化原生账号未激活态（`statusCode=4` / `accountStatusCode=4`）识别、防误清 HME 不可用标记及多 Host 条款回执 Cookie 合并隔离，补齐端到端回归单测。
+- **全局默认兜底出口代理（免重启热生效）**：新增管理端接口 `GET/PUT /{admin_path}/api/v1/system/antiban/default-proxy`、`POST /{admin_path}/api/v1/system/antiban/default-proxy/test` 及安全中心配置卡片，并支持环境变量 `ICLOUD_API_DEFAULT_PROXY_URL` / `ICLOUD_API_DEFAULT_UPSTREAM_PROXY_URL` 兜底；未配置独立代理的账号默认统一经由全局出口访问 Apple（单账号独立代理始终优先），支持两跳链式代理、密文存储、掩码展示与一键 iCloud / GSA / 五维出口画像测试。
+- **Liquid Glass 2026 视觉重构与桌面百分比缩放引擎**：全面更新双主题环境壁纸并完成低眩光柔化调优，重构清透 / 雾透 / 实色三档玻璃光学层次（浅色雾透通透度精调 +30% 且表格固定列保持高不透明防透字），新增登录与登出双向棱镜过渡动画、专属品牌 SVG 与全套 Favicon，修正邮箱池操作列对齐与动效收敛；将「界面密度」重构为真正可缩小的 **「界面缩放」**（`自动 / 65% / 75% / 85% / 100%`），1K 屏默认 `75%`（`12px`）、2K+ 屏默认 `85%`（`13.6px`），基于全站 `rem` 与 `VirtualDataTable` 比例引擎精准等比缩放且不破坏弹出层定位，自动兼容迁移旧版 `compact` / `standard` / `comfortable` 本地缓存。
+- **中英双语 README 重塑与发布文档同步**：重新梳理并优化 [README.md](README.md) 与 [README.en.md](README.en.md) 的视觉层次与渐进式部署体验（核心 3 步快速上手 + Sidecar 与真机 NAC 可选折叠说明），同步更新 `VERSION`、`web/package.json`、`compose.offline.yaml`、`DELIVERY.md`、`docs/REFERENCE.md`、`docs/openapi.yaml` 与内置 `/docs/` 使用说明。
+
 ## v0.3.0-rc.5 - 2026-12-23
 
 - **Sidecar 公开上游一键拉取校验与纯上游源码独立构建套件（零专有二进制入库）**：新增 `scripts/fetch-sidecar-assets.sh`、`sidecar/apple-device/sap-helper/cmd/fetch-assets` 与 `scripts/stage-and-build-sidecar.sh --fetch --build`，公开仓库保持轻量化不打包任何 Apple 专有或大体积第三方二进制，部署者一行命令即可从 OpenBubbles Release、PyPI Unicorn 与 Apple 官方 CDN 拉取并完成全部 7 个运行组件的逐字节 SHA-256 强校验与本地镜像构建（若本机 `/opt/icloud-mail-vendor/sidecar` 已有缓存则直接离线复用）；同步附带 `sidecar/apple-device/build-upstream/`（OpenBubbles `v1.15.0+205` + `rustpush` + `apple-private-apis` 与 Unicorn `2.1.4` 纯源码独立编译脚本），在运行时（`bridge.py` / `server.py` / `store_sap.py` / `unicorn/cache_runtime.go` / `Dockerfile`）完整打通 `SIDECAR_LIBRARY_SHA256`、`SIDECAR_UNICORN_LIBRARY_PATH` 与 `--custom-openbubbles-so` / `--custom-unicorn-so` 源码自编译替换能力；移除 `compose.sidecar.yaml` 中会覆写自编译镜像 `ENV SIDECAR_LIBRARY_SHA256` 的空默认值，并修复 `--from-base-image` 叠加构建漏编 `nac-signer` 及 worker 默认参数漂移问题。
