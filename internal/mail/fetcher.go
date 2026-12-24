@@ -159,6 +159,14 @@ type fetchSettings struct {
 
 func (f *Fetcher) accountSettings(account domain.Account, settings fetchSettings) (fetchSettings, error) {
 	if account.Proxy == nil || !account.Proxy.Enabled {
+		fallback := netproxy.DefaultEgress()
+		if strings.TrimSpace(fallback.Endpoint) == "" {
+			return settings, nil
+		}
+		if err := fallback.Validate(); err != nil {
+			return settings, fmt.Errorf("invalid default proxy settings: %w", err)
+		}
+		settings.proxy = &fallback
 		return settings, nil
 	}
 	if f == nil || (f.ProxyAccountDecrypt == nil && f.ProxyDecrypt == nil) {

@@ -198,6 +198,23 @@ func (c *Client) EvictAccountTransports(accountID int64) {
 	}
 }
 
+// EvictAllTransports closes idle connections and clears every cached HTTP
+// transport (used when the process-wide fallback proxy changes at runtime).
+func (c *Client) EvictAllTransports() {
+	if c == nil {
+		return
+	}
+	var retired []http.RoundTripper
+	c.proxyMu.Lock()
+	for _, element := range c.proxyTransports {
+		retired = append(retired, c.removeTransportLocked(element))
+	}
+	c.proxyMu.Unlock()
+	for _, tr := range retired {
+		closeIdleRoundTripper(tr)
+	}
+}
+
 // ProxyConfigFromContext returns the proxy configuration bound to ctx.
 func ProxyConfigFromContext(ctx context.Context) (netproxy.Config, bool) {
 	config, ok := ctx.Value(proxyContextKey{}).(netproxy.Config)
@@ -208,6 +225,12 @@ func (c *Client) requestTransport(ctx context.Context) (http.RoundTripper, error
 	config, hasProxy := ProxyConfigFromContext(ctx)
 	accountID, _ := ctx.Value(proxyAccountContextKey{}).(int64)
 	base := c.baseTransport
+	if !hasProxy && !c.customTransport {
+		if fallback := netproxy.DefaultEgress(); strings.TrimSpace(fallback.Endpoint) != "" {
+			config = fallback
+			hasProxy = true
+		}
+	}
 	if !hasProxy && (base == nil || accountID < 1) {
 		return c.transport, nil
 	}

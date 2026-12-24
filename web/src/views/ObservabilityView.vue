@@ -84,9 +84,9 @@
             </div>
             <div class="obs-table-scroll">
               <el-table :data="localChecks" size="small" border style="width: 100%">
-                <el-table-column :label="tt('检查项', 'Component')" :width="isNarrowObsViewport ? 138 : undefined" :min-width="isNarrowObsViewport ? 132 : 168" :fixed="isNarrowObsViewport ? 'left' : false"><template #default="{ row }"><span class="obs-col-name">{{ checkNameLabel(row.name, row) }}</span></template></el-table-column>
-                <el-table-column :label="tt('状态', 'Status')" width="114"><template #default="{ row }"><el-tag class="obs-status-tag" :type="healthTag(resolveEffectiveCheckStatus(row))" size="small" disable-transitions>{{ healthLabel(resolveEffectiveCheckStatus(row)) }}</el-tag></template></el-table-column>
-                <el-table-column :label="tt('诊断摘要', 'Summary')" min-width="268">
+                <el-table-column :label="tt('检查项', 'Component')" :width="isNarrowObsViewport ? 138 : undefined" :min-width="isNarrowObsViewport ? 132 : 142" :fixed="isNarrowObsViewport ? 'left' : false"><template #default="{ row }"><span class="obs-col-name">{{ checkNameLabel(row.name, row) }}</span></template></el-table-column>
+                <el-table-column :label="tt('状态', 'Status')" width="96"><template #default="{ row }"><el-tag class="obs-status-tag" :type="healthTag(resolveEffectiveCheckStatus(row))" size="small" disable-transitions>{{ healthLabel(resolveEffectiveCheckStatus(row)) }}</el-tag></template></el-table-column>
+                <el-table-column :label="tt('诊断摘要', 'Summary')" min-width="214">
                   <template #default="{ row }">
                     <div class="obs-check-detail">
                       <span v-if="formatObsAccountLabel(row)" class="obs-check-account"><strong>{{ formatObsAccountLabel(row) }}</strong><small v-if="resolveObsAccountEmail(row) && Number(row.account_id) > 0" class="obs-check-account__id">#{{ row.account_id }}</small></span>
@@ -94,7 +94,7 @@
                     </div>
                   </template>
                 </el-table-column>
-                <el-table-column :label="tt('操作', 'Action')" min-width="165" align="right">
+                <el-table-column :label="tt('操作', 'Action')" min-width="136" align="right">
                   <template #default="{ row }">
                     <el-button v-if="resolveCheckAction(row)" class="obs-action-link" link :type="isCheckAbnormal(resolveEffectiveCheckStatus(row)) ? 'warning' : 'primary'" size="small" @click="router.push(resolveCheckAction(row).to)">{{ localizeActionLabel(resolveCheckAction(row).label) }}</el-button>
                     <span v-else class="obs-permission-note">-</span>
@@ -111,9 +111,9 @@
             </div>
             <div class="obs-table-scroll">
               <el-table :data="appleRecentChecks" size="small" border style="width: 100%">
-                <el-table-column :label="tt('能力项', 'Capability')" :width="isNarrowObsViewport ? 140 : undefined" :min-width="isNarrowObsViewport ? 134 : 172" :fixed="isNarrowObsViewport ? 'left' : false"><template #default="{ row }"><span class="obs-col-name">{{ checkNameLabel(row.name, row) }}</span></template></el-table-column>
-                <el-table-column :label="tt('状态', 'Status')" width="114"><template #default="{ row }"><el-tag class="obs-status-tag" :type="healthTag(resolveEffectiveCheckStatus(row))" size="small" disable-transitions>{{ healthLabel(resolveEffectiveCheckStatus(row)) }}</el-tag></template></el-table-column>
-                <el-table-column :label="tt('状态摘要', 'Summary')" min-width="276">
+                <el-table-column :label="tt('能力项', 'Capability')" :width="isNarrowObsViewport ? 140 : undefined" :min-width="isNarrowObsViewport ? 134 : 144" :fixed="isNarrowObsViewport ? 'left' : false"><template #default="{ row }"><span class="obs-col-name">{{ checkNameLabel(row.name, row) }}</span></template></el-table-column>
+                <el-table-column :label="tt('状态', 'Status')" width="96"><template #default="{ row }"><el-tag class="obs-status-tag" :type="healthTag(resolveEffectiveCheckStatus(row))" size="small" disable-transitions>{{ healthLabel(resolveEffectiveCheckStatus(row)) }}</el-tag></template></el-table-column>
+                <el-table-column :label="tt('状态摘要', 'Summary')" min-width="220">
                   <template #default="{ row }">
                     <div class="obs-check-detail">
                       <span v-if="formatObsAccountLabel(row)" class="obs-check-account"><strong>{{ formatObsAccountLabel(row) }}</strong><small v-if="resolveObsAccountEmail(row) && Number(row.account_id) > 0" class="obs-check-account__id">#{{ row.account_id }}</small></span>
@@ -121,7 +121,7 @@
                     </div>
                   </template>
                 </el-table-column>
-                <el-table-column :label="tt('操作', 'Action')" min-width="175" align="right">
+                <el-table-column :label="tt('操作', 'Action')" min-width="142" align="right">
                   <template #default="{ row }">
                     <el-button v-if="resolveCheckAction(row)" class="obs-action-link" link :type="isCheckAbnormal(resolveEffectiveCheckStatus(row)) ? 'warning' : 'primary'" size="small" @click="router.push(resolveCheckAction(row).to)">{{ localizeActionLabel(resolveCheckAction(row).label) }}</el-button>
                     <span v-else class="obs-permission-note">-</span>
@@ -138,11 +138,11 @@
             </div>
             <div class="obs-table-scroll">
               <el-table :data="sidecarNodes" size="small" border style="width: 100%">
-                <el-table-column :label="tt('节点', 'Node')" :width="isNarrowObsViewport ? 132 : undefined" :min-width="isNarrowObsViewport ? 126 : 164" :fixed="isNarrowObsViewport ? 'left' : false"><template #default="{ row }"><span class="obs-col-name">{{ formatSidecarNodeLabel(row.node) }}</span></template></el-table-column>
-                <el-table-column :label="tt('状态', 'Health')" width="96"><template #default="{ row }"><el-tag class="obs-status-tag" :type="row.healthy ? 'success' : 'danger'" size="small" disable-transitions>{{ row.healthy ? tt("正常", "Healthy") : tt("异常", "Error") }}</el-tag></template></el-table-column>
-                <el-table-column :label="tt('活跃 / 上限', 'Active / Max')" min-width="152"><template #default="{ row }">{{ row.adi_workers_active ?? 0 }} / {{ row.adi_workers_max ?? 0 }}</template></el-table-column>
-                <el-table-column :label="tt('内存占用', 'Memory')" min-width="115"><template #default="{ row }">{{ formatBytes(row.adi_workers_rss_bytes || 0) }}</template></el-table-column>
-                <el-table-column :label="tt('启动 / 回收 / 超时', 'Starts / Evicts / Timeouts')" min-width="175"><template #default="{ row }">{{ row.starts_total ?? 0 }} / {{ row.evictions_total ?? 0 }} / {{ row.timeouts_total ?? 0 }}</template></el-table-column>
+                <el-table-column :label="tt('节点', 'Node')" :width="isNarrowObsViewport ? 132 : undefined" :min-width="isNarrowObsViewport ? 126 : 140" :fixed="isNarrowObsViewport ? 'left' : false"><template #default="{ row }"><span class="obs-col-name">{{ formatSidecarNodeLabel(row.node) }}</span></template></el-table-column>
+                <el-table-column :label="tt('状态', 'Health')" width="86"><template #default="{ row }"><el-tag class="obs-status-tag" :type="row.healthy ? 'success' : 'danger'" size="small" disable-transitions>{{ row.healthy ? tt("正常", "Healthy") : tt("异常", "Error") }}</el-tag></template></el-table-column>
+                <el-table-column :label="tt('活跃 / 上限', 'Active / Max')" min-width="124"><template #default="{ row }">{{ row.adi_workers_active ?? 0 }} / {{ row.adi_workers_max ?? 0 }}</template></el-table-column>
+                <el-table-column :label="tt('内存占用', 'Memory')" min-width="100"><template #default="{ row }">{{ formatBytes(row.adi_workers_rss_bytes || 0) }}</template></el-table-column>
+                <el-table-column :label="tt('启动 / 回收 / 超时', 'Starts / Evicts / Timeouts')" min-width="148"><template #default="{ row }">{{ row.starts_total ?? 0 }} / {{ row.evictions_total ?? 0 }} / {{ row.timeouts_total ?? 0 }}</template></el-table-column>
               </el-table>
             </div>
             <details class="advanced-collapse lg-crystal-subrow">
@@ -809,8 +809,7 @@ onBeforeUnmount(() => { isAlive = false; stopSwrRevalidate?.(); stopSwrRevalidat
 
 <style scoped>
 .observability-view { position: relative; min-width: 0; max-width: 100%; }
-.observability-ambient { position: fixed; inset: -80px; z-index: -1; pointer-events: none; background-color: var(--lg-canvas-bg); background-image: var(--lg-cockpit-aurora), var(--lg-canvas-ambient); }
-@media screen and (max-width: 1100px) { .observability-ambient { display: none !important; background: none !important; } }
+.observability-ambient { display: none !important; background: none !important; }
 .observability-view__kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; min-width: 0; }
 .observability-view__kpi { border-radius: 14px; padding: 12px 14px; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; overflow-wrap: anywhere; word-break: keep-all; }
 .observability-view__kpi .field-help, .observability-shortcut .field-help, .observability-shortcut strong { white-space: normal; overflow-wrap: anywhere; word-break: keep-all; line-height: 1.45; }

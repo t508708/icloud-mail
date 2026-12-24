@@ -152,9 +152,20 @@ func Load() (Config, error) {
 	}
 	// Reject malformed proxy address policy at startup instead of silently
 	// falling back to defaults at first dial.
-	if _, policyErr := netproxy.PolicyFromEnv(); policyErr != nil {
+	policy, policyErr := netproxy.PolicyFromEnv()
+	if policyErr != nil {
 		return Config{}, policyErr
 	}
+	netproxy.SetDefaultPolicy(policy)
+	defaultEgress, egressErr := netproxy.ParseDefaultEgress(
+		os.Getenv(netproxy.EnvDefaultProxyURL),
+		os.Getenv(netproxy.EnvDefaultUpstreamProxyURL),
+		policy,
+	)
+	if egressErr != nil {
+		return Config{}, egressErr
+	}
+	netproxy.SetEnvDefaultEgress(defaultEgress)
 
 	var err error
 	if cfg.StrictSecretPerms, err = envBool("ICLOUD_API_STRICT_SECRET_PERMS", false); err != nil {

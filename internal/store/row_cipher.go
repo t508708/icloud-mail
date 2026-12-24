@@ -20,6 +20,8 @@ type RowCipher interface {
 	DecryptReceiverPassword(receiverID int64, ct string) (string, error)
 	EncryptAccountProxyValue(accountID int64, field, plaintext string) (string, error)
 	DecryptAccountProxyValue(accountID int64, field, ct string) (string, error)
+	EncryptSystemProxyValue(field, plaintext string) (string, error)
+	DecryptSystemProxyValue(field, ct string) (string, error)
 	EncryptAutoLoginCredentialsV2(accountID int64, email string, payload []byte) (string, error)
 	DecryptAutoLoginCredentialsV2(accountID int64, email, ct string) ([]byte, error)
 	EncryptWebhookSecret(clientID, plaintext string) (string, error)
@@ -145,6 +147,46 @@ func (s *Store) upgradeProxyValueV1(accountID int64, field, ct string) (string, 
 	rewrapped, err := s.rowCipher.EncryptAccountProxyValue(accountID, field, plain)
 	if err != nil {
 		return "", false, fmt.Errorf("encrypt v2 account proxy %s: %w", field, err)
+	}
+	return rewrapped, true, nil
+}
+
+func (s *Store) upgradeSystemProxyValueV1(field, ct string) (string, bool, error) {
+	if s.rowCipher == nil || ct == "" {
+		return ct, false, nil
+	}
+	info, err := secure.InspectCiphertextEnvelope(ct)
+	if err != nil {
+		return "", false, fmt.Errorf("inspect system proxy %s ciphertext: %w", field, err)
+	}
+	v2WriteEnabled, activeKeyID, loadedKeyIDs := s.rowCipherState()
+	if info.Version == "spc2" {
+		plain, err := s.rowCipher.DecryptSystemProxyValue(field, ct)
+		if err != nil {
+			return "", false, fmt.Errorf("verify system proxy %s binding: %w", field, err)
+		}
+		if v2WriteEnabled && shouldRewrapV2Envelope(info, activeKeyID, loadedKeyIDs) {
+			rewrapped, err := s.rowCipher.EncryptSystemProxyValue(field, plain)
+			if err != nil {
+				return "", false, fmt.Errorf("rewrap system proxy %s to active key: %w", field, err)
+			}
+			return rewrapped, true, nil
+		}
+		return ct, false, nil
+	}
+	if info.Version != "v1" {
+		return "", false, fmt.Errorf("unexpected system proxy %s envelope version %q", field, info.Version)
+	}
+	plain, err := s.rowCipher.Decrypt(ct)
+	if err != nil {
+		return "", false, fmt.Errorf("decrypt v1 system proxy %s: %w", field, err)
+	}
+	if !v2WriteEnabled {
+		return ct, false, nil
+	}
+	rewrapped, err := s.rowCipher.EncryptSystemProxyValue(field, plain)
+	if err != nil {
+		return "", false, fmt.Errorf("encrypt v2 system proxy %s: %w", field, err)
 	}
 	return rewrapped, true, nil
 }

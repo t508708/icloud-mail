@@ -230,14 +230,14 @@ onBeforeUnmount(() => {
 <style scoped>
 .lg-floating-backtop {
   position: fixed;
-  right: max(24px, calc(env(safe-area-inset-right, 0px) + 20px));
-  bottom: max(84px, calc(env(safe-area-inset-bottom, 0px) + 80px));
+  right: max(18px, calc(env(safe-area-inset-right, 0px) + 16px));
+  bottom: max(22px, calc(env(safe-area-inset-bottom, 0px) + 18px));
   z-index: 1850;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 38px;
-  padding: 0 15px 0 12px;
+  gap: 5px;
+  height: 34px;
+  padding: 0 13px 0 10px;
   border-radius: 999px;
   border: 1px solid var(--lg-popper-rim, var(--border-strong));
   background: var(--lg-popper-bg, var(--surface));
@@ -246,7 +246,7 @@ onBeforeUnmount(() => {
     inset 0 1px 0 rgba(255, 255, 255, 0.42),
     0 10px 24px -6px rgba(15, 23, 42, 0.24),
     0 2px 8px rgba(37, 99, 235, 0.14);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 660;
   line-height: 1;
   white-space: nowrap;
@@ -333,5 +333,26 @@ onBeforeUnmount(() => {
   .lg-floating-backtop__label {
     display: none;
   }
+}
+</style>
+
+<style>
+html:is(.dark, [data-theme="dark"]) .lg-floating-backtop {
+  color: #eef5ff;
+  background: linear-gradient(168deg, rgba(22, 36, 62, 0.96) 0%, rgba(14, 24, 44, 0.94) 100%);
+  border-color: rgba(154, 198, 255, 0.42);
+  box-shadow:
+    inset 0 1px 0 rgba(220, 238, 255, 0.22),
+    0 12px 26px -6px rgba(2, 6, 18, 0.54),
+    0 2px 8px rgba(0, 0, 0, 0.34);
+}
+
+html:is(.dark, [data-theme="dark"]) .lg-floating-backtop .lg-floating-backtop__icon {
+  color: #72b4ff;
+}
+
+html:is(.dark, [data-theme="dark"]) .lg-floating-backtop:hover {
+  color: #ffffff;
+  border-color: rgba(147, 197, 253, 0.62);
 }
 </style>

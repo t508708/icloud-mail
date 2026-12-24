@@ -333,7 +333,7 @@
             </template>
           </el-table-column>
 
-          <el-table-column class-name="pool-col-actions" :label="t('poolSec.clients.colActions', {}, '操作')" width="118" :fixed="!isNarrowViewport && hasHorizontalOverflow ? 'right' : false">
+          <el-table-column class-name="pool-col-actions" align="center" header-align="center" :label="t('poolSec.clients.colActions', {}, '操作')" width="118" :fixed="!isNarrowViewport && hasHorizontalOverflow ? 'right' : false">
             <template #default="{ row }">
               <el-dropdown trigger="click" :disabled="busy" @command="(command) => emit('client-action', command, row)">
                 <el-button size="small" type="primary" plain :disabled="busy">{{ t("poolSec.clients.actionsBtn", {}, "操作") }}</el-button>

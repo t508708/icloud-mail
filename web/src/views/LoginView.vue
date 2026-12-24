@@ -185,6 +185,12 @@ import {
   loginNoticeRequiresExplicitLogin,
   loginNoticeType,
 } from "../utils/authFlow.js";
+import {
+  cancelTransitionSplash,
+  getActiveTransitionSplash,
+  notifyLoginReadyForSplash,
+  triggerLoginTransitionSplash,
+} from "../utils/splashPreference.js";
 
 defineOptions({ name: "LoginView" });
 
@@ -261,7 +267,13 @@ async function initialize() {
   } else {
     try {
       if (await auth.ensureSession()) {
-        await router.replace(redirectTarget());
+        const redirectSplash = triggerLoginTransitionSplash({ username: auth.state.username || "" });
+        try {
+          await router.replace(redirectTarget());
+        } catch (navError) {
+          cancelTransitionSplash("redirect-failed", { token: redirectSplash?.token });
+          throw navError;
+        }
         return;
       }
     } catch {
@@ -284,6 +296,7 @@ async function submit() {
   if (!submitLock.acquire()) return;
   submitting.value = true;
   let shouldClearPassword = true;
+  let splashToken = 0;
   try {
     loginError.value = null;
     const valid = await formRef.value?.validate().catch(() => false);
@@ -306,8 +319,21 @@ async function submit() {
       csrfReady.value = true;
       await auth.login(username, password);
     }
-    await router.replace(redirectTarget());
+    splashToken = triggerLoginTransitionSplash({ username })?.token || 0;
+    try {
+      await router.replace(redirectTarget());
+    } catch (navError) {
+      if (splashToken) {
+        cancelTransitionSplash("login-failed", { token: splashToken });
+        splashToken = 0;
+      }
+      throw navError;
+    }
   } catch (error) {
+    if (splashToken) {
+      cancelTransitionSplash("login-failed", { token: splashToken });
+      splashToken = 0;
+    }
     formRef.value?.clearValidate("password");
     loginError.value = error;
     if (error?.code === "CSRF_INVALID") {
@@ -331,6 +357,8 @@ async function submit() {
 
 let csrfRefreshTimer = null;
 let stopCommunityGuard = null;
+let loginReadyRaf = 0;
+let loginReadyRaf2 = 0;
 let lastCsrfPreparedAt = Date.now();
 
 async function silentRefreshLoginCsrf() {
@@ -353,6 +381,20 @@ function handleVisibilityChange() {
 }
 
 onMounted(() => {
+  const pendingLogoutSplash = getActiveTransitionSplash();
+  const readyToken = pendingLogoutSplash?.mode === "logout" ? pendingLogoutSplash.token : 0;
+  const readyDetail = readyToken ? { token: readyToken } : {};
+  if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+    loginReadyRaf = window.requestAnimationFrame(() => {
+      loginReadyRaf = 0;
+      loginReadyRaf2 = window.requestAnimationFrame(() => {
+        loginReadyRaf2 = 0;
+        notifyLoginReadyForSplash(readyDetail);
+      });
+    });
+  } else {
+    void nextTick(() => notifyLoginReadyForSplash(readyDetail));
+  }
   initialize().finally(() => {
     lastCsrfPreparedAt = Date.now();
   });
@@ -370,6 +412,16 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  if (typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+    if (loginReadyRaf) {
+      window.cancelAnimationFrame(loginReadyRaf);
+      loginReadyRaf = 0;
+    }
+    if (loginReadyRaf2) {
+      window.cancelAnimationFrame(loginReadyRaf2);
+      loginReadyRaf2 = 0;
+    }
+  }
   if (stopCommunityGuard) {
     stopCommunityGuard();
     stopCommunityGuard = null;
@@ -404,17 +456,8 @@ onBeforeUnmount(() => {
 }
 
 .login-ambient {
-  position: fixed;
-  inset: 0;
-  width: 100vw;
-  height: 100vh;
-  height: 100dvh;
-  z-index: -1;
-  pointer-events: none;
-  background-color: var(--lg-canvas-bg);
-  background-image: var(--lg-cockpit-aurora), var(--lg-login-ambient, var(--lg-canvas-ambient));
-  background-size: 100% 100%;
-  background-repeat: no-repeat;
+  display: none !important;
+  background: none !important;
 }
 
 .login-shell {
@@ -573,6 +616,7 @@ onBeforeUnmount(() => {
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 
 .login-community__copy:hover {
@@ -580,15 +624,78 @@ onBeforeUnmount(() => {
   border-color: rgba(15, 23, 42, 0.24);
 }
 
-:global(html:is(.dark, [data-theme="dark"])) .login-community__copy {
+.login-community__copy:focus-visible {
+  outline: 2px solid var(--focus-ring, #2563eb);
+  outline-offset: 2px;
+}
+
+:global(html:is(.dark, [data-theme="dark"]) .login-community__copy) {
   background: rgba(148, 163, 184, 0.14);
   border-color: rgba(148, 197, 255, 0.24);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  color: #eef5ff;
 }
 
-:global(html:is(.dark, [data-theme="dark"])) .login-community__copy:hover {
+:global(html:is(.dark, [data-theme="dark"]) .login-community__copy:hover) {
   background: rgba(148, 163, 184, 0.24);
   border-color: rgba(148, 197, 255, 0.36);
+  color: #ffffff;
+}
+
+:global(html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]) .login-community__copy) {
+  background: rgba(255, 255, 255, 0.66);
+  border-color: rgba(15, 23, 42, 0.16);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  color: #0f172a;
+}
+
+:global(html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]) .login-community__copy:hover) {
+  background: rgba(255, 255, 255, 0.86);
+  border-color: rgba(37, 99, 235, 0.36);
+  color: #0b3d91;
+}
+
+:global(html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-reduced-transparency="1"]) .login-community__copy) {
+  background: rgba(30, 44, 70, 0.58);
+  border-color: rgba(158, 192, 238, 0.30);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  color: #eef5ff;
+}
+
+:global(html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-reduced-transparency="1"]) .login-community__copy:hover) {
+  background: rgba(42, 62, 96, 0.76);
+  border-color: rgba(147, 197, 253, 0.48);
+  color: #ffffff;
+}
+
+:global(html[data-lg-intensity="solid"] .login-community__copy),
+:global(html[data-lg-reduced-transparency="1"] .login-community__copy) {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.22);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.07);
+  color: #0f172a;
+}
+
+:global(html[data-lg-intensity="solid"] .login-community__copy:hover),
+:global(html[data-lg-reduced-transparency="1"] .login-community__copy:hover) {
+  background: #f1f5f9;
+  border-color: rgba(37, 99, 235, 0.42);
+  color: #1d4ed8;
+}
+
+:global(html:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"] .login-community__copy),
+:global(html:is(.dark, [data-theme="dark"])[data-lg-reduced-transparency="1"] .login-community__copy) {
+  background: #1f2b3d;
+  border-color: rgba(148, 184, 232, 0.32);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+  color: #f1f5f9;
+}
+
+:global(html:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"] .login-community__copy:hover),
+:global(html:is(.dark, [data-theme="dark"])[data-lg-reduced-transparency="1"] .login-community__copy:hover) {
+  background: #29384f;
+  border-color: rgba(147, 197, 253, 0.48);
+  color: #ffffff;
 }
 
 @media (max-width: 480px) {

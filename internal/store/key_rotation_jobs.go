@@ -28,6 +28,8 @@ var EncryptedRotationTargets = []string{
 	"mail_receivers",
 	"account_proxy_configs:endpoint",
 	"account_proxy_configs:upstream",
+	"system_default_proxy_config:endpoint",
+	"system_default_proxy_config:upstream",
 	"pool_clients",
 	"pending_alias_api_keys",
 	"hme_creation_intents",
@@ -434,6 +436,16 @@ var encryptedRotationTables = map[string]rotationTargetSpec{
 		pkColumn: "account_id", pkIsInt: true, cipherColumn: "upstream_ciphertext",
 		modernVersion: "apc2", legacyVersion: "v1", joinsAccount: false,
 	},
+	"system_default_proxy_config:endpoint": {
+		target: "system_default_proxy_config:endpoint", table: "system_default_proxy_config",
+		pkColumn: "id", pkIsInt: true, cipherColumn: "endpoint_ciphertext",
+		modernVersion: "spc2", legacyVersion: "v1", joinsAccount: false,
+	},
+	"system_default_proxy_config:upstream": {
+		target: "system_default_proxy_config:upstream", table: "system_default_proxy_config",
+		pkColumn: "id", pkIsInt: true, cipherColumn: "upstream_ciphertext",
+		modernVersion: "spc2", legacyVersion: "v1", joinsAccount: false,
+	},
 	"pool_clients": {
 		target: "pool_clients", table: "pool_clients",
 		pkColumn: "id", pkIsInt: false, cipherColumn: "webhook_secret_ciphertext",
@@ -636,6 +648,30 @@ func (s *Store) ListEncryptedRotationRows(ctx context.Context, table, after stri
 				RowID:      strconv.FormatInt(accountID, 10),
 				AccountID:  accountID,
 				EntityID:   accountID,
+				Ciphertext: ct,
+			})
+		}
+		return result, rows.Err()
+
+	case "system_default_proxy_config:endpoint", "system_default_proxy_config:upstream":
+		q := `SELECT id, ` + spec.cipherColumn + ` FROM system_default_proxy_config` +
+			` WHERE id>? AND ` + spec.cipherColumn + `<>'' ORDER BY id LIMIT ?`
+		rows, err := s.queryContext(ctx, q, cursor, limit)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		result := []EncryptedRotationRow{}
+		for rows.Next() {
+			var id int64
+			var ct string
+			if err := rows.Scan(&id, &ct); err != nil {
+				return nil, err
+			}
+			result = append(result, EncryptedRotationRow{
+				Table:      table,
+				RowID:      strconv.FormatInt(id, 10),
+				EntityID:   id,
 				Ciphertext: ct,
 			})
 		}
@@ -849,6 +885,13 @@ func (s *Store) compareAndSwapEncryptedRotationRowTx(ctx context.Context, tx *sq
 			return ErrKeyRotationInput
 		}
 		q = `UPDATE account_proxy_configs SET ` + spec.cipherColumn + `=? WHERE account_id=? AND ` + spec.cipherColumn + `=?`
+		args = []any{replacement, pkInt, row.Ciphertext}
+
+	case "system_default_proxy_config:endpoint", "system_default_proxy_config:upstream":
+		if pkInt != 1 || (row.EntityID != 0 && row.EntityID != 1) {
+			return ErrKeyRotationInput
+		}
+		q = `UPDATE system_default_proxy_config SET ` + spec.cipherColumn + `=? WHERE id=? AND ` + spec.cipherColumn + `=?`
 		args = []any{replacement, pkInt, row.Ciphertext}
 
 	case "pool_clients", "pool_clients:token":
@@ -1066,6 +1109,23 @@ func RewrapEncryptedRotationRow(cipher *secure.Cipher, row EncryptedRotationRow)
 		}
 		encrypt = func() (string, error) {
 			return cipher.EncryptAccountProxyValue(accountID, field, plain)
+		}
+
+	case "system_default_proxy_config:endpoint", "system_default_proxy_config:upstream":
+		id, idErr := resolvePositiveRowIntID(0, row.EntityID, row.RowID)
+		if idErr != nil || id != 1 {
+			return "", ErrKeyRotationInput
+		}
+		field := "endpoint"
+		if row.Table == "system_default_proxy_config:upstream" {
+			field = "upstream"
+		}
+		plain, readErr := cipher.DecryptSystemProxyValue(field, row.Ciphertext)
+		if readErr != nil {
+			return "", readErr
+		}
+		encrypt = func() (string, error) {
+			return cipher.EncryptSystemProxyValue(field, plain)
 		}
 
 	case "pool_clients:token":

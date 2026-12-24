@@ -231,7 +231,7 @@
               <span class="pool-tabular">{{ formatPoolDate(row.updated_at) }}</span>
             </template>
           </el-table-column>
-          <el-table-column class-name="pool-col-actions" :label="t('poolSec.members.colActions', {}, '操作')" width="128" :fixed="!isNarrowViewport && hasHorizontalOverflow ? 'right' : false">
+          <el-table-column class-name="pool-col-actions" align="center" header-align="center" :label="t('poolSec.members.colActions', {}, '操作')" width="128" :fixed="!isNarrowViewport && hasHorizontalOverflow ? 'right' : false">
             <template #default="{ row }">
               <el-dropdown trigger="click" :disabled="busy" @command="(command) => emit('member-action', command, row)">
                 <el-button size="small" type="primary" plain :disabled="busy">{{ tt("操作", "Actions") }}</el-button>
@@ -570,17 +570,17 @@ function onPageChange(nextPage) {
 .pool-address-cell { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-width: 0; }
 .pool-address-cell__text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pool-address-cell :deep(.lg-copy-btn) { flex-shrink: 0; }
-.pool-table-scroll :deep(.el-table th.el-table-fixed-column--left),
-.pool-table-scroll :deep(.el-table td.el-table-fixed-column--left),
-.pool-table-scroll :deep(.el-table th.el-table-fixed-column--right),
-.pool-table-scroll :deep(.el-table td.el-table-fixed-column--right) {
-  background: var(--lg-table-fixed-glass-bg);
+.pool-table-scroll :deep(.el-table:is(.is-scrolling-right, .is-scrolling-middle) th.el-table-fixed-column--left),
+.pool-table-scroll :deep(.el-table:is(.is-scrolling-right, .is-scrolling-middle) td.el-table-fixed-column--left),
+.pool-table-scroll :deep(.el-table:is(.is-scrolling-left, .is-scrolling-middle) th.el-table-fixed-column--right),
+.pool-table-scroll :deep(.el-table:is(.is-scrolling-left, .is-scrolling-middle) td.el-table-fixed-column--right) {
+  background: var(--lg-table-sticky-occlude-bg, var(--lg-table-fixed-glass-bg));
 }
-.pool-table-scroll :deep(.el-table__body tr:hover > td.el-table-fixed-column--left),
-.pool-table-scroll :deep(.el-table__body tr:hover > td.el-table-fixed-column--right) {
-  background: var(--lg-table-fixed-glass-hover-bg);
+.pool-table-scroll :deep(.el-table:is(.is-scrolling-right, .is-scrolling-middle) .el-table__body tr:hover > td.el-table-fixed-column--left),
+.pool-table-scroll :deep(.el-table:is(.is-scrolling-left, .is-scrolling-middle) .el-table__body tr:hover > td.el-table-fixed-column--right) {
+  background: var(--lg-table-sticky-occlude-hover-bg, var(--lg-table-fixed-glass-hover-bg));
 }
-.pool-table-scroll :deep(.el-table .el-table-fixed-column--left.is-last-column) {
+.pool-table-scroll :deep(.el-table:is(.is-scrolling-right, .is-scrolling-middle) .el-table-fixed-column--left.is-last-column) {
   border-right: 1px solid var(--border);
 }
 .pool-table-scroll :deep(.el-table-fixed-column--left .cell) {

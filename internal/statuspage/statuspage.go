@@ -15,6 +15,9 @@ const pageHTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>iCloud Mail · 公开服务状态</title>
   <link rel="alternate" type="application/atom+xml" title="iCloud Mail 发布与变更日志" href="/status/changelog.xml">

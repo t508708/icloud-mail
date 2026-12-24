@@ -11,6 +11,7 @@ import (
 
 	"icloud-api/internal/applenative"
 	"icloud-api/internal/domain"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 )
 
@@ -303,7 +304,7 @@ func (s *Service) AntiBanRiskGraph(ctx context.Context) (domain.AntiBanRiskGraph
 			cp := p
 			profPtr = &cp
 		}
-		isDirect := acc.Proxy == nil || !acc.Proxy.Enabled
+		isDirect := (acc.Proxy == nil || !acc.Proxy.Enabled) && strings.TrimSpace(netproxy.DefaultEgress().Endpoint) == ""
 		egressKey := "direct"
 		if profPtr != nil && strings.TrimSpace(profPtr.ExitIP) != "" {
 			egressKey = profPtr.ExitIP

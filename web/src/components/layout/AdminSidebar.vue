@@ -141,8 +141,13 @@ import { getCommunityConfig } from "../../config/community.js";
 import { useI18n } from "../../i18n/index.js";
 import { useAuth } from "../../stores/auth.js";
 import { getActiveAdminSection } from "../../utils/adminNavigation.js";
+import { DENSITY_CHANGE_EVENT } from "../../utils/densityPreference.js";
 import { showRequestError } from "../../utils/feedback.js";
 import { createHoverRoutePreloader } from "../../utils/routePreload.js";
+import {
+  cancelTransitionSplash,
+  triggerLogoutTransitionSplash,
+} from "../../utils/splashPreference.js";
 
 defineOptions({ name: "AdminSidebar" });
 
@@ -260,11 +265,13 @@ watch(() => route.fullPath, () => preloader.cancel());
 async function performLogout() {
   if (logoutLoading.value) return;
   logoutLoading.value = true;
+  ElMessage.closeAll();
+  const splash = triggerLogoutTransitionSplash({ source: "sidebar" });
   try {
-    await auth.logout();
-    ElMessage.closeAll();
-    await router.replace({ name: "login" });
+    await auth.logout({ checked: true });
+    await router.replace("/login");
   } catch (error) {
+    cancelTransitionSplash("logout-failed", { token: splash?.token });
     showRequestError(error, tt("退出失败，请稍后重试。", "Sign-out failed. Please retry."));
   } finally {
     logoutLoading.value = false;
@@ -273,6 +280,9 @@ async function performLogout() {
 
 let resizeObserver = null;
 const handleWindowResize = () => syncLensPill({ animate: false });
+const handleDensityChange = () => {
+  void nextTick(() => syncLensPill({ animate: false }));
+};
 
 watch(
   () => [resolvedActiveSection.value, resolvedEntries.value.length, locale.value],
@@ -289,6 +299,7 @@ onMounted(() => {
     resizeObserver.observe(navRef.value);
   }
   globalThis.window?.addEventListener?.("resize", handleWindowResize, { passive: true });
+  globalThis.window?.addEventListener?.(DENSITY_CHANGE_EVENT, handleDensityChange);
 });
 
 onBeforeUnmount(() => {
@@ -296,6 +307,7 @@ onBeforeUnmount(() => {
   resizeObserver?.disconnect?.();
   resizeObserver = null;
   globalThis.window?.removeEventListener?.("resize", handleWindowResize);
+  globalThis.window?.removeEventListener?.(DENSITY_CHANGE_EVENT, handleDensityChange);
 });
 </script>
 
@@ -486,6 +498,46 @@ html:is(.dark, [data-theme="dark"]) .lg-ios26-sidebar {
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.38), inset 0 -1px 0 rgba(0, 0, 0, 0.35);
   -webkit-backdrop-filter: blur(16px) saturate(180%);
   backdrop-filter: blur(16px) saturate(180%);
+}
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) .lg-ios26-sidebar {
+  background: var(--lg-glass-tint-sidebar, rgba(244, 249, 255, 0.62));
+  border: 1px solid var(--lg-chrome-seam, rgba(140, 174, 218, 0.34));
+  box-shadow: var(
+    --lg-chrome-shadow,
+    0 8px 24px rgba(15, 23, 42, 0.09),
+    0 2px 4px rgba(15, 23, 42, 0.05),
+    inset 0 1px 0 rgba(255, 255, 255, 0.68),
+    inset 0 -1px 0 rgba(15, 23, 42, 0.05)
+  );
+  -webkit-backdrop-filter: blur(var(--lg-frosted-chrome, 18px)) saturate(var(--lg-glass-saturate, 155%));
+  backdrop-filter: blur(var(--lg-frosted-chrome, 18px)) saturate(var(--lg-glass-saturate, 155%));
+}
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-quality="lite"]) .lg-ios26-sidebar {
+  background: var(--lg-glass-tint-sidebar, rgba(14, 21, 38, 0.62));
+  border: 1px solid var(--lg-chrome-seam, rgba(158, 192, 238, 0.22));
+  box-shadow: var(
+    --lg-chrome-shadow,
+    0 12px 28px rgba(0, 0, 0, 0.38),
+    0 2px 6px rgba(0, 0, 0, 0.24),
+    inset 0 1px 0 rgba(226, 238, 255, 0.20),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.35)
+  );
+  -webkit-backdrop-filter: blur(var(--lg-frosted-chrome, 18px)) saturate(var(--lg-glass-saturate, 155%));
+  backdrop-filter: blur(var(--lg-frosted-chrome, 18px)) saturate(var(--lg-glass-saturate, 155%));
+}
+html[data-lg-intensity="solid"] .lg-ios26-sidebar {
+  background: var(--lg-glass-tint-sidebar, rgba(246, 248, 252, 0.99));
+  border: 1px solid rgba(15, 23, 42, 0.11);
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"] .lg-ios26-sidebar {
+  background: var(--lg-glass-tint-sidebar, rgba(18, 24, 36, 0.99));
+  border: 1px solid rgba(148, 178, 218, 0.16);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.38), 0 1px 3px rgba(0, 0, 0, 0.24);
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }
 html[data-lg-quality="lite"] .lg-ios26-sidebar { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; background: rgba(248, 251, 255, 0.94); }
 html:is(.dark, [data-theme="dark"])[data-lg-quality="lite"] .lg-ios26-sidebar { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; background: rgba(14, 24, 44, 0.94); }

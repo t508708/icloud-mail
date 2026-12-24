@@ -15,8 +15,8 @@ import (
 )
 
 func TestSchemaRevisionAppendsAccountRiskStates(t *testing.T) {
-	if got := ExpectedUnifiedSchemaRevision(); got != 39 {
-		t.Fatalf("expected 39 schema revisions, got %d", got)
+	if got := ExpectedUnifiedSchemaRevision(); got != 40 {
+		t.Fatalf("expected 40 schema revisions, got %d", got)
 	}
 	if orderedSchemaRevisions[34].Slug != "system_settings" {
 		t.Fatalf("expected revision 35 to stay system_settings, got %q", orderedSchemaRevisions[34].Slug)
@@ -32,6 +32,9 @@ func TestSchemaRevisionAppendsAccountRiskStates(t *testing.T) {
 	}
 	if orderedSchemaRevisions[38].Slug != "account_antiban_events_and_warmup" {
 		t.Fatalf("expected revision 39 to be account_antiban_events_and_warmup, got %q", orderedSchemaRevisions[38].Slug)
+	}
+	if orderedSchemaRevisions[39].Slug != "system_default_proxy_config" {
+		t.Fatalf("expected revision 40 to be system_default_proxy_config, got %q", orderedSchemaRevisions[39].Slug)
 	}
 }
 

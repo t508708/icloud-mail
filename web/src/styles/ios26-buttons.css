@@ -6,7 +6,7 @@
 :root {
   --ios26-press-dur: 95ms;
   --ios26-press-ease: cubic-bezier(0.2, 0, 0, 1);
-  --ios26-release-dur: 320ms;
+  --ios26-release-dur: 200ms;
   --ios26-gleam-default: radial-gradient(125% 96% at 50% 6%, rgba(255, 255, 255, 0.68) 0%, rgba(210, 232, 255, 0.24) 48%, transparent 78%);
   --ios26-gleam-primary: radial-gradient(125% 96% at 50% 4%, rgba(255, 255, 255, 0.52) 0%, rgba(186, 224, 255, 0.22) 50%, transparent 80%);
   --ios26-gleam-danger: radial-gradient(125% 96% at 50% 4%, rgba(255, 255, 255, 0.48) 0%, rgba(254, 202, 202, 0.24) 50%, transparent 80%);
@@ -39,11 +39,8 @@ html[data-theme="dark"] {
   isolation: isolate;
   -webkit-tap-highlight-color: transparent;
   transition:
-    transform var(--ios26-release-dur) var(--lg-ease-spring-fallback, cubic-bezier(0.22, 1, 0.36, 1)),
-    opacity 180ms var(--lg-ease-out, cubic-bezier(0.16, 1, 0.3, 1));
-  transition-timing-function:
-    var(--lg-ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
-    var(--lg-ease-out, cubic-bezier(0.16, 1, 0.3, 1));
+    transform var(--ios26-release-dur) cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* Specular refraction highlight layer (GPU opacity sweep only, zero layout/paint thrash) */

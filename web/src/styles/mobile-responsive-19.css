@@ -348,20 +348,41 @@ body {
   }
 }
 
-/* Narrow Phone Fine-Tuning (<= 480px, focused on 390px x 844px iPhone) */
-@media (max-width: 480px) {
+/* Narrow Phone Fine-Tuning (<= 520px, focused on 390px x 844px iPhone) */
+@media (max-width: 520px) {
+  /* Inbox & user account remain accessible in the mobile navigation drawer; keep [data-community-anchor="topbar"] visible */
+  html .admin-topbar .topbar-inbox-btn,
+  html .admin-topbar .admin-topbar__account {
+    display: none !important;
+  }
+
   html .admin-topbar {
     padding: 5px 8px;
     margin: 6px 8px 0;
-    gap: 4px;
+    gap: 5px;
     max-width: calc(100% - 16px);
+  }
+
+  html .admin-topbar__copy {
+    flex: 1 1 auto;
+    min-width: 72px;
   }
 
   html .admin-topbar h1 { font-size: 13.5px; }
   html .admin-menu-button.el-button.is-circle { width: 28px; min-height: 28px; flex: 0 0 28px; }
-  html .admin-topbar__tools { gap: 4px; }
+  html .admin-topbar__tools { gap: 3px; }
   html .topbar-cmdk-trigger { width: 28px; height: 28px; min-width: 28px; padding: 0; border-radius: 999px; justify-content: center; }
+  html .admin-topbar__tools .topbar-batch-btn { height: 28px; min-width: 28px; padding: 0 6px; justify-content: center; }
+  html .admin-topbar__tools .lg-bell-btn { width: 28px; height: 28px; min-width: 28px; padding: 0; }
+  html .admin-topbar__tools .topbar-community-btn { width: 28px; height: 28px; min-width: 28px; padding: 0; gap: 0; justify-content: center; }
+  html .admin-topbar__tools .topbar-community-btn__label { display: none !important; }
+  html .admin-topbar__tools .locale-switch-btn { height: 28px; min-width: 28px; padding: 0 6px; font-size: 11px; }
+  html .admin-topbar__tools .theme-control { width: 28px; height: 28px; min-width: 28px; }
+  html .admin-topbar__tools .theme-control__icon { width: 15px; height: 15px; flex: 0 0 15px; }
   html .admin-topbar__tools .el-button:not(.is-circle) { min-height: 28px; padding: 0 6px; font-size: 11.5px; }
+}
+
+@media (max-width: 480px) {
   html .admin-content { padding: 10px 12px 24px; }
 
   html .section-block,

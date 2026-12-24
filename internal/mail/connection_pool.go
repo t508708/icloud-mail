@@ -161,6 +161,26 @@ func (f *Fetcher) EvictAccountConnection(id int64) {
 	}
 }
 
+// EvictAllConnections closes and removes every pooled IMAP session (for
+// example when the process-wide fallback proxy changes at runtime).
+func (f *Fetcher) EvictAllConnections() {
+	if f == nil {
+		return
+	}
+	p := &f.connections
+	p.mu.Lock()
+	sessions := p.sessions
+	if !p.closed {
+		p.sessions = make(map[int64]*activeConnection)
+	} else {
+		p.sessions = nil
+	}
+	p.mu.Unlock()
+	for _, s := range sessions {
+		s.close()
+	}
+}
+
 func (p *connectionPool) close() {
 	p.mu.Lock()
 	p.closed = true

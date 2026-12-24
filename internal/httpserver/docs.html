@@ -2,6 +2,9 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="icloud-docs-revision" content="2026-12-23-v0.3.0-rc.5-css-i18n-v3">
   <title>iCloud Mail v0.3.0-rc.5 · Docs</title>
@@ -223,6 +226,9 @@ POST /ADMIN_PATH/api/v1/system/version/update</pre>
       <tbody>
         <tr><td><code>GET /ADMIN_PATH/api/v1/system/antiban</code></td><td><span data-lang="zh">查看当前防封策略、TLS 模式、全局急停状态与出口熔断概览</span><span data-lang="en">View current anti-ban policy, active TLS profile, Panic Stop state, and active circuit breakers</span></td></tr>
         <tr><td><code>PUT /ADMIN_PATH/api/v1/system/antiban/policy</code></td><td><span data-lang="zh">调整防封护栏开关、预热爬坡参数、熔断阈值或启停全局急停</span><span data-lang="en">Update guardrail switches, warmup ramp limits, breaker thresholds, or toggle Global Panic Stop</span></td></tr>
+        <tr><td><code>GET /ADMIN_PATH/api/v1/system/antiban/default-proxy</code></td><td><span data-lang="zh">查看全局默认兜底代理脱敏配置、当前生效来源（后台/环境变量/直连）</span><span data-lang="en">View masked global fallback proxy settings and active source (admin/env/direct)</span></td></tr>
+        <tr><td><code>PUT /ADMIN_PATH/api/v1/system/antiban/default-proxy</code></td><td><span data-lang="zh">保存并免重启热生效全局默认兜底代理，或清空恢复环境变量/直连</span><span data-lang="en">Save and hot-apply the global fallback proxy, or clear it to fall back to env/direct</span></td></tr>
+        <tr><td><code>POST /ADMIN_PATH/api/v1/system/antiban/default-proxy/test</code></td><td><span data-lang="zh">通过全局默认兜底代理探测 iCloud、Apple GSA 与五维出口画像</span><span data-lang="en">Test iCloud, Apple GSA reachability, and 5D exit profile via the global fallback proxy</span></td></tr>
         <tr><td><code>GET /ADMIN_PATH/api/v1/system/antiban/risk-graph</code></td><td><span data-lang="zh">拉取防连坐风险图谱（共享出口 / <code>/24</code> 网段、GeoIP 错配、异常重注册、家庭组波及半径）</span><span data-lang="en">Fetch the contagion risk graph (shared exits / <code>/24</code> subnets, GeoIP mismatches, abnormal reprovisions, family blast radius)</span></td></tr>
         <tr><td><code>POST /ADMIN_PATH/api/v1/accounts/:id/warmup/exempt</code></td><td><span data-lang="zh">为指定账号一键豁免或恢复新号冷启动预热限速</span><span data-lang="en">Exempt a specific account from warmup throttling or restore warmup</span></td></tr>
         <tr><td><code>POST /ADMIN_PATH/api/v1/accounts/proxy-test</code></td><td><span data-lang="zh">测试代理连通性并执行五维出口体检（国家、时区、ASN、网络类型）</span><span data-lang="en">Test proxy connectivity and run the 5D exit checkup (country, timezone, ASN, IP type)</span></td></tr>

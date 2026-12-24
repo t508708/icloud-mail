@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"icloud-api/internal/apple"
 	"icloud-api/internal/domain"
@@ -44,7 +45,14 @@ func (s *Service) accountProxyForAccount(ctx context.Context, account domain.Acc
 		return nil, err
 	}
 	if account.Proxy == nil || !account.Proxy.Enabled {
-		return ctx, nil
+		fallback := netproxy.DefaultEgress()
+		if strings.TrimSpace(fallback.Endpoint) == "" {
+			return ctx, nil
+		}
+		if err := fallback.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid Apple default proxy configuration")
+		}
+		return apple.WithAccountProxy(ctx, account.ID, fallback), nil
 	}
 	ownerID := account.Proxy.AccountID
 	if ownerID <= 0 {
@@ -87,5 +95,16 @@ func (s *Service) EvictAccountTransport(accountID int64) {
 	}
 	if evictor, ok := s.client.(interface{ EvictAccountTransports(int64) }); ok {
 		evictor.EvictAccountTransports(accountID)
+	}
+}
+
+// EvictAllTransports closes all cached HTTP transports when the process-wide
+// fallback proxy changes.
+func (s *Service) EvictAllTransports() {
+	if s == nil {
+		return
+	}
+	if evictor, ok := s.client.(interface{ EvictAllTransports() }); ok {
+		evictor.EvictAllTransports()
 	}
 }

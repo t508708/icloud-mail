@@ -9,7 +9,7 @@ export function resolveMobileOpticalProfile(intensity, isTopbar, isDrawer, isOve
   const isDark = Boolean(opts?.isDark);
   const specBase = intensity === "clear"
     ? (isDark ? 0.56 : 0.68)
-    : (intensity === "solid" ? (isDark ? 0.38 : 0.48) : (isDark ? 0.48 : 0.60));
+    : (intensity === "solid" ? (isDark ? 0.38 : 0.48) : (isDark ? 0.44 : 0.54));
   const specularGain = Number((isTopbar ? specBase * 1.04 : (isDrawer || isOverlay ? specBase * 0.92 : specBase)).toFixed(2));
 
   // Mobile crystal-clarity single-zone profiles (dualZone: false saves GPU convolution passes):
@@ -33,7 +33,7 @@ export function resolveMobileOpticalProfile(intensity, isTopbar, isDrawer, isOve
     return { intensity, scaleFactor: 0.86, dispersion, specularGain, dualZone: false, preBlur: [1.6, 1.6], centerBlur: [1.6, 1.6], edgeBlur: [1.6, 1.6], coreBlur: [1.6, 1.6] };
   }
   if (isTopbar) {
-    return { intensity: "tinted", scaleFactor: 1.14, dispersion, specularGain, dualZone: false, preBlur: [4.0, 3.2], centerBlur: [4.0, 3.2], edgeBlur: [4.0, 3.2], coreBlur: [4.0, 3.2] };
+    return { intensity: "tinted", scaleFactor: 1.14, dispersion, specularGain, dualZone: false, preBlur: [0, 0], centerBlur: [0, 0], edgeBlur: [0, 0], coreBlur: [0, 0] };
   }
   if (isDrawer || isOverlay) {
     return { intensity: "tinted", scaleFactor: isDrawer ? 0.88 : 0.90, dispersion, specularGain, dualZone: false, preBlur: [7.5, 7.5], centerBlur: [7.5, 7.5], edgeBlur: [7.5, 7.5], coreBlur: [7.5, 7.5] };

@@ -680,8 +680,8 @@ onActivated(() => {
 
 <style scoped>
 .pool-page {
-  --pool-fixed-glass-bg: color-mix(in srgb, var(--surface) 58%, transparent);
-  --pool-fixed-glass-hover-bg: color-mix(in srgb, var(--surface) 76%, transparent);
+  --pool-fixed-glass-bg: var(--lg-table-sticky-occlude-bg, rgba(246, 250, 255, 0.84));
+  --pool-fixed-glass-hover-bg: var(--lg-table-sticky-occlude-hover-bg, rgba(232, 243, 255, 0.90));
 }
 .pool-page,
 .pool-page :deep(.el-tabs),
@@ -724,29 +724,58 @@ onActivated(() => {
 .pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table tr:not(.is-highlighted-client)),
 .pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table th.el-table__cell:not(.el-table-fixed-column--right):not(.el-table-fixed-column--left)),
 .pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table tr:not(.is-highlighted-client) > td.el-table__cell:not(.el-table-fixed-column--right):not(.el-table-fixed-column--left)) { background-color: transparent; }
-.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table__body tr:hover > td.el-table__cell:not(.el-table-fixed-column--right):not(.el-table-fixed-column--left)) { background-color: var(--lg-table-row-hover-bg, var(--row-hover)); }
-.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table th.el-table-fixed-column--right),
-.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table td.el-table-fixed-column--right),
-.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table th.el-table-fixed-column--left),
-.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table td.el-table-fixed-column--left),
-.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table th.pool-col-actions),
-.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table td.pool-col-actions),
-.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table.is-scrolling-none th.el-table-fixed-column--right),
-.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table.is-scrolling-none td.el-table-fixed-column--right),
-.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table.is-scrolling-none th.el-table-fixed-column--left),
-.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table.is-scrolling-none td.el-table-fixed-column--left) {
-  background: var(--pool-fixed-glass-bg) !important;
-  background-color: var(--pool-fixed-glass-bg) !important;
-  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.04)) !important;
-  -webkit-backdrop-filter: blur(14px) saturate(125%) !important;
-  backdrop-filter: blur(14px) saturate(125%) !important;
-  box-shadow: inset 1px 0 0 var(--lg-crystal-subrow-rim, var(--border));
+.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table__body tr:hover > td.el-table__cell) { background-color: var(--lg-table-row-hover-bg, var(--row-hover)); }
+.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table:is(.is-scrolling-none, .is-scrolling-right) th.el-table-fixed-column--right),
+.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table:is(.is-scrolling-none, .is-scrolling-right) td.el-table-fixed-column--right),
+.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table:is(.is-scrolling-none, .is-scrolling-left) th.el-table-fixed-column--left),
+.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table:is(.is-scrolling-none, .is-scrolling-left) td.el-table-fixed-column--left),
+.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table th.pool-col-actions:not(.el-table-fixed-column--right)),
+.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table td.pool-col-actions:not(.el-table-fixed-column--right)) {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  box-shadow: none !important;
 }
-.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table__body tr:hover > td.el-table-fixed-column--right),
-.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table__body tr:hover > td.el-table-fixed-column--left),
-.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table__body tr:hover > td.pool-col-actions) {
-  background: var(--pool-fixed-glass-hover-bg) !important;
-  background-color: var(--pool-fixed-glass-hover-bg) !important;
+.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table:is(.is-scrolling-none, .is-scrolling-right) .el-table__body tr:hover > td.el-table-fixed-column--right),
+.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table:is(.is-scrolling-none, .is-scrolling-left) .el-table__body tr:hover > td.el-table-fixed-column--left),
+.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table .el-table__body tr:hover > td.pool-col-actions:not(.el-table-fixed-column--right)) {
+  background: var(--lg-table-row-hover-bg, var(--row-hover)) !important;
+  background-color: var(--lg-table-row-hover-bg, var(--row-hover)) !important;
+}
+.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table:is(.is-scrolling-left, .is-scrolling-middle) th.el-table-fixed-column--right),
+.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table:is(.is-scrolling-left, .is-scrolling-middle) td.el-table-fixed-column--right) {
+  background: var(--lg-table-fixed-glass-bg, var(--pool-fixed-glass-bg)) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  box-shadow: var(--lg-table-sticky-right-shadow, inset 1px 0 0 var(--border)) !important;
+}
+.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table:is(.is-scrolling-right, .is-scrolling-middle) th.el-table-fixed-column--left),
+.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table:is(.is-scrolling-right, .is-scrolling-middle) td.el-table-fixed-column--left) {
+  background: var(--lg-table-fixed-glass-bg, var(--pool-fixed-glass-bg)) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  box-shadow: var(--lg-table-sticky-left-shadow, inset -1px 0 0 var(--border)) !important;
+}
+.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table:is(.is-scrolling-left, .is-scrolling-middle) .el-table__body tr:hover > td.el-table-fixed-column--right),
+.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table:is(.is-scrolling-right, .is-scrolling-middle) .el-table__body tr:hover > td.el-table-fixed-column--left) {
+  background: var(--lg-table-fixed-cell-hover-bg, var(--lg-table-fixed-glass-bg, var(--pool-fixed-glass-hover-bg))) !important;
+}
+.pool-page :deep(th.pool-col-actions .cell),
+.pool-page :deep(td.pool-col-actions .cell) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  text-align: center;
+}
+.pool-page :deep(.pool-col-actions .list-row-actions) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding-right: 0;
 }
 .pool-page :deep(.pool-col-actions .el-button) { white-space: nowrap; }
 .pool-page :deep(.pool-table-scroll .el-table__fixed),
@@ -755,5 +784,5 @@ onActivated(() => {
   background: transparent !important;
   background-color: transparent !important;
 }
-.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table .el-table-fixed-column--left.is-last-column) { border-right: 1px solid var(--border); }
+.pool-page :deep(.pool-table-scroll.lg-crystal-panel .el-table:is(.is-scrolling-right, .is-scrolling-middle) .el-table-fixed-column--left.is-last-column) { border-right: 1px solid var(--border); }
 </style>

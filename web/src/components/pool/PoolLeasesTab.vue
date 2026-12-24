@@ -229,9 +229,9 @@
               <span class="pool-tabular">{{ localFormatRequestId(row.request_id) }}</span>
             </template>
           </el-table-column>
-          <el-table-column :label="t('poolSec.leases.colActions', {}, '操作')" min-width="215" :fixed="!isNarrowViewport && hasHorizontalOverflow ? 'right' : false">
+          <el-table-column class-name="pool-col-actions" align="center" header-align="center" :label="t('poolSec.leases.colActions', {}, '操作')" min-width="215" :fixed="!isNarrowViewport && hasHorizontalOverflow ? 'right' : false">
             <template #default="{ row }">
-              <div class="list-row-actions list-row-actions--start">
+              <div class="list-row-actions">
                 <el-button
                   v-if="hasValidLeaseAlias(row)"
                   link

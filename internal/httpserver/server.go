@@ -34,6 +34,7 @@ type Server struct {
 	shutdownOnce        sync.Once
 	store               *store.Store
 	resourceGovernance  resourceGovernanceStore
+	systemDefaultProxy  systemDefaultProxyStore
 	cipher              *secure.Cipher
 	cfg                 config.Config
 	logger              *slog.Logger
@@ -58,6 +59,7 @@ type Server struct {
 	autoCreate          AliasAutoCreationService
 	lockAccount         func(context.Context, int64, func() error) error
 	accountRuntimeEvict func(context.Context, int64) error
+	defaultEgressEvict  func(context.Context)
 	seenNotify          func()
 	ready               func() bool
 	adminSPA            *adminSPA
@@ -161,6 +163,24 @@ type adminSPA struct {
 // lock. It must be configured before Router starts serving requests.
 func (s *Server) SetAccountLocker(locker func(context.Context, int64, func() error) error) {
 	s.lockAccount = locker
+}
+
+// SetDefaultEgressEvictor installs the callback invoked after the global
+// fallback proxy changes so existing connection pools are evicted.
+func (s *Server) SetDefaultEgressEvictor(evictor func(context.Context)) {
+	s.defaultEgressEvict = evictor
+}
+
+func (s *Server) evictDefaultEgressRuntime(ctx context.Context) {
+	if s == nil || s.defaultEgressEvict == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	evictCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	s.defaultEgressEvict(evictCtx)
 }
 
 // SetAccountRuntimeEvictor 在开始接收请求前设置账号变更后的设备交接操作。
@@ -409,6 +429,7 @@ func (s *Server) Router() (*gin.Engine, error) {
 	router.GET("/inbox/view.js", s.publicRateLimit("inbox"), s.publicInboxViewScript)
 	router.HEAD("/inbox/view.js", s.publicRateLimit("inbox"), s.publicInboxViewScript)
 	s.registerPublicWebmailAssets(router)
+	s.registerBrandAssetRoutes(router)
 	s.registerPoolRoutes(router.Group("/api/v1/pool"))
 	legacyAPI := router.Group("/api/v1")
 	legacyAPI.GET("/mail/latest", s.publicRateLimit("latest_mail"), publicCredentialGuard, s.apiKeyAuth(), s.latestMail)

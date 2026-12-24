@@ -182,22 +182,41 @@ html[data-lg-reduced-transparency="1"] :is(.admin-shell, body) .list-sticky-tool
 }
 
 .list-status-pill--healthy {
-  color: var(--success);
-  border-color: color-mix(in srgb, var(--success) 28%, var(--border));
-  background: color-mix(in srgb, var(--success) 10%, transparent);
+  color: #166534;
+  border-color: rgba(22, 101, 52, 0.34);
+  background: rgba(220, 252, 231, 0.72);
 }
 
 .list-status-pill--expiring,
 .list-status-pill--throttled {
-  color: var(--warning);
-  border-color: color-mix(in srgb, var(--warning) 32%, var(--border));
-  background: color-mix(in srgb, var(--warning) 11%, transparent);
+  color: #9a3412;
+  border-color: rgba(194, 65, 12, 0.36);
+  background: rgba(254, 243, 199, 0.78);
 }
 
 .list-status-pill--auth_invalid {
-  color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 32%, var(--border));
-  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  color: #991b1b;
+  border-color: rgba(185, 28, 28, 0.38);
+  background: rgba(254, 226, 226, 0.76);
+}
+
+html:is(.dark, [data-theme="dark"]) .list-status-pill--healthy {
+  color: #86efac;
+  border-color: rgba(134, 239, 172, 0.36);
+  background: rgba(22, 101, 52, 0.34);
+}
+
+html:is(.dark, [data-theme="dark"]) .list-status-pill--expiring,
+html:is(.dark, [data-theme="dark"]) .list-status-pill--throttled {
+  color: #fcd34d;
+  border-color: rgba(252, 211, 77, 0.38);
+  background: rgba(146, 64, 14, 0.36);
+}
+
+html:is(.dark, [data-theme="dark"]) .list-status-pill--auth_invalid {
+  color: #fca5a5;
+  border-color: rgba(252, 165, 165, 0.40);
+  background: rgba(127, 29, 29, 0.38);
 }
 
 .list-row-actions {
@@ -226,6 +245,19 @@ html[data-lg-reduced-transparency="1"] :is(.admin-shell, body) .list-sticky-tool
   padding: 2px 6px;
   line-height: 1.35;
   white-space: nowrap;
+}
+
+:where(.el-table, .el-table-v2, .virtual-data-table) .el-button--warning.is-link {
+  --el-button-text-color: #b45309;
+  --el-button-hover-link-text-color: #92400e;
+  color: #b45309;
+  font-weight: 560;
+}
+
+html:is(.dark, [data-theme="dark"]) :where(.el-table, .el-table-v2, .virtual-data-table) .el-button--warning.is-link {
+  --el-button-text-color: #fbbf24;
+  --el-button-hover-link-text-color: #fde68a;
+  color: #fbbf24;
 }
 
 :where(.el-table, .el-table-v2, .virtual-data-table) .list-row-actions > .el-button:not(.is-link) {

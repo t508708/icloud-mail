@@ -1,6 +1,7 @@
 import { computed, getCurrentInstance, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { tt } from "../i18n/index.js";
 import { CAPABILITY_CATALOG, buildCapabilityHeatmap } from "../utils/capabilityHeatmap.js";
+import { DENSITY_CHANGE_EVENT } from "../utils/densityPreference.js";
 import { getPerformanceTier, isLowSpecTier } from "./usePerformanceTier.js";
 
 export { CAPABILITY_CATALOG, buildCapabilityHeatmap };
@@ -64,7 +65,6 @@ export const vLiquidSpecular = createLiquidSpecularDirective();
 export function computeDropletKinematics(prevX, nextX, width) {
   const from = Number(prevX);
   const to = Number(nextX);
-  const w = Math.max(24, Number(width) || 0);
   if (!Number.isFinite(from) || !Number.isFinite(to)) {
     return { moved: false, stretchX: 1, squashY: 1 };
   }
@@ -72,10 +72,8 @@ export function computeDropletKinematics(prevX, nextX, width) {
   if (travel < 2) {
     return { moved: false, stretchX: 1, squashY: 1 };
   }
-  const ratio = Math.min(2.4, travel / w);
-  const stretchX = Number((1.06 + Math.min(0.18, ratio * 0.085)).toFixed(3));
-  const squashY = Number((1 - Math.min(0.12, (stretchX - 1) * 0.56)).toFixed(3));
-  return { moved: true, stretchX, squashY };
+  // Apple-restrained smooth glide: zero stretch/squash distortion, pure damped translation.
+  return { moved: true, stretchX: 1, squashY: 1 };
 }
 
 export function useLiquidSegmented(trackRef, activeKeyRef) {
@@ -91,6 +89,7 @@ export function useLiquidSegmented(trackRef, activeKeyRef) {
   let dropletTimer = null;
   let dropletFrame = null;
   let dropletReadyFrame = null;
+  let densityFrame = null;
   let lastX = null;
   let lastWidth = 0;
   let thumbAnimation = null;
@@ -145,26 +144,34 @@ export function useLiquidSegmented(trackRef, activeKeyRef) {
     const kinematics = animateDroplet && lastX !== null && !prefersReducedMotion()
       ? computeDropletKinematics(lastX, x, w)
       : { moved: false, stretchX: 1, squashY: 1 };
-    const fromX = lastX, fromWidth = lastWidth;
+    const fromX = lastX;
+    const fromWidth = lastWidth;
 
     thumbStyle.value = {
       "--lg-seg-x": `${x}px`,
       "--lg-seg-w": `${w}px`,
-      "--lg-droplet-stretch-x": String(kinematics.stretchX),
-      "--lg-droplet-squash-y": String(kinematics.squashY),
+      "--lg-droplet-stretch-x": "1",
+      "--lg-droplet-squash-y": "1",
       opacity: w > 0 ? "1" : "0",
     };
     lastX = x;
     lastWidth = w;
-    if (animateDroplet && fromX !== null && fromWidth > 0 && w > 0 && Math.abs(fromWidth - w) > 0.5 && !prefersReducedMotion()) {
-      // Set the new layout width once; animate its visual size on the compositor.
+    if (
+      animateDroplet &&
+      fromX !== null &&
+      fromWidth > 0 &&
+      w > 0 &&
+      Math.abs(fromWidth - w) > 0.5 &&
+      !prefersReducedMotion()
+    ) {
+      // Set final layout width once; glide width & position smoothly on compositor with zero overshoot.
       void nextTick(() => {
         if (seq !== syncSeq) return;
         const thumb = trackRef.value?.querySelector?.(".lg-segmented__thumb");
         thumbAnimation = thumb?.animate?.([
           { transform: `translate3d(${fromX}px, 0, 0) scaleX(${fromWidth / w})` },
           { transform: `translate3d(${x}px, 0, 0) scaleX(1)` },
-        ], { duration: 220, easing: "cubic-bezier(0.22, 1.12, 0.36, 1)" });
+        ], { duration: 200, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
       });
     }
 
@@ -175,8 +182,21 @@ export function useLiquidSegmented(trackRef, activeKeyRef) {
       dropletTimer = setTimeout(() => {
         dropletState.value = "idle";
         applyThumbDropletAttr("idle");
-      }, 245);
+      }, 210);
+    } else {
+      dropletState.value = "idle";
+      applyThumbDropletAttr("idle");
     }
+  }
+
+  function handleDensityChange() {
+    if (densityFrame !== null) cancelAnimationFrame(densityFrame);
+    void nextTick(() => {
+      densityFrame = requestAnimationFrame(() => {
+        densityFrame = null;
+        syncThumb({ animateDroplet: false });
+      });
+    });
   }
 
   watch(activeKeyRef, () => void nextTick(() => syncThumb({ animateDroplet: true })), { flush: "post" });
@@ -186,6 +206,9 @@ export function useLiquidSegmented(trackRef, activeKeyRef) {
       resizeObserver = new ResizeObserver(() => syncThumb({ animateDroplet: false }));
       resizeObserver.observe(trackRef.value);
     }
+    if (typeof window !== "undefined") {
+      window.addEventListener(DENSITY_CHANGE_EVENT, handleDensityChange);
+    }
   });
   onBeforeUnmount(() => {
     syncSeq++;
@@ -193,8 +216,13 @@ export function useLiquidSegmented(trackRef, activeKeyRef) {
     if (dropletTimer) clearTimeout(dropletTimer);
     if (dropletFrame !== null) cancelAnimationFrame(dropletFrame);
     if (dropletReadyFrame !== null) cancelAnimationFrame(dropletReadyFrame);
+    if (densityFrame !== null) cancelAnimationFrame(densityFrame);
     dropletTimer = null;
+    densityFrame = null;
     resizeObserver?.disconnect();
+    if (typeof window !== "undefined") {
+      window.removeEventListener(DENSITY_CHANGE_EVENT, handleDensityChange);
+    }
   });
   return { thumbStyle, dropletState, syncThumb };
 }

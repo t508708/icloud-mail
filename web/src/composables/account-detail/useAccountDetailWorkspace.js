@@ -116,6 +116,7 @@ export function useAccountDetailWorkspace({
 
   function redirectExpiredSession() {
     if (!polling.isViewActive() || route.name === "login") return;
+    auth.clearSession({ checked: false });
     router.replace({
       name: "login",
       query: { notice: "session_expired", redirect: route.fullPath },

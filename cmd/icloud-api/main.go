@@ -26,6 +26,7 @@ import (
 	"icloud-api/internal/hmesync"
 	"icloud-api/internal/httpserver"
 	mailfetch "icloud-api/internal/mail"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/publicimap"
 	"icloud-api/internal/secure"
 	"icloud-api/internal/store"
@@ -101,6 +102,9 @@ func run() error {
 		return fmt.Errorf("密钥文件权限校验失败: %w", permErr)
 	}
 	config.LogSecurityConfigWarnings(cfg, logger)
+	if summary := netproxy.DefaultEgressSummary(netproxy.DefaultEgress()); summary != "" {
+		lifecycle.Info("已启用全局默认 Apple 兜底代理（单账号独立代理优先）", "default_proxy", summary)
+	}
 	adminPath, adminPathCreated, err := secure.LoadOrCreateAdminPath(cfg.AdminPathFile, cfg.AdminPath)
 	if err != nil {
 		return fmt.Errorf("初始化管理路径: %w", err)
@@ -126,6 +130,24 @@ func run() error {
 	}
 	if err := bootstrapAdmin(context.Background(), db, cfg.AdminUsername, cfg.AdminPassword); err != nil {
 		return err
+	}
+	if storedDefaultProxy, proxyLoadErr := db.GetSystemDefaultProxyConfig(context.Background()); proxyLoadErr != nil {
+		logger.Warn("启动加载后台默认兜底代理失败，将继续使用环境变量基线", "error", proxyLoadErr)
+	} else if storedDefaultProxy.Enabled && storedDefaultProxy.EndpointCiphertext != "" {
+		endpoint, epErr := cipher.DecryptSystemProxyValue("endpoint", storedDefaultProxy.EndpointCiphertext)
+		var upstream string
+		var upErr error
+		if epErr == nil && storedDefaultProxy.UpstreamCiphertext != "" {
+			upstream, upErr = cipher.DecryptSystemProxyValue("upstream", storedDefaultProxy.UpstreamCiphertext)
+		}
+		if epErr != nil || upErr != nil {
+			logger.Warn("解密后台默认兜底代理失败，将继续使用环境变量基线")
+		} else if parsedDefault, parseErr := netproxy.ParseDefaultEgress(endpoint, upstream, netproxy.DefaultPolicy()); parseErr != nil {
+			logger.Warn("校验后台默认兜底代理失败，将继续使用环境变量基线", "error", parseErr)
+		} else {
+			netproxy.SetAdminDefaultEgress(parsedDefault)
+			lifecycle.Info("已从数据库加载并启用全局默认兜底代理", "default_proxy", netproxy.DefaultEgressSummary(parsedDefault))
+		}
 	}
 	if cfg.AdminPassword != "" {
 		matches, err := configuredAdminMatches(context.Background(), db, cfg.AdminUsername, cfg.AdminPassword)
@@ -376,6 +398,11 @@ func run() error {
 		})
 	}
 	web.SetAppleFamilyService(familyService)
+	web.SetDefaultEgressEvictor(func(ctx context.Context) {
+		appleClient.EvictAllTransports()
+		fetcher.EvictAllConnections()
+		familyService.EvictDefaultEgressTransports(ctx)
+	})
 	if cfg.DeviceRuntimeMode != "remote" {
 		migrateCtx, migrateCancel := context.WithTimeout(workerContext, 30*time.Second)
 		migratedCount := familyService.MigrateLegacyTrustedDevices(migrateCtx)

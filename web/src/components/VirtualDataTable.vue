@@ -23,7 +23,11 @@
         <div
           v-if="width > 0 && availableHeight > 0"
           class="virtual-data-table__viewport lg-scroll-fade"
-          :class="{ 'has-pinned-overflow': hasPinnedOverflow }"
+          :class="{
+            'has-pinned-overflow': hasPinnedOverflow,
+            'has-pinned-left-overflow': scrollLeftPinnedActive,
+            'has-pinned-right-overflow': scrollRightPinnedActive,
+          }"
           :data-scroll-top="scrollTopActive ? '1' : '0'"
           :data-scroll-bottom="scrollBottomActive ? '1' : '0'"
         >
@@ -32,10 +36,10 @@
             :columns="resolvedColumns"
             :data="data"
             :row-key="rowKey"
-            :row-height="rowHeight"
+            :row-height="scaledRowHeight"
             :row-class="'virtual-table__row lg-table-row-solid'"
             :row-event-handlers="rowEventHandlers"
-            :header-height="headerHeight"
+            :header-height="scaledHeaderHeight"
             :width="Math.max(Math.floor(width), 1)"
             :height="Math.max(Math.floor(availableHeight), 1)"
             @scroll="handleTableScroll"
@@ -109,8 +113,9 @@
 <script setup>
 import { Loading } from "@element-plus/icons-vue";
 import { TableV2FixedDir } from "element-plus";
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue";
 import { useI18n } from "../i18n/index.js";
+import { DENSITY_CHANGE_EVENT } from "../utils/densityPreference.js";
 import SortableColumnHeader from "./SortableColumnHeader.vue";
 
 const _i18n = useI18n();
@@ -159,34 +164,44 @@ const rootEl = ref(null);
 const measuredWidth = ref(0);
 const viewportWidth = ref(typeof window !== "undefined" ? Number(window.innerWidth) || 1440 : 1440);
 const viewportMaxCap = ref(0);
+const rootFontPx = ref(16);
+const scale = computed(() => rootFontPx.value / 16);
+const scaledRowHeight = computed(() => Math.round(props.rowHeight * scale.value));
+const scaledHeaderHeight = computed(() => Math.round(props.headerHeight * scale.value));
+const scaledHeight = computed(() => Math.round(props.height * scale.value));
 let latestScrollTop = 0;
-let lastAvailableHeight = Math.max(0, Number(props.height) || 0);
+let latestScrollLeft = 0;
+let lastAvailableHeight = Math.max(0, scaledHeight.value);
 let hasResizerHeight = false;
 let scrollRafId = 0;
 let resizeRafId = 0;
 let tableResizeRafId = 0;
 let pendingTableResize = null;
 let lastMeasuredViewportWidth = 0;
+let lastMeasuredViewportHeight = 0;
 const scrollTopActive = ref(false);
 const scrollBottomActive = ref(false);
+const scrollLeftPinnedActive = ref(false);
+const scrollRightPinnedActive = ref(false);
 const TABLE_SCROLLBAR_SIZE = 6;
 
 function updateViewportMaxCap() {
   if (typeof window === "undefined") return;
   const vh = Number(window.innerHeight) || 0;
   const vw = Number(window.innerWidth) || 1440;
-  if (lastMeasuredViewportWidth && Math.abs(vw - lastMeasuredViewportWidth) < 1 && viewportMaxCap.value) return;
+  const style = typeof document !== "undefined" ? getComputedStyle(document.documentElement) : null;
+  const fontPx = parseFloat(style?.fontSize) || 16;
+  if (vw === lastMeasuredViewportWidth && vh === lastMeasuredViewportHeight &&
+      fontPx === rootFontPx.value && viewportMaxCap.value) return;
   lastMeasuredViewportWidth = vw;
+  lastMeasuredViewportHeight = vh;
+  rootFontPx.value = fontPx;
   if (viewportWidth.value !== vw) viewportWidth.value = vw;
   if (vh <= 0) return;
-  const topbarRaw =
-    typeof document !== "undefined"
-      ? parseFloat(
-          getComputedStyle(document.documentElement).getPropertyValue("--admin-topbar-sticky-offset"),
-        )
-      : NaN;
-  const stickyTop = Number.isFinite(topbarRaw) && topbarRaw > 0 ? topbarRaw : vw <= 768 ? 58 : 68;
-  let toolbarHeight = 64;
+  const raw = style?.getPropertyValue("--admin-topbar-sticky-offset").trim() || "";
+  const offset = raw.endsWith("rem") ? parseFloat(raw) * fontPx : parseFloat(raw);
+  const stickyTop = Number.isFinite(offset) && offset > 0 ? offset : (vw <= 768 ? 58 : 68) * scale.value;
+  let toolbarHeight = 64 * scale.value;
   if (typeof document !== "undefined" && rootEl.value) {
     const scope = rootEl.value.closest(".page-stack, .data-panel, .admin-content") || document;
     const toolbars = scope.querySelectorAll(".list-sticky-toolbar");
@@ -195,8 +210,8 @@ function updateViewportMaxCap() {
       if (h > toolbarHeight) toolbarHeight = h;
     }
   }
-  const paginationReserve = 96;
-  const minFloor = vw <= 768 ? 240 : 280;
+  const paginationReserve = 96 * scale.value;
+  const minFloor = Math.round((vw <= 768 ? 240 : 280) * scale.value);
   const nextCap = Math.max(
     minFloor,
     Math.floor(vh - stickyTop - toolbarHeight - paginationReserve),
@@ -209,12 +224,14 @@ let resizeListenerBound = false;
 function bindResizeListener() {
   if (resizeListenerBound || typeof window === "undefined") return;
   window.addEventListener("resize", scheduleViewportMaxCap, { passive: true });
+  window.addEventListener(DENSITY_CHANGE_EVENT, updateViewportMaxCap);
   resizeListenerBound = true;
 }
 
 function unbindResizeListener() {
   if (!resizeListenerBound || typeof window === "undefined") return;
   window.removeEventListener("resize", scheduleViewportMaxCap);
+  window.removeEventListener(DENSITY_CHANGE_EVENT, updateViewportMaxCap);
   resizeListenerBound = false;
 }
 
@@ -227,6 +244,7 @@ function scheduleViewportMaxCap() {
 onMounted(() => {
   updateViewportMaxCap();
   bindResizeListener();
+  nextTick(() => flushScrollFadeState());
 });
 
 onActivated(() => {
@@ -252,8 +270,8 @@ onBeforeUnmount(() => {
 });
 
 function computeBottomScrollable(scrollTop, availableHeight) {
-  const totalBodyHeight = props.data.length * props.rowHeight;
-  const viewportBodyHeight = Math.max(0, Math.floor(Number(availableHeight) || 0) - props.headerHeight);
+  const totalBodyHeight = props.data.length * scaledRowHeight.value;
+  const viewportBodyHeight = Math.max(0, Math.floor(Number(availableHeight) || 0) - scaledHeaderHeight.value);
   return totalBodyHeight - viewportBodyHeight - scrollTop > 6;
 }
 
@@ -264,97 +282,42 @@ function cancelPendingScrollRaf() {
   scrollRafId = 0;
 }
 
-function flushScrollFadeState() {
-  cancelPendingScrollRaf();
-  const nextTopActive = latestScrollTop > 6;
-  if (scrollTopActive.value !== nextTopActive) {
-    scrollTopActive.value = nextTopActive;
-  }
-  const nextBottomActive = computeBottomScrollable(latestScrollTop, lastAvailableHeight);
-  if (scrollBottomActive.value !== nextBottomActive) {
-    scrollBottomActive.value = nextBottomActive;
-  }
+function scalePx(px, s) {
+  return Math.round(px * s);
 }
 
-flushScrollFadeState();
-
-function onScrollFrame() {
-  scrollRafId = 0;
-  flushScrollFadeState();
+function resolveScaledColumnBase(column, index, s) {
+  const rawKey = String(column.key ?? column.dataKey ?? index);
+  const rawBaseWidth = Math.max(Number(column.width) || Number(column.minWidth) || 110, 1);
+  const isSelectionCol = rawKey === "selection" || rawBaseWidth <= 56;
+  const width = Math.max(scalePx(rawBaseWidth, s), 1);
+  const rawMinWidth = Number(column.minWidth) || 0;
+  const minWidthOverride = rawMinWidth > 0 ? Math.max(scalePx(rawMinWidth, s), 1) : 0;
+  return { rawKey, isSelectionCol, width, minWidthOverride };
 }
 
-function handleTableScroll(payload) {
-  const rawTop = Number(payload?.scrollTop);
-  const nextTop = Number.isFinite(rawTop) && rawTop > 0 ? rawTop : 0;
-  if (nextTop === latestScrollTop) return;
-  latestScrollTop = nextTop;
-  if (typeof requestAnimationFrame === "function") {
-    if (!scrollRafId) {
-      scrollRafId = requestAnimationFrame(onScrollFrame);
-    }
-  } else {
-    flushScrollFadeState();
-  }
+function resolveColumnMinWidth(width, minWidthOverride, fixed, s) {
+  const smallCap = Math.max(scalePx(64, s), 36);
+  const floorMin = Math.max(scalePx(40, s), 32);
+  const defaultMin =
+    width <= smallCap
+      ? width
+      : fixed === "right"
+        ? Math.max(Math.floor(width * 0.78), scalePx(132, s))
+        : Math.max(Math.floor(width * 0.58), scalePx(80, s));
+  return Math.min(width, Math.max(minWidthOverride || defaultMin, floorMin));
 }
 
-watch(
-  () => [props.data.length, props.rowHeight, props.headerHeight, props.height],
-  ([len, , , nextHeight]) => {
-    if (len === 0) {
-      latestScrollTop = 0;
-    }
-    if (!hasResizerHeight && Number(nextHeight) > 0) {
-      lastAvailableHeight = Number(nextHeight);
-    }
-    flushScrollFadeState();
-  },
-);
-
-const baseColumnsMinWidth = computed(() =>
-  props.columns.reduce((sum, column) => {
-    const width = Math.max(Number(column.width) || Number(column.minWidth) || 110, 1);
-    const minW = Math.min(width, Math.max(Number(column.minWidth) || Math.floor(width * 0.58), 40));
-    return sum + minW;
-  }, 0),
-);
-
-const needsHorizontalScrollbar = computed(() => {
-  const avail = Math.floor(measuredWidth.value) - TABLE_SCROLLBAR_SIZE;
-  return avail > 0 && baseColumnsMinWidth.value > avail + 6;
+const baseColumnsMinWidth = computed(() => {
+  const s = scale.value;
+  return props.columns.reduce((sum, column, index) => {
+    const { width, minWidthOverride } = resolveScaledColumnBase(column, index, s);
+    return sum + resolveColumnMinWidth(width, minWidthOverride, column.fixed, s);
+  }, 0);
 });
-
-const showSwipeHint = computed(
-  () =>
-    props.data.length > 0 &&
-    measuredWidth.value > 0 &&
-    needsHorizontalScrollbar.value,
-);
-
-const effectiveMaxHeight = computed(() => {
-  if (props.fillHeight && viewportMaxCap.value > 0) {
-    return Math.min(props.maxHeight, viewportMaxCap.value);
-  }
-  return props.maxHeight;
-});
-
-const naturalHeight = computed(() => {
-  const rowCount = props.data.length;
-  const cap = effectiveMaxHeight.value;
-  if (rowCount === 0) {
-    return Math.min(cap, props.headerHeight + 132);
-  }
-  const hintExtra = showSwipeHint.value ? SWIPE_HINT_HEIGHT : 0;
-  const chromePadding = (needsHorizontalScrollbar.value ? 16 : 6) + hintExtra;
-  const raw = props.headerHeight + rowCount * props.rowHeight + chromePadding;
-  return Math.min(cap, Math.max(raw, props.headerHeight + props.rowHeight + chromePadding));
-});
-
-const containerStyle = computed(() => ({
-  height: props.fillHeight ? "100%" : `${Math.min(props.height, naturalHeight.value)}px`,
-  "--vtable-natural-height": `${naturalHeight.value}px`,
-}));
 
 const resolvedColumns = computed(() => {
+  const s = scale.value;
   const rawMeasured = Math.floor(measuredWidth.value) - TABLE_SCROLLBAR_SIZE;
   const isUltraCompact =
     viewportWidth.value <= 768 || (rawMeasured > 0 && rawMeasured <= 680);
@@ -367,46 +330,37 @@ const resolvedColumns = computed(() => {
   let pinnedPrimaryIdentity = false;
   let hasPinnedSelection = false;
   const columns = props.columns.map((column, index) => {
-    const rawKey = String(column.key ?? column.dataKey ?? index);
-    const rawWidth = Math.max(Number(column.width) || Number(column.minWidth) || 110, 1);
-    const isSelectionCol = rawKey === "selection" || rawWidth <= 56;
-
+    const base = resolveScaledColumnBase(column, index, s);
     let fixed = column.fixed;
-    let width = rawWidth;
-    let minWidthOverride = Number(column.minWidth) || 0;
+    let width = base.width;
+    let minWidthOverride = base.minWidthOverride;
 
     if (isNarrowFreeze) {
-      if (isSelectionCol) {
+      if (base.isSelectionCol) {
         fixed = FIXED_LEFT;
         hasPinnedSelection = true;
       } else if (!pinnedPrimaryIdentity && fixed !== "right") {
         pinnedPrimaryIdentity = true;
         fixed = FIXED_LEFT;
         if (isUltraCompact) {
-          const capW = hasPinnedSelection ? 138 : 152;
-          width = Math.min(rawWidth, capW);
-          minWidthOverride = Math.min(minWidthOverride || 120, capW - 8);
+          const capW = scalePx(hasPinnedSelection ? 138 : 152, s);
+          width = Math.min(width, capW);
+          minWidthOverride = Math.min(minWidthOverride || scalePx(120, s), capW - scalePx(8, s));
         } else if (viewportWidth.value <= 900) {
-          width = Math.min(rawWidth, 184);
-          minWidthOverride = Math.min(minWidthOverride || 152, 168);
+          width = Math.min(width, scalePx(184, s));
+          minWidthOverride = Math.min(minWidthOverride || scalePx(152, s), scalePx(168, s));
         }
       } else if (fixed === "right" && isUltraCompact) {
         fixed = undefined;
       }
     }
 
-    const defaultMin =
-      width <= 64
-        ? width
-        : fixed === "right"
-          ? Math.max(Math.floor(width * 0.78), 132)
-          : Math.max(Math.floor(width * 0.58), 80);
     return {
       ...column,
       fixed,
       key: column.key ?? column.dataKey ?? index,
       width,
-      _minWidth: Math.min(width, Math.max(minWidthOverride || defaultMin, 40)),
+      _minWidth: resolveColumnMinWidth(width, minWidthOverride, fixed, s),
     };
   });
 
@@ -464,9 +418,125 @@ const resolvedColumns = computed(() => {
   });
 });
 
-const hasPinnedOverflow = computed(() =>
-  resolvedColumns.value.reduce((sum, column) => sum + column.width, 0) >
-  Math.floor(measuredWidth.value) - TABLE_SCROLLBAR_SIZE,
+const resolvedTotalWidth = computed(() =>
+  resolvedColumns.value.reduce((sum, column) => sum + column.width, 0),
+);
+
+const needsHorizontalScrollbar = computed(() => {
+  const avail = Math.floor(measuredWidth.value) - TABLE_SCROLLBAR_SIZE;
+  return avail > 0 && resolvedTotalWidth.value > avail + 6;
+});
+
+const showSwipeHint = computed(
+  () =>
+    props.data.length > 0 &&
+    measuredWidth.value > 0 &&
+    needsHorizontalScrollbar.value,
+);
+
+const effectiveMaxHeight = computed(() => {
+  const maxHeight = Math.round(props.maxHeight * scale.value);
+  if (props.fillHeight && viewportMaxCap.value > 0) {
+    return Math.min(maxHeight, viewportMaxCap.value);
+  }
+  return maxHeight;
+});
+
+const naturalHeight = computed(() => {
+  const rowCount = props.data.length;
+  const cap = effectiveMaxHeight.value;
+  if (rowCount === 0) {
+    return Math.min(cap, scaledHeaderHeight.value + Math.round(132 * scale.value));
+  }
+  const hintExtra = showSwipeHint.value ? SWIPE_HINT_HEIGHT : 0;
+  const chromePadding = Math.round(((needsHorizontalScrollbar.value ? 16 : 6) + hintExtra) * scale.value);
+  return Math.min(cap, scaledHeaderHeight.value + rowCount * scaledRowHeight.value + chromePadding);
+});
+
+const containerStyle = computed(() => ({
+  height: props.fillHeight ? "100%" : `${Math.min(scaledHeight.value, naturalHeight.value)}px`,
+  "--vtable-natural-height": `${naturalHeight.value}px`,
+}));
+
+const hasPinnedOverflow = computed(() => {
+  const avail = Math.floor(measuredWidth.value) - TABLE_SCROLLBAR_SIZE;
+  return avail > 0 && resolvedTotalWidth.value > avail;
+});
+
+function computeMaxHorizontalScroll() {
+  const mainScroller = rootEl.value?.querySelector?.(
+    ".el-table-v2__main .el-table-v2__body > .el-vl__window, .el-table-v2__main .el-table-v2__body > div:first-child",
+  );
+  if (mainScroller && mainScroller.clientWidth > 0) {
+    return Math.max(0, mainScroller.scrollWidth - mainScroller.clientWidth);
+  }
+  const rawW = Math.floor(measuredWidth.value);
+  if (rawW <= 0) return 0;
+  return Math.max(0, resolvedTotalWidth.value - rawW);
+}
+
+function flushScrollFadeState() {
+  cancelPendingScrollRaf();
+  const nextTopActive = latestScrollTop > 6;
+  if (scrollTopActive.value !== nextTopActive) {
+    scrollTopActive.value = nextTopActive;
+  }
+  const nextBottomActive = computeBottomScrollable(latestScrollTop, lastAvailableHeight);
+  if (scrollBottomActive.value !== nextBottomActive) {
+    scrollBottomActive.value = nextBottomActive;
+  }
+  const maxScrollLeft = computeMaxHorizontalScroll();
+  if (latestScrollLeft > maxScrollLeft) {
+    latestScrollLeft = maxScrollLeft;
+  }
+  const nextLeftPinned = maxScrollLeft > 1 && latestScrollLeft > 1;
+  const nextRightPinned = maxScrollLeft > 1 && latestScrollLeft < maxScrollLeft - 2;
+  if (scrollLeftPinnedActive.value !== nextLeftPinned) {
+    scrollLeftPinnedActive.value = nextLeftPinned;
+  }
+  if (scrollRightPinnedActive.value !== nextRightPinned) {
+    scrollRightPinnedActive.value = nextRightPinned;
+  }
+}
+
+flushScrollFadeState();
+
+function onScrollFrame() {
+  scrollRafId = 0;
+  flushScrollFadeState();
+}
+
+function handleTableScroll(payload) {
+  const rawTop = Number(payload?.scrollTop);
+  const nextTop = Number.isFinite(rawTop) && rawTop > 0 ? rawTop : 0;
+  const hasLeft = payload && Object.prototype.hasOwnProperty.call(payload, "scrollLeft");
+  const rawLeft = Number(payload?.scrollLeft);
+  const nextLeft = hasLeft ? (Number.isFinite(rawLeft) && rawLeft > 0 ? rawLeft : 0) : latestScrollLeft;
+  if (nextTop === latestScrollTop && nextLeft === latestScrollLeft) return;
+  latestScrollTop = nextTop;
+  latestScrollLeft = nextLeft;
+  if (typeof requestAnimationFrame === "function") {
+    if (!scrollRafId) {
+      scrollRafId = requestAnimationFrame(onScrollFrame);
+    }
+  } else {
+    flushScrollFadeState();
+  }
+}
+
+watch(
+  () => [props.data.length, scaledRowHeight.value, scaledHeaderHeight.value, scaledHeight.value, resolvedTotalWidth.value, measuredWidth.value],
+  ([len, , , nextHeight]) => {
+    if (len === 0) {
+      latestScrollTop = 0;
+      latestScrollLeft = 0;
+    }
+    if (!hasResizerHeight && Number(nextHeight) > 0) {
+      lastAvailableHeight = Number(nextHeight);
+    }
+    flushScrollFadeState();
+  },
+  { flush: "post" },
 );
 
 function cancelPendingTableResize() {
@@ -504,6 +574,7 @@ function flushTableResize() {
   if (!changed) return;
   updateViewportMaxCap();
   flushScrollFadeState();
+  nextTick(() => flushScrollFadeState());
 }
 
 function handleResize({ width, height } = {}) {

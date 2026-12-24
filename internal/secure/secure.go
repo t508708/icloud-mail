@@ -347,6 +347,44 @@ func (c *Cipher) DecryptAccountProxyValue(accountID int64, field, ct string) (st
 	}
 }
 
+// EncryptSystemProxyValue binds a global default proxy configuration column ("endpoint" or "upstream") to singleton row id=1.
+func (c *Cipher) EncryptSystemProxyValue(field, plaintext string) (string, error) {
+	if field != "endpoint" && field != "upstream" {
+		return "", errors.New("系统代理配置绑定参数无效")
+	}
+	if c.shouldWriteLegacyCompat() {
+		return c.encryptLegacyCompat("v1", credentialAAD, plaintext)
+	}
+	aad, err := rowBoundAAD("icloud-api/system-proxy/v2", int64(1), field)
+	if err != nil {
+		return "", err
+	}
+	return c.encrypt("spc2", aad, plaintext)
+}
+
+// DecryptSystemProxyValue authenticates an spc2 singleton-bound system proxy field or falls back to legacy v1.
+func (c *Cipher) DecryptSystemProxyValue(field, ct string) (string, error) {
+	if field != "endpoint" && field != "upstream" {
+		return "", errors.New("系统代理配置绑定参数无效")
+	}
+	version, _, ok := strings.Cut(ct, ".")
+	if !ok {
+		return "", errors.New("未知的凭据密文版本")
+	}
+	switch version {
+	case "spc2":
+		aad, err := rowBoundAAD("icloud-api/system-proxy/v2", int64(1), field)
+		if err != nil {
+			return "", err
+		}
+		return c.decrypt("spc2", aad, ct)
+	case "v1":
+		return c.Decrypt(ct)
+	default:
+		return "", errors.New("未知的凭据密文版本")
+	}
+}
+
 // EncryptWebhookSecret binds a pool client webhook secret to trimmed clientID.
 func (c *Cipher) EncryptWebhookSecret(clientID, plaintext string) (string, error) {
 	trimmed := strings.TrimSpace(clientID)

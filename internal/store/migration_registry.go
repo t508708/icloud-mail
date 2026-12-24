@@ -54,6 +54,7 @@ var orderedSchemaRevisions = []schemaRevision{
 	{"egress_breaker_states", (*Store).migrateEgressBreakerStates},
 	{"account_proxy_egress_profiles", (*Store).migrateAccountProxyEgressProfiles},
 	{"account_antiban_events_and_warmup", (*Store).migrateAccountAntiBanEventsAndWarmup},
+	{"system_default_proxy_config", (*Store).migrateSystemDefaultProxyConfig},
 }
 
 func ExpectedUnifiedSchemaRevision() int { return len(orderedSchemaRevisions) }

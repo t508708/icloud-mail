@@ -583,11 +583,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .td-page { position: relative; gap: 18px; min-width: 0; }
-.td-ambient {
-  position: fixed; inset: -80px; z-index: -1; pointer-events: none;
-  background-color: var(--lg-canvas-bg); background-image: var(--lg-cockpit-aurora), var(--lg-canvas-ambient);
-}
-@media screen and (max-width: 1100px) { .td-ambient { display: none !important; background: none !important; } }
+.td-ambient { display: none !important; background: none !important; }
 .td-page__toolbar { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; padding: 14px 18px; border-radius: 16px; }
 .td-page__intro { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }
 .td-page__eyebrow { display: block; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--el-color-primary); line-height: 1.35; }

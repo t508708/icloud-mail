@@ -128,6 +128,10 @@ func (s *Server) tryAcquireHTMLInboxSync(aliasID int64) bool {
 
 const publicWebmailRefractSVG = `<svg class="lg-svg-defs" aria-hidden="true" focusable="false"><defs><filter id="lg-refract-rim" x="-8%" y="-8%" width="116%" height="116%" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="1.2" result="rimBlur"/><feSpecularLighting in="rimBlur" surfaceScale="1.5" specularConstant="0.75" specularExponent="24" lighting-color="#ffffff" result="rimSpec"><fePointLight x="-60" y="-80" z="160"/></feSpecularLighting><feComposite in="rimSpec" in2="SourceAlpha" operator="in" result="rimClip"/><feBlend mode="screen" in="SourceGraphic" in2="rimClip"/></filter></defs></svg>`
 
+const publicBrandIconLinks = `<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">`
+
 func renderPublicInboxErrorHTML(title, description string) []byte {
 	return renderPublicInboxErrorHTMLForLang("zh-CN", title, description, "")
 }
@@ -164,7 +168,8 @@ func renderPublicInboxErrorHTMLForLang(lang, title, description, rawQuery string
 		switchHref := html.EscapeString(buildPublicLangSwitchURL("/inbox/view", rawQuery, targetLang))
 		langLink = `<p><a class="wm-btn" href="` + switchHref + `">` + switchLabel + `</a></p>`
 	}
-	return []byte(`<!doctype html><html lang="` + htmlLang + `" data-lang="` + htmlLang + `" data-theme="system"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>` +
+	return []byte(`<!doctype html><html lang="` + htmlLang + `" data-lang="` + htmlLang + `" data-theme="system"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">` +
+		publicBrandIconLinks + `<title>` +
 		html.EscapeString(title) + ` · iCloud Mail</title><link rel="stylesheet" href="/inbox/assets/webmail.css"></head><body>` +
 		publicWebmailRefractSVG +
 		`<main class="wm-app"><section class="wm-reader lg-platter-card lg-tier-2"><div class="wm-empty"><h1 class="wm-empty__title">` +
@@ -269,7 +274,9 @@ func renderPublicInboxHTMLForLang(
 	buf.WriteString(htmlLang)
 	buf.WriteString(`" data-lang="`)
 	buf.WriteString(htmlLang)
-	buf.WriteString(`" data-theme="system"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>`)
+	buf.WriteString(`" data-theme="system"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">`)
+	buf.WriteString(publicBrandIconLinks)
+	buf.WriteString(`<title>`)
 	buf.WriteString(pageTitlePrefix)
 	buf.WriteString(` · `)
 	buf.WriteString(html.EscapeString(alias.Address))

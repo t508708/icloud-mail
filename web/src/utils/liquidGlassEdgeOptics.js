@@ -155,7 +155,7 @@ export function resolveIntensityOpticalProfile(rawIntensity, presetName = "card"
   // Tutorial Layer 3 directional screen specular gain (crystal-clear glass highlights so zero-blur interiors stay unmistakably glass).
   const specBase = intensity === "clear"
     ? (isDark ? 0.64 : 0.78)
-    : (intensity === "solid" ? (isDark ? 0.46 : 0.58) : (isDark ? 0.56 : 0.70));
+    : (intensity === "solid" ? (isDark ? 0.46 : 0.58) : (isDark ? 0.52 : 0.62));
   const specularGain = Number((isTopbar ? specBase * 1.06 : (isDrawer || isOverlay ? specBase * 0.94 : specBase)).toFixed(2));
 
   // Crystal-Clarity Single-Zone Optical Pipeline (zero center resampling + crisp bezel Snell refraction):
@@ -187,7 +187,7 @@ export function resolveIntensityOpticalProfile(rawIntensity, presetName = "card"
 
   // Default Standard ('tinted') tier: 0px crystal center passthrough + refined narrow-bezel refraction + directional screen specular.
   if (isTopbar) {
-    return { intensity: "tinted", scaleFactor: 1.06, dispersion, specularGain, dualZone: false, preBlur: [1.6, 1.4], centerBlur: [1.6, 1.4], edgeBlur: [1.6, 1.4], coreBlur: [1.6, 1.4] };
+    return { intensity: "tinted", scaleFactor: 1.06, dispersion, specularGain, dualZone: false, preBlur: [0, 0], centerBlur: [0, 0], edgeBlur: [0, 0], coreBlur: [0, 0] };
   }
   if (isDrawer || isOverlay) {
     const cBlur = isDrawer ? [3.4, 3.4] : [3.8, 3.8];

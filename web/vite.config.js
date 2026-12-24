@@ -2,9 +2,11 @@ import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
 import Components from "unplugin-vue-components/vite";
 import { ElementPlusResolver } from "unplugin-vue-components/resolvers";
+import postcssPxToRem from "./scripts/postcssPxToRem.mjs";
 
 export default defineConfig({
   base: "./",
+  css: { postcss: { plugins: [postcssPxToRem()] } },
   plugins: [
     {
       name: "startup-public-scripts",
@@ -13,7 +15,9 @@ export default defineConfig({
         order: "pre",
         handler(html) {
           // Let Vite resolve public files before it expands the relative base.
-          return html.replace(/src="%BASE_URL%(assets\/(?:theme-init|startup-recovery)-v2\.js)"/g, 'src="/$1"');
+          return html
+            .replace(/src="%BASE_URL%(assets\/(?:theme-init-v[234]|startup-recovery-v2)\.js)"/g, 'src="/$1"')
+            .replace(/href="%BASE_URL%(favicon\.(?:ico|svg)|apple-touch-icon\.png)"/g, 'href="/$1"');
         },
       },
     },

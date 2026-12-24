@@ -441,7 +441,7 @@ func deviceIdentifier(raw string) (string, error) {
 
 func (s *Service) accountProxy(account domain.Account) (netproxy.Config, error) {
 	if account.Proxy == nil || !account.Proxy.Enabled {
-		return netproxy.Config{}, nil
+		return netproxy.DefaultEgress(), nil
 	}
 	if s.cipher == nil {
 		return netproxy.Config{}, ErrAccountUnavailable
@@ -800,6 +800,93 @@ func (s *Service) closeFamilyTransports() {
 	}
 	for _, tr := range retired {
 		tr.CloseIdleConnections()
+	}
+}
+
+// EvictDefaultEgressTransports evicts cached HTTP transports and active APS
+// workers for accounts that do not enable a dedicated per-account proxy, so a
+// hot update to the global fallback proxy takes effect without restarting.
+func (s *Service) EvictDefaultEgressTransports(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	evictCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	noDedicatedProxy := make(map[int64]bool)
+	hasList := false
+	if s.repo != nil {
+		if lister, ok := s.repo.(interface {
+			ListAccounts(context.Context) ([]domain.Account, error)
+		}); ok {
+			if accounts, err := lister.ListAccounts(evictCtx); err == nil {
+				hasList = true
+				for _, acc := range accounts {
+					if acc.Proxy == nil || !acc.Proxy.Enabled {
+						noDedicatedProxy[acc.ID] = true
+					}
+				}
+			}
+		}
+	}
+
+	var retired []*http.Transport
+	var retiredAppleRTs []http.RoundTripper
+	var retiredElems []*list.Element
+	s.familyTransportMu.Lock()
+	for _, elem := range s.familyTransports {
+		entry := elem.Value.(pooledFamilyTransport)
+		if !hasList || noDedicatedProxy[entry.accountID] {
+			retiredElems = append(retiredElems, elem)
+			retired = append(retired, entry.transport)
+			if entry.appleRT != nil {
+				retiredAppleRTs = append(retiredAppleRTs, entry.appleRT)
+			}
+		}
+	}
+	for _, elem := range retiredElems {
+		s.removeFamilyTransportLocked(elem)
+	}
+	s.familyTransportMu.Unlock()
+	for _, rt := range retiredAppleRTs {
+		closeIdleRoundTripper(rt)
+	}
+	for _, tr := range retired {
+		tr.CloseIdleConnections()
+	}
+
+	if !hasList {
+		return
+	}
+	var stoppedWorkers []*apsWorker
+	s.apsMu.Lock()
+	for accountID := range noDedicatedProxy {
+		worker := s.apsWorkers[accountID]
+		if worker == nil {
+			continue
+		}
+		if s.apsStartSeq == nil {
+			s.apsStartSeq = make(map[int64]uint64)
+		}
+		s.apsStartSeq[accountID]++
+		worker.cancel()
+		delete(s.apsWorkers, accountID)
+		stoppedWorkers = append(stoppedWorkers, worker)
+	}
+	s.apsMu.Unlock()
+
+	for _, worker := range stoppedWorkers {
+		select {
+		case <-worker.done:
+		case <-evictCtx.Done():
+		}
+		s.expireWorkerApprovals(worker, "worker_stopped")
+	}
+	for accountID := range noDedicatedProxy {
+		s.invalidateAnisetteHeadersCacheForAccount(evictCtx, accountID)
 	}
 }
 

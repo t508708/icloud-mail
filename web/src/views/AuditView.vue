@@ -248,13 +248,13 @@ const route = useRoute();
 const router = useRouter();
 
 const auditColumns = computed(() => [
-  { key: "createdAt", title: t("recordsSec.auditColTime"), width: 164, minWidth: 152, flexGrow: 1, sortableKey: "created_at" },
-  { key: "username", title: t("recordsSec.auditColActor"), width: 190, minWidth: 170, flexGrow: 1.2, sortableKey: "username" },
-  { key: "action", title: t("recordsSec.auditColAction"), width: 168, minWidth: 150, flexGrow: 1.1, sortableKey: "action" },
-  { key: "resource", title: t("recordsSec.auditColResource"), width: 158, minWidth: 150, flexGrow: 1 },
-  { key: "detail", title: t("recordsSec.auditColSummary"), width: 210, minWidth: 156, flexGrow: 1.9 },
-  { key: "result", title: t("recordsSec.auditColResult"), width: 102, minWidth: 92, sortableKey: "result" },
-  { key: "requestId", title: t("recordsSec.colRequestId"), width: 156, minWidth: 132, flexGrow: 1 },
+  { key: "createdAt", title: t("recordsSec.auditColTime"), width: 146, minWidth: 132, flexGrow: 1, sortableKey: "created_at" },
+  { key: "username", title: t("recordsSec.auditColActor"), width: 160, minWidth: 140, flexGrow: 1.2, sortableKey: "username" },
+  { key: "action", title: t("recordsSec.auditColAction"), width: 144, minWidth: 126, flexGrow: 1.1, sortableKey: "action" },
+  { key: "resource", title: t("recordsSec.auditColResource"), width: 136, minWidth: 124, flexGrow: 1 },
+  { key: "detail", title: t("recordsSec.auditColSummary"), width: 180, minWidth: 138, flexGrow: 1.9 },
+  { key: "result", title: t("recordsSec.auditColResult"), width: 88, minWidth: 80, sortableKey: "result" },
+  { key: "requestId", title: t("recordsSec.colRequestId"), width: 132, minWidth: 116, flexGrow: 1 },
 ]);
 
 const actionFilterOptions = computed(() => [

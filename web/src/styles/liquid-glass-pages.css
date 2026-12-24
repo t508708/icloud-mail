@@ -44,6 +44,48 @@ html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .mobile-drawer) :is(.admin
   backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(165%) brightness(110%);
 }
 
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.admin-shell, .mobile-drawer) :is(.admin-sidebar, .mobile-drawer__inner).lg-ios26-sidebar {
+  background: var(--lg-glass-tint-sidebar, var(--lg-sidebar-light-fill));
+  border-color: var(--lg-sidebar-light-rim);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.68),
+    inset 1px 0 0 rgba(255, 255, 255, 0.46),
+    inset 0 -1px 1px rgba(15, 23, 42, 0.06),
+    0 12px 30px rgba(15, 23, 42, 0.09),
+    0 2px 6px rgba(15, 23, 42, 0.045);
+  -webkit-backdrop-filter: blur(var(--lg-frosted-chrome, 18px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-glass-brightness, 100%));
+  backdrop-filter: blur(var(--lg-frosted-chrome, 18px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-glass-brightness, 100%));
+}
+
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) :is(.admin-shell, .mobile-drawer) :is(.admin-sidebar, .mobile-drawer__inner).lg-ios26-sidebar {
+  background: var(--lg-glass-tint-sidebar, var(--lg-sidebar-dark-fill));
+  border-color: var(--lg-sidebar-dark-rim);
+  box-shadow:
+    inset 0 1px 0 rgba(226, 238, 255, 0.22),
+    inset 1px 0 0 rgba(206, 224, 248, 0.14),
+    inset 0 -1px 1px rgba(2, 6, 15, 0.50),
+    0 16px 38px rgba(2, 6, 15, 0.48),
+    0 2px 8px rgba(0, 0, 0, 0.30);
+  -webkit-backdrop-filter: blur(var(--lg-frosted-chrome, 18px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-glass-brightness, 102%));
+  backdrop-filter: blur(var(--lg-frosted-chrome, 18px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-glass-brightness, 102%));
+}
+
+html[data-lg-intensity="solid"]:not(.dark):not([data-theme="dark"]) :is(.admin-shell, .mobile-drawer) :is(.admin-sidebar, .mobile-drawer__inner).lg-ios26-sidebar {
+  background: var(--lg-sidebar-light-fill);
+  border-color: var(--lg-sidebar-light-rim);
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.06);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"] :is(.admin-shell, .mobile-drawer) :is(.admin-sidebar, .mobile-drawer__inner).lg-ios26-sidebar {
+  background: var(--lg-sidebar-dark-fill);
+  border-color: var(--lg-sidebar-dark-rim);
+  box-shadow: 0 12px 28px rgba(2, 6, 15, 0.38);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
 /* Brand Emblem & Header Refraction */
 .app-brand.lg-brand-glass .app-brand__mark {
   background: linear-gradient(160deg, #3b82f6 0%, #006bdf 58%, #1d4ed8 100%);
@@ -224,6 +266,38 @@ html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .mobile-drawer) .lg-ios26-
   box-shadow: var(--lg-page-panel-shadow);
   -webkit-backdrop-filter: blur(var(--lg-refract-clear-blur, 0.25px)) saturate(170%);
   backdrop-filter: blur(var(--lg-refract-clear-blur, 0.25px)) saturate(170%);
+}
+
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) .admin-shell .admin-content :is(
+  .data-panel, .form-panel, .ops-card, .tasks-panel, .tasks-runtime-strip, .load-failed,
+  .cockpit-shortcuts, .account-detail-header, .detail-workspace-bar, .forwarding-panel,
+  .apple-connection-panel, .apple-family-panel:not(.apple-family-panel--flat), .icloud-plus-panel,
+  .auto-creation-panel, .creation-job-panel, .roi-list-wrap, .alias-selection-toolbar,
+  .inbox-search-row, .inbox-global-panel, .inbox-alias-bar, .inbox-list-pane, .inbox-detail-pane,
+  .unattributed-panel__toolbar, .td-page__toolbar, .td-page__card, .td-switcher, .td-stage__bar,
+  .td-vault-card, .td-posture-card, .aps-cert-section, .aps-devices-card, .aps-approvals,
+  .pool-api, .sync-log-table-panel, .obs-restricted-card, .sla-panel, .pacing-card, .gov-card,
+  .security-header, .security-policy-card, .security-form, .rbac-masthead, .rbac-table-panel,
+  .cutover-masthead, .cutover-panel, .system-ops-view__toolbar
+) {
+  -webkit-backdrop-filter: blur(var(--lg-refract-clear-blur, 18px)) saturate(var(--lg-glass-saturate, 155%));
+  backdrop-filter: blur(var(--lg-refract-clear-blur, 18px)) saturate(var(--lg-glass-saturate, 155%));
+}
+
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) .admin-shell .admin-content :is(
+  .data-panel, .form-panel, .ops-card, .tasks-panel, .tasks-runtime-strip, .load-failed,
+  .cockpit-shortcuts, .account-detail-header, .detail-workspace-bar, .forwarding-panel,
+  .apple-connection-panel, .apple-family-panel:not(.apple-family-panel--flat), .icloud-plus-panel,
+  .auto-creation-panel, .creation-job-panel, .roi-list-wrap, .alias-selection-toolbar,
+  .inbox-search-row, .inbox-global-panel, .inbox-alias-bar, .inbox-list-pane, .inbox-detail-pane,
+  .unattributed-panel__toolbar, .td-page__toolbar, .td-page__card, .td-switcher, .td-stage__bar,
+  .td-vault-card, .td-posture-card, .aps-cert-section, .aps-devices-card, .aps-approvals,
+  .pool-api, .sync-log-table-panel, .obs-restricted-card, .sla-panel, .pacing-card, .gov-card,
+  .security-header, .security-policy-card, .security-form, .rbac-masthead, .rbac-table-panel,
+  .cutover-masthead, .cutover-panel, .system-ops-view__toolbar
+) {
+  -webkit-backdrop-filter: blur(var(--lg-refract-clear-blur, 18px)) saturate(var(--lg-glass-saturate, 155%));
+  backdrop-filter: blur(var(--lg-refract-clear-blur, 18px)) saturate(var(--lg-glass-saturate, 155%));
 }
 
 .admin-shell .admin-content :is(
@@ -412,6 +486,16 @@ html:not(.dark):not([data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawe
   overflow: hidden;
 }
 
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(.el-table, .virtual-data-table) {
+  -webkit-backdrop-filter: blur(var(--lg-refract-clear-blur, 18px)) saturate(var(--lg-glass-saturate, 155%));
+  backdrop-filter: blur(var(--lg-refract-clear-blur, 18px)) saturate(var(--lg-glass-saturate, 155%));
+}
+
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) :is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(.el-table, .virtual-data-table) {
+  -webkit-backdrop-filter: blur(var(--lg-refract-clear-blur, 18px)) saturate(var(--lg-glass-saturate, 155%));
+  backdrop-filter: blur(var(--lg-refract-clear-blur, 18px)) saturate(var(--lg-glass-saturate, 155%));
+}
+
 :is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(
   .el-table__inner-wrapper,
   .el-table__body-wrapper,
@@ -429,22 +513,20 @@ html:not(.dark):not([data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawe
   background: var(--lg-table-row-hover-bg, var(--lg-row-hover-bg));
 }
 
-:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table :is(
-  th.el-table-fixed-column--left,
-  th.el-table-fixed-column--right,
-  td.el-table-fixed-column--left,
-  td.el-table-fixed-column--right
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(
+  .el-table:is(.is-scrolling-right, .is-scrolling-middle) th.el-table-fixed-column--left,
+  .el-table:is(.is-scrolling-right, .is-scrolling-middle) td.el-table-fixed-column--left,
+  .el-table:is(.is-scrolling-left, .is-scrolling-middle) th.el-table-fixed-column--right,
+  .el-table:is(.is-scrolling-left, .is-scrolling-middle) td.el-table-fixed-column--right
 ) {
-  background: var(--lg-table-fixed-cell-bg) !important;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
+  background: var(--lg-table-sticky-occlude-bg, var(--lg-table-fixed-cell-bg)) !important;
 }
 
-:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table--enable-row-hover .el-table__body :is(tr:hover, tr.hover-row) > :is(
-  td.el-table-fixed-column--left,
-  td.el-table-fixed-column--right
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(
+  .el-table--enable-row-hover:is(.is-scrolling-right, .is-scrolling-middle) .el-table__body :is(tr:hover, tr.hover-row) > td.el-table-fixed-column--left,
+  .el-table--enable-row-hover:is(.is-scrolling-left, .is-scrolling-middle) .el-table__body :is(tr:hover, tr.hover-row) > td.el-table-fixed-column--right
 ) {
-  background: var(--lg-table-fixed-cell-hover-bg, var(--lg-table-fixed-cell-bg)) !important;
+  background: var(--lg-table-sticky-occlude-hover-bg, var(--lg-table-fixed-cell-hover-bg)) !important;
 }
 
 :is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(
@@ -505,6 +587,16 @@ html:not(.dark):not([data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawe
   backdrop-filter: blur(var(--lg-frosted-overlay, 6px)) saturate(175%) brightness(var(--lg-brightness-3, 102%));
 }
 
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.el-dialog.el-dialog, .el-message-box.el-message-box, .el-drawer.el-drawer) {
+  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-brightness-3, 100%));
+  backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-brightness-3, 100%));
+}
+
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) :is(.el-dialog.el-dialog, .el-message-box.el-message-box, .el-drawer.el-drawer) {
+  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-brightness-3, 102%));
+  backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-brightness-3, 102%));
+}
+
 .el-drawer.el-drawer :is(.el-drawer__header, .el-drawer__body, .el-drawer__footer) {
   background: transparent;
 }
@@ -524,17 +616,27 @@ html:not(.dark):not([data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawe
 .el-popper.el-popper:is(.is-light, .is-dark, .el-select__popper, .el-dropdown__popper, .el-picker__popper),
 .alias-shared-popover {
   border-radius: 14px;
-  background: var(--lg-popper-bg, var(--lg-static-overlay)) !important;
-  border: 1px solid var(--lg-carrier-border, var(--lg-popper-rim)) !important;
-  box-shadow: var(--lg-popper-shadow);
-  -webkit-backdrop-filter: none !important;
-  backdrop-filter: none !important;
+  background: var(--lg-dropdown-glass-bg, var(--lg-popper-bg, var(--lg-static-overlay))) !important;
+  border: 1px solid var(--lg-dropdown-glass-border, var(--lg-carrier-border, var(--lg-popper-rim))) !important;
+  box-shadow: var(--lg-popper-elevation, var(--lg-popper-shadow));
+  -webkit-backdrop-filter: blur(14px) saturate(170%) !important;
+  backdrop-filter: blur(14px) saturate(170%) !important;
+}
+
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.el-popper.is-light, .el-popper.is-dark, .el-popper.el-popper:is(.is-light, .is-dark, .el-select__popper, .el-dropdown__popper, .el-picker__popper), .alias-shared-popover) {
+  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) !important;
+  backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) !important;
+}
+
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) :is(.el-popper.is-light, .el-popper.is-dark, .el-popper.el-popper:is(.is-light, .is-dark, .el-select__popper, .el-dropdown__popper, .el-picker__popper), .alias-shared-popover) {
+  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) !important;
+  backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) !important;
 }
 
 .el-popper.is-light > .el-popper__arrow::before,
 .el-popper.is-dark > .el-popper__arrow::before {
-  background: var(--lg-static-overlay, var(--lg-popper-bg)) !important;
-  border-color: var(--lg-carrier-border, var(--lg-popper-rim)) !important;
+  background: var(--lg-dropdown-arrow-bg, var(--lg-static-overlay, var(--lg-popper-bg))) !important;
+  border-color: var(--lg-dropdown-glass-border, var(--lg-carrier-border, var(--lg-popper-rim))) !important;
 }
 
 :is(.el-popper.is-light, .el-popper.is-dark) :is(.el-dropdown-menu, .el-select-dropdown__list) {
@@ -543,12 +645,16 @@ html:not(.dark):not([data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawe
 
 :is(.el-popper.is-light, .el-popper.is-dark) :is(.el-dropdown-menu__item, .el-select-dropdown__item) {
   border-radius: 9px;
-  transition: background-color 140ms var(--lg-ease-out), color 140ms var(--lg-ease-out);
+  transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 :is(.el-popper.is-light, .el-popper.is-dark) :is(.el-dropdown-menu__item:not(.is-disabled):focus, .el-dropdown-menu__item:not(.is-disabled):hover, .el-select-dropdown__item.is-hovering) {
-  background: var(--lg-row-hover-bg);
-  color: var(--lg-text-strong);
+  background: rgba(37, 99, 235, 0.10);
+  color: #1d4ed8;
+}
+html:is(.dark, [data-theme="dark"]) :is(.el-popper.is-light, .el-popper.is-dark) :is(.el-dropdown-menu__item:not(.is-disabled):focus, .el-dropdown-menu__item:not(.is-disabled):hover, .el-select-dropdown__item.is-hovering) {
+  background: rgba(96, 165, 250, 0.18);
+  color: #e0f2fe;
 }
 
 /* ==========================================================================
@@ -559,23 +665,33 @@ html:not(.dark):not([data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawe
 }
 
 /* Tier 1 Frosted Simulation asymmetric top-left light border on non-Chromium browsers */
-html:not(.lg-fx-sdf):not([data-lg-quality="lite"]) .admin-shell .admin-content :is(
+html:not(.lg-fx-sdf):not([data-lg-quality="lite"]):not([data-lg-intensity="solid"]) .admin-shell .admin-content :is(
   .data-panel, .form-panel, .ops-card, .tasks-panel, .family-summary-card, .tasks-kpi-card, .observability-view__kpi
 ) {
   border-color: rgba(255, 255, 255, 0.88) rgba(148, 184, 232, 0.44) rgba(118, 156, 212, 0.36) rgba(255, 255, 255, 0.78);
 }
-html:is(.dark, [data-theme="dark"]):not(.lg-fx-sdf):not([data-lg-quality="lite"]) .admin-shell .admin-content :is(
+html:is(.dark, [data-theme="dark"]):not(.lg-fx-sdf):not([data-lg-quality="lite"]):not([data-lg-intensity="solid"]) .admin-shell .admin-content :is(
   .data-panel, .form-panel, .ops-card, .tasks-panel, .family-summary-card, .tasks-kpi-card, .observability-view__kpi
 ) {
   border-color: rgba(226, 240, 255, 0.38) rgba(120, 162, 224, 0.22) rgba(8, 14, 28, 0.50) rgba(186, 218, 255, 0.28);
 }
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not(.lg-fx-sdf):not([data-lg-quality="lite"]) .admin-shell .admin-content :is(
+  .data-panel, .form-panel, .ops-card, .tasks-panel, .family-summary-card, .tasks-kpi-card, .observability-view__kpi
+) {
+  border-color: var(--lg-webkit-focal-border-color, rgba(255, 255, 255, 0.42) rgba(132, 158, 192, 0.20) rgba(124, 150, 186, 0.22) rgba(186, 206, 232, 0.22));
+}
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.lg-fx-sdf):not([data-lg-quality="lite"]) .admin-shell .admin-content :is(
+  .data-panel, .form-panel, .ops-card, .tasks-panel, .family-summary-card, .tasks-kpi-card, .observability-view__kpi
+) {
+  border-color: var(--lg-webkit-focal-border-color, rgba(218, 230, 244, 0.20) rgba(148, 178, 218, 0.11) rgba(148, 178, 218, 0.14) rgba(176, 204, 236, 0.14));
+}
 
 /* Runtime lens filters are owned by liquid-glass-tokens-2026.css. */
-html.lg-fx-sdf:not([data-lg-quality="lite"]) [data-lg-lens-auto]:not(.el-table) {
+html.lg-fx-sdf:not([data-lg-quality="lite"]):not([data-lg-intensity="solid"]) [data-lg-lens-auto]:not(.el-table) {
   border-color: transparent;
 }
 
-/* Default "tinted" intensity (crystal-clear thin glass + subtle diagonal sheen, zero heavy blur) */
+/* Baseline crystal-clear thin glass + subtle diagonal sheen (preserved verbatim from HEAD for baseline / 'clear') */
 html.lg-fx-sdf:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) [data-lg-lens-auto="nav"] {
   --lg-sdf-chain-blur: var(--lg-refract-blur, 0.6px);
   --lg-gpu-glass-blur: var(--lg-frosted-chrome, 4px);
@@ -607,7 +723,7 @@ html.lg-fx-sdf:is(.dark, [data-theme="dark"]):not([data-lg-quality="lite"]) [dat
   background: linear-gradient(145deg, rgba(16, 26, 46, 0.46) 0%, rgba(12, 20, 36, 0.34) 56%, rgba(14, 24, 44, 0.40) 100%);
 }
 
-/* "clear" intensity (water-clear transparency + zero-blur refraction) */
+/* "clear" intensity (water-clear transparency + zero-blur refraction — preserved verbatim from HEAD) */
 html.lg-fx-sdf[data-lg-intensity="clear"]:not([data-lg-quality="lite"]) [data-lg-lens-mode="chromium-sdf"] {
   --lg-sdf-chain-blur: 0px;
 }
@@ -622,6 +738,46 @@ html.lg-fx-sdf[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):no
 }
 html.lg-fx-sdf[data-lg-intensity="clear"]:is(.dark, [data-theme="dark"]):not([data-lg-quality="lite"]) :is([data-lg-lens-auto="nav"], [data-lg-lens-auto="card"], [data-lg-lens-auto="panel"]:not(.el-table):not(.virtual-data-table)) {
   background: linear-gradient(135deg, rgba(255, 255, 255, 0.08) 0%, rgba(15, 24, 42, 0.06) 50%, rgba(186, 216, 255, 0.05) 100%);
+}
+
+/* Default ("tinted") soft frosted mist — strictly scoped away from "clear" */
+html.lg-fx-sdf:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) [data-lg-lens-auto="nav"],
+html.lg-fx-sdf:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-quality="lite"]) [data-lg-lens-auto="nav"] {
+  --lg-sdf-chain-blur: var(--lg-refract-blur, 18px);
+  --lg-gpu-glass-blur: var(--lg-frosted-chrome, 18px);
+  background: var(--lg-chrome-glass-bg);
+}
+html.lg-fx-sdf:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) :is([data-lg-lens-auto="card"], [data-lg-lens-auto="panel"]:not(.el-table):not(.virtual-data-table)),
+html.lg-fx-sdf:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-quality="lite"]) :is([data-lg-lens-auto="card"], [data-lg-lens-auto="panel"]:not(.el-table):not(.virtual-data-table)) {
+  --lg-sdf-chain-blur: var(--lg-refract-blur, 18px);
+  --lg-gpu-glass-blur: var(--lg-refract-clear-blur, 18px);
+  background: var(--lg-text-carrier-bg);
+}
+html.lg-fx-sdf:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) [data-lg-lens-auto="modal"],
+html.lg-fx-sdf:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-quality="lite"]) [data-lg-lens-auto="modal"] {
+  --lg-sdf-chain-blur: var(--lg-refract-blur, 18px);
+  --lg-gpu-glass-blur: var(--lg-frosted-overlay, 20px);
+  background: var(--lg-glass-tint-modal);
+}
+
+/* "solid" intensity — near-opaque canonical surface tokens with zero blur */
+html.lg-fx-sdf[data-lg-intensity="solid"]:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) [data-lg-lens-auto="nav"],
+html.lg-fx-sdf:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"]:not([data-lg-quality="lite"]) [data-lg-lens-auto="nav"] {
+  --lg-sdf-chain-blur: 0px;
+  --lg-gpu-glass-blur: 0px;
+  background: var(--lg-chrome-glass-bg);
+}
+html.lg-fx-sdf[data-lg-intensity="solid"]:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) :is([data-lg-lens-auto="card"], [data-lg-lens-auto="panel"]:not(.el-table):not(.virtual-data-table)),
+html.lg-fx-sdf:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"]:not([data-lg-quality="lite"]) :is([data-lg-lens-auto="card"], [data-lg-lens-auto="panel"]:not(.el-table):not(.virtual-data-table)) {
+  --lg-sdf-chain-blur: 0px;
+  --lg-gpu-glass-blur: 0px;
+  background: var(--lg-text-carrier-bg);
+}
+html.lg-fx-sdf[data-lg-intensity="solid"]:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) [data-lg-lens-auto="modal"],
+html.lg-fx-sdf:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"]:not([data-lg-quality="lite"]) [data-lg-lens-auto="modal"] {
+  --lg-sdf-chain-blur: 0px;
+  --lg-gpu-glass-blur: 0px;
+  background: var(--lg-glass-tint-modal);
 }
 
 /* Strict Single-Layer Stacking Contract (Guide §5 & §11.5): nested surfaces inside an outer glass shell never stack a 2nd backdrop-filter */

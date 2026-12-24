@@ -155,7 +155,14 @@ func (s *Server) saveAccountSessionForAppPassword(ctx context.Context, account d
 
 func (s *Server) withAccountProxyForAppPassword(ctx context.Context, account domain.Account) (context.Context, error) {
 	if account.Proxy == nil || !account.Proxy.Enabled {
-		return ctx, nil
+		fallback := netproxy.DefaultEgress()
+		if strings.TrimSpace(fallback.Endpoint) == "" {
+			return ctx, nil
+		}
+		if err := fallback.Validate(); err != nil {
+			return nil, err
+		}
+		return apple.WithAccountProxy(ctx, account.ID, fallback), nil
 	}
 	ownerID := account.Proxy.AccountID
 	if ownerID <= 0 {

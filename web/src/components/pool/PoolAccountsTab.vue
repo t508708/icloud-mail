@@ -204,7 +204,7 @@
             </template>
           </el-table-column>
 
-          <el-table-column class-name="pool-col-actions" :label="t('poolSec.accounts.colActions')" width="80" :fixed="!isNarrowViewport && hasHorizontalOverflow ? 'right' : false">
+          <el-table-column class-name="pool-col-actions" align="center" header-align="center" :label="t('poolSec.accounts.colActions')" width="80" :fixed="!isNarrowViewport && hasHorizontalOverflow ? 'right' : false">
             <template #default="{ row }">
               <el-button
                 type="primary"

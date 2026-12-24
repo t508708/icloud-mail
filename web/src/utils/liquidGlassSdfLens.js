@@ -17,8 +17,17 @@ export const SDF_LENS_MAX_MONOTONIC_SLOPE = 0.96, SDF_LENS_FOCAL_MAX_MONOTONIC_S
 export const SDF_LENS_MAX_ACTIVE_SLOTS = 6, SDF_LENS_MAX_AREA_PX = 2_400_000;
 export const SDF_LENS_TEXTURE_MAX_PIXELS = 262_144, SDF_LENS_MAX_TEXTURE_DIM = 2560;
 export const GLASS_INTENSITY_STORAGE_KEY = "icloud-admin-glass-intensity";
+export const GLASS_INTENSITY_CHANGE_EVENT = "icloud:glass-intensity-change";
 export const GLASS_INTENSITY_CHOICES = Object.freeze(["clear", "tinted", "solid"]);
 export const DEFAULT_GLASS_INTENSITY = "tinted";
+const intensityStorageWindows = new WeakSet();
+
+// An unset root keeps the original capability path until preferences are initialized.
+export function readRootGlassIntensity(doc) {
+  const root = doc?.documentElement;
+  const value = root?.dataset?.lgIntensity || root?.getAttribute?.("data-lg-intensity");
+  return GLASS_INTENSITY_CHOICES.includes(value) ? value : undefined;
+}
 
 export function shouldEnableSdfDisplacement({ tier = "high", width = 0, height = 0, maxAreaPx = SDF_LENS_MAX_AREA_PX } = {}) {
   // High & balanced (Retina DPR>=2.5) keep refraction; lite stays CSS-only.
@@ -195,6 +204,8 @@ export function buildSnellRadialDisplacementLut(bezel, options = {}) {
 
 export function detectLiquidLensCapability(env = {}) {
   const targetDoc = env.doc !== undefined ? env.doc : (typeof document !== "undefined" ? document : null);
+  const intensity = GLASS_INTENSITY_CHOICES.includes(env.intensity) ? env.intensity : readRootGlassIntensity(targetDoc);
+  if (intensity === "solid") return { mode: "disabled", supportsSvgBackdrop: false, engine: "solid" };
   const root = targetDoc?.documentElement;
   const tier = env.tier || env.performanceTier || root?.dataset?.lgQuality || root?.getAttribute?.("data-lg-quality");
   if (tier === "lite" || tier === "minimal") {
@@ -249,39 +260,44 @@ export function syncRootSdfCapabilityClass(doc, env) {
   return enabled;
 }
 
-export function getGlassIntensity({ doc, win, storage } = {}) {
-  const targetDoc = doc !== undefined ? doc : (typeof document !== "undefined" ? document : null);
-  const attr = targetDoc?.documentElement?.getAttribute?.("data-lg-intensity");
-  if (GLASS_INTENSITY_CHOICES.includes(attr)) return attr;
-  const targetWin = win !== undefined ? win : (typeof window !== "undefined" ? window : null);
-  const store = storage !== undefined ? storage : targetWin?.localStorage;
+function readStoredGlassIntensity(win, storage) {
   try {
+    const store = storage !== undefined ? storage : win?.localStorage;
     const stored = store?.getItem?.(GLASS_INTENSITY_STORAGE_KEY);
     if (GLASS_INTENSITY_CHOICES.includes(stored)) return stored;
   } catch { /* storage optional */ }
-  return DEFAULT_GLASS_INTENSITY;
+  return undefined;
+}
+
+export function getGlassIntensity({ doc, win, storage } = {}) {
+  const targetDoc = doc !== undefined ? doc : (typeof document !== "undefined" ? document : null);
+  const targetWin = win !== undefined ? win : (typeof window !== "undefined" ? window : null);
+  return readRootGlassIntensity(targetDoc) ?? readStoredGlassIntensity(targetWin, storage) ?? DEFAULT_GLASS_INTENSITY;
 }
 
 export function setGlassIntensity(nextValue, { doc, win, storage, persist = true, env } = {}) {
   const normalized = GLASS_INTENSITY_CHOICES.includes(nextValue) ? nextValue : DEFAULT_GLASS_INTENSITY;
   const targetDoc = doc !== undefined ? doc : (typeof document !== "undefined" ? document : null);
   const targetWin = win !== undefined ? win : (typeof window !== "undefined" ? window : null);
-  const store = storage !== undefined ? storage : targetWin?.localStorage;
   const rootEl = targetDoc?.documentElement;
   if (rootEl) {
     rootEl.setAttribute?.("data-lg-intensity", normalized);
+    if (rootEl.dataset && rootEl.dataset.lgIntensity !== normalized) rootEl.dataset.lgIntensity = normalized;
     const sysReduced = Boolean(targetWin && typeof targetWin.matchMedia === "function"
       && targetWin.matchMedia("(prefers-reduced-transparency: reduce)")?.matches);
     if (!sysReduced) rootEl.removeAttribute?.("data-lg-reduced-transparency");
   }
   if (persist) {
-    try { store?.setItem?.(GLASS_INTENSITY_STORAGE_KEY, normalized); } catch { /* storage optional */ }
+    try {
+      const store = storage !== undefined ? storage : targetWin?.localStorage;
+      store?.setItem?.(GLASS_INTENSITY_STORAGE_KEY, normalized);
+    } catch { /* storage optional */ }
   }
   syncRootSdfCapabilityClass(targetDoc, env);
   if (targetWin && typeof targetWin.dispatchEvent === "function") {
     try {
       const EvCtor = typeof CustomEvent === "function" ? CustomEvent : Event;
-      targetWin.dispatchEvent(new EvCtor("icloud:glass-intensity-change", { detail: { intensity: normalized } }));
+      targetWin.dispatchEvent(new EvCtor(GLASS_INTENSITY_CHANGE_EVENT, { detail: { intensity: normalized } }));
       targetWin.dispatchEvent(new EvCtor("icloud:perf-tier-change", { detail: { intensity: normalized } }));
     } catch { /* ignore headless synthetic env */ }
   }
@@ -289,7 +305,23 @@ export function setGlassIntensity(nextValue, { doc, win, storage, persist = true
 }
 
 export function applyGlassIntensity(nextValue, opts = {}) { return setGlassIntensity(nextValue, { ...opts, persist: false }); }
-export function initializeGlassIntensity(opts = {}) { return applyGlassIntensity(getGlassIntensity(opts), opts); }
+export function initializeGlassIntensity(opts = {}) {
+  const win = opts.win !== undefined ? opts.win : (opts.doc?.defaultView || globalThis.window);
+  const doc = opts.doc !== undefined ? opts.doc : (win?.document || globalThis.document);
+  const context = { ...opts, doc, win };
+  if (win?.addEventListener && !intensityStorageWindows.has(win)) {
+    win.addEventListener("storage", (event) => {
+      if (event.key !== GLASS_INTENSITY_STORAGE_KEY && event.key !== null) return;
+      // The local root still has the old value. Read storage without consulting it.
+      const latest = readStoredGlassIntensity(win, opts.storage) ?? DEFAULT_GLASS_INTENSITY;
+      applyGlassIntensity(latest, context);
+    });
+    intensityStorageWindows.add(win);
+  }
+  // Another tab may have changed storage since the prepaint script ran.
+  const initial = readStoredGlassIntensity(win, opts.storage) ?? readRootGlassIntensity(doc) ?? DEFAULT_GLASS_INTENSITY;
+  return applyGlassIntensity(initial, context);
+}
 
 function setAttrs(el, attrs) { for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v)); }
 function lensMapNumber(value) { return String(value).replace(".", "_"); }
@@ -309,9 +341,10 @@ export function createSdfLensRegistry({ doc, maxActiveSdfSlots = SDF_LENS_MAX_AC
   const isHighPrioritySlot = (n) => Boolean(n?.classList?.contains?.("admin-topbar") || n?.classList?.contains?.("el-dialog") || n?.classList?.contains?.("el-drawer") || n?.classList?.contains?.("el-message-box") || n?.classList?.contains?.("cmdk-panel"));
   const claimSlot = (el, limit = maxActiveSdfSlots, claimOpts = {}) => {
     if (!el) return false;
-    const root = resolveDoc()?.documentElement;
+    const targetDoc = resolveDoc();
+    const root = targetDoc?.documentElement;
     const tier = root?.dataset?.lgQuality || root?.getAttribute?.("data-lg-quality");
-    if (tier === "lite" || tier === "minimal") {
+    if (readRootGlassIntensity(targetDoc) === "solid" || tier === "lite" || tier === "minimal") {
       activeSlots.delete(el);
       return false;
     }
@@ -360,7 +393,7 @@ export function createSdfLensRegistry({ doc, maxActiveSdfSlots = SDF_LENS_MAX_AC
     const domChroma = targetDoc?.documentElement?.getAttribute?.("data-lg-chroma-mode");
     const defaultChromaForSurface = edgeOptics === "vivid" ? (CHROMA_MODE_CHOICES.includes(domChroma) ? domChroma : "real") : (domChroma === "off" ? "off" : "sim");
     const chromaMode = CHROMA_MODE_CHOICES.includes(rawOptions.chromaMode) ? rawOptions.chromaMode : defaultChromaForSurface;
-    const optical = resolveIntensityOpticalProfile(rawOptions.intensity || targetDoc?.documentElement?.getAttribute?.("data-lg-intensity"), presetName, { isMobile, isDark, edgeOptics, chromaMode, morph: Boolean(rawOptions.morph) });
+    const optical = resolveIntensityOpticalProfile(rawOptions.intensity || readRootGlassIntensity(targetDoc), presetName, { isMobile, isDark, edgeOptics, chromaMode, morph: Boolean(rawOptions.morph) });
     const width = quantizeLensDimension(rawOptions.width ?? 320, 2, 16, 16384);
     const height = quantizeLensDimension(rawOptions.height ?? 120, 2, 16, 16384);
     const requestedScale = round2(normalizeLensScale(rawOptions.scale ?? preset.targetScale));

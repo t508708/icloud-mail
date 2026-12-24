@@ -280,3 +280,53 @@ func TestProxyGeoProbeUsesDedicatedUserAgentAndJitterBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultEgressFallbackAndGeoPersistence(t *testing.T) {
+	prev := netproxy.DefaultEgress()
+	prevPolicy := netproxy.DefaultPolicy()
+	t.Cleanup(func() {
+		netproxy.SetDefaultEgress(prev)
+		netproxy.SetDefaultPolicy(prevPolicy)
+	})
+	netproxy.SetDefaultPolicy(netproxy.Policy{BlockPrivate: false})
+	fallback := netproxy.Config{Endpoint: "http://host.docker.internal:17902"}
+	netproxy.SetDefaultEgress(fallback)
+
+	svc := New(newRefinementAntiBanRepo(), nil, config.Config{NativeTimeout: 5 * time.Second}, nil)
+	defer svc.Close()
+
+	acc := domain.Account{ID: 88, Email: "fallback@icloud.com", Enabled: true}
+	got, err := svc.accountProxy(acc)
+	if err != nil {
+		t.Fatalf("accountProxy fallback: %v", err)
+	}
+	if got.Endpoint != fallback.Endpoint {
+		t.Fatalf("accountProxy endpoint = %q, want %q", got.Endpoint, fallback.Endpoint)
+	}
+	if !proxyGeoEligible(acc) {
+		t.Fatal("account without dedicated proxy should be geo-eligible when DefaultEgress is configured")
+	}
+
+	// Direct empty proxy must not persist while DefaultEgress is active.
+	if _, ok := svc.proxyGeoPersistenceRevision(acc, netproxy.Config{}); ok {
+		t.Fatal("direct proxy must not be accepted for persistence while DefaultEgress is active")
+	}
+	// Unsaved ad-hoc proxy must not persist.
+	if _, ok := svc.proxyGeoPersistenceRevision(acc, netproxy.Config{Endpoint: "http://203.0.113.99:8080"}); ok {
+		t.Fatal("unsaved ad-hoc proxy must not be accepted for persistence")
+	}
+	// Matching DefaultEgress must persist and match isProxyEgressProfileCurrent.
+	if rev, ok := svc.proxyGeoPersistenceRevision(acc, fallback); !ok || rev == "" {
+		t.Fatalf("matching DefaultEgress should persist, got ok=%v rev=%q", ok, rev)
+	}
+	identity, err := accountEgressIdentity(fallback)
+	if err != nil {
+		t.Fatalf("accountEgressIdentity: %v", err)
+	}
+	if !svc.isProxyEgressProfileCurrent(acc, domain.ProxyEgressProfile{RouteFingerprint: identity.Fingerprint()}) {
+		t.Fatal("profile bound to DefaultEgress fingerprint should be current")
+	}
+	if svc.isProxyEgressProfileCurrent(acc, domain.ProxyEgressProfile{RouteFingerprint: "direct"}) {
+		t.Fatal("direct profile should be stale when DefaultEgress is active")
+	}
+}

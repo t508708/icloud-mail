@@ -158,9 +158,9 @@ html:is(.dark, [data-theme="dark"]) {
     inset 0 1px 0.8px rgba(255, 255, 255, 0.92);
   transform-origin: center center;
   transition:
-    left var(--lg-dur-morph, 240ms) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1.12, 0.36, 1)),
-    transform var(--lg-dur-press, 110ms) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1.12, 0.36, 1)),
-    box-shadow var(--lg-dur-morph, 240ms) var(--lg-ease-smooth) !important;
+    left var(--lg-dur-morph, 200ms) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+    transform var(--lg-dur-press, 110ms) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+    box-shadow var(--lg-dur-morph, 200ms) var(--lg-ease-smooth) !important;
 }
 
 .admin-shell .el-switch:not(.is-disabled):active .el-switch__action {
@@ -716,7 +716,7 @@ html:is(.dark, [data-theme="dark"]) .lg-dynamic-island {
 body .el-drawer-fade-enter-active .el-drawer.rtl,
 body .el-drawer-fade-enter-active .el-drawer.ltr,
 body .el-drawer-fade-enter-active .el-drawer.btt {
-  transition: transform var(--lg-motion-drawer-dur) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1.12, 0.36, 1)) !important;
+  transition: transform var(--lg-motion-drawer-dur) var(--lg-ease-overlay-spring, cubic-bezier(0.22, 1, 0.36, 1)) !important;
 }
 
 body .el-drawer-fade-leave-active .el-drawer.rtl,

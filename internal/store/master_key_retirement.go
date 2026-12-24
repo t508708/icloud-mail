@@ -42,6 +42,8 @@ var ciphertextInventoryTargets = [...]ciphertextInventoryTarget{
 	{"mail_receivers", "mail_receivers", "password_ciphertext", "mrp2"},
 	{"account_proxy_configs:endpoint", "account_proxy_configs", "endpoint_ciphertext", "apc2"},
 	{"account_proxy_configs:upstream", "account_proxy_configs", "upstream_ciphertext", "apc2"},
+	{"system_default_proxy_config:endpoint", "system_default_proxy_config", "endpoint_ciphertext", "spc2"},
+	{"system_default_proxy_config:upstream", "system_default_proxy_config", "upstream_ciphertext", "spc2"},
 	{"pool_clients", "pool_clients", "webhook_secret_ciphertext", "whs2"},
 	{"pending_alias_api_keys", "pending_alias_api_keys", "api_key_ciphertext", "ak2"},
 	{"hme_creation_intents", "hme_creation_intents", "api_key_ciphertext", "ak2i"},

@@ -89,13 +89,13 @@
         <p class="swipe-table-hint">{{ t("common.swipeTableHint") }}</p>
         <div class="lg-crystal-panel lg-conic-rim sync-log-table-panel pool-table-viewport">
           <el-table :data="pagedSyncLogs" size="small" border style="width: 100%">
-            <el-table-column :label="t('recordsSec.colTime')" width="175">
+            <el-table-column :label="t('recordsSec.colTime')" width="152">
               <template #header>
                 <SortableColumnHeader :label="t('recordsSec.colTime')" sort-key="time" :active-sort="syncSortBy" :active-order="syncSortOrder" @sort-change="handleSyncSortChange" />
               </template>
               <template #default="{ row }">{{ formatTime(row.time, { seconds: true }) }}</template>
             </el-table-column>
-            <el-table-column :label="t('recordsSec.colLevel')" width="100">
+            <el-table-column :label="t('recordsSec.colLevel')" width="86">
               <template #header>
                 <SortableColumnHeader :label="t('recordsSec.colLevel')" sort-key="level" :active-sort="syncSortBy" :active-order="syncSortOrder" @sort-change="handleSyncSortChange" />
               </template>
@@ -105,10 +105,10 @@
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column :label="t('recordsSec.colAccount')" min-width="188">
+            <el-table-column :label="t('recordsSec.colAccount')" min-width="156">
               <template #default="{ row }">{{ resolveAccountLabel(row.accountId, row) }}</template>
             </el-table-column>
-            <el-table-column :label="t('recordsSec.colStage')" min-width="190">
+            <el-table-column :label="t('recordsSec.colStage')" min-width="156">
               <template #default="{ row }">
                 <div class="sync-run-cell">
                   <el-tag v-if="row.syncRunId" size="small" type="primary" effect="plain" class="sync-run-tag" disable-transitions @click="filterBySyncRun(row.syncRunId)">
@@ -123,7 +123,7 @@
                 </div>
               </template>
             </el-table-column>
-            <el-table-column :label="t('recordsSec.colSummaryReason')" min-width="280">
+            <el-table-column :label="t('recordsSec.colSummaryReason')" min-width="224">
               <template #default="{ row }">
                 <div class="sync-msg-cell">
                   <span>{{ formatRuntimeLogListMessage(row) }}</span>
@@ -133,10 +133,10 @@
                 </div>
               </template>
             </el-table-column>
-            <el-table-column :label="t('recordsSec.colRequestId')" width="160">
+            <el-table-column :label="t('recordsSec.colRequestId')" width="134">
               <template #default="{ row }"><code class="sync-req-id">{{ row.requestId || "-" }}</code></template>
             </el-table-column>
-            <el-table-column :label="t('recordsSec.colTimeline')" width="96" fixed="right" align="right">
+            <el-table-column :label="t('recordsSec.colTimeline')" width="84" fixed="right" align="right">
               <template #default="{ row }">
                 <el-button size="small" :icon="View" plain @click="openSyncTimeline(row)">{{ t("recordsSec.detailShortBtn") }}</el-button>
               </template>

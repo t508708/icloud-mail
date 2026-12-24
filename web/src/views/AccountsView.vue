@@ -308,11 +308,11 @@ function resolveAccountPageSize(value) {
 const localizedAccountColumns = computed(() => {
   void currentLocale();
   return [
-    { key: "account", title: t("accountsSec.list.colAccount", {}, "账号"), sortableKey: "email", width: 340, minWidth: 310, flexGrow: 3 },
-    { key: "status", title: t("accountsSec.list.colStatus", {}, "状态"), sortableKey: "health_bucket", width: 256, minWidth: 184, flexGrow: 2 },
-    { key: "aliasCount", title: t("accountsSec.list.colAliases", {}, "隐私邮箱"), sortableKey: "alias_count", width: 118, minWidth: 104, align: "center" },
-    { key: "lastSyncedAt", title: t("accountsSec.list.colLastSync", {}, "最近同步"), sortableKey: "updated_at", width: 168, minWidth: 132, flexGrow: 1 },
-    { key: "actions", title: t("accountsSec.list.colActions", {}, "操作"), width: 260, minWidth: 214, align: "right", fixed: "right" },
+    { key: "account", title: t("accountsSec.list.colAccount", {}, "账号"), sortableKey: "email", width: 288, minWidth: 256, flexGrow: 3 },
+    { key: "status", title: t("accountsSec.list.colStatus", {}, "状态"), sortableKey: "health_bucket", width: 214, minWidth: 158, flexGrow: 2 },
+    { key: "aliasCount", title: t("accountsSec.list.colAliases", {}, "隐私邮箱"), sortableKey: "alias_count", width: 102, minWidth: 88, align: "center" },
+    { key: "lastSyncedAt", title: t("accountsSec.list.colLastSync", {}, "最近同步"), sortableKey: "updated_at", width: 142, minWidth: 112, flexGrow: 1 },
+    { key: "actions", title: t("accountsSec.list.colActions", {}, "操作"), width: 268, minWidth: 236, align: "right", fixed: "right" },
   ];
 });
 
@@ -743,7 +743,8 @@ onBeforeUnmount(() => {
 .accounts-search-bar .el-input { flex: 1 1 240px; max-width: 420px; }
 .accounts-identity-row { display: flex; align-items: center; flex-wrap: nowrap; gap: 4px 6px; min-width: 0; max-width: 100%; }
 .accounts-identity-row--mobile { flex-wrap: wrap; }
-.accounts-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 4px 10px; flex-wrap: wrap; width: 100%; }
+.accounts-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px 6px; flex-wrap: nowrap; width: 100%; }
+.accounts-row-actions :deep(.el-button.is-link) { padding: 2px 4px; }
 .accounts-alias-disabled-note { display: inline-block; margin-left: 2px; font-size: 11px; color: var(--text-secondary); white-space: nowrap; }
 .accounts-count-pill { margin-left: auto; display: inline-flex; align-items: center; min-width: 76px; justify-content: center; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--el-fill-color-light); color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .accounts-count-pill.is-loading { border-style: dashed; animation: accounts-pill-pulse 1.5s ease-in-out infinite; }

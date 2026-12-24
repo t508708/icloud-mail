@@ -55,6 +55,10 @@ type accountProxyCipherValidator interface {
 	DecryptAccountProxyValue(int64, string, string) (string, error)
 }
 
+type systemProxyCipherValidator interface {
+	DecryptSystemProxyValue(string, string) (string, error)
+}
+
 type pendingAliasAPIKeyV2CipherValidator interface {
 	DecryptPendingAliasAPIKeyV2(int64, string) (string, error)
 }
@@ -813,6 +817,56 @@ func (s *Store) validateExtendedStoredCiphertexts(ctx context.Context, tx *sql.T
 			}
 			rows.Close()
 		}
+	}
+
+	if exists, err := s.tableColumnExistsTx(ctx, tx, "system_default_proxy_config", "endpoint_ciphertext"); err != nil {
+		return fmt.Errorf("inspect system_default_proxy_config storage: %w", err)
+	} else if exists {
+		rows, err := tx.QueryContext(ctx, `SELECT endpoint_ciphertext, upstream_ciphertext FROM system_default_proxy_config WHERE endpoint_ciphertext <> '' OR upstream_ciphertext <> '' ORDER BY id`)
+		if err != nil {
+			return fmt.Errorf("read encrypted system_default_proxy_config before binding master key: %w", err)
+		}
+		for rows.Next() {
+			var endpointCT, upstreamCT string
+			if err := rows.Scan(&endpointCT, &upstreamCT); err != nil {
+				rows.Close()
+				return err
+			}
+			for _, item := range []struct {
+				field string
+				ct    string
+			}{
+				{field: "endpoint", ct: endpointCT},
+				{field: "upstream", ct: upstreamCT},
+			} {
+				if item.ct == "" {
+					continue
+				}
+				if validator == nil {
+					rows.Close()
+					return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
+				}
+				if strings.HasPrefix(item.ct, "spc2.") {
+					bound, ok := validator.(systemProxyCipherValidator)
+					if !ok {
+						rows.Close()
+						return fmt.Errorf("validate stored system_default_proxy_config %s ciphertext: validator does not support spc2", item.field)
+					}
+					if _, err := bound.DecryptSystemProxyValue(item.field, item.ct); err != nil {
+						rows.Close()
+						return fmt.Errorf("validate stored system_default_proxy_config %s ciphertext before binding master key: %w", item.field, err)
+					}
+				} else if _, err := validator.Decrypt(item.ct); err != nil {
+					rows.Close()
+					return fmt.Errorf("validate stored system_default_proxy_config %s ciphertext before binding master key: %w", item.field, err)
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
 	}
 	return nil
 }

@@ -555,7 +555,7 @@ onBeforeUnmount(() => {
   max-width: 100%; box-sizing: border-box;
   font-size: 11.5px; line-height: 1.5; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal;
 }
-:global(html:is(.dark, [data-theme="dark"])) .wizard-pre { background: rgba(255, 255, 255, 0.07); }
+:global(html:is(.dark, [data-theme="dark"]) .wizard-pre) { background: rgba(255, 255, 255, 0.07); }
 .wizard-stage code, .wizard-summary-strip code { overflow-wrap: anywhere; word-break: break-word; }
 .wizard-checklist { margin: 0; padding-left: 18px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; font-size: 12.5px; min-width: 0; }
 .wizard-checklist li { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }

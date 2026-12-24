@@ -1,9 +1,9 @@
 // Global runtime auto-mounter for full-site Snell SDF Liquid Glass surfaces (one lens per DOM ancestor stack)
 import { getPerformanceTier } from "../composables/usePerformanceTier.js";
 import {
-  SDF_LENS_MAX_ACTIVE_SLOTS, SDF_LENS_MAX_AREA_PX,
+  DEFAULT_GLASS_INTENSITY, GLASS_INTENSITY_CHANGE_EVENT, SDF_LENS_MAX_ACTIVE_SLOTS, SDF_LENS_MAX_AREA_PX,
   getDefaultSdfLensRegistry, quantizeLensDimension, resolveArchetypePreset,
-  shouldEnableSdfDisplacement, syncRootSdfCapabilityClass,
+  readRootGlassIntensity, shouldEnableSdfDisplacement, syncRootSdfCapabilityClass,
 } from "./liquidGlassSdfLens.js";
 import {
   collectAutoLensCandidates, createFocalMutationFilter, createModalTransitionHandler, createViewportSurfaceCuller,
@@ -12,7 +12,7 @@ import {
 } from "./liquidGlassViewportCuller.js";
 
 export const AUTO_LENS_MIN_WIDTH_PX = 96;
-export const AUTO_LENS_MIN_HEIGHT_PX = 38;
+export const AUTO_LENS_MIN_HEIGHT_PX = 30;
 export const AUTO_LENS_SDF_MAX_AREA_PX = 650_000;
 export const AUTO_LENS_MODAL_MAX_AREA_PX = 1_100_000;
 export const AUTO_LENS_DRAWER_MAX_AREA_PX = 1_200_000;
@@ -148,6 +148,8 @@ export function installGlobalLiquidGlassAutoLens(options = {}) {
   let frameHandle = 0;
   let resizeFrameHandle = 0;
   let lastSyncActive = false;
+  let destroyed = false;
+  const allowsSdf = () => (readRootGlassIntensity(targetDoc) || DEFAULT_GLASS_INTENSITY) === "clear";
   const currentTier = () => options.performanceTier || getPerformanceTier();
   const mediaQueries = ["(prefers-reduced-transparency: reduce)", "(prefers-contrast: more)"]
     .map((query) => targetWin?.matchMedia?.(query)).filter(Boolean);
@@ -232,6 +234,7 @@ export function installGlobalLiquidGlassAutoLens(options = {}) {
       if (state.key) { activeRegistry.release(state.key); state.key = ""; }
     }
     activeRegistry.releaseSlot?.(el);
+    el.removeAttribute?.("data-lg-sdf-ready");
     el.removeAttribute?.("data-lg-lens-auto");
     el.removeAttribute?.("data-lg-lens-filter");
     el.removeAttribute?.("data-lg-lens-scale");
@@ -284,6 +287,7 @@ export function installGlobalLiquidGlassAutoLens(options = {}) {
     state.qH = qH;
     if (Number.isFinite(radius)) state.radius = radius;
     if (!alreadyGpuGlass) {
+      el.removeAttribute?.("data-lg-sdf-ready");
       el.removeAttribute?.("data-lg-offscreen");
       el.setAttribute?.("data-lg-lens-auto", cfg.group);
       el.setAttribute?.("data-lg-lens-mode", "gpu-glass");
@@ -341,10 +345,10 @@ export function installGlobalLiquidGlassAutoLens(options = {}) {
 
     let committedSync = false;
     const cancelFn = activeRegistry.whenReady(nextEntry, (readyEntry) => {
-      if (state.mountSeq !== seq || !isElementConnected(el) || managed.get(el) !== state || viewportCuller.isOffscreen(el)) {
-        if (state.pendingKey === nextEntry.key) {
-          state.pendingKey = ""; state.cancelPendingReady = null; activeRegistry.release(nextEntry.key);
-        }
+      if (state.mountSeq !== seq || state.pendingKey !== nextEntry.key || managed.get(el) !== state) return;
+      if (!isElementConnected(el) || viewportCuller.isOffscreen(el) || !allowsSdf()) {
+        state.pendingKey = ""; state.cancelPendingReady = null; activeRegistry.release(nextEntry.key);
+        if (!state.key) activeRegistry.releaseSlot?.(el);
         return;
       }
       committedSync = true;
@@ -392,6 +396,7 @@ export function installGlobalLiquidGlassAutoLens(options = {}) {
   }
 
   function isElementEligibleSdf(el, cfg, box, tier, limits) {
+    if (!allowsSdf()) return false;
     if (!SDF_FOCUS_GROUPS.has(cfg.group)) return false;
     if (el && cfg.group === "card" && !el.matches?.(SDF_FOCUS_CARD_SELECTOR)) return false;
     if (cfg.group !== "modal" && cfg.group !== "drawer" && el?.querySelector?.("table, .el-table, .el-table-v2, .virtual-data-table, .virtual-table__viewport, .cockpit-river, .pool-table-scroll, .inbox-list-pane, .alias-mobile-list")) return false;
@@ -415,6 +420,7 @@ export function installGlobalLiquidGlassAutoLens(options = {}) {
   }
 
   function syncNow() {
+    if (destroyed) return 0;
     if (resizeFrameHandle && targetWin?.cancelAnimationFrame) {
       targetWin.cancelAnimationFrame(resizeFrameHandle);
       resizeFrameHandle = 0;
@@ -437,6 +443,8 @@ export function installGlobalLiquidGlassAutoLens(options = {}) {
     }
     const tier = currentTier();
     const capability = { ...options.capabilityEnv, tier };
+    const intensity = readRootGlassIntensity(targetDoc) || DEFAULT_GLASS_INTENSITY;
+    capability.intensity = intensity;
     if (mediaQueries.length && capability.prefersReducedTransparency === undefined) {
       capability.prefersReducedTransparency = mediaQueries.some((query) => query.matches);
     }
@@ -665,7 +673,7 @@ export function installGlobalLiquidGlassAutoLens(options = {}) {
   }
 
   function handleResizeEntries(entries) {
-    if (!Array.isArray(entries) || entries.length === 0) return;
+    if (!lastSyncActive || !Array.isArray(entries) || entries.length === 0) return;
     let hasDirty = false;
     for (let i = 0; i < entries.length; i += 1) {
       const entry = entries[i];
@@ -700,7 +708,7 @@ export function installGlobalLiquidGlassAutoLens(options = {}) {
   }
 
   function scheduleSync(urgent = false) {
-    if (frameHandle || (throttleTimer && !urgent)) return;
+    if (destroyed || frameHandle || (throttleTimer && !urgent)) return;
     if (throttleTimer) targetWin.clearTimeout(throttleTimer);
     if (!urgent && !options.scheduler && targetWin?.setTimeout) {
       throttleTimer = targetWin.setTimeout(queueSyncFrame, 60);
@@ -778,6 +786,9 @@ export function installGlobalLiquidGlassAutoLens(options = {}) {
 
   const onStateChange = () => scheduleSync();
   const onIntensityChange = () => syncNow();
+  const onTierChange = (event) => {
+    if (!event?.detail?.intensity || event.detail.tier) scheduleSync(true);
+  };
   const onSlotPreempted = (ev) => {
     const preemptedEl = ev?.detail?.element;
     if (preemptedEl && managed.has(preemptedEl)) {
@@ -800,8 +811,9 @@ export function installGlobalLiquidGlassAutoLens(options = {}) {
     },
   });
 
+  // Keep root and preference listeners alive when solid pauses body observation.
   const winEvents = [
-    ["icloud:perf-tier-change", () => scheduleSync(true)], ["icloud:glass-intensity-change", onIntensityChange],
+    ["icloud:perf-tier-change", onTierChange], [GLASS_INTENSITY_CHANGE_EVENT, onIntensityChange],
     ["icloud:sdf-slot-released", onStateChange], ["icloud:sdf-slot-preempted", onSlotPreempted],
     ["icloud:lens-lab-toggle", onLabToggle],
   ];
@@ -824,6 +836,7 @@ export function installGlobalLiquidGlassAutoLens(options = {}) {
     activeCount: () => managed.size,
     observedCount: () => observed.size,
     destroy() {
+      destroyed = true;
       if (throttleTimer && targetWin?.clearTimeout) targetWin.clearTimeout(throttleTimer);
       throttleTimer = 0;
       setSurfaceTracking(false);

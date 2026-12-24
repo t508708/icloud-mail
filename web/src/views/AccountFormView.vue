@@ -596,11 +596,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .account-form-page { position: relative; width: 100%; max-width: 960px; min-width: 0; margin-inline: auto; }
-.account-form-ambient {
-  position: fixed; inset: -80px; z-index: -1; pointer-events: none;
-  background-color: var(--lg-canvas-bg); background-image: var(--lg-cockpit-aurora), var(--lg-canvas-ambient);
-}
-@media screen and (max-width: 1100px) { .account-form-ambient { display: none !important; background: none !important; } }
+.account-form-ambient { display: none !important; background: none !important; }
 .account-form-page .form-panel { border-radius: 16px; }
 .account-form-page :deep(.form-grid) { align-items: start; row-gap: 20px; min-width: 0; }
 .account-form-page :deep(.form-grid > .el-form-item) { min-width: 0; margin-bottom: 0; }

@@ -237,6 +237,8 @@
           </el-form>
         </section>
 
+        <SystemDefaultProxyCard :can-manage="canOpenKeyWizard" />
+
         <div class="antiban-grid">
           <section class="antiban-card lg-crystal-panel lg-conic-rim lg-surface">
             <div>
@@ -444,6 +446,7 @@ import AntiBanRiskGraphPanel from "../components/security/AntiBanRiskGraphPanel.
 import CryptoCutoverCockpit from "../components/security/CryptoCutoverCockpit.vue";
 import KeyRotationWizardDialog from "../components/security/KeyRotationWizardDialog.vue";
 import OperatorRbacPanel from "../components/security/OperatorRbacPanel.vue";
+import SystemDefaultProxyCard from "../components/security/SystemDefaultProxyCard.vue";
 import SystemUpdatePanel from "../components/security/SystemUpdatePanel.vue";
 import { useLiquidSegmented } from "../composables/useLiquidMotion.js";
 import { useSystemVersion } from "../composables/useSystemVersion.js";
@@ -451,6 +454,10 @@ import { useI18n as _useI18n } from "../i18n/index.js";
 import { useAuth } from "../stores/auth.js";
 import { createActionLock } from "../utils/asyncState.js";
 import { formatTime, utf8Length } from "../utils/format.js";
+import {
+  cancelTransitionSplash,
+  triggerLogoutTransitionSplash,
+} from "../utils/splashPreference.js";
 
 defineOptions({ name: "SecurityView" });
 
@@ -781,9 +788,13 @@ async function loadSessions() {
 async function handleRevokeSession(sess) {
   if (!sess?.id || revokingSessionId.value) return;
   revokingSessionId.value = sess.id;
+  const isCurrentSession = Boolean(sess.current);
+  let logoutSplashToken = 0;
   try {
-    if (sess.current) {
-      await auth.logout();
+    if (isCurrentSession) {
+      ElMessage.closeAll();
+      logoutSplashToken = triggerLogoutTransitionSplash({ source: "revoke-current-session" })?.token || 0;
+      await auth.logout({ checked: true });
       await router.replace({ name: "login" });
       return;
     }
@@ -791,6 +802,9 @@ async function handleRevokeSession(sess) {
     ElMessage.success(tt("已注销指定登录会话", "Session revoked"));
     await loadSessions();
   } catch (err) {
+    if (isCurrentSession && logoutSplashToken) {
+      cancelTransitionSplash("revoke-current-session-failed", { token: logoutSplashToken });
+    }
     submitError.value = err;
   } finally {
     revokingSessionId.value = "";
@@ -831,6 +845,7 @@ function clearPasswords() {
 async function submit() {
   if (!submitLock.acquire()) return;
   submitting.value = true;
+  let logoutSplashToken = 0;
   try {
     submitError.value = null;
     const valid = await formRef.value?.validate().catch(() => false);
@@ -844,9 +859,14 @@ async function submit() {
       auth.state.csrfToken,
     );
     clearPasswords();
-    auth.clearSession({ checked: false });
+    ElMessage.closeAll();
+    logoutSplashToken = triggerLogoutTransitionSplash({ source: "password-changed" })?.token || 0;
+    auth.clearSession({ checked: true });
     await router.replace({ name: "login", query: { notice: "password_changed" } });
   } catch (error) {
+    if (logoutSplashToken) {
+      cancelTransitionSplash("password-changed-redirect-failed", { token: logoutSplashToken });
+    }
     clearPasswords();
     submitError.value = error;
     await nextTick();
@@ -883,14 +903,9 @@ onBeforeUnmount(pauseSecurity);
 <style scoped>
 .security-page { position: relative; min-width: 0; max-width: 100%; }
 .security-ambient {
-  position: fixed;
-  inset: -80px;
-  z-index: -1;
-  pointer-events: none;
-  background-color: var(--lg-canvas-bg);
-  background-image: var(--lg-cockpit-aurora), var(--lg-canvas-ambient);
+  display: none !important;
+  background: none !important;
 }
-@media screen and (max-width: 1100px) { .security-ambient { display: none !important; background: none !important; } }
 .security-header {
   display: flex;
   align-items: center;

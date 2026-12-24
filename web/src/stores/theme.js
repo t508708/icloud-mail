@@ -11,6 +11,42 @@ let initialized = false;
 let applyingDomTheme = false;
 let domSyncObserver = null;
 let mediaQuery;
+let themeSwitchCleanupTimer = 0;
+
+function clearThemeSwitchingClass() {
+  if (themeSwitchCleanupTimer) {
+    clearTimeout(themeSwitchCleanupTimer);
+    themeSwitchCleanupTimer = 0;
+  }
+  if (typeof document === "undefined" || !document.documentElement) return;
+  const cl = document.documentElement.classList;
+  if (cl && typeof cl.remove === "function") {
+    cl.remove("theme-switching");
+  }
+}
+
+function scheduleThemeSwitchingRelease(delayMs = 80) {
+  if (themeSwitchCleanupTimer) {
+    clearTimeout(themeSwitchCleanupTimer);
+    themeSwitchCleanupTimer = 0;
+  }
+  if (typeof window === "undefined") {
+    clearThemeSwitchingClass();
+    return;
+  }
+  const release = () => {
+    themeSwitchCleanupTimer = 0;
+    clearThemeSwitchingClass();
+  };
+  if (typeof window.requestAnimationFrame === "function" && delayMs <= 80) {
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(release);
+    });
+    themeSwitchCleanupTimer = setTimeout(release, 160);
+    return;
+  }
+  themeSwitchCleanupTimer = setTimeout(release, delayMs);
+}
 
 function readSessionPreference() {
   try {
@@ -42,17 +78,27 @@ function readStoredPreference() {
   }
 }
 
-function applyTheme() {
+function applyTheme({ holdSwitchClass = false } = {}) {
   if (typeof document === "undefined" || !document.documentElement) return;
   const dark = resolvedTheme.value === "dark";
   const nextTheme = dark ? "dark" : "light";
   const root = document.documentElement;
+  const cl = root.classList;
+  const prevTheme = root.dataset?.theme;
+  const prevDark = typeof cl?.contains === "function" ? cl.contains("dark") : null;
+  const themeChanged =
+    (prevTheme === "light" || prevTheme === "dark")
+      ? (prevTheme !== nextTheme || (prevDark !== null && prevDark !== dark))
+      : (prevDark !== null && prevDark !== dark);
+
   applyingDomTheme = true;
   try {
+    if ((themeChanged || holdSwitchClass) && cl && typeof cl.add === "function") {
+      cl.add("theme-switching");
+    }
     if (root.dataset && root.dataset.theme !== nextTheme) {
       root.dataset.theme = nextTheme;
     }
-    const cl = root.classList;
     if (cl && typeof cl.toggle === "function") {
       const hasContains = typeof cl.contains === "function";
       if (!hasContains || cl.contains("dark") !== dark) {
@@ -63,8 +109,14 @@ function applyTheme() {
       root.style.colorScheme = nextTheme;
       root.style.backgroundColor = "";
     }
+    if ((themeChanged || holdSwitchClass) && typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+      void window.getComputedStyle(root).color;
+    }
   } finally {
     applyingDomTheme = false;
+  }
+  if (themeChanged && !holdSwitchClass) {
+    scheduleThemeSwitchingRelease();
   }
 }
 
@@ -110,8 +162,14 @@ function applyThemeWithRipple(prevResolved, nextResolved, originEvent) {
   const origin = resolveRippleOrigin(originEvent);
   try {
     const transition = document.startViewTransition(() => {
-      applyTheme();
+      applyTheme({ holdSwitchClass: true });
     });
+    scheduleThemeSwitchingRelease(640);
+    if (transition && transition.finished && typeof transition.finished.finally === "function") {
+      transition.finished.finally(() => {
+        clearThemeSwitchingClass();
+      });
+    }
     if (transition && transition.ready && typeof transition.ready.then === "function") {
       transition.ready
         .then(() => {
@@ -210,6 +268,7 @@ function onThemeStorage(event) {
 }
 
 export function disposeTheme() {
+  clearThemeSwitchingClass();
   domSyncObserver?.disconnect();
   domSyncObserver = null;
   mediaQuery?.removeEventListener?.("change", onSystemThemeChange);

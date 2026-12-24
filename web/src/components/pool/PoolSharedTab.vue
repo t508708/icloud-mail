@@ -123,9 +123,9 @@
           <el-table-column :label="t('poolSec.shared.colSource')" min-width="135">
             <template #default="{ row }">{{ localSharedSourceName(row.source) }}</template>
           </el-table-column>
-          <el-table-column :label="t('poolSec.shared.colActions')" width="190" :fixed="!isNarrowViewport && hasHorizontalOverflow ? 'right' : false">
+          <el-table-column class-name="pool-col-actions" align="center" header-align="center" :label="t('poolSec.shared.colActions')" width="190" :fixed="!isNarrowViewport && hasHorizontalOverflow ? 'right' : false">
             <template #default="{ row }">
-              <div class="list-row-actions list-row-actions--start">
+              <div class="list-row-actions">
                 <el-button
                   link
                   type="primary"

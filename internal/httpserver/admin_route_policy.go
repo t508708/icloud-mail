@@ -93,6 +93,17 @@ func adminResourceRoutePolicy(method, route string) adminResourcePolicy {
 			if read {
 				return adminResourcePolicy{permissions: []string{adminPermissionView}, global: true}
 			}
+		case "/system/antiban/default-proxy":
+			if read {
+				return adminResourcePolicy{permissions: []string{adminPermissionView}, global: true}
+			}
+			if method == http.MethodPut {
+				return adminResourcePolicy{permissions: []string{adminPermissionManageKeys}, global: true}
+			}
+		case "/system/antiban/default-proxy/test":
+			if method == http.MethodPost {
+				return adminResourcePolicy{permissions: []string{adminPermissionManageKeys}, global: true}
+			}
 		case "/system/antiban/policy":
 			if method == http.MethodPut {
 				return adminResourcePolicy{permissions: []string{adminPermissionManageKeys}, global: true}

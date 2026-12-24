@@ -14,10 +14,12 @@
   --el-border-radius-base: 8px;
   --el-border-radius-small: 6px;
   --lg-ambient-wallpaper: url("../assets/backgrounds/liquid-ambient-light.webp");
+  --lg-wallpaper-fallback: linear-gradient(148deg, #bcd8f5 0%, #a2c3ec 50%, #c8c7ef 100%);
 }
 
 html:is(.dark, [data-theme="dark"]) {
   --lg-ambient-wallpaper: url("../assets/backgrounds/liquid-ambient-dark.webp");
+  --lg-wallpaper-fallback: linear-gradient(148deg, #0d1633 0%, #1b2258 52%, #141940 100%);
 }
 
 *,
@@ -98,29 +100,12 @@ body::before {
   contain: strict;
   transform: translateZ(0);
   backface-visibility: hidden;
-  background: var(--lg-mobile-caustic-ambient, var(--lg-canvas-ambient, var(--ambient)));
-  background-image: var(--lg-ambient-wallpaper), var(--lg-mobile-caustic-ambient, var(--lg-canvas-ambient, var(--ambient)));
+  background-color: var(--lg-canvas-bg, var(--app-bg));
+  background-image: var(--lg-ambient-wallpaper), var(--lg-wallpaper-fallback);
   background-size: cover, 100% 100%;
   background-position: center, 0 0;
   background-repeat: no-repeat, no-repeat;
   pointer-events: none;
-}
-
-@media screen and (min-width: 1101px) {
-  body::before {
-    inset: 0;
-    background-image: var(--lg-ambient-wallpaper), var(--lg-cockpit-aurora), var(--lg-canvas-ambient, var(--ambient));
-    background-size: cover, 100% 100%, 100% 100%;
-    background-position: center, 0 0, 0 0;
-    background-repeat: no-repeat, no-repeat, no-repeat;
-  }
-
-  html[data-lg-ambient-baked="1"] body::before {
-    background-image: var(--lg-ambient-wallpaper), var(--lg-baked-desktop-ambient);
-    background-size: cover, 100% 100%;
-    background-position: center, 0 0;
-    background-repeat: no-repeat, no-repeat;
-  }
 }
 
 button,
@@ -262,12 +247,28 @@ code {
   font-size: 12px;
 }
 
+.admin-sidebar__brand-row {
+  flex: 0 0 auto;
+}
+
 .admin-nav {
   display: flex;
-  flex: 1;
+  flex: 1 1 auto;
   flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
   gap: 3px;
   padding: 6px 12px 10px;
+}
+
+.admin-nav::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
 }
 
 .admin-nav__item {
@@ -349,6 +350,7 @@ code {
 
 .admin-sidebar__footer {
   display: flex;
+  flex: 0 0 auto;
   flex-direction: column;
   align-items: stretch;
   justify-content: center;
@@ -450,6 +452,7 @@ code {
   gap: 12px;
   padding: 6px 16px;
   margin: 8px 16px 0;
+  overflow: hidden;
   background: var(--lg-topbar-bg, var(--lg-fill-1, var(--glass-bg)));
   border: 1px solid var(--lg-topbar-rim, var(--lg-rim-mid-1, var(--glass-border)));
   border-radius: var(--lg-radius-md, 18px);
@@ -458,10 +461,27 @@ code {
   backdrop-filter: blur(var(--lg-topbar-blur, 24px)) saturate(185%) brightness(var(--lg-brightness-1, 104%));
 }
 
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) .admin-topbar {
+  background: var(--lg-glass-tint-topbar, var(--lg-topbar-bg, var(--lg-fill-1, var(--glass-bg))));
+  -webkit-backdrop-filter: blur(var(--lg-topbar-blur, 18px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-brightness-1, 100%));
+  backdrop-filter: blur(var(--lg-topbar-blur, 18px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-brightness-1, 100%));
+}
+
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) .admin-topbar {
+  background: var(--lg-glass-tint-topbar, var(--lg-topbar-bg, var(--lg-fill-1, var(--glass-bg))));
+  -webkit-backdrop-filter: blur(var(--lg-topbar-blur, 18px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-brightness-1, 102%));
+  backdrop-filter: blur(var(--lg-topbar-blur, 18px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-brightness-1, 102%));
+}
+
 .admin-topbar__tools { display: flex; align-items: center; gap: 10px; margin-left: auto; }
 .admin-topbar__eyebrow { display: none; }
 .skip-link { position: fixed; top: -80px; left: 28px; z-index: 4000; padding: 12px; background: var(--surface); border-radius: 12px; }
 .skip-link:focus { top: 20px; }
+
+/* Keep Element Plus toasts below the sticky admin topbar so they never collide with search/tools */
+body:has(.admin-shell) .el-message {
+  margin-top: calc(var(--topbar-height, 58px) + 6px);
+}
 
 .admin-topbar__copy {
   display: flex;
@@ -1428,6 +1448,7 @@ code {
 }
 
 .login-panel,
+.login-community,
 .not-found-panel {
   background: var(--lg-fill-3, var(--glass-bg));
   border: 1px solid var(--lg-rim-mid-3, var(--glass-border));
@@ -1435,6 +1456,24 @@ code {
   box-shadow: var(--lg-spec-top-3), var(--lg-spec-bot-3), var(--lg-elevation-3, var(--glass-shadow));
   -webkit-backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 178%));
   backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 178%));
+}
+
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.login-panel, .login-community, .not-found-panel) {
+  background: var(--lg-login-card-bg, var(--lg-fill-3, var(--glass-bg)));
+  -webkit-backdrop-filter: blur(var(--lg-login-card-blur, var(--lg-blur-3, 18px))) saturate(var(--lg-glass-saturate, 155%));
+  backdrop-filter: blur(var(--lg-login-card-blur, var(--lg-blur-3, 18px))) saturate(var(--lg-glass-saturate, 155%));
+}
+
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) :is(.login-panel, .login-community, .not-found-panel) {
+  background: var(--lg-login-card-bg, var(--lg-fill-3, var(--glass-bg)));
+  -webkit-backdrop-filter: blur(var(--lg-login-card-blur, var(--lg-blur-3, 18px))) saturate(var(--lg-glass-saturate, 155%));
+  backdrop-filter: blur(var(--lg-login-card-blur, var(--lg-blur-3, 18px))) saturate(var(--lg-glass-saturate, 155%));
+}
+
+html[data-lg-intensity="solid"] :is(.login-panel, .login-community, .not-found-panel) {
+  background: var(--lg-login-card-bg, var(--lg-fill-3, var(--glass-bg)));
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 .login-panel {

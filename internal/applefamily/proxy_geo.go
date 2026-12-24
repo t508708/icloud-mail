@@ -77,10 +77,19 @@ func (s *Service) proxyGeoPersistenceRevision(account domain.Account, proxy netp
 		if account.Proxy != nil && account.Proxy.Enabled {
 			return "", false
 		}
+		if strings.TrimSpace(netproxy.DefaultEgress().Endpoint) != "" {
+			return "", false
+		}
 		return proxyGeoConfigRevision(account, proxy), true
 	}
 	if account.Proxy == nil || !account.Proxy.Enabled || strings.TrimSpace(account.Proxy.EndpointCiphertext) == "" {
-		return "", false
+		defaultEgress := netproxy.DefaultEgress()
+		if (account.Proxy != nil && account.Proxy.Enabled) ||
+			strings.TrimSpace(defaultEgress.Endpoint) == "" ||
+			!sameProxyGeoConfig(defaultEgress, proxy) {
+			return "", false
+		}
+		return proxyGeoConfigRevision(account, proxy), true
 	}
 	if s != nil && s.cipher != nil {
 		configured, err := s.accountProxy(account)
@@ -175,7 +184,7 @@ func (s *Service) probeClaimedProxyEgress(parent context.Context, accountID int6
 }
 
 func proxyGeoEligible(account domain.Account) bool {
-	return account.Enabled && account.Proxy != nil && account.Proxy.Enabled
+	return account.Enabled && ((account.Proxy != nil && account.Proxy.Enabled) || strings.TrimSpace(netproxy.DefaultEgress().Endpoint) != "")
 }
 
 type backgroundProxyGeoProbeKey struct{}
@@ -295,9 +304,11 @@ func (s *Service) DeleteAccountProxyEgressProfile(ctx context.Context, accountID
 // isProxyEgressProfileCurrent 判断已持久化画像是否仍匹配账号当前的有效出口配置（防草稿/旧代理残留）。
 func (s *Service) isProxyEgressProfileCurrent(account domain.Account, profile domain.ProxyEgressProfile) bool {
 	fp := strings.TrimSpace(profile.RouteFingerprint)
-	proxyEnabled := account.Proxy != nil && account.Proxy.Enabled && strings.TrimSpace(account.Proxy.EndpointCiphertext) != ""
-	if !proxyEnabled {
-		// 账号当前未启用代理：若持久化画像显式绑定了代理路由指纹（egress:...），视为陈旧代理残留。
+	accountProxyEnabled := account.Proxy != nil && account.Proxy.Enabled && strings.TrimSpace(account.Proxy.EndpointCiphertext) != ""
+	defaultEgress := netproxy.DefaultEgress()
+	usingDefaultEgress := (account.Proxy == nil || !account.Proxy.Enabled) && strings.TrimSpace(defaultEgress.Endpoint) != ""
+	if !accountProxyEnabled && !usingDefaultEgress {
+		// 账号当前未启用独立代理也未配置全局默认兜底代理：若持久化画像显式绑定了代理路由指纹（egress:...），视为陈旧代理残留。
 		return !strings.HasPrefix(fp, "egress:")
 	}
 	if fp == "direct" {
@@ -305,6 +316,13 @@ func (s *Service) isProxyEgressProfileCurrent(account domain.Account, profile do
 	}
 	if fp == "" {
 		return true
+	}
+	if usingDefaultEgress {
+		identity, err := accountEgressIdentity(defaultEgress)
+		if err != nil {
+			return false
+		}
+		return fp == identity.Fingerprint()
 	}
 	if s != nil && s.cipher != nil {
 		identity, err := s.egressIdentityForAccount(account)

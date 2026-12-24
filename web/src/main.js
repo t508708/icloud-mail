@@ -11,6 +11,7 @@ import { initializePerformanceTier } from "./composables/usePerformanceTier.js";
 import { vLiquidLens } from "./directives/liquidSdfLens.js";
 import router from "./router/index.js";
 import { initializeTheme } from "./stores/theme.js";
+import { initializeDensityPreference } from "./utils/densityPreference.js";
 import { installGlobalLiquidGlassAutoLens } from "./utils/liquidGlassAutoMount.js";
 import { initializeGlassIntensity, syncRootSdfCapabilityClass } from "./utils/liquidGlassSdfLens.js";
 import "./styles/theme.css";
@@ -24,6 +25,7 @@ import "./styles/liquid-glass-audit-fixes.css";
 import "./styles/mobile-audit-fixes.css";
 import "./styles/liquid-glass-tokens-2026.css";
 import "./styles/liquid-motion-2026.css";
+import "./styles/desktop-density.css";
 
 // Install dialog defaults before the first non-login view mounts.
 const removeOverlayGuard = router.beforeResolve(async (to) => {
@@ -34,6 +36,7 @@ const removeOverlayGuard = router.beforeResolve(async (to) => {
 });
 
 initializeTheme();
+initializeDensityPreference();
 initializePerformanceTier();
 initializeGlassIntensity();
 syncRootSdfCapabilityClass();

@@ -182,7 +182,7 @@ async function login(username, password) {
   return session;
 }
 
-async function logout() {
+async function logout({ checked = false } = {}) {
   const previousUsername = state.username;
   discardBootstrap();
   try {
@@ -203,7 +203,7 @@ async function logout() {
       clearAllForAdminPath: !previousUsername,
     });
   }
-  clearSession({ checked: false });
+  clearSession({ checked: Boolean(checked) });
 }
 
 function canAnyAccount(permission) {

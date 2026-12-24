@@ -51,24 +51,37 @@ html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] {
   --lg-drawer-inner-card-bg: rgba(18, 30, 54, 0.14);
 }
 
+/* Default ('tinted') frosted drawer/dialog tokens — strictly scoped away from 'clear' & 'solid' */
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) {
+  --lg-table-fixed-glass-hover-bg: rgba(219, 234, 254, 0.42);
+  --lg-drawer-glass-bg: rgba(247, 250, 255, 0.76);
+  --lg-drawer-inner-card-bg: rgba(241, 247, 255, 0.68);
+  --lg-drawer-inner-card-rim: rgba(126, 162, 210, 0.34);
+  --lg-overlay-scrim: rgba(15, 23, 42, 0.22);
+  --lg-overlay-scrim-blur: blur(0px);
+}
+
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) {
+  --lg-table-fixed-glass-hover-bg: rgba(37, 99, 235, 0.24);
+  --lg-drawer-glass-bg: rgba(16, 23, 40, 0.78);
+  --lg-drawer-inner-card-bg: rgba(24, 34, 56, 0.68);
+  --lg-drawer-inner-card-rim: rgba(158, 192, 238, 0.24);
+  --lg-overlay-scrim: rgba(6, 10, 18, 0.42);
+  --lg-overlay-scrim-blur: blur(0px);
+}
+
 html[data-lg-intensity="solid"] {
-  --lg-drawer-glass-bg: linear-gradient(
-    145deg,
-    rgba(248, 252, 255, 0.58) 0%,
-    rgba(240, 247, 254, 0.50) 52%,
-    rgba(235, 244, 253, 0.54) 100%
-  );
-  --lg-drawer-inner-card-bg: rgba(240, 247, 255, 0.20);
+  --lg-drawer-glass-bg: rgba(248, 250, 253, 0.99);
+  --lg-drawer-inner-card-bg: rgba(241, 245, 251, 0.98);
+  --lg-drawer-inner-card-rim: rgba(15, 23, 42, 0.11);
+  --lg-overlay-scrim-blur: none;
 }
 
 html:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"] {
-  --lg-drawer-glass-bg: linear-gradient(
-    145deg,
-    rgba(16, 26, 46, 0.60) 0%,
-    rgba(12, 20, 36, 0.52) 55%,
-    rgba(10, 17, 31, 0.56) 100%
-  );
-  --lg-drawer-inner-card-bg: rgba(18, 30, 54, 0.24);
+  --lg-drawer-glass-bg: rgba(21, 28, 41, 0.99);
+  --lg-drawer-inner-card-bg: rgba(27, 36, 52, 0.98);
+  --lg-drawer-inner-card-rim: rgba(148, 178, 218, 0.16);
+  --lg-overlay-scrim-blur: none;
 }
 
 /* 1. Guide §11.5 Pitfall #1: Keep .el-overlay transparent so .el-drawer / .el-dialog
@@ -112,6 +125,13 @@ body :is(.el-drawer, .el-dialog, .el-message-box) {
     0 24px 56px -14px rgba(15, 23, 42, 0.28) !important;
 }
 
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) body :is(.el-drawer, .el-dialog, .el-message-box) {
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.68),
+    inset -1px -1px 0 rgba(148, 163, 184, 0.18),
+    0 22px 50px -14px rgba(15, 23, 42, 0.22) !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   body .el-overlay,
   body .el-overlay > .el-drawer {
@@ -124,10 +144,32 @@ body :is(.el-drawer, .el-dialog, .el-message-box):not([data-lg-lens-mode="chromi
   backdrop-filter: blur(var(--lg-frosted-overlay, 6px)) saturate(var(--lg-glass-saturate, 168%)) !important;
 }
 
-html.lg-fx-sdf:not([data-lg-reduced-transparency="1"]) body :is(.el-drawer, .el-dialog, .el-message-box)[data-lg-lens-mode="chromium-sdf"] {
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) body :is(.el-drawer, .el-dialog, .el-message-box):not([data-lg-lens-mode="chromium-sdf"]) {
+  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) !important;
+  backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) !important;
+}
+
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) body :is(.el-drawer, .el-dialog, .el-message-box):not([data-lg-lens-mode="chromium-sdf"]) {
+  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) !important;
+  backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) !important;
+}
+
+html.lg-fx-sdf:not([data-lg-reduced-transparency="1"]):not([data-lg-intensity="solid"]) body :is(.el-drawer, .el-dialog, .el-message-box)[data-lg-lens-mode="chromium-sdf"] {
   background: var(--lg-glass-tint-modal-refract, var(--lg-glass-tint-modal)) !important;
   -webkit-backdrop-filter: saturate(var(--lg-glass-saturate, 176%)) brightness(var(--lg-glass-brightness, 100%)) !important;
   backdrop-filter: var(--lg-sdf-filter) saturate(var(--lg-glass-saturate, 176%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+}
+
+html.lg-fx-sdf:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]) body :is(.el-drawer, .el-dialog, .el-message-box)[data-lg-lens-mode="chromium-sdf"] {
+  background: var(--lg-glass-tint-modal-refract, var(--lg-drawer-glass-bg)) !important;
+  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+  backdrop-filter: var(--lg-sdf-filter) blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-glass-brightness, 100%)) !important;
+}
+
+html.lg-fx-sdf:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-reduced-transparency="1"]) body :is(.el-drawer, .el-dialog, .el-message-box)[data-lg-lens-mode="chromium-sdf"] {
+  background: var(--lg-glass-tint-modal-refract, var(--lg-drawer-glass-bg)) !important;
+  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-glass-brightness, 102%)) !important;
+  backdrop-filter: var(--lg-sdf-filter) blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-glass-brightness, 102%)) !important;
 }
 
 html:is(.dark, [data-theme="dark"]) body :is(.el-drawer, .el-dialog, .el-message-box) {
@@ -135,6 +177,13 @@ html:is(.dark, [data-theme="dark"]) body :is(.el-drawer, .el-dialog, .el-message
     inset 1px 1px 0 rgba(255, 255, 255, 0.24),
     inset -1px -1px 0 rgba(15, 23, 42, 0.45),
     0 28px 64px -14px rgba(0, 0, 0, 0.62) !important;
+}
+
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) body :is(.el-drawer, .el-dialog, .el-message-box) {
+  box-shadow:
+    inset 1px 1px 0 rgba(214, 226, 242, 0.18),
+    inset -1px -1px 0 rgba(15, 23, 42, 0.45),
+    0 26px 60px -14px rgba(0, 0, 0, 0.58) !important;
 }
 
 body :is(.el-drawer__header, .el-drawer__body, .el-drawer__footer, .el-dialog__header, .el-dialog__body, .el-dialog__footer, .el-message-box__header, .el-message-box__content, .el-message-box__btns) {
@@ -193,28 +242,30 @@ body :is(.el-drawer__header, .el-drawer__body, .el-drawer__footer, .el-dialog__h
   background: var(--lg-table-fixed-glass-hover-bg) !important;
 }
 
-:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table:not(.is-scrolling-none) :is(
-  td.el-table-fixed-column--right,
-  td.el-table-fixed-column--left,
-  th.el-table-fixed-column--right,
-  th.el-table-fixed-column--left
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(
+  .el-table:is(.is-scrolling-left, .is-scrolling-middle) td.el-table-fixed-column--right,
+  .el-table:is(.is-scrolling-left, .is-scrolling-middle) th.el-table-fixed-column--right,
+  .el-table:is(.is-scrolling-right, .is-scrolling-middle) td.el-table-fixed-column--left,
+  .el-table:is(.is-scrolling-right, .is-scrolling-middle) th.el-table-fixed-column--left
 ) {
-  background: var(--lg-table-fixed-glass-bg) !important;
+  background: var(--lg-table-sticky-occlude-bg, var(--lg-table-fixed-glass-bg)) !important;
 }
 
-:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table.is-scrolling-none :is(
-  td.el-table-fixed-column--right,
-  td.el-table-fixed-column--left,
-  th.el-table-fixed-column--right,
-  th.el-table-fixed-column--left
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(
+  .el-table:is(.is-scrolling-none, .is-scrolling-right) td.el-table-fixed-column--right,
+  .el-table:is(.is-scrolling-none, .is-scrolling-right) th.el-table-fixed-column--right,
+  .el-table:is(.is-scrolling-none, .is-scrolling-left) td.el-table-fixed-column--left,
+  .el-table:is(.is-scrolling-none, .is-scrolling-left) th.el-table-fixed-column--left
 ) {
   background: transparent !important;
   box-shadow: none !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }
 
-:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table.is-scrolling-none .el-table__row:hover :is(
-  td.el-table-fixed-column--right,
-  td.el-table-fixed-column--left
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(
+  .el-table:is(.is-scrolling-none, .is-scrolling-right) .el-table__row:hover td.el-table-fixed-column--right,
+  .el-table:is(.is-scrolling-none, .is-scrolling-left) .el-table__row:hover td.el-table-fixed-column--left
 ) {
   background: var(--lg-table-row-hover-bg, rgba(59, 130, 246, 0.08)) !important;
 }
@@ -500,14 +551,12 @@ html:is(.dark, [data-theme="dark"]) :is(.el-table-v2__right, .el-table-fixed-col
   html:root:root:root body :is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(
     .virtual-data-table.virtual-data-table .el-table-v2__right,
     .virtual-data-table.virtual-data-table .el-table-v2__left,
-    .el-table.el-table:not(.is-scrolling-none) td.el-table-fixed-column--right,
-    .el-table.el-table:not(.is-scrolling-none) td.el-table-fixed-column--left,
-    .el-table.el-table:not(.is-scrolling-none) th.el-table-fixed-column--right,
-    .el-table.el-table:not(.is-scrolling-none) th.el-table-fixed-column--left,
-    .el-table.el-table:not(.is-scrolling-none) .el-table__row--striped td.el-table-fixed-column--right,
-    .el-table.el-table:not(.is-scrolling-none) .el-table__row--striped td.el-table-fixed-column--left,
-    .pool-table.pool-table th.pool-col-actions,
-    .pool-table.pool-table td.pool-col-actions,
+    .el-table.el-table:is(.is-scrolling-left, .is-scrolling-middle) td.el-table-fixed-column--right,
+    .el-table.el-table:is(.is-scrolling-left, .is-scrolling-middle) th.el-table-fixed-column--right,
+    .el-table.el-table:is(.is-scrolling-left, .is-scrolling-middle) .el-table__row--striped td.el-table-fixed-column--right,
+    .el-table.el-table:is(.is-scrolling-right, .is-scrolling-middle) td.el-table-fixed-column--left,
+    .el-table.el-table:is(.is-scrolling-right, .is-scrolling-middle) th.el-table-fixed-column--left,
+    .el-table.el-table:is(.is-scrolling-right, .is-scrolling-middle) .el-table__row--striped td.el-table-fixed-column--left,
     .pool-table.pool-table th.is-sticky-right,
     .pool-table.pool-table td.is-sticky-right,
     .pool-table.pool-table th.is-sticky-left,

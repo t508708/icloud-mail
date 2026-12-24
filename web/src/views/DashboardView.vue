@@ -857,7 +857,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .cockpit-page { position: relative; gap: 16px; }
-.cockpit-ambient { position: fixed; inset: -80px; z-index: -1; pointer-events: none; background: none; opacity: 0; }
+.cockpit-ambient { display: none !important; background: none !important; }
 .cockpit-masthead { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px; padding: 12px 18px; border-radius: var(--lg-radius-lg, 16px); }
 .cockpit-masthead__status { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; min-width: 0; }
 .cockpit-masthead__title { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 8px; background: var(--lg-chip-glass-bg); border: 1px solid var(--lg-chip-glass-rim); font-size: 12.5px; font-weight: 660; color: var(--lg-text-strong); }

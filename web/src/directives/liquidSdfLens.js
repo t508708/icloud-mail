@@ -1,11 +1,15 @@
 // Vue directive v-liquid-lens: Responsive Snell SDF displacement + feBlend(screen) binding with ResizeObserver + rAF batching
 import {
+  DEFAULT_GLASS_INTENSITY,
+  GLASS_INTENSITY_CHANGE_EVENT,
   SDF_LENS_MAX_AREA_PX,
   SDF_LENS_PRESETS,
   detectLiquidLensCapability,
   getDefaultSdfLensRegistry,
   quantizeLensDimension,
+  readRootGlassIntensity,
   resolveArchetypePreset,
+  syncRootSdfCapabilityClass,
 } from "../utils/liquidGlassSdfLens.js";
 import {
   AUTO_LENS_QUANTIZE_STEP_PX,
@@ -18,6 +22,30 @@ import { getPerformanceTier } from "../composables/usePerformanceTier.js";
 import { createViewportSurfaceCuller } from "../utils/liquidGlassViewportCuller.js";
 
 const sharedDirectiveCullers = new WeakMap();
+const sharedIntensityObservers = new WeakMap();
+
+function observeRootIntensity(doc, onChange) {
+  const Observer = doc?.defaultView?.MutationObserver || globalThis.MutationObserver;
+  if (!doc?.documentElement || typeof Observer !== "function") return;
+  let shared = sharedIntensityObservers.get(doc);
+  if (!shared) {
+    const listeners = new Set();
+    const observer = new Observer(() => {
+      for (const notify of listeners) notify();
+    });
+    observer.observe(doc.documentElement, { attributes: true, attributeFilter: ["data-lg-intensity"] });
+    shared = { observer, listeners };
+    sharedIntensityObservers.set(doc, shared);
+  }
+  shared.listeners.add(onChange);
+  return () => {
+    shared.listeners.delete(onChange);
+    if (shared.listeners.size === 0) {
+      shared.observer.disconnect();
+      sharedIntensityObservers.delete(doc);
+    }
+  };
+}
 
 function getSharedDirectiveCuller(win) {
   if (!win || typeof win.IntersectionObserver !== "function") return null;
@@ -136,6 +164,13 @@ function resolveComputedBorderRadius(el, explicitRadius, presetName) {
 }
 
 export function createLiquidLensDirective(defaultEnv) {
+  function useFallback(state, mode) {
+    releaseCurrentKey(state);
+    state.activeMode = mode;
+    state.el.style?.removeProperty?.("--lg-sdf-filter");
+    state.el.setAttribute?.("data-lg-lens-mode", mode);
+  }
+
   function syncElementLens(state, latestEntry) {
     const { el, options } = state;
     if (!el) return;
@@ -147,16 +182,21 @@ export function createLiquidLensDirective(defaultEnv) {
     }
 
     if (options.disabled) {
-      releaseCurrentKey(state);
-      el.style?.removeProperty?.("--lg-sdf-filter");
-      el.setAttribute?.("data-lg-lens-mode", "disabled");
+      useFallback(state, "disabled");
       return;
     }
 
-    const detected = detectLiquidLensCapability(options.capabilityEnv || defaultEnv);
-    const activeMode = options.modeOverride || detected.mode;
+    const env = options.capabilityEnv || defaultEnv;
+    const doc = el.ownerDocument || env?.doc;
+    const intensity = readRootGlassIntensity(doc) || DEFAULT_GLASS_INTENSITY;
+    const detected = detectLiquidLensCapability({ ...env, doc });
+    let activeMode = options.modeOverride || detected.mode;
+    if (intensity === "solid") activeMode = "disabled";
+    else if (intensity === "tinted" && options.modeOverride !== "chromium-sdf") activeMode = "gpu-glass";
 
-    if (detected.engine === "blink" && detected.mode === "chromium-sdf") {
+    if (intensity === "solid") {
+      syncRootSdfCapabilityClass(doc, { ...env, intensity });
+    } else if (detected.engine === "blink" && detected.mode === "chromium-sdf") {
       // Unlocks the Chromium-only rich rim layer in liquid-glass.css
       // (html.lg-fx-sdf). Strictly gated on real Blink engine detection
       // so Lens Lab modeOverride="chromium-sdf" can never leak lg-fx-sdf
@@ -167,9 +207,7 @@ export function createLiquidLensDirective(defaultEnv) {
     }
 
     if (activeMode !== "chromium-sdf") {
-      releaseCurrentKey(state);
-      el.style?.removeProperty?.("--lg-sdf-filter");
-      el.setAttribute?.("data-lg-lens-mode", activeMode);
+      useFallback(state, activeMode);
       return;
     }
 
@@ -216,10 +254,7 @@ export function createLiquidLensDirective(defaultEnv) {
         maxHeightPx,
       });
       if (budgetMode !== "chromium-sdf") {
-        releaseCurrentKey(state);
-        el.style?.removeProperty?.("--lg-sdf-filter");
-        state.activeMode = budgetMode;
-        el.setAttribute?.("data-lg-lens-mode", budgetMode);
+        useFallback(state, budgetMode);
         return;
       }
     }
@@ -227,10 +262,7 @@ export function createLiquidLensDirective(defaultEnv) {
     if (typeof registry.claimSlot === "function") {
       const claimed = registry.claimSlot(el, options.maxSdfCount, { preemptAuto: true });
       if (!claimed) {
-        releaseCurrentKey(state);
-        el.style?.removeProperty?.("--lg-sdf-filter");
-        state.activeMode = "gpu-glass";
-        el.setAttribute?.("data-lg-lens-mode", "gpu-glass");
+        useFallback(state, "gpu-glass");
         return;
       }
       state.slotRegistry = registry;
@@ -297,8 +329,9 @@ export function createLiquidLensDirective(defaultEnv) {
     // Double-buffered async swap: keep previous SDF filter (or gpu-glass on first mount) until texture decode completes.
     state.pendingKey = acquired.key;
     state.pendingRegistry = registry;
+    // Track the requested pipeline while the DOM displays the temporary GPU surface.
+    state.activeMode = "chromium-sdf";
     if (!state.activeKey) {
-      state.activeMode = "gpu-glass";
       if (el.getAttribute?.("data-lg-lens-mode") !== "gpu-glass") {
         el.setAttribute?.("data-lg-lens-mode", "gpu-glass");
       }
@@ -306,13 +339,14 @@ export function createLiquidLensDirective(defaultEnv) {
 
     let committedSync = false;
     const cancelFn = registry.whenReady(acquired, (readyEntry) => {
-      if (state.mountSeq !== seq || el.isConnected === false || el.__lgSdfLensState !== state) {
-        if (state.pendingKey === acquired.key && state.pendingRegistry === registry) {
-          state.pendingKey = "";
-          state.pendingRegistry = null;
-          state.cancelPendingReady = null;
-          registry.release(acquired.key);
-        }
+      if (state.mountSeq !== seq || state.pendingKey !== acquired.key || state.pendingRegistry !== registry) return;
+      if (el.isConnected === false || el.__lgSdfLensState !== state || state.activeMode !== "chromium-sdf") {
+        releaseCurrentKey(state);
+        return;
+      }
+      const current = readRootGlassIntensity(el.ownerDocument || doc) || DEFAULT_GLASS_INTENSITY;
+      if (current === "tinted" || current === "solid") {
+        useFallback(state, current === "solid" ? "disabled" : "gpu-glass");
         return;
       }
       committedSync = true;
@@ -378,6 +412,7 @@ export function createLiquidLensDirective(defaultEnv) {
     state.lastQH = 0;
     state.el?.removeAttribute?.("data-lg-lens-filter");
     state.el?.removeAttribute?.("data-lg-lens-scale");
+    state.el?.removeAttribute?.("data-lg-sdf-ready");
     if (releasedSlot && notifySlotRelease && typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
       try {
         window.dispatchEvent(new CustomEvent("icloud:sdf-slot-released"));
@@ -416,9 +451,12 @@ export function createLiquidLensDirective(defaultEnv) {
     mounted(el, binding) {
       if (!el) return;
       const options = normalizeBindingOptions(binding?.value);
+      const hostWin = el.ownerDocument?.defaultView || (typeof window !== "undefined" ? window : null);
       const state = {
         el,
+        hostWin,
         options,
+        activeMode: "",
         activeKey: "",
         activeRegistry: null,
         pendingKey: "",
@@ -440,7 +478,6 @@ export function createLiquidLensDirective(defaultEnv) {
       el.__lgSdfLensState = state;
 
       if (options.viewportCulling !== false) {
-        const hostWin = el.ownerDocument?.defaultView || (typeof window !== "undefined" ? window : null);
         state.onViewportChange = (isOff) => {
           if (el.isConnected === false || el.__lgSdfLensState !== state) return;
           if (state.options.modeOverride === "chromium-sdf") return;
@@ -472,11 +509,22 @@ export function createLiquidLensDirective(defaultEnv) {
 
       syncElementLens(state, null);
 
-      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-        state.onTierChange = () => scheduleSync(state, null);
-        state.onIntensityChange = () => {
-          cancelPending(state);
-          syncElementLens(state, null);
+      let lastIntensity = readRootGlassIntensity(el.ownerDocument) || DEFAULT_GLASS_INTENSITY;
+      state.onIntensityChange = () => {
+        // The synchronous preference event and the observer can report the same write.
+        const intensity = readRootGlassIntensity(el.ownerDocument) || DEFAULT_GLASS_INTENSITY;
+        if (intensity === lastIntensity) return;
+        lastIntensity = intensity;
+        cancelPending(state);
+        syncRootSdfCapabilityClass(el.ownerDocument, state.options.capabilityEnv || defaultEnv);
+        syncElementLens(state, null);
+      };
+      state.stopIntensityObserver = observeRootIntensity(el.ownerDocument, state.onIntensityChange);
+
+      if (typeof hostWin?.addEventListener === "function") {
+        state.onTierChange = (event) => {
+          // setGlassIntensity also emits a compatibility perf event after the immediate sync.
+          if (!event?.detail?.intensity || event.detail.tier) scheduleSync(state, null);
         };
         state.onLabToggle = (ev) => {
           if (ev?.detail?.open) {
@@ -486,9 +534,9 @@ export function createLiquidLensDirective(defaultEnv) {
             scheduleSync(state, null);
           }
         };
-        window.addEventListener("icloud:perf-tier-change", state.onTierChange);
-        window.addEventListener("icloud:glass-intensity-change", state.onIntensityChange);
-        window.addEventListener("icloud:lens-lab-toggle", state.onLabToggle);
+        hostWin.addEventListener("icloud:perf-tier-change", state.onTierChange);
+        hostWin.addEventListener(GLASS_INTENSITY_CHANGE_EVENT, state.onIntensityChange);
+        hostWin.addEventListener("icloud:lens-lab-toggle", state.onLabToggle);
       }
 
       const ObserverCtor = options.ResizeObserverImpl
@@ -525,10 +573,11 @@ export function createLiquidLensDirective(defaultEnv) {
       const state = el?.__lgSdfLensState;
       if (!state) return;
       cancelPending(state);
-      if (state.onTierChange && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
-        window.removeEventListener("icloud:perf-tier-change", state.onTierChange);
-        window.removeEventListener("icloud:glass-intensity-change", state.onIntensityChange || state.onTierChange);
-        if (state.onLabToggle) window.removeEventListener("icloud:lens-lab-toggle", state.onLabToggle);
+      state.stopIntensityObserver?.();
+      if (state.onTierChange && typeof state.hostWin?.removeEventListener === "function") {
+        state.hostWin.removeEventListener("icloud:perf-tier-change", state.onTierChange);
+        state.hostWin.removeEventListener(GLASS_INTENSITY_CHANGE_EVENT, state.onIntensityChange);
+        if (state.onLabToggle) state.hostWin.removeEventListener("icloud:lens-lab-toggle", state.onLabToggle);
         state.onTierChange = null;
         state.onIntensityChange = null;
         state.onLabToggle = null;

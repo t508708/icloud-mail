@@ -45,14 +45,9 @@ function returnHome() {
 }
 
 .not-found-ambient {
-  position: fixed;
-  inset: -80px;
-  z-index: -1;
-  pointer-events: none;
-  background-color: var(--lg-canvas-bg);
-  background-image: var(--lg-cockpit-aurora), var(--lg-canvas-ambient);
+  display: none !important;
+  background: none !important;
 }
-@media screen and (max-width: 1100px) { .not-found-ambient { display: none !important; background: none !important; } }
 
 .not-found-appearance {
   position: absolute;

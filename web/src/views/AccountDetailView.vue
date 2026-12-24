@@ -744,8 +744,7 @@ onBeforeUnmount(clearDetailScroll);
 
 <style scoped>
 .account-detail-page { position: relative; min-width: 0; max-width: 100%; }
-.account-detail-ambient { position: fixed; inset: -80px; z-index: -1; pointer-events: none; background-color: var(--lg-canvas-bg); background-image: var(--lg-cockpit-aurora), var(--lg-canvas-ambient); }
-@media screen and (max-width: 1100px) { .account-detail-ambient { display: none !important; background: none !important; } }
+.account-detail-ambient { display: none !important; background: none !important; }
 .is-focus-highlighted { outline: 2px solid var(--primary); outline-offset: 3px; border-radius: 16px; box-shadow: 0 0 0 4px var(--primary-soft); transition: outline-color 0.22s ease; }
 .detail-workspace-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; padding: 8px 12px; border-radius: 16px; min-width: 0; max-width: 100%; }
 .detail-workspace-nav { display: inline-flex; align-items: center; gap: 2px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding: 3px; width: fit-content; max-width: 100%; min-width: 0; }

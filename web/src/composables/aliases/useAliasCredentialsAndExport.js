@@ -23,6 +23,10 @@ import {
 } from "../../utils/feedback.js";
 import { buildInboxShareLink } from "../../utils/inbox.js";
 import {
+  cancelTransitionSplash,
+  triggerLogoutTransitionSplash,
+} from "../../utils/splashPreference.js";
+import {
   buildAliasesCsvText,
   buildAliasesJsonText,
   isAliasExportable,
@@ -398,7 +402,7 @@ export function useAliasCredentialsAndExport({
       liveRefresh.stop();
       beginAliasMutation();
       rotationSubmitted = true;
-      const summary = await rotateAllAliasCredentials(
+      await rotateAllAliasCredentials(
         currentPassword,
         auth.state.csrfToken,
       );
@@ -406,18 +410,23 @@ export function useAliasCredentialsAndExport({
       aliases.value = [];
       total.value = 0;
       clearAliasSelection();
-      successMessage(
-        tt(
-          `重置完成：共 ${summary.total} 个，已重置 ${summary.rotated} 个（V1→V2 ${summary.migratedLegacy}，V2 ${summary.rotatedV2}，确认中 ${summary.rotatedPending}）。新密钥未自动加载，当前会话已退出，请重新登录后按需查看。`,
-          `Rotation done: ${summary.rotated}/${summary.total} rotated (V1→V2 ${summary.migratedLegacy}, V2 ${summary.rotatedV2}, pending ${summary.rotatedPending}). New keys are hidden and you're signed out. Sign in again to view.`,
-        ),
-        10000,
-      );
+      ElMessage.closeAll();
+      const rotateSplash = triggerLogoutTransitionSplash({ source: "credential-rotate" });
       auth.clearSession({ checked: false });
-      await router.replace({
-        name: "login",
-        query: { notice: "credentials_rotated" },
-      });
+      try {
+        await router.replace({
+          name: "login",
+          query: { notice: "credentials_rotated" },
+        });
+      } catch (navError) {
+        cancelTransitionSplash("credential-rotate-redirect-failed", { token: rotateSplash?.token });
+        if (viewActive) {
+          showRequestError(
+            navError,
+            tt("密钥已轮换，但跳转登录页失败，请手动刷新。", "Keys rotated, but redirect to sign-in failed. Please refresh."),
+          );
+        }
+      }
     } catch (error) {
       if (confirmationCancelled(error)) return;
       if (!rotationSubmitted) {

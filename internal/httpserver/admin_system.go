@@ -125,6 +125,9 @@ func (s *Server) registerAdminSystem(group *gin.RouterGroup) {
 	group.GET("/system/antiban", s.adminSystemAntiBanOverview)
 	group.GET("/system/antiban/risk-graph", s.adminSystemAntiBanRiskGraph)
 	group.PUT("/system/antiban/policy", s.adminSystemUpdateAntiBanPolicy)
+	group.GET("/system/antiban/default-proxy", s.adminSystemGetDefaultProxy)
+	group.PUT("/system/antiban/default-proxy", s.adminSystemUpdateDefaultProxy)
+	group.POST("/system/antiban/default-proxy/test", s.adminSystemTestDefaultProxy)
 	group.POST("/accounts/:id/risk/unfreeze", s.adminAccountRiskUnfreeze)
 	group.POST("/accounts/:id/warmup/exempt", s.adminAccountWarmupExempt)
 	group.POST("/accounts/:id/antiban/family-observe/clear", s.adminAccountFamilyObserveClear)
@@ -695,6 +698,7 @@ func (s *Server) adminSystemAntiBanOverview(c *gin.Context) {
 		"protections":                 protections,
 		"risk_graph":                  overview.RiskGraph,
 		"tls_profile":                 overview.TLSProfile,
+		"default_proxy":               s.buildSystemDefaultProxyDTO(c.Request.Context()),
 		"baseline": gin.H{
 			"direct_shared_account_count": overview.DirectSharedAccountCount,
 			"active_breaker_count":        len(activeBreakers),
