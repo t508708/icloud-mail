@@ -906,7 +906,7 @@ html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not(
   --lg-token-border: rgba(15, 23, 42, 0.11);
   --lg-carrier-border: rgba(15, 23, 42, 0.12);
   --lg-shell-frame-shadow:
-    0 0 0 24px var(--lg-canvas-bg, #a7c5ea),
+    0 0 0 24px var(--lg-canvas-bg, #bdd5f0),
     0 12px 32px rgb(15 23 42 / 0.08),
     inset 1px 1px 1px rgba(255, 255, 255, 0.48),
     inset -0.75px -1px 1px rgba(132, 168, 216, 0.18);
@@ -1047,7 +1047,7 @@ html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-
   --lg-token-border: rgba(158, 192, 238, 0.20);
   --lg-carrier-border: rgba(158, 192, 238, 0.20);
   --lg-shell-frame-shadow:
-    0 0 0 24px var(--lg-canvas-bg, #101733),
+    0 0 0 24px var(--lg-canvas-bg, #161f3b),
     0 16px 40px rgb(0 0 0 / 0.40),
     inset 1px 1px 1px rgba(226, 238, 255, 0.18),
     inset -0.75px -1px 1px rgba(120, 158, 214, 0.14);

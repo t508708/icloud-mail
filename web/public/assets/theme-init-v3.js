@@ -18,7 +18,7 @@
   root.classList.toggle("dark", dark);
   root.dataset.theme = dark ? "dark" : "light";
   root.style.colorScheme = dark ? "dark" : "light";
-  root.style.backgroundColor = dark ? "#101733" : "#a7c5ea";
+  root.style.backgroundColor = dark ? "#161f3b" : "#bdd5f0";
 
   // Apply 3-tier glass intensity preference synchronously before first paint to prevent FOUC.
   var intensity = "tinted";
