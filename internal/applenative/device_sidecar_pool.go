@@ -129,6 +129,16 @@ func (p *DeviceSidecarPool) Node(name string) (*DeviceSidecarClient, error) {
 	return client, nil
 }
 
+// HasSingleDefaultNode reports whether the pool is a single-node deployment
+// containing only the "default" node.
+func (p *DeviceSidecarPool) HasSingleDefaultNode() bool {
+	if p == nil || len(p.nodes) != 1 {
+		return false
+	}
+	_, exists := p.nodes["default"]
+	return exists
+}
+
 func canonicalSidecarOrigin(raw string) (string, bool) {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {

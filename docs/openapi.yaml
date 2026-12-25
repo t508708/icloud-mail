@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
-  title: 隐私邮箱外部取件与管理 API v2 (iCloud Mail v0.3.0-rc.7)
-  version: 0.3.0-rc.7
+  title: 隐私邮箱外部取件与管理 API v2 (iCloud Mail v0.3.0-rc.8)
+  version: 0.3.0-rc.8
   description: |
-    对应发行版：v0.3.0-rc.7（API v2 协议完全向后兼容）。
+    对应发行版：v0.3.0-rc.8（API v2 协议完全向后兼容）。
     本文档主要描述外部取件接口与管理端核心编排接口（含 Device-First 原生设备、家庭共享、iCloud+ 礼品卡兑换及系统版本更新中心）。服务提供两种
     取件能力：标准只读 IMAPS，以及使用 API Key 或派生取码 URL 读取验证码历史。
 

@@ -46,6 +46,11 @@ func (s *Service) selectedSidecar(ctx context.Context, account domain.Account) (
 		group = mapped
 	} else if identity.Endpoint == "" && len(identity.Chain) == 0 && identity.Protocol == "" {
 		group = ""
+	} else if len(s.cfg.DeviceSidecarEgressGroups) == 0 && s.sidecarPool.HasSingleDefaultNode() {
+		// Single-node default deployments isolate egress per request via
+		// proxy_url + require_proxy on the sidecar; multi-node or explicitly
+		// routed pools remain fail-closed for unmapped proxy fingerprints.
+		group = ""
 	}
 	node, err = s.sidecarPool.SelectNode(group)
 	if err != nil {

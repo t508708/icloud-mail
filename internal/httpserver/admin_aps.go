@@ -238,6 +238,8 @@ func (s *Server) writeAPSError(c *gin.Context, err error) {
 		{applenative.ErrDeviceIdentityRequired, http.StatusConflict, "当前设备管理令牌需补全：请点击「补全本机设备凭据」沿用当前虚拟 Mac 完成一次验证并自动重新推送登记（不会新增设备；家庭会话与实时推送保持不变）"},
 		{applenative.ErrDevicePermission, http.StatusForbidden, "Apple 未授予本次设备管理请求权限"},
 		{applenative.ErrSidecarNotConfigured, http.StatusServiceUnavailable, "未连接本机设备认证协同服务"},
+		{applenative.ErrSidecarNodeUnknown, http.StatusServiceUnavailable, "未找到可用的虚拟设备执行节点，请检查 Sidecar 节点池与出口路由配置"},
+		{applenative.ErrSidecarProxyRequired, http.StatusBadRequest, "当前账号要求通过代理连接设备服务，但未解析到有效代理地址"},
 		{applenative.ErrSidecarFailed, http.StatusBadGateway, "原生设备 Sidecar 调用失败"},
 		{applenative.ErrDeviceRegistration, http.StatusBadGateway, "向 Apple 登记受信任设备失败"},
 		{applefamily.ErrCurrentDeviceProtected, http.StatusConflict, "目标包含本机托管虚拟 Mac 受信任设备，移除后将中断本地自动接码与实时推送，请确认风险后再继续"},

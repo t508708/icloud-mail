@@ -1,6 +1,6 @@
 # 安装与交付
 
-官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.7**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
+官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.8**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
 ## 1. 标准镜像安装（GHCR / 私有镜像仓库）
 
@@ -82,8 +82,8 @@ docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-unzip icloud-mail-v0.3.0-rc.7-linux-amd64.zip
-cd icloud-mail-v0.3.0-rc.7
+unzip icloud-mail-v0.3.0-rc.8-linux-amd64.zip
+cd icloud-mail-v0.3.0-rc.8
 cp -n .env.example .env
 chmod 600 .env
 docker load -i images/linux-amd64.tar.gz
@@ -91,6 +91,10 @@ docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull n
 ```
 
 ## 发布记录
+
+### v0.3.0-rc.8（2026-12-25 · 预发布候选版）
+
+- **修复全局默认代理与单账号独立代理下新账号接入必报 `DEVICE_SIDECAR_NODE_UNKNOWN` / 502 的根因**：在 `applenative.DeviceSidecarPool` 新增 `HasSingleDefaultNode()`，修正 `selectedSidecar` 将代理指纹哈希 `egress:<64-hex>` 直接当成 Sidecar 节点名查询的问题；单节点 `"default"` 且未配置显式 `DeviceSidecarEgressGroups` 路由表时自动回退 `"default"` 并按请求强制透传 `proxy_url` / `upstream_proxy_url` / `require_proxy: true`，混合多节点或显式路由表场景下未映射代理仍严格 fail-closed 拒接；同步在 `writeAPSError` 补齐 `503 DEVICE_SIDECAR_NODE_UNKNOWN` 与 `400 DEVICE_SIDECAR_PROXY_REQUIRED` 精确错误映射并新增 13 组回归单测。
 
 ### v0.3.0-rc.7（2026-12-25 · 预发布候选版）
 

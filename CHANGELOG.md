@@ -2,6 +2,13 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.8 - 2026-12-25
+
+- **修复启用全局默认兜底代理或单账号独立代理时新账号接入必报 `DEVICE_SIDECAR_NODE_UNKNOWN` / 502 的根因**：
+  - **单节点 Sidecar 池智能回退与多节点严格 fail-closed 隔离**：在 `applenative.DeviceSidecarPool` 新增 `HasSingleDefaultNode()`，修正 `applefamily.Service.selectedSidecar` 在未命中显式 `DeviceSidecarEgressGroups` 映射时直接拿 71 位代理指纹哈希（`egress:<64-hex>`）查找节点名导致单节点部署必然失配的问题；仅当节点池仅含 `"default"` 单节点且未配置显式出口路由表时回退 `"default"`（由 `accountSidecar` 按请求强制透传 `proxy_url`、`upstream_proxy_url` 与 `require_proxy: true` 保持严格出口隔离），混合多节点池（即便包含 `"default"`）或启用显式路由表时对未映射代理仍保持 fail-closed 拒接且不持久化错误亲和。
+  - **补齐 Sidecar 路由与代理错误码映射**：在 `httpserver.Server.writeAPSError`（及共享该错误映射的 `writeDeviceFirstError`）中显式映射 `ErrSidecarNodeUnknown`（`503 DEVICE_SIDECAR_NODE_UNKNOWN`）与 `ErrSidecarProxyRequired`（`400 DEVICE_SIDECAR_PROXY_REQUIRED`），避免将配置/节点路由错误误包装为 `502 FAMILY_UPSTREAM_REJECTED`。
+  - **补齐完整回归单测**：新增 `internal/applefamily/sidecar_pool_selection_test.go`（覆盖全局代理/独立两跳链代理透传、直连回归、混合多节点与单节点显式路由表 fail-closed、显式坏映射及既有亲和保留共 9 组子用例）与 `internal/httpserver/admin_aps_error_test.go`（4 组子用例）。
+
 ## v0.3.0-rc.7 - 2026-12-25
 
 - **修复已激活 iCloud+（如 50G 付费账号）在无真机 NAC 证明部署下原生登录误报 `invalid_mac_identity / 3005`**：
