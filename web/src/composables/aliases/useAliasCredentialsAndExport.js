@@ -101,6 +101,36 @@ export function useAliasCredentialsAndExport({
     }
   }
 
+  function notifyExportCompleteness({ requestedCount = null, returnedCount = 0, exportedCount = 0, truncated = false, actionLabelZh = "导出", actionLabelEn = "Exported" } = {}) {
+    const missingFromResponse =
+      Number.isInteger(requestedCount) && requestedCount > returnedCount
+        ? requestedCount - returnedCount
+        : 0;
+    const skippedIncomplete = Math.max(0, returnedCount - exportedCount);
+    if (!truncated && missingFromResponse === 0 && skippedIncomplete === 0) return false;
+    const detailsZh = [];
+    const detailsEn = [];
+    if (missingFromResponse > 0) {
+      detailsZh.push(`${missingFromResponse} 项未返回`);
+      detailsEn.push(`${missingFromResponse} missing from server response`);
+    }
+    if (skippedIncomplete > 0) {
+      detailsZh.push(`${skippedIncomplete} 项缺少完整凭据已跳过`);
+      detailsEn.push(`${skippedIncomplete} skipped due to missing credentials`);
+    }
+    if (truncated) {
+      detailsZh.push("分页结果已截断，仅包含部分数据");
+      detailsEn.push("paginated result was truncated (partial export)");
+    }
+    ElMessage.warning(
+      tt(
+        `已${actionLabelZh} ${exportedCount} 个邮箱（存在缺项：${detailsZh.join("，")}）。`,
+        `${actionLabelEn} ${exportedCount} mailbox(es) with gaps (${detailsEn.join("; ")}).`,
+      ),
+    );
+    return true;
+  }
+
   async function copySelectedAliases(format) {
     if (exportingSelected.value || exportingAll.value || rotatingAllCredentials.value) return;
     const selectedIds = selectedAliases.value
@@ -119,11 +149,20 @@ export function useAliasCredentialsAndExport({
         : Array.isArray(page?.items)
           ? page.items
           : [];
-      if (!items.length) {
-        ElMessage.info(tt("没有可导出的完整密钥。", "No mailboxes with full credentials to export."));
+      const exportable = items.filter(isAliasExportable);
+      if (!exportable.length) {
+        ElMessage.warning(tt("没有可导出的完整密钥。", "No mailboxes with full credentials to export."));
         return;
       }
-      await copyAliases(items, format, "selected");
+      await copyAliases(exportable, format, "selected");
+      notifyExportCompleteness({
+        requestedCount: selectedIds.length,
+        returnedCount: items.length,
+        exportedCount: exportable.length,
+        truncated: Boolean(items?.truncated || page?.truncated),
+        actionLabelZh: "复制",
+        actionLabelEn: "Copied",
+      });
     } catch (error) {
       if (viewActive) {
         showRequestError(error, tt("复制失败，请重试。", "Copy failed. Try again."));
@@ -171,18 +210,26 @@ export function useAliasCredentialsAndExport({
           : [];
       const exportable = items.filter(isAliasExportable);
       if (!exportable.length) {
-        ElMessage.info(tt("没有可导出的完整密钥。", "No mailboxes with full credentials to export."));
+        ElMessage.warning(tt("没有可导出的完整密钥。", "No mailboxes with full credentials to export."));
         return;
       }
       const content = buildAliasExportText(exportable, format);
       const suffix = format === ALIAS_EXPORT_OTP ? "otp" : "imap";
       triggerTextFileDownload(content, `icloud-aliases-selected-${suffix}.txt`);
-      successMessage(
-        tt(
-          `已导出 ${exportable.length} 个勾选邮箱。`,
-          `Exported ${exportable.length} selected mailbox(es).`,
-        ),
-      );
+      const warned = notifyExportCompleteness({
+        requestedCount: selectedIds.length,
+        returnedCount: items.length,
+        exportedCount: exportable.length,
+        truncated: Boolean(items?.truncated || page?.truncated),
+      });
+      if (!warned) {
+        successMessage(
+          tt(
+            `已导出 ${exportable.length} 个勾选邮箱。`,
+            `Exported ${exportable.length} selected mailbox(es).`,
+          ),
+        );
+      }
     } catch (error) {
       if (viewActive) {
         showRequestError(error, tt("导出失败。", "Export failed."));
@@ -208,20 +255,28 @@ export function useAliasCredentialsAndExport({
     exportAllAliasCredentials(currentAliasExportFilters(), auth.state.csrfToken)
       .then((items) => {
         if (!viewActive) return;
-        const exportable = items.filter(isAliasExportable);
+        const list = Array.isArray(items) ? items : [];
+        const exportable = list.filter(isAliasExportable);
         if (!exportable.length) {
-          ElMessage.info(tt("没有可导出的完整密钥。", "No mailboxes with full credentials to export."));
+          ElMessage.warning(tt("没有可导出的完整密钥。", "No mailboxes with full credentials to export."));
           return;
         }
         const content = buildAliasExportText(exportable, format);
         const suffix = format === ALIAS_EXPORT_OTP ? "otp" : "imap";
         triggerTextFileDownload(content, `icloud-aliases-all-${suffix}.txt`);
-        successMessage(
-          tt(
-            `已导出全部 ${exportable.length} 个邮箱。`,
-            `Exported all ${exportable.length} mailbox(es).`,
-          ),
-        );
+        const warned = notifyExportCompleteness({
+          returnedCount: list.length,
+          exportedCount: exportable.length,
+          truncated: Boolean(list?.truncated || list?.completeness?.truncated),
+        });
+        if (!warned) {
+          successMessage(
+            tt(
+              `已导出全部 ${exportable.length} 个邮箱。`,
+              `Exported all ${exportable.length} mailbox(es).`,
+            ),
+          );
+        }
       })
       .catch((error) => {
         if (viewActive) {
@@ -237,14 +292,23 @@ export function useAliasCredentialsAndExport({
     if (exportingAll.value || rotatingAllCredentials.value) return;
     exportingAll.value = true;
     exportAllAliasCredentials(currentAliasExportFilters(), auth.state.csrfToken)
-      .then((items) => {
+      .then(async (items) => {
         if (!viewActive) return undefined;
-        const exportable = items.filter(isAliasExportable);
+        const list = Array.isArray(items) ? items : [];
+        const exportable = list.filter(isAliasExportable);
         if (!exportable.length) {
-          ElMessage.info(tt("没有可导出的完整密钥。", "No mailboxes with full credentials to export."));
+          ElMessage.warning(tt("没有可导出的完整密钥。", "No mailboxes with full credentials to export."));
           return undefined;
         }
-        return copyAliases(exportable, format, "all");
+        await copyAliases(exportable, format, "all");
+        notifyExportCompleteness({
+          returnedCount: list.length,
+          exportedCount: exportable.length,
+          truncated: Boolean(list?.truncated || list?.completeness?.truncated),
+          actionLabelZh: "复制",
+          actionLabelEn: "Copied",
+        });
+        return undefined;
       })
       .catch((error) => {
         if (viewActive) {
@@ -272,33 +336,45 @@ export function useAliasCredentialsAndExport({
     const busyRef = isSelectedScope ? exportingSelected : exportingAll;
     busyRef.value = true;
     try {
-      let records = [];
+      const requestedCount = isSelectedScope ? selectedAliasIds.value.length : null;
+      let rawRecords = [];
+      let truncated = false;
       if (includeCredentials) {
         if (isSelectedScope) {
           const page = await exportAliasCredentials(
             { ids: [...selectedAliasIds.value] },
             auth.state.csrfToken,
           );
-          records = Array.isArray(page) ? page : page?.items || [];
+          rawRecords = Array.isArray(page) ? page : page?.items || [];
+          truncated = Boolean(rawRecords?.truncated || page?.truncated);
         } else {
-          records = await exportAllAliasCredentials(
+          rawRecords = await exportAllAliasCredentials(
             currentAliasExportFilters(),
             auth.state.csrfToken,
           );
+          truncated = Boolean(rawRecords?.truncated || rawRecords?.completeness?.truncated);
         }
       } else if (isSelectedScope) {
-        records = selectedAliasIds.value
+        rawRecords = selectedAliasIds.value
           .map((id) => selectedAliasRecords.value.get(id))
           .filter(Boolean);
       } else if (typeof fetchSummaryAll === "function") {
-        records = await fetchSummaryAll(currentAliasExportFilters());
+        rawRecords = await fetchSummaryAll(currentAliasExportFilters());
+        truncated = Boolean(rawRecords?.truncated || rawRecords?.completeness?.truncated);
       } else {
-        records = [...aliases.value];
+        rawRecords = [...aliases.value];
       }
 
       if (!viewActive) return;
+      const records = includeCredentials
+        ? rawRecords.filter(isAliasExportable)
+        : rawRecords;
       if (!records.length) {
-        ElMessage.info(tt("没有符合条件的邮箱可导出。", "No matching mailboxes to export."));
+        ElMessage.warning(
+          includeCredentials
+            ? tt("没有包含完整明文凭据的邮箱可导出。", "No mailboxes with complete credentials to export.")
+            : tt("没有符合条件的邮箱可导出。", "No matching mailboxes to export."),
+        );
         return;
       }
 
@@ -325,12 +401,20 @@ export function useAliasCredentialsAndExport({
         );
       }
       exportDialogVisible.value = false;
-      successMessage(
-        tt(
-          `已导出 ${records.length} 个邮箱（${fileType.toUpperCase()}）。`,
-          `Exported ${records.length} mailbox(es) (${fileType.toUpperCase()}).`,
-        ),
-      );
+      const warned = notifyExportCompleteness({
+        requestedCount,
+        returnedCount: rawRecords.length,
+        exportedCount: records.length,
+        truncated,
+      });
+      if (!warned) {
+        successMessage(
+          tt(
+            `已导出 ${records.length} 个邮箱（${fileType.toUpperCase()}）。`,
+            `Exported ${records.length} mailbox(es) (${fileType.toUpperCase()}).`,
+          ),
+        );
+      }
     } catch (error) {
       if (viewActive) {
         showRequestError(error, tt("导出失败，请重试。", "Export failed. Try again."));

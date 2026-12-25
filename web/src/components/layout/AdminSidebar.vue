@@ -144,6 +144,7 @@ import { getActiveAdminSection } from "../../utils/adminNavigation.js";
 import { DENSITY_CHANGE_EVENT } from "../../utils/densityPreference.js";
 import { showRequestError } from "../../utils/feedback.js";
 import { createHoverRoutePreloader } from "../../utils/routePreload.js";
+import { ADMIN_BASE_PATH } from "../../utils/runtimePath.js";
 import {
   cancelTransitionSplash,
   triggerLogoutTransitionSplash,
@@ -269,12 +270,21 @@ async function performLogout() {
   const splash = triggerLogoutTransitionSplash({ source: "sidebar" });
   try {
     await auth.logout({ checked: true });
-    await router.replace("/login");
   } catch (error) {
-    cancelTransitionSplash("logout-failed", { token: splash?.token });
-    showRequestError(error, tt("退出失败，请稍后重试。", "Sign-out failed. Please retry."));
+    showRequestError(
+      error,
+      tt("服务端退出失败，已清理本地会话。", "Server sign-out failed; local session cleared."),
+    );
   } finally {
     logoutLoading.value = false;
+  }
+  try {
+    await router.replace("/login");
+  } catch {
+    cancelTransitionSplash("logout-redirect-failed", { token: splash?.token });
+    if (typeof window !== "undefined") {
+      window.location.replace(`${ADMIN_BASE_PATH}/login`);
+    }
   }
 }
 

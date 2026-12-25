@@ -3,12 +3,73 @@ package applefamily
 import (
 	"bytes"
 	"context"
+	"time"
 
 	"icloud-api/internal/applenative"
 	"icloud-api/internal/domain"
 	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 )
+
+const (
+	defaultDeviceCodeWindow        = 30 * time.Second
+	defaultDeviceCodeRetryInterval = 1 * time.Second
+)
+
+func (s *Service) reserveTrustedDeviceCode(ctx context.Context, accountID int64, generate func() (applenative.SidecarCodeResult, error)) (applenative.SidecarCodeResult, error) {
+	window := s.deviceCodeWindow
+	if window <= 0 {
+		window = defaultDeviceCodeWindow
+	}
+	retryInterval := s.deviceCodeRetryInterval
+	if retryInterval <= 0 {
+		retryInterval = defaultDeviceCodeRetryInterval
+	}
+	for {
+		code, err := generate()
+		if err != nil {
+			return applenative.SidecarCodeResult{}, err
+		}
+		now := s.now()
+		var wait time.Duration
+		s.deviceCodeMu.Lock()
+		if s.deviceCodeReservations == nil {
+			s.deviceCodeReservations = make(map[int64]deviceCodeReservation)
+		}
+		if prev, ok := s.deviceCodeReservations[accountID]; ok && prev.code == code.Code && now.Before(prev.expiresAt) {
+			wait = prev.expiresAt.Sub(now)
+			if wait > retryInterval {
+				wait = retryInterval
+			}
+			if wait <= 0 {
+				wait = time.Millisecond
+			}
+		} else {
+			if len(s.deviceCodeReservations) >= 2048 {
+				for k, v := range s.deviceCodeReservations {
+					if !now.Before(v.expiresAt) {
+						delete(s.deviceCodeReservations, k)
+					}
+				}
+			}
+			s.deviceCodeReservations[accountID] = deviceCodeReservation{
+				code:      code.Code,
+				expiresAt: now.Add(window),
+			}
+		}
+		s.deviceCodeMu.Unlock()
+		if wait == 0 {
+			return code, nil
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return applenative.SidecarCodeResult{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
 
 func (s *Service) generateTrustedDeviceCodeUnlocked(ctx context.Context, accountID int64) (TrustedDeviceCodeResult, error) {
 	if s.sidecar == nil {
@@ -67,7 +128,10 @@ func (s *Service) generateTrustedDeviceCodeUnlocked(ctx context.Context, account
 	if err != nil {
 		return TrustedDeviceCodeResult{}, err
 	}
-	code, err := client.GenerateCode(ctx, rawID, identity.SerialNumber, pushToken, applenative.ResolveDeviceHardwareProfile(identity))
+	hwProfile := applenative.ResolveDeviceHardwareProfile(identity)
+	code, err := s.reserveTrustedDeviceCode(ctx, accountID, func() (applenative.SidecarCodeResult, error) {
+		return client.GenerateCode(ctx, rawID, identity.SerialNumber, pushToken, hwProfile)
+	})
 	if err != nil {
 		return TrustedDeviceCodeResult{}, err
 	}

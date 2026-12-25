@@ -74,6 +74,15 @@ func (s *Store) CreateAliasCreationJob(ctx context.Context, j AliasCreationJob) 
 }
 
 func (s *Store) SaveAliasCreationJob(ctx context.Context, j AliasCreationJob) error {
+	if j.Status == "running" || j.Status == "waiting" {
+		var current string
+		if err := s.queryRowContext(ctx, `SELECT status FROM alias_creation_jobs WHERE id=?`, j.ID).Scan(&current); err != nil {
+			return err
+		}
+		if current != "running" && current != "waiting" {
+			return ErrAliasCreationJobConflict
+		}
+	}
 	b, err := json.Marshal(j.Entries)
 	if err != nil {
 		return err

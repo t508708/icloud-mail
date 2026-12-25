@@ -301,7 +301,7 @@ func (s *Service) loadPlusOverview(ctx context.Context, id, adminID int64, refre
 		result, err = s.plusRefresh.doBounded(waitCtx, id, func() (PlusOverview, error) {
 			return runRefresh(context.WithoutCancel(ctx))
 		})
-		if (errors.Is(err, ErrOverviewBusy) || (errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil)) {
+		if errors.Is(err, ErrOverviewBusy) || (errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil) {
 			if cached, cacheErr := s.cachedPlusOverview(ctx, id, adminID); cacheErr == nil {
 				return cached, nil
 			}

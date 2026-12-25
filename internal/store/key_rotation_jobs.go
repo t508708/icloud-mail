@@ -120,6 +120,9 @@ func (s *Store) CreateKeyRotationJob(ctx context.Context, id, sourceKeyID, targe
 	r, err := s.execContext(ctx, `INSERT INTO key_rotation_jobs(id,source_key_id,target_key_id,status,version,cursor,processed,failed,requested_by_admin_id,created_at,updated_at,started_at)
 		VALUES(?,?,?,'running',1,'',0,0,?,?,?,?) ON CONFLICT DO NOTHING`, id, sourceKeyID, targetKeyID, actor, now, now, now)
 	if err != nil {
+		if isUniqueConstraintError(err) || strings.Contains(strings.ToLower(err.Error()), "23505") {
+			return KeyRotationJob{}, ErrKeyRotationConflict
+		}
 		return KeyRotationJob{}, err
 	}
 	n, err := r.RowsAffected()
@@ -324,6 +327,9 @@ func (s *Store) ResumeKeyRotationJob(ctx context.Context, id string, version, re
 	}
 	r, err := s.execContext(ctx, `UPDATE key_rotation_jobs SET status='running',version=version+1,resume_count=resume_count+1,resumed_by_admin_id=?,updated_at=?,completed_at=NULL WHERE id=? AND version=? AND status='failed'`, requestedBy, timestamp(s.now()), id, version)
 	if err != nil {
+		if isUniqueConstraintError(err) || strings.Contains(strings.ToLower(err.Error()), "23505") {
+			return KeyRotationJob{}, ErrKeyRotationConflict
+		}
 		return KeyRotationJob{}, err
 	}
 	n, err := r.RowsAffected()

@@ -44,7 +44,25 @@ export const DEEP_ROUTE_CONFIG = Object.freeze({
   "account-edit": { parent: "account-detail", parentTitle: "账号详情", defaultTitle: "账号设置", defaultTitleEn: "Account Settings", listSection: "accounts" },
 });
 
-const SENSITIVE_QUERY_KEYS = new Set(["token", "access_token", "api_key", "secret", "password", "csrf"]);
+const SENSITIVE_QUERY_KEYS = new Set([
+  "token",
+  "share_token",
+  "access_token",
+  "refresh_token",
+  "api_key",
+  "apikey",
+  "client_secret",
+  "secret",
+  "password",
+  "passwd",
+  "auth",
+  "authorization",
+  "code",
+  "otp",
+  "session",
+  "session_id",
+  "csrf",
+]);
 const SESSION_STORAGE_KEY = "icloud.admin.navContext.v1";
 
 const state = reactive({
@@ -53,6 +71,20 @@ const state = reactive({
   lastDetailSnapshot: null,
   pendingScrollRestore: null,
 });
+
+export function clearNavigationContext() {
+  state.listSnapshots = {};
+  state.deepEntryOrigin = null;
+  state.lastDetailSnapshot = null;
+  state.pendingScrollRestore = null;
+  const storage = getSessionStorage();
+  if (!storage) return;
+  try {
+    storage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // 忽略隐私模式异常
+  }
+}
 
 function getSessionStorage() {
   try {

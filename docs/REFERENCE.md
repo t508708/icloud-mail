@@ -271,7 +271,8 @@ location / {
     proxy_set_header Host $http_host;
     proxy_set_header Origin $http_origin;
     proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    # 单层反代使用 $remote_addr 覆写以防止客户端伪造 X-Forwarded-For；前置 CDN 时应先经 real_ip 模块还原 $remote_addr。
+    proxy_set_header X-Forwarded-For $remote_addr;
     proxy_set_header X-Forwarded-Proto $scheme;
 }
 ```
@@ -332,11 +333,14 @@ location / {
 | `ICLOUD_DB_SLOW_QUERY_MS` | `500` | 结构化慢 SQL 警告阈值；0 关闭 |
 | `ICLOUD_API_DB_MAX_OPEN_CONNS` | `64` | 单进程 PostgreSQL 最大打开连接数，范围 `4–256`（非法值自动回退默认） |
 | `ICLOUD_API_MAIL_CONTENT_RETENTION_DAYS` | `0`（不按天淘汰） | 本地 `.eml` 归档正文默认保留天数基线（可在后台资源治理策略持久化覆盖） |
+| `ICLOUD_API_ENABLE_V2_CRYPTO_WRITES` | `false` | 启用后新写入与轮换密文/派生令牌统一使用带 key ID 的 v2 格式；双读灰度确认回滚基线后应开启，且切换 `ICLOUD_API_ACTIVE_KEY_ID` 离开 `primary` 或启用 `ICLOUD_API_REJECT_UNKEYED_TOKENS` 前必须设为 `true` |
+| `ICLOUD_API_REJECT_UNKEYED_TOKENS` | `false` | 设为 `true` 后拒绝历史无 key ID 的旧派生令牌（`icm_`/`icp_`/`ica_`）验签回退；需先开启 `ICLOUD_API_ENABLE_V2_CRYPTO_WRITES=true` 并完成旧客户端迁移，用于退役 `primary` 主密钥前的安全收口 |
+| `ICLOUD_API_ALLOW_RAW_API_KEY_IN_QUERY` | `false` | 是否允许应急在查询参数中传递明文 API Key（兼容期至 `2027-01-05`）；生产保持 `false` 避免密钥落入代理和访问日志 |
 | `ICLOUD_API_STRICT_SECRET_PERMS` | `false` | 设为 `true` 时启动若发现非 `0600` 敏感密钥文件将阻断启动（默认尝试收紧，只读挂载卷仅输出 `WARN`） |
 | `ICLOUD_API_SYNC_CONCURRENCY` | `3` | 同步并发数，范围 1–16 |
 | `ICLOUD_API_SESSION_TTL` | `8h` | 管理端会话有效期 |
 | `ICLOUD_API_COOKIE_SECURE` | `false` | HTTPS 生产部署应设为 `true` |
-| `ICLOUD_API_TRUSTED_PROXIES` | 私有网段 | 受信反向代理 IP/CIDR，生产环境应收紧 |
+| `ICLOUD_API_TRUSTED_PROXIES` | `127.0.0.1,::1`（Compose 默认） | 受信反向代理 IP/CIDR，默认仅信任回环；经 Nginx/Docker 桥接反代部署时必须显式填写具体网关 IP 或精确 CIDR（避免放开全私网段） |
 | `ICLOUD_API_ALLOW_WEAK_RECIPIENT_HEADERS` | `false` | 是否接受弱收件人头；保持默认值 |
 | `ICLOUD_API_APPLE_TLS_PROFILE` | `apple_safari` | 敏感 Apple 节点 TLS 指纹配置；默认模拟 Safari / NSURLSession，遇到兼容异常可设为 `stdlib` 一键回退标准连接 |
 | `ICLOUD_API_DEFAULT_PROXY_URL` | 空（直连） | 可选全局默认兜底出口代理（未配独立代理的账号默认走此出口，账号独立代理始终优先；也可在后台免重启热配置） |

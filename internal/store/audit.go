@@ -139,9 +139,9 @@ func (s *Store) ListAuditLogsPage(ctx context.Context, filter AuditLogFilter) (A
 	baseWhere, baseArgs := auditLogWhere(baseFilter)
 	routineWhere := baseWhere
 	if routineWhere == "" {
-		routineWhere = " WHERE " + auditRoutinePredicate
+		routineWhere = " WHERE (" + auditRoutinePredicate + ")"
 	} else {
-		routineWhere += " AND " + auditRoutinePredicate
+		routineWhere += " AND (" + auditRoutinePredicate + ")"
 	}
 	var routineHidden int
 	if err := s.queryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM audit_logs`+routineWhere+` LIMIT 10001) bounded`, baseArgs...).Scan(&routineHidden); err != nil {

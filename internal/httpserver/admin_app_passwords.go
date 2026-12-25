@@ -61,7 +61,7 @@ func toAdminAppleAppPasswordDTO(item store.AppleAppPassword) adminAppleAppPasswo
 }
 
 func (s *Server) resolveAppPasswordClient() (AppleAppPasswordClient, error) {
-	return apple.NewClient(apple.Config{})
+	return apple.NewClient(apple.Config{Timeout: s.cfg.NativeTimeout})
 }
 
 func (s *Server) adminAppPasswordAccount(c *gin.Context) (domain.Account, bool) {
@@ -69,7 +69,6 @@ func (s *Server) adminAppPasswordAccount(c *gin.Context) (domain.Account, bool) 
 	if !ok {
 		return domain.Account{}, false
 	}
-	// Even a plain GET may reconcile a pending creation and save a session.
 	if !s.adminAPIRequireAccountPermission(c, id, adminPermissionManageAccount) {
 		return domain.Account{}, false
 	}
@@ -231,32 +230,12 @@ func (s *Server) adminAPIListAppleAppPasswords(c *gin.Context) {
 	if !ok {
 		return
 	}
-	s.markExplicitManagementDemand(account.ID)
 	ctx := c.Request.Context()
-	reconcileRequested := strings.EqualFold(strings.TrimSpace(c.Query("reconcile")), "true") || strings.TrimSpace(c.Query("reconcile")) == "1"
 
 	hasUncertain, err := s.store.HasUncertainAppleAppPassword(ctx, account.ID)
 	if err != nil {
 		s.writeAdminAPIStoreReadError(c, err)
 		return
-	}
-
-	var reconciled *store.AppleAppPasswordReconcileResult
-	if reconcileRequested || hasUncertain {
-		res, recErr := s.reconcileUncertainAppPasswordsWithRemote(ctx, account)
-		if recErr != nil {
-			if reconcileRequested || errors.Is(recErr, apple.ErrInvalidResponse) || errors.Is(recErr, apple.ErrResponseTooLarge) || errors.Is(recErr, store.ErrAppleAppPasswordIdentityChanged) {
-				s.writeAdminAppPasswordError(c, recErr)
-				return
-			}
-		} else {
-			reconciled = &res
-			hasUncertain, err = s.store.HasUncertainAppleAppPassword(ctx, account.ID)
-			if err != nil {
-				s.writeAdminAPIStoreReadError(c, err)
-				return
-			}
-		}
 	}
 
 	items, err := s.store.ListAppleAppPasswords(ctx, account.ID)
@@ -271,12 +250,6 @@ func (s *Server) adminAPIListAppleAppPasswords(c *gin.Context) {
 	payload := gin.H{
 		"items":         dtos,
 		"has_uncertain": hasUncertain,
-	}
-	if reconciled != nil {
-		payload["reconciled"] = gin.H{
-			"resolved_active":  reconciled.ResolvedActive,
-			"resolved_revoked": reconciled.ResolvedRevoked,
-		}
 	}
 	writeAdminAPIData(c, http.StatusOK, payload)
 }
@@ -298,13 +271,17 @@ func (s *Server) adminAPICreateAppleAppPassword(c *gin.Context) {
 	if !decodeAdminAPIJSON(c, &input) {
 		return
 	}
+	admin := mustSession(c)
+	if s.credentialRotationLimiter == nil || !s.credentialRotationLimiter.Allow(strconv.FormatInt(admin.AdminID, 10)+"|app-password|"+c.ClientIP()) {
+		writeAdminAPIError(c, http.StatusTooManyRequests, "RATE_LIMITED", "请求过于频繁，请稍后再试")
+		return
+	}
 	cleanLabel, err := apple.ValidateAppPasswordLabel(input.Label)
 	if err != nil {
 		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "应用专用密码标签长度须为 1..64 且不能包含控制字符")
 		return
 	}
 
-	admin := mustSession(c)
 	ctx := c.Request.Context()
 
 	var createdItem store.AppleAppPassword

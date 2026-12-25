@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 )
 
 func (s *Store) reconcileArchiveEvictionIntents(ctx context.Context) error {
@@ -82,37 +81,26 @@ func (s *Store) stageArchiveEvictionIntent(ctx context.Context, id, accountID, v
 }
 
 func (s *Store) finishArchiveEvictionIntent(ctx context.Context, id int64) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
 	var version, size int64
 	var relative, digest string
-	err := s.queryRowContext(ctx, `SELECT content_version,content_path,content_bytes,content_sha256 FROM archive_eviction_intents WHERE message_id=?`, id).Scan(&version, &relative, &size, &digest)
+	err = s.txQueryRowContext(ctx, tx, `SELECT content_version,content_path,content_bytes,content_sha256 FROM archive_eviction_intents WHERE message_id=?`, id).Scan(&version, &relative, &size, &digest)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	path, ok := s.safeArchivePath(relative)
-	if !ok {
-		return false, fmt.Errorf("evict archived content %d: unsafe content path", id)
-	}
-	var otherRefs int
-	if err := s.queryRowContext(ctx, `
-		SELECT (SELECT COUNT(*) FROM archived_messages WHERE content_path=? AND NOT (id=? AND content_version=?))
-		     + (SELECT COUNT(*) FROM unattributed_messages WHERE raw_content_path=?)`,
-		relative, id, version, relative,
-	).Scan(&otherRefs); err != nil {
-		return false, err
-	}
-	if otherRefs == 0 {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return false, fmt.Errorf("remove archived content version %d: %w", version, err)
+	if relative != "" {
+		if _, ok := s.safeArchivePath(relative); !ok {
+			return false, fmt.Errorf("evict archived content %d: unsafe content path", id)
 		}
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
 	var accountID int64
 	if accErr := s.txQueryRowContext(ctx, tx, `SELECT account_id FROM archived_messages WHERE id = ?`, id).Scan(&accountID); accErr == nil && accountID > 0 {
 		if lockErr := s.lockAccountForUpdate(ctx, tx, accountID); lockErr != nil && !errors.Is(lockErr, ErrNotFound) {
@@ -129,9 +117,28 @@ func (s *Store) finishArchiveEvictionIntent(ctx context.Context, id int64) (bool
 	if _, err := s.txExecContext(ctx, tx, `DELETE FROM archive_eviction_intents WHERE message_id=? AND content_version=? AND content_path=? AND content_sha256=?`, id, version, relative, digest); err != nil {
 		return false, err
 	}
+	if relative != "" {
+		if _, err := s.txExecContext(ctx, tx, `
+			INSERT INTO archive_file_gc_intents(content_path,account_id,content_version,content_bytes,content_sha256,created_at)
+			VALUES(?,?,?,?,?,?)
+			ON CONFLICT(content_path) DO NOTHING`,
+			relative, accountID, version, size, digest, timestamp(s.now()),
+		); err != nil {
+			return false, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
+	s.archiveUsageKnown.Store(false)
 	changed, err := result.RowsAffected()
-	return changed > 0, err
+	if err != nil {
+		return false, err
+	}
+	if relative != "" {
+		if gcErr := s.finishArchiveFileGCIntent(ctx, relative); gcErr != nil {
+			return changed > 0, gcErr
+		}
+	}
+	return changed > 0, nil
 }

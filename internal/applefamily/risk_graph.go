@@ -43,14 +43,14 @@ func (s *Service) AntiBanRiskGraph(ctx context.Context) (domain.AntiBanRiskGraph
 	}
 	now := s.clock()
 	graph := domain.AntiBanRiskGraph{
-		GeneratedAt:       now,
-		EgressClusters:    []domain.EgressClusterRisk{},
-		SubnetClusters:    []domain.EgressClusterRisk{},
-		GeoMismatches:     []domain.GeoMismatchRisk{},
-		ReprovisionAlerts: []domain.ReprovisionAlert{},
-		FamilyContagion:   []domain.FamilyContagionRisk{},
-		HardwareClusters:  []domain.HardwareClusterRisk{},
-		VelocityAlerts:    []domain.SensitiveVelocityAlert{},
+		GeneratedAt:          now,
+		EgressClusters:       []domain.EgressClusterRisk{},
+		SubnetClusters:       []domain.EgressClusterRisk{},
+		GeoMismatches:        []domain.GeoMismatchRisk{},
+		ReprovisionAlerts:    []domain.ReprovisionAlert{},
+		FamilyContagion:      []domain.FamilyContagionRisk{},
+		HardwareClusters:     []domain.HardwareClusterRisk{},
+		VelocityAlerts:       []domain.SensitiveVelocityAlert{},
 		TrustedPhoneClusters: []domain.TrustedPhoneCluster{},
 	}
 	if s == nil || s.repo == nil {
@@ -169,9 +169,9 @@ func (s *Service) AntiBanRiskGraph(ctx context.Context) (domain.AntiBanRiskGraph
 		return ""
 	}
 	type phoneClusterBucket struct {
-		cluster       domain.TrustedPhoneCluster
-		accounts      map[int64]string
-		sources       map[string]struct{}
+		cluster  domain.TrustedPhoneCluster
+		accounts map[int64]string
+		sources  map[string]struct{}
 	}
 	phoneBuckets := make(map[string]*phoneClusterBucket)
 	for _, snapshot := range phoneSnapshots {

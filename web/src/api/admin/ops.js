@@ -262,8 +262,12 @@ export async function submitAuthChallenge(challengeId, payload, csrfToken) {
     use_local_device_code: Boolean(payload?.use_local_device_code ?? payload?.useLocalDeviceCode),
     method: String(payload?.method ?? "trusted_device").trim(),
   };
-  if (body.method === "sms" && payload?.phone_id != null) {
-    body.phone_id = Number(payload.phone_id);
+  const rawPhoneId = payload?.phone_id ?? payload?.phoneId;
+  if (body.method === "sms" && rawPhoneId != null && rawPhoneId !== "") {
+    const parsedPhoneId = Number(rawPhoneId);
+    if (Number.isFinite(parsedPhoneId)) {
+      body.phone_id = parsedPhoneId;
+    }
   }
   const data = await apiRequest(`/challenges/${encodeURIComponent(challengeId)}/submit`, {
     method: "POST",

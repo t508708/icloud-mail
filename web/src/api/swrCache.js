@@ -8,12 +8,20 @@ const EXCLUDED_PATTERNS = [
   /\/auth\//i, /\/apple-account-auth(?:\/|$|\?)/i, /\/apple-aps(?:\/|$|\?)/i, /\/device\//i,
   /\/messages(?:\/|$|\?)/i, /\/jobs(?:\/|$|\?)/i, /-jobs?(?:\/|$|\?)/i,
   /\/aliases\/[^/?]+(?:$|\?)/i, /\/aliases\?(?!.*(?:^|&)view=summary(?:&|$))/i,
+  /\/inbox\/unattributed(?:\/|$|\?)/i,
+  /\/pool\/webhooks\/deliveries(?:\/|$|\?)/i,
+  /\/accounts\/[^/?]+(?:$|\?)/i,
+  /\/icloud-plus(?:\/|$|\?)/i,
+  /\/pool\/commercial-report(?:\/|$|\?)/i,
+  /\/pool\/intents\/stats(?:\/|$|\?)/i,
 ];
 const AGGREGATE_GROUPS = ["dashboard", "cockpit", "system", "challenges", "observability"];
 const RELATED_GROUPS = {
   accounts: ["aliases", "family", "pool", "receivers", "inbox", "system", "challenges", "observability"],
   aliases: ["accounts", "pool", "groups", "inbox", "observability"],
+  archive: ["accounts", "system", "observability"],
   family: ["accounts", "system", "observability"],
+  inbox: ["accounts", "aliases", "system", "observability"],
   pool: ["accounts", "aliases", "system", "observability"],
   groups: ["aliases", "accounts", "pool", "inbox"],
   receivers: ["accounts", "observability"],
@@ -31,6 +39,8 @@ const cacheStore = new Map();
 const inflightStore = new Map();
 const revalidatingStore = new Map();
 const revalidateListeners = new Set();
+let cachePrincipal = "";
+let cacheEpoch = 0;
 
 let lastTransportRef = typeof globalThis.fetch === "function" ? globalThis.fetch : null;
 
@@ -56,6 +66,25 @@ function syncTransportIdentity(currentFetch) {
     revalidatingStore.clear();
   }
   lastTransportRef = ref;
+}
+
+export function setApiCachePrincipal(principal = "") {
+  const next = String(principal || "").trim();
+  if (next === cachePrincipal) return;
+  cachePrincipal = next;
+  cacheEpoch += 1;
+  cacheStore.clear();
+  inflightStore.clear();
+  revalidatingStore.clear();
+}
+
+export function getApiCachePrincipal() {
+  return cachePrincipal;
+}
+
+function buildScopedCacheKey(rawKey, principalOverride) {
+  const scope = String(principalOverride ?? cachePrincipal ?? "").trim() || "anon";
+  return `${scope}::${rawKey}`;
 }
 
 export function isSwrMutationMethod(method = "GET") {
@@ -106,6 +135,7 @@ export function invalidateApiCache(meta = {}) {
   if (group) groups.add(group);
   if (Object.hasOwn(RELATED_GROUPS, group)) RELATED_GROUPS[group].forEach((related) => groups.add(related));
   const before = cacheStore.size;
+  cacheEpoch += 1;
   for (const store of [cacheStore, inflightStore, revalidatingStore]) {
     if (!group) store.clear();
     else {
@@ -182,26 +212,27 @@ export async function executeWithSwr(cacheKey, fetcher, options = {}) {
   if (!isSwrCacheableRequest(path, bypassCache ? { ...options, bypassCache: false } : options)) return fetcher(signal);
   if (signal?.aborted) throw new DOMException("Request aborted", "AbortError");
 
+  const scopedKey = buildScopedCacheKey(cacheKey, options.principal);
   const group = extractResourceGroup(path);
   const freshTtlMs = options.freshTtlMs ?? SWR_FRESH_TTL_MS;
   const staleTtlMs = options.staleTtlMs ?? SWR_STALE_TTL_MS;
-  const cached = !bypassCache && cacheStore.get(cacheKey);
+  const cached = !bypassCache && cacheStore.get(scopedKey);
   if (cached) {
     const age = Date.now() - cached.updatedAt;
-    cacheStore.delete(cacheKey);
+    cacheStore.delete(scopedKey);
     if (age >= 0 && (age < freshTtlMs || age < staleTtlMs)) {
-      cacheStore.set(cacheKey, cached);
+      cacheStore.set(scopedKey, cached);
       stats.hits += 1;
       if (age < freshTtlMs) stats.freshHits += 1;
       else {
         stats.staleHits += 1;
-        triggerBackgroundRevalidate(cacheKey, options.revalidateFetcher || fetcher, path, group);
+        triggerBackgroundRevalidate(scopedKey, options.revalidateFetcher || fetcher, path, group);
       }
       return clonePayload(cached.data);
     }
   }
 
-  const existing = !bypassCache && inflightStore.get(cacheKey);
+  const existing = !bypassCache && inflightStore.get(scopedKey);
   if (existing) {
     stats.deduped += 1;
     try {
@@ -215,23 +246,31 @@ export async function executeWithSwr(cacheKey, fetcher, options = {}) {
   }
 
   stats.misses += 1;
-  revalidatingStore.delete(cacheKey);
-  const job = { group, ownerSignal: signal };
-  inflightStore.set(cacheKey, job);
+  revalidatingStore.delete(scopedKey);
+  const requestEpoch = cacheEpoch;
+  const job = { group, ownerSignal: signal, epoch: requestEpoch };
+  inflightStore.set(scopedKey, job);
   try {
     job.promise = Promise.resolve(fetcher(signal));
     const data = await job.promise;
     // Keep the transport payload private. Each caller receives one independent copy.
-    if (inflightStore.get(cacheKey) === job) saveEntry(cacheKey, data, group);
+    if (inflightStore.get(scopedKey) === job && cacheEpoch === requestEpoch) {
+      saveEntry(scopedKey, data, group);
+    }
     return clonePayload(data);
   } finally {
-    if (inflightStore.get(cacheKey) === job) inflightStore.delete(cacheKey);
+    if (inflightStore.get(scopedKey) === job) inflightStore.delete(scopedKey);
   }
 }
 
 export async function cachedJsonFetch(url, options = {}) {
   const method = String(options.method || "GET").toUpperCase();
   const fetchFn = options.fetchImpl || globalThis.fetch;
+  const rawHeaders = new Headers(options.headers || {});
+  const hasExplicitAuthHeader =
+    rawHeaders.has("Authorization") ||
+    rawHeaders.has("X-API-Key") ||
+    rawHeaders.has("X-CSRF-Token");
   const runFetch = async (signal) => {
     const headers = new Headers(options.headers || {});
     if (!headers.has("Accept")) headers.set("Accept", "application/json");
@@ -252,12 +291,22 @@ export async function cachedJsonFetch(url, options = {}) {
   };
 
   if (isSwrMutationMethod(method)) {
-    const out = await runFetch(options.signal);
-    invalidateMutation(method, url);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("icloud:api-mutation", { detail: { method, path: url } }));
+    try {
+      const out = await runFetch(options.signal);
+      invalidateMutation(method, url);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("icloud:api-mutation", { detail: { method, path: url } }));
+      }
+      return out;
+    } catch (err) {
+      if (err?.status !== 401) {
+        invalidateApiCache({ method, path: url, reason: "mutation-failed" });
+      }
+      throw err;
     }
-    return out;
+  }
+  if (hasExplicitAuthHeader || (options.credentials && options.credentials !== "same-origin")) {
+    return runFetch(options.signal);
   }
   return executeWithSwr(`json:${url}`, runFetch, { ...options, method, path: url, transportRef: fetchFn });
 }

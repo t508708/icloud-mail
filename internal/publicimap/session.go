@@ -4,10 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
+	"mime/multipart"
+	"mime/quotedprintable"
 	"net/textproto"
 	"os"
 	"sort"
@@ -19,9 +23,11 @@ import (
 	imap "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapserver"
 	"github.com/emersion/go-sasl"
+	"golang.org/x/net/html/charset"
 
 	"icloud-api/internal/domain"
 	"icloud-api/internal/secure"
+	"icloud-api/internal/store"
 )
 
 type Repository interface {
@@ -40,17 +46,19 @@ type archiveStatter interface {
 }
 
 type Session struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	repo           Repository
-	cipher         *secure.Cipher
-	now            func() time.Time
-	authCheck      func(string) bool
-	authFailure    func(string)
-	mailboxChanges func(int64) (<-chan struct{}, time.Duration)
-	wake           func(int64)
-	bye            func(string) error
-	transport      *budgetConn
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	repo                Repository
+	cipher              *secure.Cipher
+	now                 func() time.Time
+	authCheck           func(string) bool
+	authFailure         func(string)
+	authSuccess         func(string)
+	mailboxChanges      func(int64) (<-chan struct{}, time.Duration)
+	aliasMailboxChanges func(int64) (<-chan struct{}, time.Duration)
+	wake                func(int64)
+	bye                 func(string) error
+	transport           *budgetConn
 
 	// go-imap doesn't join the IDLE goroutine on EOF or malformed DONE.
 	mu                  sync.Mutex
@@ -89,16 +97,40 @@ func (s *Session) Close() error {
 	return nil
 }
 
+func isAuthLookupNotFound(err error) bool {
+	return errors.Is(err, store.ErrNotFound) || errors.Is(err, sql.ErrNoRows)
+}
+
+func authServiceUnavailableError() error {
+	return &imap.Error{
+		Type: imap.StatusResponseTypeNo,
+		Code: imap.ResponseCodeUnavailable,
+		Text: "Authentication service temporarily unavailable",
+	}
+}
+
 func (s *Session) Login(username, password string) error {
 	if s.authCheck != nil && !s.authCheck(username) {
 		return imapserver.ErrAuthFailed
 	}
 	binding, err := s.repo.GetMailboxBindingByIMAPPasswordHash(s.ctx, secure.HashToken(password))
-	if err != nil || !sameMailboxIdentity(binding, username) {
+	if err != nil {
+		if !isAuthLookupNotFound(err) {
+			return authServiceUnavailableError()
+		}
 		if s.authFailure != nil {
 			s.authFailure(username)
 		}
 		return imapserver.ErrAuthFailed
+	}
+	if !sameMailboxIdentity(binding, username) {
+		if s.authFailure != nil {
+			s.authFailure(username)
+		}
+		return imapserver.ErrAuthFailed
+	}
+	if s.authSuccess != nil {
+		s.authSuccess(username)
 	}
 	s.binding = binding
 	s.credentialVersion = binding.Alias.CredentialVersion
@@ -130,7 +162,16 @@ func (s *Session) loginAccessToken(username, token string) error {
 		return imapserver.ErrAuthFailed
 	}
 	binding, err := s.repo.GetMailboxBindingByAddress(s.ctx, domain.NormalizeEmail(username))
-	if err != nil || !sameMailboxIdentity(binding, username) || s.cipher == nil {
+	if err != nil {
+		if !isAuthLookupNotFound(err) {
+			return authServiceUnavailableError()
+		}
+		if s.authFailure != nil {
+			s.authFailure(username)
+		}
+		return imapserver.ErrAuthFailed
+	}
+	if !sameMailboxIdentity(binding, username) || s.cipher == nil {
 		if s.authFailure != nil {
 			s.authFailure(username)
 		}
@@ -151,6 +192,9 @@ func (s *Session) loginAccessToken(username, token string) error {
 			s.authFailure(username)
 		}
 		return imapserver.ErrAuthFailed
+	}
+	if s.authSuccess != nil {
+		s.authSuccess(username)
 	}
 	s.binding = binding
 	s.credentialVersion = binding.Alias.CredentialVersion
@@ -442,6 +486,9 @@ func (s *Session) fetchMessage(writer *imapserver.FetchWriter, message domain.Ar
 		}
 	}
 	for _, section := range options.BinarySection {
+		if size > maxFetchExtractBytes {
+			return limitError("FETCH binary section exceeds limit")
+		}
 		content := imapserver.ExtractBinarySection(io.NewSectionReader(reader, 0, size), section)
 		literal := response.WriteBinarySection(section, int64(len(content)))
 		if _, err := literal.Write(content); err != nil {
@@ -453,6 +500,9 @@ func (s *Session) fetchMessage(writer *imapserver.FetchWriter, message domain.Ar
 		}
 	}
 	for _, section := range options.BinarySectionSize {
+		if size > maxFetchExtractBytes {
+			return limitError("FETCH binary section exceeds limit")
+		}
 		sectionSize := imapserver.ExtractBinarySectionSize(io.NewSectionReader(reader, 0, size), section)
 		response.WriteBinarySectionSize(section, sectionSize)
 	}
@@ -482,7 +532,15 @@ func (s *Session) writeBodySection(response *imapserver.FetchResponseWriter, rea
 		closeErr := literal.Close()
 		return errors.Join(writeErr, closeErr)
 	}
-	content := imapserver.ExtractBodySection(reader, section)
+	extractReader := reader
+	if size > maxFetchExtractBytes {
+		if section.Specifier == imap.PartSpecifierHeader && len(section.Part) == 0 {
+			extractReader = io.NewSectionReader(reader, 0, min(size, maxHeaderBytes))
+		} else {
+			return limitError("FETCH body section exceeds limit")
+		}
+	}
+	content := imapserver.ExtractBodySection(extractReader, section)
 	literal := response.WriteBodySection(section, int64(len(content)))
 	if _, err := literal.Write(content); err != nil {
 		_ = literal.Close()
@@ -556,23 +614,32 @@ func (s *Session) Search(kind imapserver.NumKind, criteria *imap.SearchCriteria,
 
 // Check even unreachable branches and searches on empty mailboxes.
 func checkSearchCriteria(criteria *imap.SearchCriteria, depth int) error {
+	nodes := 0
+	return checkSearchCriteriaNodes(criteria, depth, &nodes)
+}
+
+func checkSearchCriteriaNodes(criteria *imap.SearchCriteria, depth int, nodes *int) error {
 	if criteria == nil {
 		return nil
 	}
 	if depth > maxSearchDepth {
 		return limitError("SEARCH nesting limit exceeded")
 	}
+	*nodes++
+	if *nodes > maxSearchNodes {
+		return limitError("SEARCH criteria limit exceeded")
+	}
 	if criteria.ModSeq != nil {
 		return &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeCannot, Text: "MODSEQ is not supported"}
 	}
 	for i := range criteria.Not {
-		if err := checkSearchCriteria(&criteria.Not[i], depth+1); err != nil {
+		if err := checkSearchCriteriaNodes(&criteria.Not[i], depth+1, nodes); err != nil {
 			return err
 		}
 	}
 	for i := range criteria.Or {
 		for j := range criteria.Or[i] {
-			if err := checkSearchCriteria(&criteria.Or[i][j], depth+1); err != nil {
+			if err := checkSearchCriteriaNodes(&criteria.Or[i][j], depth+1, nodes); err != nil {
 				return err
 			}
 		}
@@ -581,6 +648,9 @@ func checkSearchCriteria(criteria *imap.SearchCriteria, depth int) error {
 }
 
 func (s *Session) messageMatches(content *searchContent, sequence uint32, criteria *imap.SearchCriteria) (bool, error) {
+	if err := s.ctx.Err(); err != nil {
+		return false, err
+	}
 	if criteria == nil {
 		return true, nil
 	}
@@ -754,13 +824,21 @@ func (c *searchContent) readHeader() error {
 	return nil
 }
 
+func newMIMEWordDecoder() mime.WordDecoder {
+	return mime.WordDecoder{
+		CharsetReader: func(label string, input io.Reader) (io.Reader, error) {
+			return charset.NewReaderLabel(label, input)
+		},
+	}
+}
+
 func (c *searchContent) matchHeader(field imap.SearchCriteriaHeaderField) bool {
 	needle := strings.ToLower(field.Value)
 	if c.file == nil {
 		value := messageHeaderValue(c.message, field.Key)
 		return value != "" && strings.Contains(strings.ToLower(value), needle)
 	}
-	var decoder mime.WordDecoder
+	decoder := newMIMEWordDecoder()
 	for _, value := range c.header.Values(field.Key) {
 		if strings.Contains(strings.ToLower(value), needle) {
 			return true
@@ -776,23 +854,201 @@ func (c *searchContent) contains(offset int64, pattern string) (bool, error) {
 	if c.file == nil || offset < 0 {
 		return false, nil
 	}
-	return readerContainsFold(io.NewSectionReader(c, offset, c.message.ContentBytes-offset), pattern)
+	if pattern == "" {
+		return true, nil
+	}
+	matched, err := readerContainsFoldContext(
+		c.session.ctx,
+		io.NewSectionReader(c, offset, c.message.ContentBytes-offset),
+		pattern,
+	)
+	if err != nil || matched {
+		return matched, err
+	}
+	return c.containsDecodedMIME(offset, pattern)
+}
+
+func (c *searchContent) containsDecodedMIME(offset int64, pattern string) (bool, error) {
+	if c.file == nil || *c.remaining <= 0 {
+		return false, nil
+	}
+	if err := c.readHeader(); err != nil {
+		return false, err
+	}
+	if c.bodyOffset < 0 {
+		return false, nil
+	}
+	if offset == 0 {
+		needle := strings.ToLower(pattern)
+		decoder := newMIMEWordDecoder()
+		for _, values := range c.header {
+			for _, value := range values {
+				if decoded, err := decoder.DecodeHeader(value); err == nil && strings.Contains(strings.ToLower(decoded), needle) {
+					return true, nil
+				}
+			}
+		}
+	}
+	ct := c.header.Get("Content-Type")
+	cte := strings.ToLower(strings.TrimSpace(c.header.Get("Content-Transfer-Encoding")))
+	mediaType, params, _ := mime.ParseMediaType(ct)
+	isMultipart := strings.HasPrefix(strings.ToLower(mediaType), "multipart/") && params["boundary"] != ""
+	needsDecode := isMultipart ||
+		cte == "base64" || cte == "quoted-printable" ||
+		(params["charset"] != "" && !strings.EqualFold(params["charset"], "utf-8") && !strings.EqualFold(params["charset"], "us-ascii"))
+	if !needsDecode {
+		return false, nil
+	}
+	decodeLimit := min(c.message.ContentBytes-c.bodyOffset, int64(maxSearchDecodeBytes))
+	if decodeLimit <= 0 {
+		return false, nil
+	}
+	// Enforce decode budget without consuming beyond remaining search bytes.
+	budget := min(decodeLimit, *c.remaining)
+	if budget <= 0 {
+		return false, nil
+	}
+	section := io.NewSectionReader(c, c.bodyOffset, budget)
+	partsVisited := 0
+	return c.matchDecodedPart(section, c.header, pattern, 0, &partsVisited, &budget)
+}
+
+func decodeTransferEncoding(r io.Reader, cte string) io.Reader {
+	switch strings.ToLower(strings.TrimSpace(cte)) {
+	case "base64":
+		return base64.NewDecoder(base64.StdEncoding, &stripWhitespaceReader{r: r})
+	case "quoted-printable":
+		return quotedprintable.NewReader(r)
+	default:
+		return r
+	}
+}
+
+type stripWhitespaceReader struct {
+	r io.Reader
+}
+
+func (s *stripWhitespaceReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	out := 0
+	for i := 0; i < n; i++ {
+		switch p[i] {
+		case '\r', '\n', ' ', '\t':
+			continue
+		default:
+			p[out] = p[i]
+			out++
+		}
+	}
+	if out == 0 && err == nil && n > 0 {
+		return s.Read(p)
+	}
+	return out, err
+}
+
+func (c *searchContent) matchDecodedPart(
+	body io.Reader,
+	header textproto.MIMEHeader,
+	pattern string,
+	depth int,
+	partsVisited *int,
+	decodeBudget *int64,
+) (bool, error) {
+	if err := c.session.ctx.Err(); err != nil {
+		return false, err
+	}
+	if depth > 8 || *partsVisited >= 64 || *decodeBudget <= 0 {
+		return false, nil
+	}
+	*partsVisited++
+	mediaType, params, err := mime.ParseMediaType(header.Get("Content-Type"))
+	if err != nil || mediaType == "" {
+		mediaType = "text/plain"
+		params = nil
+	}
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	decoded := decodeTransferEncoding(io.LimitReader(body, *decodeBudget), header.Get("Content-Transfer-Encoding"))
+	if strings.HasPrefix(mediaType, "multipart/") {
+		boundary := strings.TrimSpace(params["boundary"])
+		if boundary == "" {
+			return false, nil
+		}
+		mr := multipart.NewReader(decoded, boundary)
+		for *partsVisited < 64 && *decodeBudget > 0 {
+			if err := c.session.ctx.Err(); err != nil {
+				return false, err
+			}
+			part, nextErr := mr.NextRawPart()
+			if nextErr != nil {
+				var limit *imap.Error
+				if errors.As(nextErr, &limit) || c.session.ctx.Err() != nil {
+					return false, nextErr
+				}
+				return false, nil
+			}
+			partLimited := &budgetedReader{r: part, remaining: decodeBudget}
+			matched, matchErr := c.matchDecodedPart(partLimited, part.Header, pattern, depth+1, partsVisited, decodeBudget)
+			_ = part.Close()
+			if matchErr != nil || matched {
+				return matched, matchErr
+			}
+		}
+		return false, nil
+	}
+	if !strings.HasPrefix(mediaType, "text/") && mediaType != "message/rfc822" {
+		return false, nil
+	}
+	r := io.Reader(&budgetedReader{r: decoded, remaining: decodeBudget})
+	if cs := strings.TrimSpace(params["charset"]); cs != "" && !strings.EqualFold(cs, "utf-8") && !strings.EqualFold(cs, "us-ascii") {
+		if converted, csErr := charset.NewReaderLabel(cs, r); csErr == nil {
+			r = converted
+		}
+	}
+	matched, err := readerContainsFoldContext(c.session.ctx, r, pattern)
+	if err != nil {
+		var limit *imap.Error
+		if errors.As(err, &limit) || c.session.ctx.Err() != nil {
+			return false, err
+		}
+		// Ignore malformed base64/quoted-printable payloads during search fallback.
+		return false, nil
+	}
+	return matched, nil
+}
+
+type budgetedReader struct {
+	r         io.Reader
+	remaining *int64
+}
+
+func (b *budgetedReader) Read(p []byte) (int, error) {
+	if *b.remaining <= 0 {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > *b.remaining {
+		p = p[:*b.remaining]
+	}
+	n, err := b.r.Read(p)
+	*b.remaining -= int64(n)
+	return n, err
 }
 
 func (s *Session) Poll(writer *imapserver.UpdateWriter, _ bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.poll(writer)
+	return s.poll(writer, true)
 }
 
-func (s *Session) poll(writer *imapserver.UpdateWriter) error {
+func (s *Session) poll(writer *imapserver.UpdateWriter, triggerWake bool) error {
 	if !s.selected {
 		return nil
 	}
 	if err := s.refreshBinding(); err != nil {
 		return err
 	}
-	s.wakeMailbox()
+	if triggerWake {
+		s.wakeMailbox()
+	}
 	// Consumption alone doesn't advance UIDNEXT. Bound how often it triggers
 	// a snapshot read, even on busy connections.
 	_, hasFlags := s.repo.(publicMailboxRepository)
@@ -845,14 +1101,27 @@ func (s *Session) Idle(writer *imapserver.UpdateWriter, stop <-chan struct{}) er
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
 	var changes <-chan struct{}
+	var aliasScoped bool
 	subscribe := func() {
-		if s.selected && s.mailboxChanges != nil {
+		if !s.selected {
+			return
+		}
+		if s.aliasMailboxChanges != nil {
+			if ch, _ := s.aliasMailboxChanges(s.binding.Alias.ID); ch != nil {
+				changes = ch
+				aliasScoped = true
+				return
+			}
+		}
+		if s.mailboxChanges != nil {
 			changes, _ = s.mailboxChanges(s.binding.Account.ID)
+			aliasScoped = false
 		}
 	}
 	subscribe()
+	triggerWake := true
 	for {
-		if err := s.poll(writer); err != nil {
+		if err := s.poll(writer, triggerWake); err != nil {
 			// Returning alone leaves go-imap blocked on the client's DONE.
 			if s.transport != nil {
 				_ = s.transport.Close()
@@ -867,10 +1136,16 @@ func (s *Session) Idle(writer *imapserver.UpdateWriter, stop <-chan struct{}) er
 		case <-stop:
 			return nil
 		case <-ticker.C:
+			triggerWake = true
 			if changes == nil {
 				subscribe()
 			}
 		case _, open := <-changes:
+			// Account-level broadcasts fan out across all idling aliases under
+			// the same account; refresh binding and only read messages if this
+			// alias's UIDNEXT or flag window actually moved, without triggering
+			// a thundering-herd upstream demand sync for unaffected aliases.
+			triggerWake = aliasScoped
 			if !open {
 				previous := changes
 				subscribe()
@@ -1104,8 +1379,17 @@ func joinAddresses(addresses []domain.MailAddress) string {
 var searchReaders = sync.Pool{New: func() any { return bufio.NewReader(nil) }}
 
 func readerContainsFold(reader io.Reader, pattern string) (bool, error) {
+	return readerContainsFoldContext(context.Background(), reader, pattern)
+}
+
+func readerContainsFoldContext(ctx context.Context, reader io.Reader, pattern string) (bool, error) {
 	if pattern == "" {
 		return true, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 	}
 	// KMP carries only the matched prefix across reads, including split UTF-8.
 	needle := []rune(strings.ToLower(pattern))
@@ -1129,7 +1413,14 @@ func readerContainsFold(reader io.Reader, pattern string) (bool, error) {
 		searchReaders.Put(buffer)
 	}()
 	matched := 0
+	readCount := 0
 	for {
+		if ctx != nil && readCount&0xff == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		readCount++
 		r, _, err := buffer.ReadRune()
 		if err == io.EOF {
 			return false, nil

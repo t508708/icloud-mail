@@ -27,7 +27,9 @@ type archiveTestConn struct {
 
 func (c *archiveTestConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unsupported") }
 func (c *archiveTestConn) Close() error                        { return nil }
-func (c *archiveTestConn) Begin() (driver.Tx, error)           { return &archiveTestTx{commitFn: c.commitFn}, nil }
+func (c *archiveTestConn) Begin() (driver.Tx, error) {
+	return &archiveTestTx{commitFn: c.commitFn}, nil
+}
 func (c *archiveTestConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 	return &archiveTestTx{commitFn: c.commitFn}, nil
 }
@@ -1725,6 +1727,8 @@ func TestEnforceMailArchiveLimitConcurrentPolicyChange(t *testing.T) {
 								return &stubRows{cols: []string{"v", "p", "b", "s"}, data: [][]driver.Value{{int64(1), rel1, itemSizeBytes, "sha1"}}}, nil
 							}
 							return &stubRows{cols: []string{"v", "p", "b", "s"}, data: [][]driver.Value{{int64(1), rel2, itemSizeBytes, "sha2"}}}, nil
+						case strings.Contains(query, "SELECT account_id,content_version FROM archive_file_gc_intents"):
+							return &stubRows{cols: []string{"account_id", "content_version"}, data: [][]driver.Value{{int64(1), int64(1)}}}, nil
 						case strings.Contains(query, "SELECT (SELECT COUNT(*) FROM archived_messages WHERE content_path="):
 							return &stubRows{cols: []string{"refs"}, data: [][]driver.Value{{int64(0)}}}, nil
 						case strings.Contains(query, "SELECT account_id FROM archived_messages WHERE id ="):
@@ -1867,6 +1871,10 @@ func TestEnforceMailArchiveLimitConcurrentPolicyChange(t *testing.T) {
 							{int64(20), int64(0), rel2, itemSizeBytes, int64(1), int64(0), "usha2", int64(0), int64(0)},
 						},
 					}, nil
+				case strings.Contains(query, "SELECT account_id,content_version FROM archive_file_gc_intents"):
+					return &stubRows{cols: []string{"account_id", "content_version"}, data: [][]driver.Value{{int64(0), int64(0)}}}, nil
+				case strings.Contains(query, "SELECT (SELECT COUNT(*) FROM archived_messages WHERE content_path="):
+					return &stubRows{cols: []string{"refs"}, data: [][]driver.Value{{int64(0)}}}, nil
 				default:
 					return &stubRows{}, nil
 				}
@@ -2003,6 +2011,8 @@ func TestEnforceMailArchiveLimitConcurrentPolicyChange(t *testing.T) {
 								return &stubRows{cols: []string{"v", "p", "b", "s"}, data: [][]driver.Value{{int64(1), rel1, itemSizeBytes, "sha1"}}}, nil
 							}
 							return &stubRows{cols: []string{"v", "p", "b", "s"}, data: [][]driver.Value{{int64(1), rel2, itemSizeBytes, "sha2"}}}, nil
+						case strings.Contains(query, "SELECT account_id,content_version FROM archive_file_gc_intents"):
+							return &stubRows{cols: []string{"account_id", "content_version"}, data: [][]driver.Value{{int64(1), int64(1)}}}, nil
 						case strings.Contains(query, "SELECT (SELECT COUNT(*) FROM archived_messages WHERE content_path="):
 							return &stubRows{cols: []string{"refs"}, data: [][]driver.Value{{int64(0)}}}, nil
 						case strings.Contains(query, "SELECT account_id FROM archived_messages WHERE id ="):

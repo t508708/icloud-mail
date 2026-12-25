@@ -43,7 +43,7 @@ export {
 
 export function buildSandboxedEmailSrcdoc(safeHtml, allowRemoteImages = false, lang = "zh-CN") {
   const htmlLang = normalizeWebmailLocale(lang) === "en-US" ? "en-US" : "zh-CN";
-  const imgSrc = allowRemoteImages ? "https: http: data: cid:" : "data: cid:";
+  const imgSrc = allowRemoteImages ? "https: data: cid:" : "data: cid:";
   const csp = `default-src 'none'; img-src ${imgSrc}; style-src 'self'; media-src 'none'; font-src 'none'; connect-src 'none'; form-action 'none'`;
   const cleanedHtml = stripEmailInlineStyles(safeHtml);
   return `<!doctype html><html lang="${htmlLang}"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><link rel="stylesheet" href="/inbox/assets/webmail-mail.css"></head><body>${cleanedHtml}</body></html>`;

@@ -60,6 +60,38 @@ func TestLoadStrictSecretPermsAndDBMaxOpenConns(t *testing.T) {
 	}
 }
 
+func TestSecretPermissionsRejectSymlinksWithoutChangingTarget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix file permissions")
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+	target := filepath.Join(dir, "target")
+	link := filepath.Join(dir, "master.key")
+	if err := os.WriteFile(target, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{MasterKeyFile: link, StrictSecretPerms: true}
+	if issues := AuditSecretFilePermissions(cfg); len(issues) != 1 || issues[0].Path != link || !strings.Contains(issues[0].Message, "symbolic link") {
+		t.Fatalf("audit: %+v", issues)
+	}
+	for _, readOnly := range []bool{false, true} {
+		issues, err := EnforceSecretFilePermissions(cfg, readOnly, slog.New(slog.DiscardHandler))
+		if err == nil || len(issues) != 1 || issues[0].Path != link {
+			t.Fatalf("readOnly=%v issues=%+v err=%v", readOnly, issues, err)
+		}
+	}
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0644 {
+		t.Fatalf("symlink target changed: %v, %v", info, err)
+	}
+}
+
 func TestEnforceSecretFilePermissions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("permission mode bits are skipped on windows")
@@ -153,12 +185,13 @@ func TestAuditSecurityConfigWarnings(t *testing.T) {
 		GinMode:               "release",
 		CookieSecure:          false,
 		AllowRawAPIKeyInQuery: true,
+		TrustedProxies:        []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"},
 	}
 	warnings := AuditSecurityConfigWarnings(releaseUnsafe)
-	if len(warnings) != 2 {
-		t.Fatalf("expected 2 release warnings, got %d: %+v", len(warnings), warnings)
+	if len(warnings) != 3 {
+		t.Fatalf("expected 3 release warnings, got %d: %+v", len(warnings), warnings)
 	}
-	if warnings[0].Code != "release_cookie_insecure" || warnings[1].Code != "release_raw_api_key_in_query" {
+	if warnings[0].Code != "release_cookie_insecure" || warnings[1].Code != "release_raw_api_key_in_query" || warnings[2].Code != "release_broad_trusted_proxies" {
 		t.Fatalf("unexpected warning codes: %+v", warnings)
 	}
 
@@ -166,6 +199,7 @@ func TestAuditSecurityConfigWarnings(t *testing.T) {
 		GinMode:               "release",
 		CookieSecure:          true,
 		AllowRawAPIKeyInQuery: false,
+		TrustedProxies:        []string{"127.0.0.1", "::1"},
 	}
 	if got := AuditSecurityConfigWarnings(releaseSafe); len(got) != 0 {
 		t.Fatalf("expected 0 warnings for safe release config, got %+v", got)
@@ -175,6 +209,7 @@ func TestAuditSecurityConfigWarnings(t *testing.T) {
 		GinMode:               "debug",
 		CookieSecure:          false,
 		AllowRawAPIKeyInQuery: true,
+		TrustedProxies:        []string{"10.0.0.0/8"},
 	}
 	if got := AuditSecurityConfigWarnings(debugUnsafe); len(got) != 0 {
 		t.Fatalf("expected 0 warnings in debug mode, got %+v", got)

@@ -93,9 +93,7 @@ export function enrichNormalizedSlaSummary(normalizedSummary, rawPayload = {}) {
     root?.active_accounts ??
       root?.activeAccounts ??
       root?.monitored_accounts ??
-      root?.monitoredAccounts ??
-      base?.total_accounts ??
-      base?.state_counts?.total,
+      root?.monitoredAccounts,
   );
   const rootSampleBasis = String(
     root?.sample_basis ?? root?.sampleBasis ?? base?.sample_basis ?? "",
@@ -117,8 +115,7 @@ export function enrichNormalizedSlaSummary(normalizedSummary, rawPayload = {}) {
         raw24?.monitored_accounts ??
         raw24?.monitoredAccounts ??
         win24Base?.active_accounts ??
-        win24Base?.evaluated_accounts ??
-        rootActiveAccounts,
+        win24Base?.evaluated_accounts,
     ),
     heartbeat_samples: toNonNegInt(
       raw24?.heartbeat_samples ?? raw24?.heartbeatSamples ?? raw24?.probe_samples ?? win24Base?.heartbeat_samples,
@@ -130,7 +127,7 @@ export function enrichNormalizedSlaSummary(normalizedSummary, rawPayload = {}) {
         raw24?.evaluationBasis ??
         win24Base?.sample_basis ??
         win24Base?.evaluation_basis ??
-        rootSampleBasis,
+        "",
     ).trim(),
     sample_basis_zh: String(
       raw24?.sample_basis_zh ?? raw24?.sampleBasisZh ?? win24Base?.sample_basis_zh ?? "",
@@ -153,8 +150,7 @@ export function enrichNormalizedSlaSummary(normalizedSummary, rawPayload = {}) {
         raw7d?.monitored_accounts ??
         raw7d?.monitoredAccounts ??
         win7dBase?.active_accounts ??
-        win7dBase?.evaluated_accounts ??
-        rootActiveAccounts,
+        win7dBase?.evaluated_accounts,
     ),
     heartbeat_samples: toNonNegInt(
       raw7d?.heartbeat_samples ?? raw7d?.heartbeatSamples ?? raw7d?.probe_samples ?? win7dBase?.heartbeat_samples,
@@ -166,7 +162,7 @@ export function enrichNormalizedSlaSummary(normalizedSummary, rawPayload = {}) {
         raw7d?.evaluationBasis ??
         win7dBase?.sample_basis ??
         win7dBase?.evaluation_basis ??
-        rootSampleBasis,
+        "",
     ).trim(),
     sample_basis_zh: String(
       raw7d?.sample_basis_zh ?? raw7d?.sampleBasisZh ?? win7dBase?.sample_basis_zh ?? "",
@@ -208,15 +204,8 @@ export function resolveSlaWindowDisplay(summary, winKey = "24h") {
       win?.sampleCount ??
       (winKey === "24h"
         ? root?.sample_count_24h ?? root?.delivery_samples_24h
-        : root?.sample_count_7d ?? root?.delivery_samples_7d) ??
-      root?.delivery_samples,
+        : root?.sample_count_7d ?? root?.delivery_samples_7d),
   );
-
-  const stateSum =
-    toNonNegInt(root?.state_counts?.healthy ?? root?.healthy) +
-    toNonNegInt(root?.state_counts?.quarantined ?? root?.quarantined) +
-    toNonNegInt(root?.state_counts?.probing ?? root?.probing) +
-    toNonNegInt(root?.state_counts?.manual_required ?? root?.manual_required);
 
   const activeAccounts = toNonNegInt(
     win?.active_accounts ??
@@ -225,13 +214,9 @@ export function resolveSlaWindowDisplay(summary, winKey = "24h") {
       win?.evaluatedAccounts ??
       win?.monitored_accounts ??
       win?.monitoredAccounts ??
-      root?.active_accounts ??
-      root?.activeAccounts ??
-      root?.monitored_accounts ??
-      root?.monitoredAccounts ??
-      root?.state_counts?.total ??
-      root?.total_accounts ??
-      (Array.isArray(root?.items) && root.items.length > 0 ? root.items.length : stateSum),
+      (winKey === "24h"
+        ? root?.active_accounts_24h ?? root?.evaluated_accounts_24h
+        : root?.active_accounts_7d ?? root?.evaluated_accounts_7d),
   );
 
   const probeOrHeartbeatSamples = toNonNegInt(
@@ -239,7 +224,9 @@ export function resolveSlaWindowDisplay(summary, winKey = "24h") {
       win?.heartbeatSamples ??
       win?.probe_samples ??
       win?.completed_probes ??
-      root?.heartbeat_samples,
+      (winKey === "24h"
+        ? root?.heartbeat_samples_24h ?? root?.probe_samples_24h
+        : root?.heartbeat_samples_7d ?? root?.probe_samples_7d),
   );
 
   const sampleBasis = String(
@@ -247,16 +234,14 @@ export function resolveSlaWindowDisplay(summary, winKey = "24h") {
       win?.sampleBasis ??
       win?.evaluation_basis ??
       win?.evaluationBasis ??
-      root?.sample_basis ??
-      root?.sampleBasis ??
       "",
   ).trim();
 
   const sampleBasisZh = String(
-    win?.sample_basis_zh ?? win?.sampleBasisZh ?? root?.sample_basis_zh ?? root?.sampleBasisZh ?? "",
+    win?.sample_basis_zh ?? win?.sampleBasisZh ?? "",
   ).trim();
   const sampleBasisEn = String(
-    win?.sample_basis_en ?? win?.sampleBasisEn ?? root?.sample_basis_en ?? root?.sampleBasisEn ?? "",
+    win?.sample_basis_en ?? win?.sampleBasisEn ?? "",
   ).trim();
   const localizedBasis = english ? sampleBasisEn : (sampleBasisZh || sampleBasisEn);
 
@@ -265,12 +250,10 @@ export function resolveSlaWindowDisplay(summary, winKey = "24h") {
     win?.availabilityPct ??
     (winKey === "24h"
       ? root?.availability_24h_pct ?? root?.availability_pct_24h ?? root?.availability24hPct
-      : root?.availability_7d_pct ?? root?.availability_pct_7d ?? root?.availability7dPct) ??
-    root?.availability_pct ??
-    root?.availabilityPct;
+      : root?.availability_7d_pct ?? root?.availability_pct_7d ?? root?.availability7dPct);
 
   const pct = toFinitePctOrNull(rawPct);
-  const explicitlyEmpty = root?.has_data === false;
+  const explicitlyEmpty = root?.has_data === false || win?.has_data === false;
 
   if (!explicitlyEmpty && deliverySamples > 0 && pct !== null) {
     return {
@@ -293,11 +276,7 @@ export function resolveSlaWindowDisplay(summary, winKey = "24h") {
   const hasOnlineBasis =
     !explicitlyEmpty &&
     pct !== null &&
-    (activeAccounts > 0 ||
-      probeOrHeartbeatSamples > 0 ||
-      Boolean(sampleBasis) ||
-      Boolean(sampleBasisZh || sampleBasisEn) ||
-      pct > 0);
+    (activeAccounts > 0 || probeOrHeartbeatSamples > 0);
 
   if (hasOnlineBasis) {
     const noLatencyNote =

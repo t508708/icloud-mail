@@ -119,6 +119,13 @@ func fetchArchiveCandidateHeaders(
 	}
 	seen := make(map[uint32]struct{}, len(uids))
 	var candidates []archiveCandidate
+	type pendingTruncated struct {
+		uid          uint32
+		internalDate time.Time
+		rawSize      int64
+		upstreamSeen bool
+	}
+	var truncatedList []pendingTruncated
 	for message := command.Next(); message != nil; message = command.Next() {
 		var candidate archiveCandidate
 		var header []byte
@@ -166,54 +173,162 @@ func fetchArchiveCandidateHeaders(
 			return nil, fmt.Errorf("fetch candidate headers returned duplicate UID %d", candidate.uid)
 		}
 		seen[candidate.uid] = struct{}{}
-		if headerTruncated || len(header) == 0 {
+		if headerTruncated {
+			truncatedList = append(truncatedList, pendingTruncated{
+				uid:          candidate.uid,
+				internalDate: candidate.internalDate,
+				rawSize:      candidate.rawSize,
+				upstreamSeen: candidate.upstreamSeen,
+			})
 			continue
 		}
-		parsedHeader, err := stdmail.ReadMessage(bytes.NewReader(header))
+		matchedCandidate, include, err := classifyCandidateFromHeader(candidate, header, aliases, account, settings)
 		if err != nil {
-			continue
+			return nil, err
 		}
-		candidate.aliasIDs, _ = classifyArchiveRecipientAliases(parsedHeader.Header, aliases, account, settings.allowWeakRecipientHeaders)
-		if len(candidate.aliasIDs) == 0 && settings.targetAliasID > 0 &&
-			matchesDirectICloudTargetFallback(parsedHeader.Header, aliases, account, settings.targetAliasID) {
-			candidate.aliasIDs = []int64{settings.targetAliasID}
+		if include {
+			candidates = append(candidates, matchedCandidate)
 		}
-		if settings.targetAliasID > 0 {
-			matched := false
-			for _, aliasID := range candidate.aliasIDs {
-				if aliasID == settings.targetAliasID {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-			// Classify with the complete recipient context, but route and fetch
-			// bodies only for the requested alias's publication.
-			candidate.aliasIDs = []int64{settings.targetAliasID}
-		}
-		if len(candidate.aliasIDs) == 0 {
-			continue
-		}
-		candidate.parsed, err = parseMIMEMessageWithOptions(
-			header,
-			defaultMIMELimits(0, defaultMetadataResultBytes),
-			true,
-		)
-		if err != nil {
-			continue
-		}
-		if candidate.internalDate.IsZero() {
-			candidate.internalDate = time.Now().UTC()
-		}
-		candidates = append(candidates, candidate)
 	}
 	if err := command.Close(); err != nil {
 		return nil, fmt.Errorf("fetch candidate headers: %w", err)
 	}
+	if len(seen) != len(requested) {
+		return nil, fmt.Errorf("fetch candidate headers omitted %d requested UID(s)", len(requested)-len(seen))
+	}
+	for _, item := range truncatedList {
+		narrowHeader, narrowErr := fetchMinimalCandidateHeader(client, item.uid, settings.maxHeaderBytes)
+		if narrowErr != nil || len(narrowHeader) == 0 {
+			return nil, fmt.Errorf("candidate header for UID %d exceeded limit (%d bytes)", item.uid, settings.maxHeaderBytes)
+		}
+		candidate := archiveCandidate{
+			uid:          item.uid,
+			internalDate: item.internalDate,
+			rawSize:      item.rawSize,
+			upstreamSeen: item.upstreamSeen,
+		}
+		matchedCandidate, include, err := classifyCandidateFromHeader(candidate, narrowHeader, aliases, account, settings)
+		if err != nil {
+			return nil, err
+		}
+		if include {
+			candidates = append(candidates, matchedCandidate)
+		}
+	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].uid < candidates[j].uid })
 	return candidates, nil
+}
+
+func classifyCandidateFromHeader(
+	candidate archiveCandidate,
+	header []byte,
+	aliases map[string][]int64,
+	account domain.Account,
+	settings fetchSettings,
+) (archiveCandidate, bool, error) {
+	if len(header) == 0 {
+		return archiveCandidate{}, false, fmt.Errorf("candidate header for UID %d is empty", candidate.uid)
+	}
+	parsedHeader, err := stdmail.ReadMessage(bytes.NewReader(header))
+	if err != nil {
+		return archiveCandidate{}, false, fmt.Errorf("parse candidate header for UID %d: %w", candidate.uid, err)
+	}
+	trustedHeader := trustedDeliveryHeader(header, parsedHeader.Header)
+	var determinate bool
+	candidate.aliasIDs, determinate = classifyArchiveRecipientAliases(trustedHeader, aliases, account, settings.allowWeakRecipientHeaders)
+	if !determinate {
+		return archiveCandidate{}, false, fmt.Errorf("indeterminate recipient headers for UID %d", candidate.uid)
+	}
+	if len(candidate.aliasIDs) == 0 && settings.targetAliasID > 0 &&
+		matchesDirectICloudTargetFallback(trustedHeader, aliases, account, settings.targetAliasID) {
+		candidate.aliasIDs = []int64{settings.targetAliasID}
+	}
+	if settings.targetAliasID > 0 {
+		matched := false
+		for _, aliasID := range candidate.aliasIDs {
+			if aliasID == settings.targetAliasID {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return archiveCandidate{}, false, nil
+		}
+		// Classify with the complete recipient context, but route and fetch
+		// bodies only for the requested alias's publication.
+		candidate.aliasIDs = []int64{settings.targetAliasID}
+	}
+	if len(candidate.aliasIDs) == 0 {
+		return archiveCandidate{}, false, nil
+	}
+	candidate.parsed, err = parseMIMEMessageWithOptions(
+		header,
+		defaultMIMELimits(0, defaultMetadataResultBytes),
+		true,
+	)
+	if err != nil {
+		return archiveCandidate{}, false, fmt.Errorf("parse candidate metadata for UID %d: %w", candidate.uid, err)
+	}
+	if candidate.internalDate.IsZero() {
+		candidate.internalDate = time.Now().UTC()
+	}
+	return candidate, true, nil
+}
+
+// fetchMinimalCandidateHeader retries a single UID whose full recipient header
+// selection exceeded maxHeaderBytes (for example due to a massive Cc list),
+// requesting only the compact delivery/routing headers needed to classify it.
+func fetchMinimalCandidateHeader(client *imapclientv2.Client, uid uint32, maxBytes int) ([]byte, error) {
+	narrowLimit := max(maxBytes, 256<<10)
+	fields := []string{
+		"Received",
+		icloudHMEHeaderField,
+		"Delivered-To",
+		"X-Original-To",
+		"Original-Recipient",
+		"Envelope-To",
+		"X-Forwarded-To",
+		"To",
+		"From",
+		"Subject",
+		"Date",
+		"Message-ID",
+	}
+	section := &imapv2.FetchItemBodySection{
+		Specifier:    imapv2.PartSpecifierHeader,
+		HeaderFields: uniqueHeaderFields(fields),
+		Partial:      &imapv2.SectionPartial{Offset: 0, Size: int64(narrowLimit) + 1},
+		Peek:         true,
+	}
+	set := imapv2.UIDSet{}
+	set.AddNum(imapv2.UID(uid))
+	command := client.Fetch(set, &imapv2.FetchOptions{
+		UID:         true,
+		BodySection: []*imapv2.FetchItemBodySection{section},
+	})
+	defer command.Close()
+	var header []byte
+	for message := command.Next(); message != nil; message = command.Next() {
+		for item := message.Next(); item != nil; item = message.Next() {
+			if bodyItem, ok := item.(imapclientv2.FetchItemDataBodySection); ok && bodyItem.Literal != nil {
+				raw, err := io.ReadAll(io.LimitReader(bodyItem.Literal, int64(narrowLimit)+1))
+				if err != nil {
+					return nil, err
+				}
+				if _, err := io.Copy(io.Discard, bodyItem.Literal); err != nil {
+					return nil, err
+				}
+				if len(raw) > narrowLimit {
+					return nil, errors.New("minimal candidate header still exceeded limit")
+				}
+				header = raw
+			}
+		}
+	}
+	if err := command.Close(); err != nil {
+		return nil, err
+	}
+	return header, nil
 }
 
 func classifyArchiveRecipientAliases(
@@ -615,7 +730,7 @@ func applyParsedArchiveResult(archived *domain.ArchivedMessage, parsed parsedMes
 	if strings.Contains(subject, "=?") {
 		subject = ""
 	}
-	archived.OTP = ExtractOTP(subject, parsed.textBody, "")
+	archived.OTP = ExtractOTP(subject, parsed.textBody, parsed.htmlBody)
 	return nil
 }
 

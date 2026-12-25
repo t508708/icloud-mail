@@ -15,7 +15,7 @@ func adminResourceAccountPolicy(method, suffix string) adminResourcePolicy {
 		case "":
 			return adminResourcePolicy{permissions: []string{adminPermissionView, adminPermissionManageKeys}}
 		case "/auto-login", "/aliases/auto-create/keys":
-			return adminResourcePolicy{permissions: []string{adminPermissionView, adminPermissionManageKeys}}
+			return adminResourcePolicy{permissions: []string{adminPermissionView, adminPermissionManageAccount}, anyPermission: true}
 		case "/apple-native-auth", "/apple-account-auth", "/family", "/aliases/creation-job", "/apple-device/devices", "/apple-native-auth/circle/:circle_id", "/readiness", "/doctor", "/hme-connection", "/onboard", "/challenges", "/challenges/:challenge_id":
 			return adminPolicy(adminPermissionView)
 		case "/family/invitations":

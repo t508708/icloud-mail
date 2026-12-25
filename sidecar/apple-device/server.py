@@ -14,6 +14,7 @@ import os
 import pathlib
 import re
 import select
+import selectors
 import shutil
 import signal
 import socket
@@ -30,8 +31,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from bridge import (
     EXPECTED_CONTENT_HASH,
     EXPECTED_LINUX_SHA256,
+    atomic_write_bytes,
     device_hardware_uuids,
     expected_linux_sha256,
+    fsync_directory,
     hardware_profile_binding_tuple,
     merge_hardware_profile_overrides,
     normalize_hardware_profile,
@@ -93,6 +96,168 @@ ACCOUNT_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 MIN_TOKEN_LENGTH = 16
 NAC_TIMEOUT_SECONDS = max(3.0, float(os.environ.get("SIDECAR_NAC_TIMEOUT_SECONDS", "38")))
 NAC_MAX_CONCURRENCY = max(1, min(64, int(os.environ.get("SIDECAR_NAC_MAX_CONCURRENCY", "4"))))
+
+_REAL_SUBPROCESS_RUN = subprocess.run
+MAX_SUBPROCESS_STDOUT_BYTES = 1024 * 1024  # 1 MiB cap for short-lived helper stdout
+MAX_SUBPROCESS_STDERR_BYTES = 256 * 1024   # 256 KiB cap for short-lived helper stderr
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    _wait_proc_exit(proc)
+
+
+def _run_bounded_subprocess(
+    cmd: list[str],
+    *,
+    input_text: str,
+    env: dict[str, str],
+    timeout: float,
+    max_stdout_bytes: int = MAX_SUBPROCESS_STDOUT_BYTES,
+    max_stderr_bytes: int = MAX_SUBPROCESS_STDERR_BYTES,
+) -> subprocess.CompletedProcess:
+    """Run a short-lived subprocess in its own process group with bounded stdout/stderr caps."""
+    if subprocess.run is not _REAL_SUBPROCESS_RUN:
+        return subprocess.run(
+            cmd,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=timeout,
+        )
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        start_new_session=True,
+        close_fds=True,
+    )
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    in_bytes = memoryview(input_text.encode("utf-8"))
+    in_offset = 0
+    out_buf = bytearray()
+    err_buf = bytearray()
+    sel = selectors.DefaultSelector()
+    try:
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        os.set_blocking(proc.stdin.fileno(), False)
+        os.set_blocking(proc.stdout.fileno(), False)
+        os.set_blocking(proc.stderr.fileno(), False)
+        if len(in_bytes) > 0:
+            sel.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
+        else:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+        sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_process_group(proc)
+                raise subprocess.TimeoutExpired(
+                    cmd,
+                    timeout,
+                    output=out_buf.decode("utf-8", errors="replace"),
+                    stderr=err_buf.decode("utf-8", errors="replace"),
+                )
+            events = sel.select(timeout=min(0.25, remaining))
+            if not events:
+                continue
+            for key, _mask in events:
+                tag = key.data
+                fobj = key.fileobj
+                if tag == "stdin":
+                    try:
+                        written = os.write(fobj.fileno(), in_bytes[in_offset:])
+                        in_offset += written
+                        if in_offset >= len(in_bytes):
+                            sel.unregister(fobj)
+                            fobj.close()
+                    except BlockingIOError:
+                        continue
+                    except (BrokenPipeError, OSError):
+                        try:
+                            sel.unregister(fobj)
+                        except Exception:
+                            pass
+                        try:
+                            fobj.close()
+                        except Exception:
+                            pass
+                else:
+                    try:
+                        chunk = os.read(fobj.fileno(), 8192)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        sel.unregister(fobj)
+                        try:
+                            fobj.close()
+                        except Exception:
+                            pass
+                        continue
+                    if tag == "stdout":
+                        out_buf.extend(chunk)
+                        if len(out_buf) > max_stdout_bytes:
+                            _kill_process_group(proc)
+                            raise RuntimeError("subprocess stdout exceeded safety limit")
+                    else:
+                        err_buf.extend(chunk)
+                        if len(err_buf) > max_stderr_bytes:
+                            _kill_process_group(proc)
+                            raise RuntimeError("subprocess stderr exceeded safety limit")
+
+        rem_wait = max(0.05, deadline - time.monotonic())
+        try:
+            rc = proc.wait(timeout=rem_wait)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            raise subprocess.TimeoutExpired(
+                cmd,
+                timeout,
+                output=out_buf.decode("utf-8", errors="replace"),
+                stderr=err_buf.decode("utf-8", errors="replace"),
+            )
+        return subprocess.CompletedProcess(
+            cmd,
+            rc,
+            stdout=out_buf.decode("utf-8", errors="replace"),
+            stderr=err_buf.decode("utf-8", errors="replace"),
+        )
+    except BaseException:
+        if proc.poll() is None:
+            _kill_process_group(proc)
+        raise
+    finally:
+        try:
+            sel.close()
+        except Exception:
+            pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                if stream:
+                    stream.close()
+            except Exception:
+                pass
+
 
 _NAC_SEM = threading.BoundedSemaphore(NAC_MAX_CONCURRENCY)
 _NAC_LOCKS_GUARD = threading.Lock()
@@ -528,8 +693,31 @@ def generate_account_nac(
                     except StoreBusyError as exc:
                         raise PoolBusyError(str(exc)) from exc
                 effective_proxy = bridge_lease.proxy_url if bridge_lease is not None else ""
+                if (
+                    effective_proxy
+                    and not _is_loopback_proxy_url(effective_proxy)
+                    and not _proxy_target_addresses(effective_proxy)
+                ):
+                    if bridge_lease is not None:
+                        bridge_lease.release()
+                        bridge_lease = None
+                    pool = bridge_pool or DEFAULT_SOCKS_BRIDGE_POOL
+                    try:
+                        bridge_lease = pool.acquire(
+                            raw_proxy,
+                            upstream_proxy_url=raw_upstream or None,
+                            force_bridge=True,
+                        )
+                    except StoreBusyError as exc:
+                        raise PoolBusyError(str(exc)) from exc
+                    effective_proxy = bridge_lease.proxy_url if bridge_lease is not None else ""
 
-                env = build_worker_env(with_fence=False, proxy_url=effective_proxy)
+                use_fence = bool(effective_proxy)
+                env = build_worker_env(
+                    with_fence=use_fence,
+                    proxy_url=effective_proxy,
+                    block_non_loopback=use_fence,
+                )
                 env["XDG_CACHE_HOME"] = os.environ.get("XDG_CACHE_HOME", "/app/sap-cache")
                 env["NAC_ACCOUNT_KEY"] = account_key
                 env["SIDECAR_NAC_MODE"] = effective_engine
@@ -550,10 +738,11 @@ def generate_account_nac(
                     "nac_mode": effective_engine,
                     "binary_path": nac_bin,
                 }
-                if effective_engine == "native" and xnu_lib:
-                    req_payload["xnu_lib_path"] = xnu_lib
                 if effective_proxy:
                     req_payload["proxy_url"] = effective_proxy
+                    req_payload["proxy_cache_key"] = hashlib.sha256(
+                        f"{raw_upstream}\x00{raw_proxy}".encode("utf-8")
+                    ).hexdigest()[:32]
                 if user_agent:
                     req_payload["user_agent"] = user_agent
                 if os_version:
@@ -576,12 +765,9 @@ def generate_account_nac(
 
                 run_timeout = max(1.0, run_timeout - (time.monotonic() - wait_start))
                 try:
-                    proc = subprocess.run(
+                    proc = _run_bounded_subprocess(
                         [str(exec_file)],
-                        input=payload_json,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
+                        input_text=payload_json,
                         env=env,
                         timeout=run_timeout,
                     )
@@ -676,6 +862,7 @@ def build_worker_env(
     block_non_loopback: bool = False,
     tunnel_5223_port: int = 0,
     tunnel_5223_v6_port: int = 0,
+    tunnel_5223_auth: str = "",
 ) -> dict[str, str]:
     """Build a strict allowlist environment for worker subprocesses (never leaks SIDECAR_TOKEN or sensitive NAC secrets)."""
     env = {
@@ -688,7 +875,9 @@ def build_worker_env(
     for passthrough_key in (
         "SIDECAR_LIBRARY_SHA256",
         "SIDECAR_UNICORN_LIBRARY_PATH",
+        "SIDECAR_UNICORN_LIBRARY_SHA256",
         "SIDECAR_NAC_XNU_LIB_PATH",
+        "SIDECAR_NAC_XNU_LIB_SHA256",
         "NAC_ALLOW_SHARED_HARDWARE_FALLBACK",
     ):
         val = os.environ.get(passthrough_key, "").strip()
@@ -709,6 +898,8 @@ def build_worker_env(
             env["SIDECAR_FENCE_TUNNEL_5223_PORT"] = str(v4_tunnel)
         if 1 <= v6_tunnel <= 65535:
             env["SIDECAR_FENCE_TUNNEL_5223_V6_PORT"] = str(v6_tunnel)
+        if tunnel_5223_auth and (1 <= v4_tunnel <= 65535 or 1 <= v6_tunnel <= 65535):
+            env["SIDECAR_FENCE_TUNNEL_5223_AUTH"] = tunnel_5223_auth
         if block_non_loopback or os.environ.get("SIDECAR_FENCE_BLOCK_NON_LOOPBACK", "").strip() == "1":
             env["SIDECAR_FENCE_BLOCK_NON_LOOPBACK"] = "1"
             allowed_proxy_addresses = _proxy_target_addresses(proxy_url)
@@ -733,6 +924,8 @@ def _readline_with_timeout(
     fd = stream.fileno()
     effective_deadline = deadline if deadline is not None else (time.monotonic() + timeout)
     buf = rx_buf if rx_buf is not None else bytearray()
+    poller = select.poll()
+    poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
 
     while True:
         nl = buf.find(b"\n")
@@ -751,8 +944,8 @@ def _readline_with_timeout(
         remaining = effective_deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(f"worker response timed out after {timeout:.1f}s")
-        ready, _, _ = select.select([fd], [], [], remaining)
-        if not ready:
+        timeout_ms = max(1, int(remaining * 1000))
+        if not poller.poll(timeout_ms):
             raise TimeoutError(f"worker response timed out after {timeout:.1f}s")
         chunk = os.read(fd, 4096)
         if not chunk:
@@ -860,6 +1053,8 @@ class ADIWorkerProcess:
     ):
         raw_proxy = str(init_payload.get("proxy_url") or "").strip()
         raw_upstream = str(init_payload.get("upstream_proxy_url") or "").strip()
+        if init_payload.get("require_proxy") and not raw_proxy and not raw_upstream:
+            raise ProxyRequiredError("proxy_required")
         user_agent = str(init_payload.get("user_agent") or "").strip()
         os_version = str(init_payload.get("os_version") or "").strip()
         pool = bridge_pool or DEFAULT_SOCKS_BRIDGE_POOL
@@ -869,11 +1064,24 @@ class ADIWorkerProcess:
             else None
         )
         effective_proxy = self._bridge_lease.proxy_url if self._bridge_lease is not None else ""
-        block_non_loopback = bool(
+        if (
             effective_proxy
-            and _is_loopback_proxy_url(effective_proxy)
-            and (init_payload.get("require_proxy") or (self._bridge_lease is not None and self._bridge_lease.bridged))
-        )
+            and not _is_loopback_proxy_url(effective_proxy)
+            and not _proxy_target_addresses(effective_proxy)
+        ):
+            if self._bridge_lease is not None:
+                self._bridge_lease.release()
+                self._bridge_lease = None
+            self._bridge_lease = pool.acquire(
+                raw_proxy,
+                upstream_proxy_url=raw_upstream or None,
+                force_bridge=True,
+            )
+            effective_proxy = self._bridge_lease.proxy_url if self._bridge_lease is not None else ""
+        # Enforce non-loopback egress blocking whenever ANY proxy (single-hop or bridged) is configured.
+        block_non_loopback = bool(effective_proxy)
+        self._close_lock = threading.Lock()
+        self._closed = False
 
         try:
             env = build_worker_env(
@@ -984,9 +1192,10 @@ class ADIWorkerProcess:
             raise WorkerTimeoutError(f"ADI op {op} timed out: deadline exceeded")
 
         self.seq += 1
+        req_id = self.seq
         self.last_used = time.monotonic()
         try:
-            self.proc.stdin.write((json.dumps({"id": self.seq, "op": op}, separators=(",", ":")) + "\n").encode("utf-8"))
+            self.proc.stdin.write((json.dumps({"id": req_id, "op": op}, separators=(",", ":")) + "\n").encode("utf-8"))
             self.proc.stdin.flush()
             line = _readline_with_timeout(
                 self.proc.stdout,
@@ -1004,11 +1213,19 @@ class ADIWorkerProcess:
         if not isinstance(resp, dict):
             self.close(force=True)
             raise RuntimeError("malformed RPC response")
+        resp_id = resp.get("id")
+        if type(resp_id) is not int or resp_id != req_id:
+            self.close(force=True)
+            raise RuntimeError(f"ADI response id mismatch: expected {req_id}, got {resp_id!r}")
         if not resp.get("ok"):
             raise ADIOperationError(resp.get("error") or "ADI operation failed")
         return resp
 
     def close(self, force: bool = False):
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
         try:
             if not force and self.alive() and self.proc.stdin:
                 try:
@@ -1252,9 +1469,9 @@ def _restore_profile_dir(profile_dir: pathlib.Path, raw_tgz: bytes, expected_sha
                 data = extracted.read(member.size + 1)
                 if len(data) != member.size:
                     raise ValueError("snapshot entry size mismatch")
-                target.write_bytes(data)
-                os.chmod(target, 0o600)
+                atomic_write_bytes(target, data, mode=0o600)
 
+        fsync_directory(staging)
         if backup.exists():
             shutil.rmtree(backup, ignore_errors=True)
         had_existing = profile_dir.exists()
@@ -1266,6 +1483,8 @@ def _restore_profile_dir(profile_dir: pathlib.Path, raw_tgz: bytes, expected_sha
             if had_existing and backup.exists():
                 os.rename(backup, profile_dir)
             raise
+        fsync_directory(profile_dir)
+        fsync_directory(profile_dir.parent)
         if backup.exists():
             shutil.rmtree(backup, ignore_errors=True)
         return actual_sha256, file_count
@@ -1377,10 +1596,17 @@ class SidecarManager:
 
     def close_all(self):
         self._stop.set()
+        workers: list[ADIWorkerProcess] = []
         with self._pool_cond:
-            workers = list(self._workers.values())
-            self._workers.clear()
-            self._reserved_slots += len(workers)
+            for key in list(self._workers.keys()):
+                w = self._workers[key]
+                # Never double-close an in-flight busy worker; its adi_op will close it on exit.
+                if w.busy:
+                    continue
+                self._workers.pop(key, None)
+                self._reserved_slots += 1
+                workers.append(w)
+            self._pool_cond.notify_all()
         self._close_workers_and_release(workers)
         self._bridge_pool.close_idle()
 
@@ -1507,11 +1733,14 @@ class SidecarManager:
                 )
                 tunnel_5223_port = 0
                 tunnel_5223_v6_port = 0
+                tunnel_5223_auth = ""
                 if fence_provision and bridge_lease is not None:
                     raw_t4 = getattr(bridge_lease, "tunnel_port", 0)
                     raw_t6 = getattr(bridge_lease, "tunnel_v6_port", 0)
+                    raw_tauth = getattr(bridge_lease, "tunnel_auth", "")
                     tunnel_5223_port = int(raw_t4) if isinstance(raw_t4, int) and not isinstance(raw_t4, bool) and 1 <= raw_t4 <= 65535 else 0
                     tunnel_5223_v6_port = int(raw_t6) if isinstance(raw_t6, int) and not isinstance(raw_t6, bool) and 1 <= raw_t6 <= 65535 else 0
+                    tunnel_5223_auth = raw_tauth if isinstance(raw_tauth, str) else ""
                     if tunnel_5223_port == 0 and _is_loopback_proxy_url(effective_proxy):
                         parsed_eff = parse_proxy_url(effective_proxy)
                         if parsed_eff is not None and 1 <= parsed_eff[2] <= 65535:
@@ -1542,18 +1771,16 @@ class SidecarManager:
                         self.timeouts_total += 1
                     raise WorkerTimeoutError("APS provisioning timed out")
 
-                proc = subprocess.run(
+                proc = _run_bounded_subprocess(
                     [sys.executable, str(APP_DIR / "worker_provision.py")],
-                    input=json.dumps(payload, separators=(",", ":")),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
+                    input_text=json.dumps(payload, separators=(",", ":")),
                     env=build_worker_env(
                         with_fence=fence_provision,
                         proxy_url=effective_proxy,
                         block_non_loopback=fence_provision,
                         tunnel_5223_port=tunnel_5223_port,
                         tunnel_5223_v6_port=tunnel_5223_v6_port,
+                        tunnel_5223_auth=tunnel_5223_auth,
                     ),
                     timeout=run_timeout,
                 )
@@ -1723,41 +1950,64 @@ class SidecarManager:
                     resp = worker.request(op, deadline=rpc_deadline)
                 else:
                     resp = worker.request(op)
+                close_on_stop = False
                 with self._pool_cond:
                     worker.last_used = time.monotonic()
                     worker.busy = False
-                    self._workers.move_to_end(key)
+                    if self._stop.is_set():
+                        if self._workers.get(key) is worker:
+                            self._workers.pop(key, None)
+                            self._reserved_slots += 1
+                            close_on_stop = True
+                    elif self._workers.get(key) is worker:
+                        self._workers.move_to_end(key)
                     self._pool_cond.notify_all()
+                if close_on_stop:
+                    self._close_workers_and_release([worker], force=True)
                 return resp
             except WorkerTimeoutError:
+                should_close = False
                 with self._pool_cond:
-                    self._workers.pop(key, None)
-                    self._reserved_slots += 1
+                    worker.busy = False
+                    if self._workers.get(key) is worker:
+                        self._workers.pop(key, None)
+                        self._reserved_slots += 1
+                        should_close = True
                     self.timeouts_total += 1
-                self._close_workers_and_release([worker], force=True)
+                    self._pool_cond.notify_all()
+                if should_close:
+                    self._close_workers_and_release([worker], force=True)
                 raise
             except ADIOperationError:
-                # Business-level failure from a healthy worker: keep it pooled unless it died meanwhile.
-                healthy = worker.alive()
+                # Business-level failure from a healthy worker: keep it pooled unless it died or shutting down.
+                healthy = worker.alive() and not self._stop.is_set()
+                should_close = False
                 with self._pool_cond:
+                    worker.busy = False
                     if healthy:
                         worker.last_used = time.monotonic()
-                        worker.busy = False
                         if self._workers.get(key) is worker:
                             self._workers.move_to_end(key)
-                        self._pool_cond.notify_all()
                     else:
                         if self._workers.get(key) is worker:
                             self._workers.pop(key, None)
-                        self._reserved_slots += 1
-                if not healthy:
+                            self._reserved_slots += 1
+                            should_close = True
+                    self._pool_cond.notify_all()
+                if should_close:
                     self._close_workers_and_release([worker], force=True)
                 raise
             except Exception:
+                should_close = False
                 with self._pool_cond:
-                    self._workers.pop(key, None)
-                    self._reserved_slots += 1
-                self._close_workers_and_release([worker], force=True)
+                    worker.busy = False
+                    if self._workers.get(key) is worker:
+                        self._workers.pop(key, None)
+                        self._reserved_slots += 1
+                        should_close = True
+                    self._pool_cond.notify_all()
+                if should_close:
+                    self._close_workers_and_release([worker], force=True)
                 raise
 
     def export_snapshot(self, key: str, *, deadline: float | None = None) -> dict:
@@ -1791,8 +2041,12 @@ class SidecarManager:
         profile_dir = self.data_dir / key
         with self._lock_for(key, deadline=deadline):
             self._stop_worker_for_key(key)
-            if profile_dir.exists():
-                shutil.rmtree(profile_dir, ignore_errors=True)
+            if profile_dir.is_symlink():
+                profile_dir.unlink()
+            elif profile_dir.exists():
+                shutil.rmtree(profile_dir)
+            if profile_dir.exists() or profile_dir.is_symlink():
+                raise OSError(f"failed to delete profile directory: {key}")
 
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -1916,6 +2170,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_one_request(self):
         self._work_acquired = False
+        self._auth_checked = False
+        self._body_consumed = False
         if getattr(self, "_served_requests", 0) > 0:
             # Idle keep-alive wait: tighten the read timeout so idle sockets do not pin connection slots.
             try:
@@ -1929,6 +2185,19 @@ class Handler(BaseHTTPRequestHandler):
             if self._work_acquired:
                 self.server.release_work()
 
+    def _has_unread_request_body(self) -> bool:
+        if getattr(self, "_body_consumed", False):
+            return False
+        headers = getattr(self, "headers", None)
+        if headers is None:
+            return False
+        if headers.get("Transfer-Encoding"):
+            return True
+        raw_cl = headers.get("Content-Length")
+        if raw_cl is None or raw_cl == "":
+            return False
+        return raw_cl.strip() != "0"
+
     def parse_request(self):
         # Request line received: restore the full I/O timeout for headers/body/handler work.
         try:
@@ -1940,6 +2209,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "GET" and self.path == "/healthz":
             self.close_connection = True
             return True
+        # Authenticate BEFORE acquiring a worker slot so unauthenticated floods cannot exhaust _work_sem.
+        if not self._check_auth():
+            return False
         if isinstance(self.server, BoundedThreadingHTTPServer):
             self._work_acquired = self.server.acquire_work()
             if not self._work_acquired:
@@ -1958,6 +2230,8 @@ class Handler(BaseHTTPRequestHandler):
         return isinstance(free, int) and free <= HTTP_CONN_LOW_WATERMARK
 
     def _send_json(self, code: int, data: dict):
+        if code >= 400 and self._has_unread_request_body():
+            self.close_connection = True
         raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
         try:
             self.send_response(code)
@@ -1975,6 +2249,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
     def _check_auth(self) -> bool:
+        if getattr(self, "_auth_checked", False):
+            return True
         token = SHARED_TOKEN
         if len(token) < MIN_TOKEN_LENGTH:
             self._send_json(503, {"error": "sidecar_token_not_configured"})
@@ -1983,21 +2259,36 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(provided, token):
             self._send_json(401, {"error": "unauthorized"})
             return False
+        self._auth_checked = True
         return True
 
     def _read_body(self, limit: int = 65536, deadline: float | None = None) -> dict:
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            raise ValueError("unsupported transfer-encoding")
         if deadline is not None:
             rem = deadline - time.monotonic()
             if rem <= 0:
+                self.close_connection = True
                 raise TimeoutError("request body read deadline exceeded")
             try:
                 self.request.settimeout(min(HTTP_IO_TIMEOUT_SECONDS, rem))
             except Exception:
                 pass
-        length = int(self.headers.get("Content-Length") or "0")
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError as exc:
+            self.close_connection = True
+            raise ValueError("invalid body length") from exc
         if length <= 0 or length > limit:
+            self.close_connection = True
             raise ValueError("invalid body length")
-        return json.loads(self.rfile.read(length).decode("utf-8"))
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            self.close_connection = True
+            raise ValueError("truncated request body")
+        self._body_consumed = True
+        return json.loads(raw.decode("utf-8"))
 
     def do_GET(self):
         req_start = time.monotonic()
@@ -2196,9 +2487,15 @@ class Handler(BaseHTTPRequestHandler):
         except PoolBusyError as exc:
             self._send_json(503, {"error": str(exc)})
             return
+        except Exception as exc:
+            self._send_json(502, {"error": str(exc)})
+            return
         try:
             self.send_response(204)
             self.send_header("Content-Length", "0")
+            if self._has_unread_request_body():
+                self.close_connection = True
+                self.send_header("Connection", "close")
             self.end_headers()
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True

@@ -226,9 +226,10 @@ export function resolveUnattributedMessageFields(item, index = 0) {
 export function localizeInboxSyncWarning(rawWarning, dataAsOf) {
   const text = String(rawWarning ?? "").trim();
   if (!text || !dataAsOf) return text;
-  const formatted = formatTime(dataAsOf);
-  if (!formatted || formatted === "-") return text;
-  const localMonthDayTime = formatted.length >= 16 ? formatted.slice(5, 16) : formatted;
+  const date = new Date(dataAsOf);
+  if (Number.isNaN(date.getTime())) return text;
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const localMonthDayTime = `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
   return text.replace(/\b\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\b/, localMonthDayTime);
 }
 
@@ -377,7 +378,7 @@ export function buildSandboxedEmailSrcdoc(
   { dark = false, remoteImages = false } = {},
 ) {
   const bodyContent = typeof safeHtml === "string" ? safeHtml : "";
-  const imgSrc = remoteImages ? "https: http: data: cid:" : "data: cid:";
+  const imgSrc = remoteImages ? "https: data: cid:" : "data: cid:";
   const csp = `default-src 'none'; img-src ${imgSrc}; style-src 'unsafe-inline'; media-src 'none'; font-src 'none'; connect-src 'none'; form-action 'none'`;
   const palette = dark
     ? {
@@ -485,7 +486,9 @@ export function buildInboxShareLink(relativePath, origin = globalThis.location?.
     typeof relativePath !== "string" ||
     relativePath !== relativePath.trim() ||
     !relativePath.startsWith("/") ||
-    relativePath.startsWith("//")
+    relativePath.startsWith("//") ||
+    relativePath.includes("\\") ||
+    /[\u0000-\u001F\u007F]/.test(relativePath)
   ) {
     throw new TypeError(invalidMsg);
   }
@@ -504,7 +507,17 @@ export function buildInboxShareLink(relativePath, origin = globalThis.location?.
     base.username ||
     base.password ||
     target.origin !== base.origin ||
-    target.hash
+    target.hash ||
+    target.pathname !== "/inbox/view"
+  ) {
+    throw new TypeError(invalidMsg);
+  }
+
+  const queryEntries = Array.from(target.searchParams.entries());
+  if (
+    queryEntries.length !== 1 ||
+    queryEntries[0][0] !== "token" ||
+    !String(queryEntries[0][1] || "").trim()
   ) {
     throw new TypeError(invalidMsg);
   }
@@ -560,6 +573,14 @@ export function loadRecentInboxLookups(storage = resolveStorage(), options = {})
   if (!storage || typeof storage.getItem !== "function") {
     return [];
   }
+  const hasScopedBase = Boolean(String(options?.adminBasePath || "").trim());
+  const hasScopedUser = Boolean(String(options?.username || "").trim());
+  const explicitEmptyUser = Boolean(
+    options && Object.prototype.hasOwnProperty.call(options, "username") && !hasScopedUser,
+  );
+  if ((hasScopedBase || explicitEmptyUser) && !hasScopedUser) {
+    return [];
+  }
   const storageKey = resolveRecentInboxLookupsStorageKey(options);
   try {
     const raw = storage.getItem(storageKey);
@@ -591,6 +612,15 @@ export function saveRecentInboxLookup(entry, storage = resolveStorage(), options
     normalized,
     ...existing.filter((item) => keyOf(item) !== targetKey),
   ].slice(0, MAX_RECENT_INBOX_LOOKUPS);
+
+  const hasScopedBase = Boolean(String(options?.adminBasePath || "").trim());
+  const hasScopedUser = Boolean(String(options?.username || "").trim());
+  const explicitEmptyUser = Boolean(
+    options && Object.prototype.hasOwnProperty.call(options, "username") && !hasScopedUser,
+  );
+  if ((hasScopedBase || explicitEmptyUser) && !hasScopedUser) {
+    return updated;
+  }
 
   const storageKey = resolveRecentInboxLookupsStorageKey(options);
   if (storage && typeof storage.setItem === "function") {

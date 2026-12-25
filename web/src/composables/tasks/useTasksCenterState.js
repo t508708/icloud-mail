@@ -249,14 +249,20 @@ export function useTasksCenterState(options = {}) {
 
   function canControlJob(job) {
     if (typeof job?.can_control === "boolean") return job.can_control;
-    const kind = job?.kind;
-    const perm =
-      kind === "alias_create" || kind === "alias_delete"
-        ? "write_hme_family"
-        : kind === "account_sync"
-          ? "manage_account"
-          : "view";
-    return Boolean(auth.canAnyAccount ? auth.canAnyAccount(perm) : auth.can?.(perm));
+    const kind = String(job?.kind || "").trim();
+    if (kind === "alias_create" || kind === "alias_delete") {
+      return Boolean(auth.canAnyAccount ? auth.canAnyAccount("write_hme_family") : auth.can?.("write_hme_family"));
+    }
+    if (kind === "account_sync" || kind === "mail_sync" || kind === "account_doctor") {
+      return Boolean(auth.canAnyAccount ? auth.canAnyAccount("manage_account") : auth.can?.("manage_account"));
+    }
+    if (kind === "pool_enroll") {
+      return Boolean(auth.canAnyAccount ? auth.canAnyAccount("manage_pool") : auth.can?.("manage_pool"));
+    }
+    if (kind === "key_reencrypt") {
+      return canGlobalPerm("manage_keys");
+    }
+    return false;
   }
 
   async function fetchPinnedJobOnly(jobId) {
@@ -508,6 +514,11 @@ export function useTasksCenterState(options = {}) {
     const canRotation = canGlobalPerm("manage_keys");
     const canMetrics = canGlobalPerm("view");
 
+    const isRetryableError = (settled) =>
+      settled.status === "rejected" &&
+      Number(settled.reason?.status || 0) !== 403 &&
+      settled.reason?.name !== "AbortError";
+
     try {
       const [batchRes, delRes, rotRes, metRes] = await Promise.allSettled([
         api.listBatchJobs({ status: statusFilter.value, limit, offset, ...sortQuery }),
@@ -515,16 +526,16 @@ export function useTasksCenterState(options = {}) {
         canRotation ? api.getKeyRotationStatus() : Promise.resolve(null),
         canMetrics ? api.getSystemMetrics() : Promise.resolve(null),
       ]);
-      if (!isAlive || !loadGate.isCurrent(ticket, reqKey)) return;
+      if (!isAlive || !loadGate.isCurrent(ticket, reqKey)) return true;
 
+      let hadFailure = false;
       if (batchRes.status === "fulfilled") {
         const val = batchRes.value || {};
         const nextJobs = Array.isArray(val.items) ? val.items : [];
         const nextTotal = Number(val.pagination?.total ?? nextJobs.length) || 0;
         if (offset > 0 && offset >= nextTotal && nextTotal > 0) {
           jobsPage.value = Math.max(1, Math.ceil(nextTotal / limit));
-          void loadAll({ silent });
-          return;
+          return loadAll({ silent });
         }
         jobs.value = nextJobs;
         jobsTotal.value = nextTotal;
@@ -534,18 +545,29 @@ export function useTasksCenterState(options = {}) {
           activeCount: activeBatchCount.value,
           deadLetterCount: deadLetterCount.value,
         });
-      } else if (!silent && batchRes.reason?.status !== 403) {
-        error.value = batchRes.reason;
+      } else {
+        if (isRetryableError(batchRes)) {
+          hadFailure = true;
+        }
+        if (!silent && batchRes.reason?.status !== 403) {
+          error.value = batchRes.reason;
+        }
       }
 
       if (delRes.status === "fulfilled" && delRes.value?.jobId) {
         latestDeletionJob.value = delRes.value;
+      } else if (canDeletion && isRetryableError(delRes)) {
+        hadFailure = true;
       }
       if (rotRes.status === "fulfilled" && rotRes.value) {
         keyRotation.value = rotRes.value;
+      } else if (canRotation && isRetryableError(rotRes)) {
+        hadFailure = true;
       }
       if (metRes.status === "fulfilled" && metRes.value) {
         metrics.value = metRes.value;
+      } else if (canMetrics && isRetryableError(metRes)) {
+        hadFailure = true;
       }
 
       const focusId = highlightedJobId.value;
@@ -558,6 +580,7 @@ export function useTasksCenterState(options = {}) {
       } else if (focusId > 0 && !isJobInCurrentPage(focusId)) {
         await fetchPinnedJobOnly(focusId);
       }
+      return !hadFailure;
     } finally {
       if (isAlive && loadGate.isCurrent(ticket, reqKey)) {
         loading.value = false;

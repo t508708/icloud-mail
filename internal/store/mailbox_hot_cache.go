@@ -24,13 +24,14 @@ const (
 )
 
 type mailboxCacheKey struct {
-	kind                       int
-	hash                       string
-	aliasID                    int64
-	root, sender, subject, tag string
-	after                      int64
-	hasAfter                   bool
-	limit                      int
+	kind                                int
+	hash                                string
+	aliasID                             int64
+	root, projectSender, projectSubject string
+	sender, subject, tag                string
+	after                               int64
+	hasAfter                            bool
+	limit                               int
 }
 
 type mailboxCacheEntry struct {

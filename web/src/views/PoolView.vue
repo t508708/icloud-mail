@@ -604,19 +604,44 @@ async function toggleAutoEnroll(row, enabled) {
 
 async function toggleAutoCreate(row, enabled) {
   const willEnableAutoEnroll = Boolean(enabled) && !row.auto_enroll;
+  const previousAutoEnroll = Boolean(row.auto_enroll);
+  const previousAutoCreate = Boolean(row.auto_create);
+  let firstStepSucceeded = false;
   await mutate(async () => {
     const nextAutoEnroll = willEnableAutoEnroll ? true : row.auto_enroll;
-    await request("/pool/accounts/" + row.account_id, "PUT", {
-      auto_enroll: nextAutoEnroll,
-      target: row.target,
-    });
-    if (!poolViewActive) return false;
-    await request("/accounts/" + row.account_id + "/aliases/auto-create", "PUT", { enabled });
-    if (!poolViewActive) return false;
-    row.auto_enroll = nextAutoEnroll;
-    row.auto_create = enabled;
-    if (willEnableAutoEnroll) {
-      ElMessage.success(t("poolSec.messages.autoCreateWithEnrollOn"));
+    try {
+      await request("/pool/accounts/" + row.account_id, "PUT", {
+        auto_enroll: nextAutoEnroll,
+        target: row.target,
+      });
+      firstStepSucceeded = true;
+      if (!poolViewActive) return false;
+      row.auto_enroll = nextAutoEnroll;
+      await request("/accounts/" + row.account_id + "/aliases/auto-create", "PUT", { enabled });
+      if (!poolViewActive) return false;
+      row.auto_create = enabled;
+      if (willEnableAutoEnroll) {
+        ElMessage.success(t("poolSec.messages.autoCreateWithEnrollOn"));
+      }
+    } catch (err) {
+      if (poolViewActive) {
+        row.auto_enroll = firstStepSucceeded ? nextAutoEnroll : previousAutoEnroll;
+        row.auto_create = previousAutoCreate;
+        if (firstStepSucceeded) {
+          ElMessage.warning(
+            tt(
+              willEnableAutoEnroll
+                ? "部分成功：已开启自动入池，但开启自动创建失败，正在重新同步当前行状态。"
+                : "部分成功：入池策略已提交，但更新自动创建失败，正在重新同步当前行状态。",
+              willEnableAutoEnroll
+                ? "Partial success: auto-enroll was enabled, but enabling auto-create failed. Syncing latest row state."
+                : "Partial success: pool account policy updated, but toggling auto-create failed. Syncing latest row state.",
+            ),
+          );
+        }
+        void loadPoolAccounts(undefined, { silent: true });
+      }
+      throw err;
     }
   });
 }

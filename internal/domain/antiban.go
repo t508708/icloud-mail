@@ -325,19 +325,19 @@ type AccountAntiBanEvent struct {
 }
 
 type TrustedPhoneObservation struct {
-	Fingerprint     string `json:"fingerprint"`
-	DialCode        string `json:"dial_code"`
-	LastDigits      string `json:"last_digits"`
-	MaskedSample    string `json:"masked_sample"`
+	Fingerprint      string `json:"fingerprint"`
+	DialCode         string `json:"dial_code"`
+	LastDigits       string `json:"last_digits"`
+	MaskedSample     string `json:"masked_sample"`
 	MaskedNormalized string `json:"masked_normalized"`
 }
 
 type TrustedPhoneSnapshot struct {
-	AccountID      int64                     `json:"account_id"`
+	AccountID       int64                     `json:"account_id"`
 	AccountIdentity string                    `json:"account_identity"`
-	Source         string                    `json:"source"`
-	Phones         []TrustedPhoneObservation `json:"phones"`
-	ObservedAt     time.Time                 `json:"observed_at"`
+	Source          string                    `json:"source"`
+	Phones          []TrustedPhoneObservation `json:"phones"`
+	ObservedAt      time.Time                 `json:"observed_at"`
 }
 
 type TrustedPhoneCluster struct {
@@ -428,14 +428,14 @@ type WarmupSummary struct {
 }
 
 type AntiBanRiskGraph struct {
-	GeneratedAt       time.Time                `json:"generated_at"`
-	EgressClusters    []EgressClusterRisk      `json:"egress_clusters"`
-	SubnetClusters    []EgressClusterRisk      `json:"subnet_clusters"`
-	GeoMismatches     []GeoMismatchRisk        `json:"geo_mismatches"`
-	ReprovisionAlerts []ReprovisionAlert       `json:"reprovision_alerts"`
-	FamilyContagion   []FamilyContagionRisk    `json:"family_contagion"`
-	HardwareClusters  []HardwareClusterRisk    `json:"hardware_clusters"`
-	VelocityAlerts    []SensitiveVelocityAlert `json:"velocity_alerts"`
-	TrustedPhoneClusters []TrustedPhoneCluster `json:"trusted_phone_clusters"`
-	WarmupSummary     WarmupSummary            `json:"warmup_summary"`
+	GeneratedAt          time.Time                `json:"generated_at"`
+	EgressClusters       []EgressClusterRisk      `json:"egress_clusters"`
+	SubnetClusters       []EgressClusterRisk      `json:"subnet_clusters"`
+	GeoMismatches        []GeoMismatchRisk        `json:"geo_mismatches"`
+	ReprovisionAlerts    []ReprovisionAlert       `json:"reprovision_alerts"`
+	FamilyContagion      []FamilyContagionRisk    `json:"family_contagion"`
+	HardwareClusters     []HardwareClusterRisk    `json:"hardware_clusters"`
+	VelocityAlerts       []SensitiveVelocityAlert `json:"velocity_alerts"`
+	TrustedPhoneClusters []TrustedPhoneCluster    `json:"trusted_phone_clusters"`
+	WarmupSummary        WarmupSummary            `json:"warmup_summary"`
 }

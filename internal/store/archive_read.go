@@ -164,18 +164,43 @@ func (s *Store) evictArchiveLimitCandidate(ctx context.Context, item archiveEvic
 		}
 		return changed, false, nil
 	}
-	path, ok := s.safeArchivePath(item.path)
-	if !ok {
+	if _, ok := s.safeArchivePath(item.path); !ok {
 		return false, false, fmt.Errorf("evict archived content %d: unsafe content path", item.id)
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, false, fmt.Errorf("evict archived content file %d: %w", item.id, err)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, false, fmt.Errorf("begin unattributed eviction tx: %w", err)
 	}
-	result, err := s.execContext(ctx, `UPDATE unattributed_messages SET raw_content_path='' WHERE id=? AND raw_content_path=?`, item.id, item.path)
+	defer tx.Rollback()
+	if item.accountID > 0 {
+		if lockErr := s.lockAccountForUpdate(ctx, tx, item.accountID); lockErr != nil && !errors.Is(lockErr, ErrNotFound) {
+			return false, false, lockErr
+		}
+	}
+	result, err := s.txExecContext(ctx, tx, `UPDATE unattributed_messages SET raw_content_path='' WHERE id=? AND raw_content_path=?`, item.id, item.path)
 	if err != nil {
 		return false, false, fmt.Errorf("evict archived content metadata: %w", err)
 	}
 	changed, _ := result.RowsAffected()
+	if changed > 0 && item.path != "" {
+		if _, err := s.txExecContext(ctx, tx, `
+			INSERT INTO archive_file_gc_intents(content_path,account_id,content_version,content_bytes,content_sha256,created_at)
+			VALUES(?,?,?,?,?,?)
+			ON CONFLICT(content_path) DO NOTHING`,
+			item.path, item.accountID, item.version, item.bytes, item.digest, timestamp(s.now()),
+		); err != nil {
+			return false, false, fmt.Errorf("stage unattributed gc intent: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, false, fmt.Errorf("commit unattributed eviction: %w", err)
+	}
+	if changed > 0 && item.path != "" {
+		s.archiveUsageKnown.Store(false)
+		if gcErr := s.finishArchiveFileGCIntent(ctx, item.path); gcErr != nil {
+			return true, false, fmt.Errorf("evict archived content file %d: %w", item.id, gcErr)
+		}
+	}
 	return changed > 0, false, nil
 }
 

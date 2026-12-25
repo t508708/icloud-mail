@@ -32,6 +32,9 @@ func (s *Store) SaveFamilyInvitation(ctx context.Context, row FamilyInvitation, 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, ciphertext); err != nil {
+		return err
+	}
 	if err := s.lockFamilyInvitationAccounts(ctx, tx, row.OrganizerAccountID, row.TargetAccountID); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return ErrNativeAccountChanged
@@ -135,12 +138,6 @@ func (s *Store) ConsumeFamilyInvitation(ctx context.Context, id string, accountI
 	if err != nil {
 		return FamilyInvitation{}, "", err
 	}
-	// 清空密文并记录 consumed_at 防止重放，但不提前永久置 failed；
-	// 若接受成功由 MarkFamilyInvitationAccepted 转为 accepted，若超时由 ExpireFamilyInvitations 清理为 expired。
-	if _, err := s.txExecContext(ctx, tx, `UPDATE apple_family_invitations
-		SET encrypted_invite_code='' WHERE id=?`, id); err != nil {
-		return FamilyInvitation{}, "", err
-	}
 	if err := tx.Commit(); err != nil {
 		return FamilyInvitation{}, "", err
 	}
@@ -148,8 +145,16 @@ func (s *Store) ConsumeFamilyInvitation(ctx context.Context, id string, accountI
 	return row, ciphertext, nil
 }
 
+// ReleaseFamilyInvitationClaim makes a failed remote acceptance retryable while
+// retaining the invitation ciphertext until the final accepted transition.
+func (s *Store) ReleaseFamilyInvitationClaim(ctx context.Context, id string) error {
+	_, err := s.execContext(ctx, `UPDATE apple_family_invitations
+		SET consumed_at=NULL WHERE id=? AND status='pending' AND consumed_at IS NOT NULL AND expires_at>?`, id, timestamp(s.now()))
+	return err
+}
+
 func (s *Store) MarkFamilyInvitationAccepted(ctx context.Context, id string) error {
-	_, err := s.execContext(ctx, `UPDATE apple_family_invitations SET status='accepted'
+	_, err := s.execContext(ctx, `UPDATE apple_family_invitations SET status='accepted',encrypted_invite_code=''
 		WHERE id=? AND consumed_at IS NOT NULL AND status IN ('pending','failed')`, id)
 	return err
 }

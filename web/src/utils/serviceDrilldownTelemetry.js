@@ -54,6 +54,16 @@ function toNonNegInt(value) {
   return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : 0;
 }
 
+function parseStrictBool(value) {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value === 1;
+  if (typeof value === "string") {
+    const lower = value.trim().toLowerCase();
+    return lower === "true" || lower === "1" || lower === "yes" || lower === "healthy" || lower === "ok";
+  }
+  return false;
+}
+
 export function buildApsTelemetryDrilldown({
   metrics = {},
   accounts = [],
@@ -141,24 +151,28 @@ export function buildApsTelemetryDrilldown({
         ? tt(`${errorCount} 异常`, `${errorCount} error`)
         : expiringSoon > 0
           ? tt(`${connected} 在线 · ${expiringSoon} 临期`, `${connected} online · ${expiringSoon} expiring`)
-          : tt(`${connected} 在线`, `${connected} online`),
+          : disconnected > 0
+            ? tt(`${connected} 在线 · ${disconnected} 离线`, `${connected} online · ${disconnected} offline`)
+            : tt(`${connected} 在线`, `${connected} online`),
     diagnosisTone: severity,
     diagnosisTitle:
       errorCount > 0
         ? tt(`检测到 ${errorCount} 个推送连接异常`, `${errorCount} Push Connection Error(s)`)
         : expiringSoon > 0
           ? tt(`${expiringSoon} 个设备证书将在 30 天内到期`, `${expiringSoon} Device Cert(s) Expiring Within 30d`)
-          : tt(`设备推送在线 ${connected} 路，当前稳定`, `${connected} Push Connection(s) Online`),
+          : disconnected > 0
+            ? tt(`检测到 ${disconnected} 个推送连接离线`, `${disconnected} Push Connection(s) Offline`)
+            : tt(`设备推送在线 ${connected} 路，当前稳定`, `${connected} Push Connection(s) Online`),
     diagnosisBody:
       problemAccounts.length > 0
         ? tt(
             `已关联出 ${problemAccounts.length} 个异常、未就绪或证书临期的账号，可直接进入设备诊断或账号 APS 分区处理。`,
             `Matched ${problemAccounts.length} account(s) with errors, unready state, or expiring certs.`,
           )
-        : errorCount > 0 || expiringSoon > 0
+        : errorCount > 0 || expiringSoon > 0 || disconnected > 0
           ? tt(
-              "后端指标提示存在推送异常或临期，但当前账号列表未匹配到明细（可能受权限范围或快照延迟影响），请前往受信设备台排查。",
-              "Metrics indicate push issues or expiring certs, but no matching accounts were returned. Check Trusted Devices.",
+              "后端指标提示存在推送异常、离线或临期，但当前账号列表未匹配到明细（可能受权限范围或快照延迟影响），请前往受信设备台排查。",
+              "Metrics indicate push errors, offline links, or expiring certs, but no matching accounts were returned. Check Trusted Devices.",
             )
           : tt("所有已配置的虚拟 Mac 推送通道与证书均在有效期内。", "All configured virtual Mac push channels and certificates are healthy."),
     summaryStats: [
@@ -278,7 +292,7 @@ export function buildNodesTelemetryDrilldown({ metrics = {}, egressItems = [], a
   const openCircuits = toNonNegInt(metrics?.egress_open_circuits);
 
   const nodes = nodeList.map((n, idx) => {
-    const healthy = Boolean(n?.healthy);
+    const healthy = parseStrictBool(n?.healthy);
     const activeWorkers = toNonNegInt(n?.adi_workers_active ?? n?.workers_active ?? n?.diagnostics?.adi_workers_active);
     const maxWorkers = toNonNegInt(n?.adi_workers_max ?? n?.workers_max ?? n?.diagnostics?.adi_workers_max);
     const timeouts = toNonNegInt(n?.timeouts_total ?? n?.diagnostics?.timeouts_total);
@@ -298,14 +312,24 @@ export function buildNodesTelemetryDrilldown({ metrics = {}, egressItems = [], a
   });
 
   const egressRows = (Array.isArray(egressItems) ? egressItems : []).map((item, idx) => {
-    const state = String(item?.state || item?.status || "closed").trim().toLowerCase();
-    const isOpen = state === "open";
-    const isHalfOpen = state === "half_open" || state === "degraded";
+    const rawState = String(item?.state ?? item?.status ?? "").trim().toLowerCase();
+    const isClosed = rawState === "closed" || rawState === "ok" || rawState === "healthy";
+    const isOpen = rawState === "open";
+    const isHalfOpen = rawState === "half_open" || rawState === "degraded";
+    const state = rawState || "unknown";
     return {
       key: String(item?.egress || item?.endpoint || item?.key || item?.name || `egress-${idx + 1}`).trim(),
       state,
-      severity: isOpen ? "err" : isHalfOpen ? "warn" : "ok",
-      statusLabel: isOpen ? tt("已熔断", "Circuit Open") : isHalfOpen ? tt("半开探测", "Half-Open") : tt("通路正常", "Closed"),
+      severity: isOpen ? "err" : isClosed ? "ok" : "warn",
+      statusLabel: isOpen
+        ? tt("已熔断", "Circuit Open")
+        : isHalfOpen
+          ? tt("半开探测", "Half-Open")
+          : isClosed
+            ? tt("通路正常", "Closed")
+            : rawState
+              ? tt(`状态未知（${rawState}）`, `Unknown (${rawState})`)
+              : tt("状态未知", "Unknown"),
       failures: toNonNegInt(item?.consecutive_failures ?? item?.failures ?? item?.error_count),
       openUntil: item?.open_until || item?.cooldown_until || item?.next_retry_at || null,
       lastError: item?.last_error ? humanizeCockpitText(item.last_error, "") : "",
@@ -323,8 +347,15 @@ export function buildNodesTelemetryDrilldown({ metrics = {}, egressItems = [], a
     }));
 
   const unhealthyNodes = nodes.filter((n) => !n.healthy).length;
+  const noNodesReported = nodes.length === 0;
   const openEgressCount = Math.max(openCircuits, egressRows.filter((e) => e.severity === "err").length);
-  const severity = unhealthyNodes > 0 || openEgressCount > 0 ? "err" : egressRows.some((e) => e.severity === "warn") ? "warn" : "ok";
+  const hasWarnEgress = egressRows.some((e) => e.severity === "warn");
+  const severity =
+    unhealthyNodes > 0 || openEgressCount > 0
+      ? "err"
+      : noNodesReported || hasWarnEgress
+        ? "warn"
+        : "ok";
 
   return {
     mode: "telemetry_nodes",
@@ -334,14 +365,22 @@ export function buildNodesTelemetryDrilldown({ metrics = {}, egressItems = [], a
     statusLabel:
       severity === "err"
         ? tt(`${unhealthyNodes} 节点异常 · ${openEgressCount} 熔断`, `${unhealthyNodes} node err · ${openEgressCount} open`)
-        : tt(`${nodes.length - unhealthyNodes}/${nodes.length} 节点正常`, `${nodes.length - unhealthyNodes}/${nodes.length} healthy`),
+        : noNodesReported
+          ? tt("暂无节点上报", "No Nodes Reported")
+          : hasWarnEgress
+            ? tt(`${nodes.length - unhealthyNodes}/${nodes.length} 节点 · 出口待核验`, `${nodes.length - unhealthyNodes}/${nodes.length} nodes · egress warn`)
+            : tt(`${nodes.length - unhealthyNodes}/${nodes.length} 节点正常`, `${nodes.length - unhealthyNodes}/${nodes.length} healthy`),
     diagnosisTone: severity,
     diagnosisTitle:
       unhealthyNodes > 0
         ? tt(`有 ${unhealthyNodes} 个设备计算节点异常，可能影响原生登录与推送`, `${unhealthyNodes} Device Node(s) Unhealthy`)
         : openEgressCount > 0
           ? tt(`有 ${openEgressCount} 个代理出口触发熔断保护`, `${openEgressCount} Egress Circuit(s) Open`)
-          : tt("所有设备计算节点与出口链路正常", "All Device Nodes & Egress Healthy"),
+          : noNodesReported
+            ? tt("未上报任何设备计算节点，暂无法确认节点健康", "No Device Nodes Reported; Health Unverified")
+            : hasWarnEgress
+              ? tt("部分代理出口处于半开探测或未知状态，请关注", "Some Egress Circuits Are Half-Open or Unknown")
+              : tt("所有设备计算节点与出口链路正常", "All Device Nodes & Egress Healthy"),
     diagnosisBody:
       openEgressCount > 0
         ? tt(
@@ -611,7 +650,7 @@ export function summarizeAccountLiveReadiness(
       receiveMode: readiness.receiveMode || account?.receiveMode,
     });
 
-    if (LIVE_OK_STATUSES.has(status)) {
+    if (LIVE_OK_STATUSES.has(status) && matchedActionable.length === 0) {
       const confirmed = cap.lastSuccessAt ? formatElapsedDuration(cap.lastSuccessAt, nowMs) : "";
       let text = confirmed
         ? tt(`${label}已就绪（最近确认：${confirmed}）`, `${label} ready (confirmed ${confirmed})`)
@@ -637,7 +676,7 @@ export function summarizeAccountLiveReadiness(
       };
     }
 
-    if (status === "standby") {
+    if (status === "standby" && !required && matchedActionable.length === 0) {
       return {
         ok: true,
         severity: "info",

@@ -263,6 +263,14 @@ func installLibrary(source, destination, checksum string) error {
 }
 
 func fileMatchesSHA256(path, expected string) (bool, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return false, fmt.Errorf("inspect checksum target: %w", err)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return false, nil
+	}
+
 	file, err := os.Open(path)
 	if err != nil {
 		return false, fmt.Errorf("open checksum target: %w", err)
@@ -275,13 +283,17 @@ func fileMatchesSHA256(path, expected string) (bool, error) {
 		return false, fmt.Errorf("inspect checksum target: %w", err)
 	}
 
-	if info.Size() < 0 || info.Size() > maxArtifactSize {
+	if !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > maxArtifactSize {
 		return false, nil
 	}
 
 	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil {
+	written, err := io.Copy(hash, io.LimitReader(file, maxArtifactSize+1))
+	if err != nil {
 		return false, fmt.Errorf("checksum target: %w", err)
+	}
+	if written > maxArtifactSize {
+		return false, nil
 	}
 
 	return hex.EncodeToString(hash.Sum(nil)) == expected, nil

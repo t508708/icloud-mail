@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"os"
 	"reflect"
 	"strconv"
@@ -215,7 +216,31 @@ func (s *Service) StartKeyRotation(ctx context.Context, adminID int64) (KeyRotat
 		return KeyRotationStatus{}, err
 	}
 	if job.Status != "running" {
-		return s.rotationStatus(&job), nil
+		if job.Status == "completed" {
+			if lifecycleRepo, ok := s.repo.(keyLifecycleRepository); ok {
+				inv, invErr := lifecycleRepo.InspectCiphertextKeyInventory(startCtx)
+				if invErr != nil {
+					return KeyRotationStatus{}, rotationPublicError(ctx, invErr)
+				}
+				if inventoryHasLegacyKeyRows(inv, job.TargetKeyID) {
+					resumed := job
+					resumed.Status = "running"
+					resumed.CursorTable = ""
+					resumed.CursorID = ""
+					resumed.LastErrorMessage = ""
+					resumed.TotalRecords = total
+					resumed.CompletedAt = nil
+					updated, saveErr := repo.SaveKeyRotationProgress(startCtx, resumed)
+					if saveErr != nil {
+						return KeyRotationStatus{}, rotationPublicError(ctx, saveErr)
+					}
+					job = updated
+				}
+			}
+		}
+		if job.Status != "running" {
+			return s.rotationStatus(&job), nil
+		}
 	}
 	job.LastErrorMessage = ""
 	// The request ends after scheduling; Close owns the worker lifetime.
@@ -258,11 +283,31 @@ func rotationPublicError(ctx context.Context, err error) error {
 
 func rotationErrorMessage(code string) string {
 	switch code {
-	case "", "credential_rewrap_failed", "record_conflict", "storage_unavailable", "invalid_cursor", "target_changed":
+	case "", "credential_rewrap_failed", "record_conflict", "storage_unavailable", "invalid_cursor", "target_changed", "legacy_key_rows_remaining":
 		return code
 	default:
 		return "storage_unavailable"
 	}
+}
+
+func inventoryHasLegacyKeyRows(inv store.CiphertextKeyInventory, targetKeyID string) bool {
+	if inv.UnkeyedCount > 0 || inv.LegacyEnvelopeCount > 0 || inv.CorruptCount > 0 {
+		return true
+	}
+	for keyID, count := range inv.ByKeyID {
+		if count > 0 && keyID != targetKeyID {
+			return true
+		}
+	}
+	for keyID, count := range inv.V2ByKeyID {
+		if count > 0 && keyID != targetKeyID {
+			return true
+		}
+	}
+	if targetKeyID != "" && inv.TotalNonEmpty > inv.V2ByKeyID[targetKeyID] {
+		return true
+	}
+	return false
 }
 
 func (s *Service) runKeyRotation(ctx context.Context, repo keyRotationRepository, job store.KeyRotationJob) {
@@ -275,9 +320,12 @@ func (s *Service) runKeyRotation(ctx context.Context, repo keyRotationRepository
 		failed.Status, failed.LastErrorMessage = "failed", code
 		writeCtx, cancel := context.WithTimeout(ctx, keyRotationStoreTimeout)
 		defer cancel()
-		_, _ = repo.SaveKeyRotationProgress(writeCtx, failed)
+		if _, saveErr := repo.SaveKeyRotationProgress(writeCtx, failed); saveErr != nil {
+			slog.WarnContext(writeCtx, "key_rotation_fail_progress_save_failed", "job_id", job.ID, "code", code, "error", saveErr.Error())
+		}
 	}
 	index := 0
+	rescanPasses := 0
 	if job.CursorTable == "" && job.CursorID != "" {
 		fail("invalid_cursor")
 		return
@@ -312,6 +360,35 @@ func (s *Service) runKeyRotation(ctx context.Context, repo keyRotationRepository
 			next := job
 			next.CursorID = ""
 			if index+1 == len(keyRotationTables) {
+				if lifecycleRepo, ok := s.repo.(keyLifecycleRepository); ok {
+					invCtx, invCancel := context.WithTimeout(ctx, keyRotationStoreTimeout)
+					inv, invErr := lifecycleRepo.InspectCiphertextKeyInventory(invCtx)
+					invCancel()
+					if invErr != nil {
+						fail("storage_unavailable")
+						return
+					}
+					if inventoryHasLegacyKeyRows(inv, job.TargetKeyID) {
+						if rescanPasses < 1 {
+							rescanPasses++
+							next.Status = "running"
+							next.CursorTable = keyRotationTables[0]
+							next.CursorID = ""
+							writeCtx, cancel := context.WithTimeout(ctx, keyRotationStoreTimeout)
+							updated, saveErr := repo.SaveKeyRotationProgress(writeCtx, next)
+							cancel()
+							if saveErr != nil {
+								fail("storage_unavailable")
+								return
+							}
+							job = updated
+							index = 0
+							continue
+						}
+						fail("legacy_key_rows_remaining")
+						return
+					}
+				}
 				next.Status = "completed"
 			} else {
 				next.CursorTable = keyRotationTables[index+1]

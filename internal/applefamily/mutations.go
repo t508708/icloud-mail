@@ -899,6 +899,10 @@ func (s *Service) AcceptFamilyInvitation(ctx context.Context, accountID, adminID
 		target.peerAccountID = organizerID
 		target.client.BeforeWrite = func(ctx context.Context) error { return s.checkFamilyAccount(ctx, organizerAccount) }
 		inviteConsumed := false
+		acceptedCallbackInvoked := false
+		consumedInvID := id
+		consumedCiphertext := ""
+		defer func() { consumedCiphertext = "" }()
 		result, err = s.runFamilyChangeTracked(ctx, target, func() bool { return !inviteConsumed }, "accept_invitation", true, func(client *applenative.FamilyClient, ctx context.Context, creds applenative.FamilyCredentials) (domain.FamilySnapshot, error) {
 			return client.AcceptFamilyInvitation(ctx, creds, func() ([]byte, error) {
 				if err := s.checkFamilyAccount(ctx, target.account); err != nil {
@@ -913,22 +917,26 @@ func (s *Service) AcceptFamilyInvitation(ctx context.Context, accountID, adminID
 					return nil, err
 				}
 				inviteConsumed = true
-				invID := inv.ID
-				if invID == "" {
-					invID = id
+				if inv.ID != "" {
+					consumedInvID = inv.ID
 				}
-				plain, err := s.cipher.DecryptFamilyInviteCodeV2(invID, organizerID, target.account.ID, adminID, emailHash, ciphertext)
+				consumedCiphertext = ciphertext
+				plain, err := s.cipher.DecryptFamilyInviteCodeV2(consumedInvID, organizerID, target.account.ID, adminID, emailHash, ciphertext)
 				if err != nil {
 					return nil, err
 				}
 				return []byte(plain), nil
 			}, func() error {
+				acceptedCallbackInvoked = true
 				finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				defer stop()
 				return s.repo.MarkFamilyInvitationAccepted(finish, id)
 			})
 		})
 		if err != nil {
+			if inviteConsumed && !acceptedCallbackInvoked && !errors.Is(err, ErrInvitationExpired) {
+				s.releaseFamilyInvitationClaimBestEffort(ctx, consumedInvID, accountID, adminID, consumedCiphertext)
+			}
 			return err
 		}
 		finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
@@ -1325,4 +1333,28 @@ func (s *Service) refreshFamilyAccountAsync(ctx context.Context, accountID int64
 			}
 		}
 	}()
+}
+
+// releaseFamilyInvitationClaimBestEffort 通过局部可选接口释放已消费但未完成接受的家庭邀请租约，
+// 保持必填 Repository 接口向后兼容，避免解密失败或远端错误永久烧毁邀请。
+func (s *Service) releaseFamilyInvitationClaimBestEffort(ctx context.Context, id string, accountID, adminID int64, ciphertext string) {
+	if s == nil || s.repo == nil || strings.TrimSpace(id) == "" {
+		return
+	}
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	switch releaser := s.repo.(type) {
+	case interface {
+		ReleaseFamilyInvitationClaim(context.Context, string, int64, int64, string) error
+	}:
+		_ = releaser.ReleaseFamilyInvitationClaim(releaseCtx, id, accountID, adminID, ciphertext)
+	case interface {
+		ReleaseFamilyInvitationClaim(context.Context, string, string) error
+	}:
+		_ = releaser.ReleaseFamilyInvitationClaim(releaseCtx, id, ciphertext)
+	case interface {
+		ReleaseFamilyInvitationClaim(context.Context, string) error
+	}:
+		_ = releaser.ReleaseFamilyInvitationClaim(releaseCtx, id)
+	}
 }

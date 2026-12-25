@@ -760,13 +760,10 @@ func (op *operation) mccMailAcctHeaders(targetURL, originOverride string, hasJSO
 	acceptLang, _, _ := op.regionLocale()
 	home := op.serviceHomeOriginForURL(targetURL)
 	usedOrigin := home
-	fetchSite := "same-site"
 	if trimmed := strings.TrimSpace(originOverride); trimmed != "" {
 		usedOrigin = trimmed
-		if !strings.EqualFold(trimmed, home) {
-			fetchSite = "cross-site"
-		}
 	}
+	fetchSite := computeSecFetchSite(usedOrigin, targetURL)
 	headers := make(http.Header)
 	headers.Set("Accept", "*/*")
 	headers.Set("Accept-Language", acceptLang)
@@ -919,7 +916,7 @@ func logMailOnboardingUpstreamFailure(ctx context.Context, opName, rawURL, reqOr
 		host = u.Hostname()
 		path = u.Path
 	}
-	var errText, errCode, reason, msgText string
+	var errCode string
 	var usernameCode *int
 	var success *bool
 	if trimmed := bytes.TrimSpace(resp.body); len(trimmed) > 0 && trimmed[0] == '{' {
@@ -938,63 +935,28 @@ func logMailOnboardingUpstreamFailure(ctx context.Context, opName, rawURL, reqOr
 					break
 				}
 			}
-			if v, ok := doc["reason"].(string); ok {
-				reason = strings.TrimSpace(v)
-			}
-			for _, k := range []string{"errorMessage", "message", "detail", "description", "status"} {
-				if v, ok := doc[k]; ok && v != nil {
-					msgText = strings.TrimSpace(fmt.Sprint(v))
-					if msgText != "" {
-						break
-					}
-				}
-			}
-			switch v := doc["error"].(type) {
-			case string:
-				errText = strings.TrimSpace(v)
-			case float64:
-				errText = strconv.Itoa(int(v))
-			case map[string]any:
+			if v, ok := doc["error"].(map[string]any); ok {
 				if c, ok := v["code"]; ok && c != nil && errCode == "" {
 					errCode = fmt.Sprint(c)
-				}
-				if r, ok := v["reason"].(string); ok && reason == "" {
-					reason = strings.TrimSpace(r)
-				}
-				if m, ok := v["message"].(string); ok && msgText == "" {
-					msgText = strings.TrimSpace(m)
 				}
 			}
 		}
 	}
-	rawPreview := strings.TrimSpace(string(resp.body))
-	rawPreview = strings.ReplaceAll(rawPreview, "\n", " ")
-	rawPreview = strings.ReplaceAll(rawPreview, "\r", " ")
-	if len(rawPreview) > 240 {
-		rawPreview = rawPreview[:240]
-	}
-	cookieSummary := strings.Join(cookieNamesForDiagnostics(session.Cookies), ",")
-	diagDetail := fmt.Sprintf("region=%s country=%s code=%s msg=%s cookies=%s body=%s",
-		string(session.Region), session.CountryCode, errCode, msgText, cookieSummary, rawPreview)
 	slog.WarnContext(ctx, "apple_mail_onboarding_upstream_non2xx",
 		"op", opName,
 		"host", host,
 		"path", path,
-		"req_origin", reqOrigin,
+		"region", string(session.Region),
 		"country_code", session.CountryCode,
-		"setup_url", session.SetupServiceURL,
-		"mcc_url", session.MCCGatewayURL,
-		"mail_gw_url", session.MailGatewayURL,
 		"status", resp.status,
 		"service_code", responseServiceCode(resp.body),
 		"err_code", errCode,
-		"err_text", errText,
-		"reason", reason,
-		"message", msgText,
 		"username_error_code", usernameCode,
 		"success", success,
+		"body_bytes", len(resp.body),
+		"top_keys", jsonTopLevelKeys(resp.body),
+		"cookie_names", cookieNamesForDiagnostics(session.Cookies),
 		"mme_host", strings.TrimSpace(resp.header.Get("X-Apple-MMe-Host")),
-		"diag_detail", diagDetail,
 	)
 }
 
@@ -1361,7 +1323,13 @@ func (c *Client) CheckEmailAvailability(ctx context.Context, session Session, em
 		return result, EmailAvailabilityResult{}, response.operationError("decode iCloud email availability", ErrInvalidResponse, err)
 	}
 	availability := EmailAvailabilityResult{Email: strings.TrimSpace(rawDoc.Email)}
-	if availability.Email == "" {
+	if availability.Email != "" {
+		respEmail, normErr := normalizeHMEAddress(availability.Email)
+		if normErr != nil || !strings.EqualFold(respEmail, normalizedEmail) {
+			return result, EmailAvailabilityResult{}, response.operationError("decode iCloud email availability", ErrInvalidResponse, errors.New("mismatched availability email"))
+		}
+		availability.Email = respEmail
+	} else {
 		availability.Email = normalizedEmail
 	}
 	switch {
@@ -1375,6 +1343,8 @@ func (c *Client) CheckEmailAvailability(ctx context.Context, session Session, em
 		availability.Available = false
 	case rawDoc.Success != nil:
 		availability.Available = *rawDoc.Success
+	default:
+		return result, EmailAvailabilityResult{}, response.operationError("decode iCloud email availability", ErrInvalidResponse, errors.New("missing availability status"))
 	}
 	return result, availability, nil
 }
@@ -1401,8 +1371,12 @@ func (c *Client) ActivateICloudEmail(ctx context.Context, session Session, email
 	var postWriteRedirected bool
 	prevCheckRedirect := op.http.CheckRedirect
 	op.http.CheckRedirect = func(request *http.Request, via []*http.Request) error {
-		if len(via) > 0 && request.Method == http.MethodGet && via[len(via)-1].Method != http.MethodGet {
+		if len(via) > 0 && via[len(via)-1].Method != http.MethodGet && via[len(via)-1].Method != http.MethodHead {
+			// Never follow redirects on state-mutating onboarding writes
+			// (including 307/308 POST replays) so activation payloads cannot be
+			// replayed automatically.
 			postWriteRedirected = true
+			return http.ErrUseLastResponse
 		}
 		if prevCheckRedirect != nil {
 			return prevCheckRedirect(request, via)

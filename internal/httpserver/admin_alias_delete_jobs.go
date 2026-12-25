@@ -435,6 +435,19 @@ func (s *Server) saveAliasDeletionJob(job domain.AliasDeletionJob, audit *domain
 	return s.store.SaveAliasDeletionJob(ctx, job, audit)
 }
 
+func (s *Server) aliasDeletionSessionValid(ctx context.Context, sessionHash []byte, admin domain.Session, accountID int64) bool {
+	current, err := s.store.GetSessionByHash(ctx, sessionHash)
+	if err != nil || current.AdminID != admin.AdminID || current.PasswordVersion != admin.PasswordVersion {
+		return false
+	}
+	operator, err := s.store.GetAdminByID(ctx, admin.AdminID)
+	if err != nil || operator.Disabled {
+		return false
+	}
+	grants, err := loadAdminGrantSnapshot(ctx, s.store, admin.AdminID)
+	return err == nil && grants.allows(accountID, adminPermissionWriteHMEFamily)
+}
+
 func (s *Server) runAliasDeletionJob(parent context.Context, job domain.AliasDeletionJob, admin domain.Session, sessionHash []byte, ip string) {
 	ctx, cancel := context.WithTimeout(netproxy.WithoutManualEgress(parent), aliasDeletionJobTimeout)
 	defer cancel()
@@ -486,6 +499,12 @@ func (s *Server) runAliasDeletionJob(parent context.Context, job domain.AliasDel
 		indices[item.ID] = i
 	}
 	report := func(outcome hmesync.AliasDeletionOutcome) {
+		alias, aliasErr := s.store.GetAlias(ctx, outcome.AliasID)
+		if aliasErr != nil || !s.aliasDeletionSessionValid(ctx, sessionHash, admin, alias.AccountID) {
+			cancel()
+			s.logger.Warn("删除任务因会话或权限失效而终止", "job_id", job.ID, "alias_id", outcome.AliasID)
+			return
+		}
 		progressMu.Lock()
 		defer progressMu.Unlock()
 		index, exists := indices[outcome.AliasID]
@@ -558,7 +577,20 @@ func (s *Server) runAliasDeletionJob(parent context.Context, job domain.AliasDel
 	if hme == nil {
 		runErr = errors.New("HME service unavailable")
 	} else if batch, ok := hme.(HMEBatchDeletionService); ok {
-		outcomes, runErr = batch.DeleteAliases(ctx, ids)
+		valid := true
+		for _, aliasID := range ids {
+			alias, aliasErr := s.store.GetAlias(ctx, aliasID)
+			if aliasErr != nil || !s.aliasDeletionSessionValid(ctx, sessionHash, admin, alias.AccountID) {
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			runErr = errors.New("alias deletion authorization expired")
+			cancel()
+		} else {
+			outcomes, runErr = batch.DeleteAliases(ctx, ids)
+		}
 	} else {
 		for _, id := range ids {
 			if ctx.Err() != nil {

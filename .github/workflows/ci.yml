@@ -29,11 +29,27 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Check gofmt
+        run: |
+          unformatted="$(gofmt -l $(git ls-files '*.go'))"
+          if [ -n "$unformatted" ]; then
+            printf 'Unformatted Go files:\n%s\n' "$unformatted" >&2
+            exit 1
+          fi
+
       - name: Run go vet
         run: go vet ./...
 
-      - name: Run go test
-        run: go test -count=1 ./...
+      - name: Run go test with coverage
+        run: go test -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+
+      - name: Print Go coverage summary
+        run: go tool cover -func=coverage.out | tail -n 1
+
+      - name: Run govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          "$(go env GOPATH)/bin/govulncheck" ./...
 
   web:
     name: Web tests & build
@@ -72,6 +88,9 @@ jobs:
           docker compose --env-file .env.example -f compose.yaml config -q
           docker compose --env-file .env.example -f compose.yaml -f compose.build.yaml config -q
           docker compose --env-file .env.example -f compose.yaml -f compose.offline.yaml config -q
+          docker compose --env-file .env.example -f compose.yaml -f compose.public.yaml config -q
+          ICLOUD_API_DEVICE_SIDECAR_TOKEN=dummy docker compose --env-file .env.example -f compose.yaml -f compose.sidecar.yaml config -q
+          COMPOSE_PROFILES=device-runtime ICLOUD_API_DEVICE_RUNTIME_TOKEN=0123456789abcdef0123456789abcdef docker compose --env-file .env.example -f compose.yaml config -q
 
       - name: Verify exportable source archive hygiene
         run: |

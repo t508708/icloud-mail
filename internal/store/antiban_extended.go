@@ -773,9 +773,9 @@ func (s *Store) GetAccountTrustedSince(ctx context.Context, accountID int64) (*t
 			LEAST(
 				CASE WHEN d.created_at > 0 THEN d.created_at END,
 				CASE WHEN s.authenticated_at > 0 THEN s.authenticated_at END,
-				(SELECT MIN(g.activated_at)
+				(SELECT MIN(g.activated_at * 1000000)
 				 FROM device_generations g
-				 WHERE g.account_id = a.id AND g.activated_at IS NOT NULL AND g.activated_at > 0)
+					WHERE g.account_id = a.id AND g.status='active' AND g.activated_at IS NOT NULL AND g.activated_at > 0)
 			),
 			CASE WHEN a.created_at > 0 THEN a.created_at END
 		) AS trusted_since
@@ -803,7 +803,7 @@ func (s *Store) ListAccountTrustedSinceMap(ctx context.Context) (map[int64]time.
 				LEAST(
 					CASE WHEN d.created_at > 0 THEN d.created_at END,
 					CASE WHEN s.authenticated_at > 0 THEN s.authenticated_at END,
-					dg.min_activated_at
+					dg.min_activated_at * 1000000
 				),
 				CASE WHEN a.created_at > 0 THEN a.created_at END
 			) AS trusted_since
@@ -813,7 +813,7 @@ func (s *Store) ListAccountTrustedSinceMap(ctx context.Context) (map[int64]time.
 		LEFT JOIN (
 			SELECT account_id, MIN(activated_at) AS min_activated_at
 			FROM device_generations
-			WHERE activated_at IS NOT NULL AND activated_at > 0
+			WHERE status='active' AND activated_at IS NOT NULL AND activated_at > 0
 			GROUP BY account_id
 		) dg ON dg.account_id = a.id`)
 	if err != nil {

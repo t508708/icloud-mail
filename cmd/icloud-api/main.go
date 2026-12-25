@@ -15,6 +15,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"icloud-api/internal/apple"
 	"icloud-api/internal/applefamily"
@@ -31,6 +32,7 @@ import (
 	"icloud-api/internal/secure"
 	"icloud-api/internal/store"
 	"icloud-api/internal/syncer"
+	"icloud-api/internal/systemupdate"
 	"icloud-api/internal/webhook"
 )
 
@@ -39,6 +41,8 @@ func main() {
 	switch {
 	case len(os.Args) == 1:
 		err = run()
+	case len(os.Args) == 2 && (os.Args[1] == "--version" || os.Args[1] == "version"):
+		fmt.Println(systemupdate.Version)
 	case len(os.Args) == 2 && os.Args[1] == "keygen":
 		err = printKey()
 	case len(os.Args) == 2 && os.Args[1] == "verify-startup":
@@ -50,7 +54,7 @@ func main() {
 	case len(os.Args) >= 3 && os.Args[1] == "maintenance" && os.Args[2] == "compact-latest-messages":
 		err = runCompactLatestMessages(os.Args[3:])
 	default:
-		err = fmt.Errorf("未知命令；可用命令：keygen、verify-startup、admin reset、native reset-imap-denial <account-id>、maintenance compact-latest-messages")
+		err = fmt.Errorf("未知命令；可用命令：--version、version、keygen、verify-startup、admin reset、native reset-imap-denial <account-id>、maintenance compact-latest-messages")
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -208,7 +212,7 @@ func run() error {
 	mailboxEvents.DecryptAccountPassword = cipher.DecryptAccountPassword
 	mailboxEvents.DecryptReceiverPassword = cipher.DecryptReceiverPassword
 	mailboxEvents.SetNativeMailFallback(manager.NativeMailFallback)
-	mailboxEvents.SetConnectionEvictor(fetcher.EvictAccountConnection)
+	mailboxEvents.SetConnectionEvictor(manager.EvictAccountConnection)
 	appleClient, err := apple.NewClient(apple.Config{})
 	if err != nil {
 		return fmt.Errorf("初始化 Apple 客户端: %w", err)
@@ -217,12 +221,12 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("初始化隐私邮箱同步服务: %w", err)
 	}
+	// Prepare Webmail sessions outside syncSlots and WithAccountIMAPSlot so
+	// auto-login polling cannot deadlock with SeenWorker or starve IMAP slots.
+	manager.SetWebMailSessionPreparer(func(ctx context.Context, accountID int64) error {
+		return hmeService.EnsureHMEConnection(ctx, accountID, domain.HMEIntentWebmail)
+	})
 	manager.SetWebMailFetcher(func(ctx context.Context, account domain.Account, alias domain.Alias, known []domain.Alias) (domain.MailboxSyncResult, error) {
-		if domain.NormalizeReceiveMode(account.ReceiveMode) == domain.ReceiveModeNative {
-			if err := hmeService.EnsureHMEConnection(ctx, account.ID, domain.HMEIntentWebmail); err != nil {
-				return domain.MailboxSyncResult{}, err
-			}
-		}
 		remote, err := hmeService.ReadAliasWebMailLocked(ctx, account, alias)
 		if err != nil {
 			return domain.MailboxSyncResult{}, err
@@ -237,11 +241,6 @@ func run() error {
 		return fetcher.ArchiveSharedWebMail(ctx, receiver, aliases, previous, remote)
 	})
 	manager.SetAccountWebMailFetcher(func(ctx context.Context, account domain.Account, aliases []domain.Alias) (domain.MailboxSyncResult, error) {
-		if domain.NormalizeReceiveMode(account.ReceiveMode) == domain.ReceiveModeNative {
-			if err := hmeService.EnsureHMEConnection(ctx, account.ID, domain.HMEIntentWebmail); err != nil {
-				return domain.MailboxSyncResult{}, err
-			}
-		}
 		remote, err := hmeService.ReadAccountWebMailLocked(ctx, account)
 		if err != nil {
 			return domain.MailboxSyncResult{}, err
@@ -331,12 +330,13 @@ func run() error {
 	web.SetWebhookDispatcher(webhookDispatcher)
 	web.SetApplicationLogSource(applicationLogs)
 	web.SetSyncProgressProvider(manager.AccountProgress)
-	web.SetMailSyncObserver(fetcher)
+	web.SetMailSyncObserver(mailSyncObserverAdapter{fetcher: fetcher, manager: manager})
 	if cfg.IMAPIdleEnabled && !cfg.MailOnDemandOnly {
 		web.SetMailboxWatchHealth(mailboxEvents.Healthy)
 	}
 	if cfg.MailOnDemandOnly {
 		web.SetAliasDemandSync(manager.SyncAliasOnDemand)
+		publicIMAPService.SetAliasDemandSync(manager.SyncAliasOnDemand)
 	}
 	var activeReceiver *syncer.ActiveReceiver
 	publicIMAPService.SetMailboxChanges(db.MailboxChanges)
@@ -344,8 +344,12 @@ func run() error {
 	if cfg.MailOnDemandOnly && cfg.IMAPIdleEnabled {
 		activeReceiver = syncer.NewActiveReceiver(workerContext, manager, watchMailbox)
 		defer activeReceiver.Close()
+		manager.SetAccountEvictionHook(activeReceiver.CancelAccount)
 		web.SetSharedMailboxReceiver(activeReceiver.SyncAlias)
-		web.SetMailboxChanges(combineMailboxChanges(workerContext, db.MailboxChanges, activeReceiver.MailboxChanges))
+		publicIMAPService.SetAliasDemandSync(activeReceiver.SyncAlias)
+		combinedMailboxChanges := combineMailboxChanges(workerContext, db.MailboxChanges, activeReceiver.MailboxChanges)
+		web.SetMailboxChanges(combinedMailboxChanges)
+		publicIMAPService.SetMailboxChanges(combinedMailboxChanges)
 	}
 	if cfg.MailOnDemandOnly {
 		logger.Info("邮件收取使用按需模式", "operation", "mail_demand_mode", "periodic_fetch", false,
@@ -356,6 +360,30 @@ func run() error {
 		applefamily.NewRemoteAnisetteHeaders(cfg.AnisetteServers, cfg.NativeTimeout))
 	defer familyService.Close()
 	fetcher.SetNativeAuthProvider(familyService)
+	mailEgressGuard := func(ctx context.Context, accountID int64) error {
+		if familyService.IsPanicStopActive(ctx) {
+			return applefamily.ErrAntiBanPanicStop
+		}
+		if accountID < 1 {
+			return nil
+		}
+		account, err := db.GetAccount(ctx, accountID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
+			}
+			return fmt.Errorf("read account for mail egress guard: %w", err)
+		}
+		if err := familyService.CheckAntiBanGuard(ctx, account, false); err != nil {
+			return err
+		}
+		if familyService.IsAccountEgressOpen(account) {
+			return applefamily.ErrEgressOpen
+		}
+		return nil
+	}
+	fetcher.SetEgressGuard(mailEgressGuard)
+	seenWorker.SetEgressGuard(mailEgressGuard)
 	hmeService.SetAntiBanGuard(familyService)
 	familyService.SetAccountRiskWake(hmeService.NotifyAutomaticLogin)
 	autoManager.SetEgressRouteResolver(hmeService.BackgroundEgressRoute)
@@ -363,7 +391,11 @@ func run() error {
 		if familyService.IsPanicStopActive(ctx) {
 			return applefamily.ErrAntiBanPanicStop
 		}
-		if state, err := db.GetAccountSelfHealState(ctx, accountID); err == nil {
+		state, stateErr := db.GetAccountSelfHealState(ctx, accountID)
+		if stateErr != nil && !errors.Is(stateErr, store.ErrNotFound) {
+			return fmt.Errorf("read account self-heal state: %w", stateErr)
+		}
+		if stateErr == nil {
 			switch state {
 			case "quarantined", "probing", "manual_required":
 				return autocreate.ErrSelfHealIsolated
@@ -371,7 +403,10 @@ func run() error {
 		}
 		account, err := db.GetAccount(ctx, accountID)
 		if err != nil {
-			return nil
+			if errors.Is(err, store.ErrNotFound) {
+				logger.Warn("自动创建防封守卫未找到账号，已拒绝本次创建", "account_id", accountID)
+			}
+			return fmt.Errorf("read account for creation guard: %w", err)
 		}
 		if err := familyService.CheckAntiBanGuard(ctx, account, true); err != nil {
 			return err
@@ -591,6 +626,19 @@ func run() error {
 
 type imapLogAdapter struct {
 	logger *slog.Logger
+}
+
+type mailSyncObserverAdapter struct {
+	fetcher *mailfetch.Fetcher
+	manager *syncer.Manager
+}
+
+func (a mailSyncObserverAdapter) ConnectionMetrics() mailfetch.ConnectionMetrics {
+	return a.fetcher.ConnectionMetrics()
+}
+
+func (a mailSyncObserverAdapter) EvictAccountConnection(accountID int64) {
+	a.manager.EvictAccountConnection(accountID)
 }
 
 func (adapter imapLogAdapter) Printf(format string, arguments ...any) {

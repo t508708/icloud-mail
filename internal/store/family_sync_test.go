@@ -203,15 +203,15 @@ func TestConsumeFamilyInvitationKeepsPendingStatus(t *testing.T) {
 		if strings.Contains(q, "status='failed'") {
 			t.Fatalf("ConsumeFamilyInvitation must not mark invitation failed prematurely: %s", q)
 		}
-		if strings.Contains(q, "SET encrypted_invite_code=''") {
+		if strings.Contains(q, "encrypted_invite_code=''") {
 			sawClearCipher = true
 		}
 		if strings.Contains(q, "status='pending' AND consumed_at IS NULL") {
 			sawConsumedNullGuard = true
 		}
 	}
-	if !sawClearCipher || !sawConsumedNullGuard {
-		t.Fatalf("expected cipher clearing and consumed_at IS NULL guard, queries=%v", queries)
+	if sawClearCipher || !sawConsumedNullGuard {
+		t.Fatalf("claim must preserve ciphertext and require consumed_at IS NULL, queries=%v", queries)
 	}
 	if _, err := s.ListPendingFamilyInvitations(context.Background(), 2, 10, now); err != nil {
 		t.Fatalf("ListPendingFamilyInvitations failed: %v", err)
@@ -219,10 +219,21 @@ func TestConsumeFamilyInvitationKeepsPendingStatus(t *testing.T) {
 	if !strings.Contains(listQuery, "i.consumed_at IS NULL") {
 		t.Fatalf("expected ListPendingFamilyInvitations to exclude consumed rows: %s", listQuery)
 	}
+	if err := s.ReleaseFamilyInvitationClaim(context.Background(), "inv-1"); err != nil {
+		t.Fatal(err)
+	}
+	release := queries[len(queries)-1]
+	if !strings.Contains(release, "SET consumed_at=NULL WHERE id=$1 AND status='pending' AND consumed_at IS NOT NULL AND expires_at>$2") ||
+		strings.Contains(release, "encrypted_invite_code") {
+		t.Fatalf("unexpected claim release: %s", release)
+	}
+	if _, retry, err := s.ConsumeFamilyInvitation(context.Background(), "inv-1", 2, 10, "hash", now); err != nil || retry != ct {
+		t.Fatalf("retry after release: %v", err)
+	}
 	if err := s.MarkFamilyInvitationAccepted(context.Background(), "inv-1"); err != nil {
 		t.Fatalf("MarkFamilyInvitationAccepted failed: %v", err)
 	}
-	if !strings.Contains(acceptQuery, "status IN ('pending','failed')") {
+	if !strings.Contains(acceptQuery, "status IN ('pending','failed')") || !strings.Contains(acceptQuery, "encrypted_invite_code=''") {
 		t.Fatalf("expected MarkFamilyInvitationAccepted to accept pending/failed rows: %s", acceptQuery)
 	}
 }

@@ -372,6 +372,7 @@ function selectStep(step) {
 async function copyText(text) {
   const ok = await copyTextToClipboard(text);
   if (ok) ElMessage.success(tt("已复制配置命令", "Copied to clipboard"));
+  else ElMessage.warning(tt("复制失败，请手动选中复制", "Copy failed. Please copy manually."));
 }
 
 async function refreshWizardState({ silent = false, syncStep = false } = {}) {

@@ -234,10 +234,12 @@ func isAppPasswordCreationUncertainError(r responseData, err error) bool {
 	if err == nil {
 		return false
 	}
-	if r.status == 0 || r.status >= http.StatusInternalServerError {
+	if r.status == 0 || r.status == http.StatusRequestTimeout || r.status >= http.StatusInternalServerError ||
+		(r.status >= 200 && r.status < 300) {
 		return true
 	}
-	if errors.Is(err, ErrInvalidResponse) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, ErrInvalidResponse) || errors.Is(err, ErrResponseTooLarge) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return true
 	}
 	return false

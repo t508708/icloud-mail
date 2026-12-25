@@ -367,13 +367,28 @@ func (s *Service) startFamilyMemberAdd(ctx context.Context, organizerID, targetI
 				return nil, err
 			}
 			defer clear(pushToken)
-			regionCtx := context.WithValue(callCtx, nativeRegionContextKey{}, "global")
+			targetRegion := strings.TrimSpace(s.resolveAccountNativeRegion(callCtx, target.ID))
+			if targetRegion != "cn" && targetRegion != "global" {
+				targetRegion = strings.TrimSpace(s.resolveAccountNativeRegion(callCtx, organizer.account.ID))
+			}
+			if targetRegion != "cn" {
+				targetRegion = "global"
+			}
+			regionCtx := context.WithValue(callCtx, nativeRegionContextKey{}, targetRegion)
 			rawHeaders, err := s.resolveAnisetteHeaders(regionCtx, organizer.account.ID, organizer.device, pushToken, organizer.transport)
 			if err != nil {
 				return nil, err
 			}
-			out := s.accountDeviceHeaders(regionCtx, target.ID, organizer.device, rawHeaders)
+			// 使用 organizer.account.ID 保证设备头与 organizer.transport 实际出口的 GeoIP/时区一致，不混入 target 代理上下文。
+			out := s.accountDeviceHeaders(regionCtx, organizer.account.ID, organizer.device, rawHeaders)
+			alignedTZ := strings.TrimSpace(lookupHeader(out, "X-Apple-I-TimeZone"))
+			if alignedTZ == "" {
+				alignedTZ = strings.TrimSpace(lookupHeader(out, "X-Mme-Timezone"))
+			}
 			targetCC := s.resolveAccountCountryCode(callCtx, target.ID, "")
+			if targetCC == "" && targetRegion == "cn" {
+				targetCC = "CN"
+			}
 			for key := range out {
 				if strings.EqualFold(key, "X-Apple-Requested-Partition") ||
 					strings.EqualFold(key, "X-Apple-I-Country") ||
@@ -386,14 +401,29 @@ func (s *Service) startFamilyMemberAdd(ctx context.Context, organizerID, targetI
 					delete(out, key)
 				}
 			}
-			if targetCC != "" && targetCC != "CN" {
-				_, lang, locale, tz, _ := applenative.CountryLocaleDefaults(targetCC)
+			if targetCC != "" {
+				_, lang, locale, defaultTZ, _ := applenative.CountryLocaleDefaults(targetCC)
+				partition := "0"
+				if targetCC == "CN" || targetRegion == "cn" {
+					partition = "1"
+				}
+				tz := alignedTZ
+				if tz == "" || isPlaceholderTimezone(tz) {
+					tz = defaultTZ
+				}
 				out["X-Apple-I-Country"] = targetCC
 				out["X-MMe-Country"] = targetCC
-				out["X-Apple-Requested-Partition"] = "0"
+				out["X-Apple-Requested-Partition"] = partition
 				out["Accept-Language"] = lang
 				out["X-Apple-I-Locale"] = locale
-				out["X-Apple-I-TimeZone"] = tz
+				out["X-Apple-Locale"] = locale
+				if tz != "" {
+					out["X-Apple-I-TimeZone"] = tz
+					out["X-Mme-Timezone"] = tz
+				}
+			} else if alignedTZ != "" && !isPlaceholderTimezone(alignedTZ) {
+				out["X-Apple-I-TimeZone"] = alignedTZ
+				out["X-Mme-Timezone"] = alignedTZ
 			}
 			return out, nil
 		}
@@ -410,7 +440,7 @@ func (s *Service) startFamilyMemberAdd(ctx context.Context, organizerID, targetI
 				ch.dispose()
 			}
 		}()
-		s.restoreMemberGSACookies(target, ch.targetSession, ch.client)
+		// 严禁跨设备/跨出口将目标成员 apple_native_sessions 中的 GSA Cookie 注入组织者设备客户端。
 		ch.organizerDevice, err = s.captureAuthDevice(ctx, organizerID)
 		if err != nil {
 			return err
@@ -883,38 +913,11 @@ func (s *Service) finishMemberAdd(ctx context.Context, organizer *familyConnecti
 		}
 		fresh, loginErr = loginAfter2FA()
 		if errors.Is(loginErr, applenative.ErrAccountRepairRequired) {
-			if repairBridge := s.accountRepairBridge(); repairBridge != nil {
-				res, bErr := repairBridge.BridgeStartAccountRepair(ctx, ch.adminID, ch.target.ID, string(password), false, ch.verification.localCodeEligible, s.resolveAccountNativeRegion(ctx, ch.target.ID), "")
-				if bErr != nil {
-					slog.WarnContext(ctx, "family_member_web_repair_start_failed",
-						"account_id", ch.target.ID,
-						"organizer_id", ch.organizer.ID,
-						"terms_pending", res.Status == "web_authenticated_terms_pending",
-						"error", bErr.Error())
-					if res.Status == "web_authenticated_terms_pending" {
-						keepChallengePassword = true
-						ch.passwordBox = box
-						ch.webRepairChallengeID = ""
-						ch.webRepairTermsPending = true
-					}
-					return MemberAddResult{}, mapWebRepairBridgeError(bErr)
-				}
-				if res.Status == "two_factor_required" && res.ChallengeID != "" {
-					keepChallengePassword = true
-					ch.passwordBox = box
-					ch.webRepairChallengeID = res.ChallengeID
-					ch.webRepairTermsPending = false
-					s.applyWebVerificationToChallenge(&ch.verification, res.Verification, true)
-					ch.method = ch.verification.method
-					ch.phoneID = ch.verification.phoneID
-					ch.codeSent = true
-					if _, ok := s.repo.(challengeRepository); ok {
-						_ = s.UpdateChallengeVerification(ctx, ch.id, ch.adminID, ch.result().NativeAuthResult)
-					}
-					return ch.result(), nil
-				}
-				fresh, loginErr = loginAfter2FA()
-			}
+			clear(password)
+			slog.WarnContext(ctx, "family_member_add_aborted_account_repair_required",
+				"account_id", ch.target.ID,
+				"organizer_id", ch.organizer.ID)
+			return MemberAddResult{}, fmt.Errorf("目标成员账号需先在成员独立设备与代理下完成账号修复，已中止家庭拉人流程: %w", applenative.ErrAccountRepairRequired)
 		}
 		clear(password)
 		if loginErr != nil {
@@ -959,7 +962,7 @@ func (s *Service) finishMemberAdd(ctx context.Context, organizer *familyConnecti
 	if err := s.checkMemberAddAccounts(ctx, ch); err != nil {
 		return MemberAddResult{}, err
 	}
-	s.persistMemberGSACookies(ctx, ch)
+	// 严禁将在组织者设备/出口上签发的 GSA Cookie 回写覆盖到目标成员的 apple_native_sessions。
 	organizer.peerAccountID = ch.target.ID
 	organizer.client.BeforeWrite = func(ctx context.Context) error {
 		if ch.lifetime != nil && ch.lifetime.Err() != nil {
@@ -1329,124 +1332,6 @@ func (s *Service) invalidateDirectAddCache(accountID int64) {
 			c.remove(e)
 		}
 	}
-}
-
-func (s *Service) restoreMemberGSACookies(target domain.Account, session domain.NativeSession, client memberGSA) {
-	if s == nil || s.cipher == nil || client == nil || session.SessionCiphertext == "" {
-		return
-	}
-	restorer, ok := client.(interface{ RestoreCookies([]domain.NativeCookie) })
-	if !ok {
-		return
-	}
-	loginID := accountAppleLoginID(target)
-	if !strings.EqualFold(session.AppleID, loginID) {
-		return
-	}
-	var (
-		secrets domain.NativeSessionSecrets
-		err     error
-	)
-	switch session.Status {
-	case "authenticated", "expired":
-		secrets, err = s.cipher.DecryptNativeSession(target.ID, session.SessionCiphertext, loginID)
-		if err != nil {
-			secrets, err = s.cipher.DecryptNativeCheckpoint(target.ID, session.SessionCiphertext, loginID)
-		}
-	case "delegate_failed":
-		secrets, err = s.cipher.DecryptNativeCheckpoint(target.ID, session.SessionCiphertext, loginID)
-	default:
-		return
-	}
-	if secrets.GSAAppSession != nil {
-		secrets.GSAAppSession.Clear()
-	}
-	clear(secrets.GSTokens)
-	if err == nil && strings.EqualFold(secrets.AppleID, loginID) && len(secrets.GSACookies) > 0 {
-		restorer.RestoreCookies(secrets.GSACookies)
-	}
-}
-
-func exportMemberGSACookies(client memberGSA) []domain.NativeCookie {
-	if client == nil {
-		return nil
-	}
-	if exporter, ok := client.(interface{ ExportCookies() []domain.NativeCookie }); ok {
-		return exporter.ExportCookies()
-	}
-	if exporter, ok := client.(interface{ Cookies() []domain.NativeCookie }); ok {
-		return exporter.Cookies()
-	}
-	return nil
-}
-
-func mergeNativeCookies(existing, fresh []domain.NativeCookie) []domain.NativeCookie {
-	if len(fresh) == 0 {
-		return existing
-	}
-	merged := make([]domain.NativeCookie, 0, len(existing)+len(fresh))
-	index := make(map[string]int, len(existing)+len(fresh))
-	add := func(item domain.NativeCookie) {
-		if item.URL == "" || item.Name == "" || item.Value == "" {
-			return
-		}
-		key := item.URL + "\x00" + item.Name
-		if pos, exists := index[key]; exists {
-			merged[pos] = item
-			return
-		}
-		index[key] = len(merged)
-		merged = append(merged, item)
-	}
-	for _, item := range existing {
-		add(item)
-	}
-	for _, item := range fresh {
-		add(item)
-	}
-	return merged
-}
-
-func (s *Service) persistMemberGSACookies(ctx context.Context, ch *memberAddChallenge) {
-	if s == nil || s.cipher == nil || s.repo == nil || ch == nil || ch.target.ID <= 0 {
-		return
-	}
-	fresh := exportMemberGSACookies(ch.client)
-	if len(fresh) == 0 {
-		return
-	}
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	loginID := accountAppleLoginID(ch.target)
-	_ = s.withAccountLock(saveCtx, ch.target.ID, func() error {
-		current, err := s.repo.GetNativeSession(saveCtx, ch.target.ID)
-		if err != nil || current.Status != "authenticated" || current.SessionCiphertext == "" || !strings.EqualFold(current.AppleID, loginID) {
-			return nil
-		}
-		secrets, err := s.cipher.DecryptNativeSession(ch.target.ID, current.SessionCiphertext, loginID)
-		if err != nil {
-			return nil
-		}
-		defer func() {
-			if secrets.GSAAppSession != nil {
-				secrets.GSAAppSession.Clear()
-			}
-			clear(secrets.GSTokens)
-		}()
-		secrets.GSACookies = mergeNativeCookies(secrets.GSACookies, fresh)
-		secrets.UpdatedAt = s.now()
-		ciphertext, err := s.cipher.EncryptNativeSession(ch.target.ID, secrets, loginID)
-		if err != nil {
-			return nil
-		}
-		updated := current
-		updated.SessionCiphertext = ciphertext
-		if err := s.saveNativeSessionCAS(saveCtx, current.SessionCiphertext, updated, proxyRevision(ch.target)); err != nil {
-			return err
-		}
-		ch.targetSession = updated
-		return nil
-	})
 }
 
 func familySnapshotContainsTarget(snapshot *Snapshot, targetID int64, targetCandidates []string) bool {

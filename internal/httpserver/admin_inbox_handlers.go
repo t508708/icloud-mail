@@ -98,12 +98,16 @@ func (s *Server) adminAPIInboxLookup(c *gin.Context) {
 		writeAdminAPIError(c, http.StatusNotFound, "NOT_FOUND", "未找到对应的隐藏邮箱")
 		return
 	}
-	if !s.adminAPIRequireAccountPermission(c, alias.AccountID, adminPermissionView) ||
-		!s.adminAPIRequireAccountPermission(c, alias.AccountID, adminPermissionManageKeys) {
+	if !s.adminAPIRequireAccountPermission(c, alias.AccountID, adminPermissionView) {
+		return
+	}
+	grants, err := s.adminAPIGrantSnapshot(c)
+	if err != nil {
+		s.writeAdminAPIInternalError(c, err)
 		return
 	}
 	s.rememberPublicationAlias(c, alias)
-	aliasDTO := s.buildInboxAliasDTO(c.Request.Context(), alias, true)
+	aliasDTO := s.buildInboxAliasDTO(c.Request.Context(), alias, true, grants.allows(alias.AccountID, adminPermissionManageKeys))
 	writeAdminAPIData(c, http.StatusOK, gin.H{
 		"alias":       aliasDTO,
 		"matched_tag": matchedTag,
@@ -188,8 +192,13 @@ func (s *Server) adminAPIAliasMessages(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	s.rememberPublicationAlias(c, alias)
+	grants, grantErr := s.adminAPIGrantSnapshot(c)
+	if grantErr != nil {
+		s.writeAdminAPIInternalError(c, grantErr)
+		return
+	}
 	writeAdminAPIData(c, http.StatusOK, gin.H{
-		"alias":          s.buildInboxAliasDTO(c.Request.Context(), alias, true),
+		"alias":          s.buildInboxAliasDTO(c.Request.Context(), alias, true, grants.allows(alias.AccountID, adminPermissionManageKeys)),
 		"messages":       messages,
 		"total_archived": totalArchived,
 		"sync_warning":   "",
@@ -260,7 +269,7 @@ func (s *Server) adminAPISyncAliasMessages(c *gin.Context) {
 	})
 }
 
-func (s *Server) buildInboxAliasDTO(ctx context.Context, alias domain.Alias, includeAdminFields bool) inboxAliasDTO {
+func (s *Server) buildInboxAliasDTO(ctx context.Context, alias domain.Alias, includeAdminFields bool, includeDerived ...bool) inboxAliasDTO {
 	dto := inboxAliasDTO{
 		ID:             alias.ID,
 		Address:        alias.Address,
@@ -278,7 +287,8 @@ func (s *Server) buildInboxAliasDTO(ctx context.Context, alias domain.Alias, inc
 		if transport, err := s.store.GetAccountMailTransport(ctx, alias.AccountID); err == nil {
 			dto.MailTransport = transport
 		}
-		if alias.CredentialMode == domain.AliasCredentialModeV2 && !adminAPIAliasConfirmationPending(alias) {
+		showDerived := len(includeDerived) == 0 || includeDerived[0]
+		if showDerived && alias.CredentialMode == domain.AliasCredentialModeV2 && !adminAPIAliasConfirmationPending(alias) {
 			if otpToken, err := s.cipher.OTPToken(alias.ID, alias.APIKeyHash); err == nil {
 				dto.OTPURLPath = (&url.URL{Path: "/api/v1/otp", RawQuery: (url.Values{"token": {otpToken}}).Encode()}).String()
 			}

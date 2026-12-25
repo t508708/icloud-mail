@@ -364,9 +364,51 @@ func familyDecodeObject(body []byte) (map[string]any, error) {
 	return object, nil
 }
 
+func isAllowedFamilyAnisetteHeader(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "x-apple-i-md", "x-apple-i-md-m", "x-apple-i-md-rinfo", "x-apple-i-md-lu", "x-apple-i-md-data",
+		"x-apple-md", "x-apple-md-m", "x-apple-md-rinfo", "x-apple-md-lu",
+		"x-apple-i-client-time", "x-apple-i-timezone", "x-apple-i-timezone-offset",
+		"x-apple-i-locale", "x-apple-locale", "x-apple-i-country", "x-apple-requested-partition",
+		"x-apple-i-srl-no", "x-apple-store-front",
+		"x-mme-device-id", "x-mme-client-info", "x-mme-country", "x-mme-language", "x-mme-timezone",
+		"x-mme-nac-version":
+		return true
+	default:
+		return false
+	}
+}
+
+func mergeFreshFamilyAnisetteHeaders(base, fresh map[string]string) map[string]string {
+	merged := make(map[string]string, len(base)+len(fresh))
+	for k, v := range base {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "x-apple-i-md", "x-apple-md", "x-apple-i-md-m", "x-apple-md-m",
+			"x-apple-i-md-rinfo", "x-apple-md-rinfo", "x-apple-i-client-time":
+			continue
+		}
+		if isAllowedFamilyAnisetteHeader(k) {
+			merged[k] = v
+		}
+	}
+	for k, v := range fresh {
+		for existing := range merged {
+			if strings.EqualFold(existing, k) {
+				delete(merged, existing)
+			}
+		}
+		if isAllowedFamilyAnisetteHeader(k) || strings.EqualFold(k, "Accept-Language") {
+			merged[k] = v
+		}
+	}
+	return merged
+}
+
 func (f *FamilyClient) applyHeaders(req *http.Request, credentials FamilyCredentials, persona domain.DevicePersona, kind familyRequestKind, contentType string) {
 	for key, value := range credentials.AnisetteHeaders {
-		req.Header.Set(key, value)
+		if isAllowedFamilyAnisetteHeader(key) {
+			req.Header.Set(key, value)
+		}
 	}
 	route := persona.Route
 	if route.Partition == "1" {
@@ -404,11 +446,15 @@ func (f *FamilyClient) applyHeaders(req *http.Request, credentials FamilyCredent
 	} else {
 		req.Header.Set("Accept", "application/json, text/plist, application/x-plist")
 	}
-	req.Header.Set("Accept-Language", route.Language)
+	req.Header.Set("Accept-Language", acceptLanguageHeader(route.Language, ""))
 	if credentials.MMEAuthToken != "" {
+		gsIdentity := strings.TrimSpace(credentials.ADSID)
+		if gsIdentity == "" {
+			gsIdentity = credentials.DSID
+		}
 		req.Header.Set("Authorization", "Basic "+basicFamilyToken(credentials.DSID, credentials.MMEAuthToken))
-		req.Header.Set("X-Apple-GS-Token", basicFamilyToken(credentials.DSID, credentials.ICloudToken))
-		req.Header.Set("X-Apple-Family-GS-Token", basicFamilyToken(credentials.DSID, credentials.FamilyToken))
+		req.Header.Set("X-Apple-GS-Token", basicFamilyToken(gsIdentity, credentials.ICloudToken))
+		req.Header.Set("X-Apple-Family-GS-Token", basicFamilyToken(gsIdentity, credentials.FamilyToken))
 		req.Header.Set("X-Apple-ADSID", credentials.ADSID)
 		req.Header.Set("X-MMe-LoggedIn-AppleID", credentials.AppleID)
 		devID := strings.TrimSpace(lookupFamilyHeader(credentials.AnisetteHeaders, "X-Mme-Device-Id"))
@@ -1042,15 +1088,10 @@ func (f *FamilyClient) request(ctx context.Context, method, endpoint string, pay
 		return nil, err
 	}
 	mutation := kind == familyJSONMutation || kind == familyPlistMutation || kind == familyFormMutation
-	reqCreds := credentials
-	if mutation && f.RefreshAnisette != nil {
-		if fresh, refreshErr := f.RefreshAnisetteCached(ctx, false); refreshErr == nil && len(fresh) > 0 {
-			reqCreds.AnisetteHeaders = fresh
-		}
-	}
-	persona := devicePersonaFromHeaders(reqCreds.AnisetteHeaders)
+	baseCreds := credentials
+	baseCreds.AnisetteHeaders = cloneStringMap(credentials.AnisetteHeaders)
 	// 显式分区头优先；CHN/CN 注册国账号可托管在全球分区，国家码只在没有分区头时回退。
-	if preferChinaSetup("", reqCreds.AnisetteHeaders) && kind != familyBag {
+	if preferChinaSetup("", baseCreds.AnisetteHeaders) && kind != familyBag {
 		rewriteChinaFamilyHost(u)
 	}
 	contentType := ""
@@ -1069,15 +1110,38 @@ func (f *FamilyClient) request(ctx context.Context, method, endpoint string, pay
 	currentPayload := payload
 	visited := make(map[string]bool, maxFamilyRedirects+1)
 
+	mintAttemptCreds := func() (FamilyCredentials, domain.DevicePersona, error) {
+		attemptCreds := baseCreds
+		if kind != familyBag && f.RefreshAnisette != nil {
+			fresh, refreshErr := f.RefreshAnisetteCached(ctx, true)
+			if refreshErr != nil || len(fresh) == 0 {
+				if refreshErr == nil {
+					refreshErr = ErrAnisetteFailed
+				}
+				return FamilyCredentials{}, domain.DevicePersona{}, fmt.Errorf("%w: %v", ErrAnisetteFailed, refreshErr)
+			}
+			attemptCreds.AnisetteHeaders = mergeFreshFamilyAnisetteHeaders(baseCreds.AnisetteHeaders, fresh)
+		} else {
+			attemptCreds.AnisetteHeaders = cloneStringMap(baseCreds.AnisetteHeaders)
+		}
+		return attemptCreds, devicePersonaFromHeaders(attemptCreds.AnisetteHeaders), nil
+	}
+
 	var resp *http.Response
 	for hop := 0; ; hop++ {
 		visited[currentMethod+" "+currentURL.String()] = true
+		var anisetteErr error
 		buildReq := func() (*http.Request, error) {
+			attemptCreds, attemptPersona, mintErr := mintAttemptCreds()
+			if mintErr != nil {
+				anisetteErr = mintErr
+				return nil, mintErr
+			}
 			req, reqErr := http.NewRequestWithContext(ctx, currentMethod, currentURL.String(), bytes.NewReader(currentPayload))
 			if reqErr != nil {
 				return nil, reqErr
 			}
-			f.applyHeaders(req, reqCreds, persona, kind, contentType)
+			f.applyHeaders(req, attemptCreds, attemptPersona, kind, contentType)
 			if mutation && currentMethod != http.MethodGet {
 				// A write may have reached Apple even when the connection fails.
 				req.GetBody = nil
@@ -1092,6 +1156,9 @@ func (f *FamilyClient) request(ctx context.Context, method, endpoint string, pay
 			// loadURLBag already manages its own CN->global candidate host fallback.
 			req, reqErr := buildReq()
 			if reqErr != nil {
+				if anisetteErr != nil {
+					return nil, anisetteErr
+				}
 				return nil, ErrUpstreamService
 			}
 			doResp, doErr = f.client.Do(req)
@@ -1099,6 +1166,9 @@ func (f *FamilyClient) request(ctx context.Context, method, endpoint string, pay
 			doResp, doErr = doNativeWithTransientRetry(ctx, f.client, !mutation, buildReq)
 		}
 		if doErr != nil {
+			if anisetteErr != nil {
+				return nil, anisetteErr
+			}
 			if errors.Is(doErr, errNativeRequestBuild) {
 				return nil, ErrUpstreamService
 			}
@@ -1137,19 +1207,7 @@ func (f *FamilyClient) request(ctx context.Context, method, endpoint string, pay
 		if visited[currentMethod+" "+nextURL.String()] {
 			return nil, &FamilyUpstreamError{Operation: opName, HTTPStatus: doResp.StatusCode, StatusMessage: "redirect loop detected", Underlying: ErrUpstreamService}
 		}
-		crossHost := !strings.EqualFold(nextURL.Host, currentURL.Host)
 		currentURL = nextURL
-		if (mutation || crossHost) && f.RefreshAnisette != nil {
-			fresh, refreshErr := f.RefreshAnisetteCached(ctx, false)
-			if refreshErr != nil || len(fresh) == 0 {
-				if refreshErr == nil {
-					refreshErr = ErrAnisetteFailed
-				}
-				return nil, fmt.Errorf("%w: %v", ErrAnisetteFailed, refreshErr)
-			}
-			reqCreds.AnisetteHeaders = fresh
-			persona = devicePersonaFromHeaders(reqCreds.AnisetteHeaders)
-		}
 	}
 	defer resp.Body.Close()
 	if nativeRetryResponse(resp.StatusCode, resp.Header) {
@@ -1163,14 +1221,14 @@ func (f *FamilyClient) request(ctx context.Context, method, endpoint string, pay
 	defer clear(data)
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusMisdirectedRequest {
 		sc, rawStatus, msg, keys, reason, ct, bodyBytes := extractFamilyErrorDiagnostics(resp.Header.Get("Content-Type"), data)
-		if kind == familyBag || reqCreds.MMEAuthToken == "" {
+		if kind == familyBag || baseCreds.MMEAuthToken == "" {
 			return nil, &FamilyUpstreamError{Operation: opName, HTTPStatus: resp.StatusCode, StatusCode: sc, RawStatus: rawStatus, StatusMessage: msg, ResponseKeys: keys, ReasonClass: reason, ContentType: ct, BodyBytes: bodyBytes, Underlying: ErrUpstreamService}
 		}
 		return nil, &FamilyUpstreamError{Operation: opName, HTTPStatus: resp.StatusCode, StatusCode: sc, RawStatus: rawStatus, StatusMessage: msg, ResponseKeys: keys, ReasonClass: reason, ContentType: ct, BodyBytes: bodyBytes, Underlying: ErrNativeSessionExpired}
 	}
 	if resp.StatusCode == http.StatusForbidden {
 		sc, rawStatus, msg, keys, reason, ct, bodyBytes := extractFamilyErrorDiagnostics(resp.Header.Get("Content-Type"), data)
-		if kind == familyBag || reqCreds.MMEAuthToken == "" {
+		if kind == familyBag || baseCreds.MMEAuthToken == "" {
 			return nil, &FamilyUpstreamError{Operation: opName, HTTPStatus: resp.StatusCode, StatusCode: sc, RawStatus: rawStatus, StatusMessage: msg, ResponseKeys: keys, ReasonClass: reason, ContentType: ct, BodyBytes: bodyBytes, Underlying: ErrUpstreamService}
 		}
 		underlying := ErrNativeSessionExpired

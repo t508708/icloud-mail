@@ -10,11 +10,14 @@ import atexit
 import base64
 from collections import OrderedDict
 import hashlib
+import hmac
 import http.client
 import ipaddress
 import os
 import re
+import secrets
 import select
+import selectors
 import socket
 import socketserver
 import ssl
@@ -336,6 +339,17 @@ def _default_proxy_tls_context() -> ssl.SSLContext:
     return ctx
 
 
+def _poll_wait_fd(sock_or_fd, events: int, timeout: float) -> bool:
+    """Wait on a single socket or file descriptor using select.poll() (no 1024 FD limit)."""
+    fd = sock_or_fd if isinstance(sock_or_fd, int) else sock_or_fd.fileno()
+    if fd < 0:
+        return False
+    poller = select.poll()
+    poller.register(fd, events)
+    timeout_ms = 0 if timeout <= 0 else max(1, int(timeout * 1000))
+    return bool(poller.poll(timeout_ms))
+
+
 def _nonblocking_sendall(sock: socket.socket, data: bytes, deadline: float) -> None:
     view = memoryview(data)
     sent_total = 0
@@ -349,11 +363,11 @@ def _nonblocking_sendall(sock: socket.socket, data: bytes, deadline: float) -> N
                 raise OSError("socket closed during send")
             sent_total += n
         except ssl.SSLWantWriteError:
-            select.select([], [sock], [], min(0.25, remaining))
+            _poll_wait_fd(sock, select.POLLOUT, min(0.25, remaining))
         except ssl.SSLWantReadError:
-            select.select([sock], [], [], min(0.25, remaining))
+            _poll_wait_fd(sock, select.POLLIN, min(0.25, remaining))
         except BlockingIOError:
-            select.select([], [sock], [], min(0.25, remaining))
+            _poll_wait_fd(sock, select.POLLOUT, min(0.25, remaining))
 
 
 def _proxy_spec_digest(specs: list[ProxySpec]) -> str:
@@ -374,6 +388,7 @@ def _pump_socketpair_tls_tunnel(
     idle_timeout: float | None = None,
 ) -> None:
     """Relay bytes between inner raw socketpair end and outer proxy socket (e.g. SSLSocket)."""
+    sel: selectors.BaseSelector | None = None
     try:
         relay_sock.setblocking(False)
         outer_sock.setblocking(False)
@@ -383,7 +398,10 @@ def _pump_socketpair_tls_tunnel(
         if initial_from_outer:
             _nonblocking_sendall(relay_sock, initial_from_outer, active_deadline)
 
+        sel = selectors.DefaultSelector()
         open_readers: list[socket.socket] = [relay_sock, outer_sock]
+        for s in open_readers:
+            sel.register(s, selectors.EVENT_READ)
         is_outer_ssl = isinstance(outer_sock, ssl.SSLSocket)
         while open_readers:
             remaining = active_deadline - time.monotonic()
@@ -393,19 +411,12 @@ def _pump_socketpair_tls_tunnel(
             readable: list[socket.socket] = []
             if is_outer_ssl and outer_sock in open_readers and outer_sock.pending() > 0:
                 readable.append(outer_sock)
-                if relay_sock in open_readers:
-                    r_ready, _, _ = select.select([relay_sock], [], [], 0.0)
-                    readable.extend(r_ready)
+                if relay_sock in open_readers and _poll_wait_fd(relay_sock, select.POLLIN, 0.0):
+                    readable.append(relay_sock)
             else:
-                r_ready, _, x_ready = select.select(
-                    open_readers,
-                    [],
-                    open_readers,
-                    min(0.5, remaining),
-                )
-                if x_ready:
-                    break
-                readable = list(r_ready)
+                events = sel.select(timeout=min(0.5, remaining))
+                for key, _mask in events:
+                    readable.append(key.fileobj)
 
             if not readable:
                 continue
@@ -421,7 +432,7 @@ def _pump_socketpair_tls_tunnel(
                 except ssl.SSLWantWriteError:
                     rem = active_deadline - time.monotonic()
                     if rem > 0:
-                        select.select([], [src], [], min(0.2, rem))
+                        _poll_wait_fd(src, select.POLLOUT, min(0.2, rem))
                     continue
                 except ssl.SSLZeroReturnError:
                     data = b""
@@ -430,6 +441,10 @@ def _pump_socketpair_tls_tunnel(
 
                 if not data:
                     open_readers.remove(src)
+                    try:
+                        sel.unregister(src)
+                    except Exception:
+                        pass
                     try:
                         if isinstance(dst, ssl.SSLSocket):
                             socket.socket.shutdown(dst, socket.SHUT_WR)
@@ -445,6 +460,11 @@ def _pump_socketpair_tls_tunnel(
     except Exception:
         pass
     finally:
+        if sel is not None:
+            try:
+                sel.close()
+            except Exception:
+                pass
         for s in (relay_sock, outer_sock):
             try:
                 s.close()
@@ -658,8 +678,9 @@ def _is_idle_socket_healthy(sock: socket.socket | None) -> bool:
         fd = sock.fileno()
         if fd < 0:
             return False
-        readable, _, exceptional = select.select([sock], [], [sock], 0.0)
-        if readable or exceptional:
+        poller = select.poll()
+        poller.register(fd, select.POLLIN | select.POLLERR | select.POLLHUP | select.POLLNVAL)
+        if poller.poll(0):
             return False
         return True
     except Exception:
@@ -838,19 +859,25 @@ def execute_store_http(
     if len(body) > STORE_MAX_REQ_BODY_BYTES:
         raise StoreRequestRejectedError("store_request_body_too_large")
 
+    direct_egress = bool(payload.get("direct_egress"))
+    require_proxy = bool(payload.get("require_proxy"))
+
     raw_proxy = payload.get("proxy_url")
     if raw_proxy is None or raw_proxy == "":
-        raw_proxy = default_proxy
+        raw_proxy = "" if direct_egress else default_proxy
     if not isinstance(raw_proxy, str):
         raise StoreRequestRejectedError("unsupported_store_proxy")
     proxy_spec = parse_proxy_url(raw_proxy)
 
     raw_upstream = payload.get("upstream_proxy_url")
     if raw_upstream is None or raw_upstream == "":
-        raw_upstream = default_upstream_proxy
+        raw_upstream = "" if direct_egress else default_upstream_proxy
     if not isinstance(raw_upstream, str):
         raise StoreRequestRejectedError("unsupported_store_proxy")
     upstream_proxy_spec = parse_proxy_url(raw_upstream)
+
+    if require_proxy and proxy_spec is None and upstream_proxy_spec is None:
+        raise StoreRequestRejectedError("SIDECAR_PROXY_REQUIRED")
 
     account_key = _validate_optional_text(
         payload.get("account_key") if payload.get("account_key") is not None else payload.get("profile_key"),
@@ -935,6 +962,8 @@ def execute_store_http(
                 pass
             conn.timeout = remaining
 
+            request_sent = False
+            can_replay = method in ("GET", "HEAD")
             try:
                 conn.putrequest(
                     method,
@@ -947,6 +976,7 @@ def execute_store_http(
                 if body or method == "POST":
                     conn.putheader("Content-Length", str(len(body)))
                 conn.putheader("Connection", "close" if disable_keepalive else "keep-alive")
+                request_sent = True
                 conn.endheaders(body if body else None)
 
                 try:
@@ -963,7 +993,12 @@ def execute_store_http(
                 ssl.SSLEOFError,
                 OSError,
             ) as exc:
-                if reused and attempt == 0 and (effective_deadline - time.monotonic()) > 0:
+                if (
+                    reused
+                    and attempt == 0
+                    and (can_replay or not request_sent)
+                    and (effective_deadline - time.monotonic()) > 0
+                ):
                     try:
                         conn.close()
                     except Exception:
@@ -1045,13 +1080,20 @@ def execute_store_http(
 
 
 def _pump_bidirectional(left: socket.socket, right: socket.socket, idle_timeout: float = 75.0) -> None:
+    sel: selectors.BaseSelector | None = None
     open_readers = [left, right]
     try:
+        sel = selectors.DefaultSelector()
+        for s in open_readers:
+            sel.register(s, selectors.EVENT_READ)
         while open_readers:
-            readable, _, exceptional = select.select(open_readers, [], open_readers, idle_timeout)
-            if exceptional or not readable:
+            events = sel.select(timeout=idle_timeout)
+            if not events:
                 break
-            for src in list(readable):
+            for key, _mask in events:
+                src = key.fileobj
+                if src not in open_readers:
+                    continue
                 dst = right if src is left else left
                 try:
                     data = src.recv(16384)
@@ -1061,6 +1103,10 @@ def _pump_bidirectional(left: socket.socket, right: socket.socket, idle_timeout:
                     if src in open_readers:
                         open_readers.remove(src)
                     try:
+                        sel.unregister(src)
+                    except Exception:
+                        pass
+                    try:
                         dst.shutdown(socket.SHUT_WR)
                     except OSError:
                         pass
@@ -1068,15 +1114,58 @@ def _pump_bidirectional(left: socket.socket, right: socket.socket, idle_timeout:
                 dst.sendall(data)
     except Exception:
         pass
+    finally:
+        if sel is not None:
+            try:
+                sel.close()
+            except Exception:
+                pass
 
 
-class _SocksBridgeTCPServer(socketserver.ThreadingTCPServer):
+MAX_BRIDGE_CONNS_PER_SERVER = 64
+
+
+class _BoundedBridgeTCPServerMixin:
+    max_concurrent_conns: int = MAX_BRIDGE_CONNS_PER_SERVER
+
+    def __init__(self, *args, max_concurrent_conns: int | None = None, **kwargs) -> None:
+        cap = self.max_concurrent_conns if max_concurrent_conns is None else int(max_concurrent_conns)
+        self._bridge_conn_sem = threading.BoundedSemaphore(max(1, cap))
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._bridge_conn_sem.acquire(blocking=False):
+            try:
+                request.settimeout(1.0)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Length: 0\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+            except Exception:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._bridge_conn_sem.release()
+            self.shutdown_request(request)
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._bridge_conn_sem.release()
+
+
+class _SocksBridgeTCPServer(_BoundedBridgeTCPServerMixin, socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
     request_queue_size = 32
 
 
-class _SocksBridgeIPv6TCPServer(socketserver.ThreadingTCPServer):
+class _SocksBridgeIPv6TCPServer(_BoundedBridgeTCPServerMixin, socketserver.ThreadingTCPServer):
     address_family = socket.AF_INET6
     allow_reuse_address = True
     daemon_threads = True
@@ -1091,6 +1180,30 @@ _APPLE_APNS_IPV4_NET = ipaddress.ip_network("17.0.0.0/8")
 _APPLE_APNS_IPV6_NETS = (
     ipaddress.ip_network("2620:149::/32"),
     ipaddress.ip_network("2403:300::/32"),
+)
+_ALLOWED_BRIDGE_DOMAIN_SUFFIXES = (
+    "apple.com",
+    "apple.com.cn",
+    "icloud.com",
+    "icloud.com.cn",
+    "mzstatic.com",
+    "apple-cloudkit.com",
+    "icloud-content.com",
+    "cdn-apple.com",
+    "me.com",
+    "aaplimg.com",
+)
+_BRIDGE_HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "proxy-authorization",
+        "proxy-connection",
+        "connection",
+        "keep-alive",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
 )
 
 
@@ -1110,6 +1223,43 @@ def _is_apple_apns_connect_target(host: str) -> bool:
     return any(ip in net for net in _APPLE_APNS_IPV6_NETS)
 
 
+def _is_allowed_bridge_host(host: str) -> bool:
+    cleaned = (host or "").strip().strip("[]")
+    if not cleaned or len(cleaned) > 253 or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return False
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        domain = cleaned.lower().rstrip(".")
+        if not domain or ".." in domain or domain.startswith("."):
+            return False
+        for suffix in _ALLOWED_BRIDGE_DOMAIN_SUFFIXES:
+            if domain == suffix or domain.endswith("." + suffix):
+                return True
+        return False
+    if isinstance(ip, ipaddress.IPv4Address):
+        return ip in _APPLE_APNS_IPV4_NET
+    if ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped in _APPLE_APNS_IPV4_NET
+    return any(ip in net for net in _APPLE_APNS_IPV6_NETS)
+
+
+def _is_allowed_bridge_target(
+    host: str,
+    port: int,
+    *,
+    allow_5223: bool,
+    is_connect: bool,
+) -> bool:
+    if not (1 <= port <= 65535):
+        return False
+    if port == 5223:
+        return is_connect and allow_5223 and _is_apple_apns_connect_target(host)
+    if is_connect:
+        return port == 443 and _is_allowed_bridge_host(host)
+    return port in (80, 443) and _is_allowed_bridge_host(host)
+
+
 class _SocksBridgeEntry:
     def __init__(
         self,
@@ -1120,6 +1270,8 @@ class _SocksBridgeEntry:
         v4_port: int = 0,
         v6_server: _SocksBridgeIPv6TCPServer | None = None,
         v6_port: int = 0,
+        tunnel_auth: str = "",
+        proxy_authorization: str = "",
     ) -> None:
         self.key = key
         self.server = server
@@ -1127,6 +1279,8 @@ class _SocksBridgeEntry:
         self.v4_port = int(v4_port)
         self.v6_server = v6_server
         self.v6_port = int(v6_port)
+        self.tunnel_auth = tunnel_auth
+        self.proxy_authorization = proxy_authorization
         self.ref_count = 0
         self.active_conns = 0
         self.last_used = time.monotonic()
@@ -1145,6 +1299,8 @@ class SocksBridgeLease:
         bridged: bool,
         tunnel_port: int = 0,
         tunnel_v6_port: int = 0,
+        tunnel_auth: str = "",
+        proxy_authorization: str = "",
     ) -> None:
         self._pool = pool
         self._key = key
@@ -1152,6 +1308,8 @@ class SocksBridgeLease:
         self.bridged = bridged
         self.tunnel_port = int(tunnel_port)
         self.tunnel_v6_port = int(tunnel_v6_port)
+        self.tunnel_auth = tunnel_auth
+        self.proxy_authorization = proxy_authorization
         self._released = False
         self._lock = threading.Lock()
 
@@ -1171,9 +1329,12 @@ def _start_proxy_http_bridge_pair(
     proxy_tls_context_factory: Callable[[], ssl.SSLContext] = _default_proxy_tls_context,
     *,
     allow_5223: bool = False,
-) -> tuple[_SocksBridgeTCPServer, str, int, _SocksBridgeIPv6TCPServer | None, int]:
+) -> tuple[_SocksBridgeTCPServer, str, int, _SocksBridgeIPv6TCPServer | None, int, str, str]:
     effective_idle = max(30.0, float(idle_timeout or 75.0))
     chain = list(proxy_specs)
+    auth_token = secrets.token_urlsafe(24)
+    tunnel_auth = base64.b64encode(f"sidecar:{auth_token}".encode("ascii")).decode("ascii")
+    expected_auth = f"Basic {tunnel_auth}"
 
     class Handler(socketserver.BaseRequestHandler):
         def handle(self) -> None:
@@ -1202,6 +1363,24 @@ def _start_proxy_http_bridge_pair(
                     client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
                     return
                 method, target, version = req_parts
+
+                provided_auth = ""
+                for hline in lines[1:]:
+                    if b":" not in hline:
+                        continue
+                    hname, hval = hline.split(b":", 1)
+                    if hname.strip().lower() == b"proxy-authorization":
+                        provided_auth = hval.strip().decode("iso-8859-1", errors="replace")
+                        break
+                if not provided_auth or not hmac.compare_digest(provided_auth, expected_auth):
+                    client.sendall(
+                        b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+                        b'Proxy-Authenticate: Basic realm="sidecar-bridge"\r\n'
+                        b"Content-Length: 0\r\n"
+                        b"Connection: close\r\n\r\n"
+                    )
+                    return
+
                 if method.upper() == "CONNECT":
                     host_port = target.rsplit(":", 1)
                     if len(host_port) != 2 or not host_port[1].isdigit():
@@ -1226,11 +1405,13 @@ def _start_proxy_http_bridge_pair(
                         client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
                         return
                     target_port = int(host_port[1])
-                    if not (1 <= target_port <= 65535):
-                        client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
-                        return
-                    if target_port == 5223 and (not allow_5223 or not _is_apple_apns_connect_target(target_host)):
-                        client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                    if not _is_allowed_bridge_target(
+                        target_host,
+                        target_port,
+                        allow_5223=allow_5223,
+                        is_connect=True,
+                    ):
+                        client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         return
                     nonblock_tunnel = (
                         target_port == 5223
@@ -1273,8 +1454,13 @@ def _start_proxy_http_bridge_pair(
                     return
                 target_host = parsed.hostname
                 target_port = parsed.port or 80
-                if target_port == 5223 or not (1 <= target_port <= 65535):
-                    client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                if not _is_allowed_bridge_target(
+                    target_host,
+                    target_port,
+                    allow_5223=False,
+                    is_connect=False,
+                ):
+                    client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     return
                 origin_path = parsed.path or "/"
                 if parsed.query:
@@ -1293,9 +1479,10 @@ def _start_proxy_http_bridge_pair(
                 for hline in lines[1:]:
                     if not hline:
                         continue
-                    lower = hline.lower()
-                    if lower.startswith(b"proxy-authorization:") or lower.startswith(b"proxy-connection:"):
-                        continue
+                    if b":" in hline:
+                        hname_lower = hline.split(b":", 1)[0].strip().decode("iso-8859-1", errors="replace").lower()
+                        if hname_lower in _BRIDGE_HOP_BY_HOP_HEADERS:
+                            continue
                     out_lines.append(hline)
                 out_lines.append(b"Connection: close")
                 upstream.sendall(b"\r\n".join(out_lines) + b"\r\n\r\n" + leftover)
@@ -1330,7 +1517,7 @@ def _start_proxy_http_bridge_pair(
         v4_thread.start()
         v4_started = True
         v4_port = int(srv.server_address[1])
-        local_url = f"http://127.0.0.1:{v4_port}"
+        local_url = f"http://sidecar:{auth_token}@127.0.0.1:{v4_port}"
 
         if allow_5223:
             try:
@@ -1366,7 +1553,7 @@ def _start_proxy_http_bridge_pair(
             v4_thread.join(timeout=1.0)
         raise
 
-    return srv, local_url, v4_port, v6_srv, v6_port
+    return srv, local_url, v4_port, v6_srv, v6_port, tunnel_auth, expected_auth
 
 
 def _start_proxy_http_bridge(
@@ -1377,7 +1564,7 @@ def _start_proxy_http_bridge(
     *,
     allow_5223: bool = False,
 ) -> tuple[_SocksBridgeTCPServer, str]:
-    srv, local_url, _v4_port, v6_srv, _v6_port = _start_proxy_http_bridge_pair(
+    srv, local_url, _v4_port, v6_srv, _v6_port, _tunnel_auth, _expected_auth = _start_proxy_http_bridge_pair(
         proxy_specs,
         idle_timeout=idle_timeout,
         on_conn_delta=on_conn_delta,
@@ -1536,6 +1723,8 @@ class SocksBridgePool:
                         bridged=True,
                         tunnel_port=existing.v4_port,
                         tunnel_v6_port=existing.v6_port,
+                        tunnel_auth=existing.tunnel_auth,
+                        proxy_authorization=existing.proxy_authorization,
                     )
                 else:
                     lease = None
@@ -1579,7 +1768,7 @@ class SocksBridgePool:
                         self._cond.notify_all()
 
         try:
-            srv, local_url, v4_port, v6_srv, v6_port = _start_proxy_http_bridge_pair(
+            srv, local_url, v4_port, v6_srv, v6_port, tunnel_auth, proxy_authorization = _start_proxy_http_bridge_pair(
                 proxy_specs,
                 idle_timeout=idle_timeout,
                 on_conn_delta=on_conn_delta,
@@ -1599,6 +1788,8 @@ class SocksBridgePool:
             v4_port=v4_port,
             v6_server=v6_srv,
             v6_port=v6_port,
+            tunnel_auth=tunnel_auth,
+            proxy_authorization=proxy_authorization,
         )
         new_entry.ref_count = 1
         entry_box.append(new_entry)
@@ -1617,12 +1808,16 @@ class SocksBridgePool:
                 chosen_url = raced.local_url
                 chosen_v4_port = raced.v4_port
                 chosen_v6_port = raced.v6_port
+                chosen_tunnel_auth = raced.tunnel_auth
+                chosen_proxy_auth = raced.proxy_authorization
             else:
                 self._entries[cache_key] = new_entry
                 self._ensure_reaper_locked()
                 chosen_url = local_url
                 chosen_v4_port = v4_port
                 chosen_v6_port = v6_port
+                chosen_tunnel_auth = tunnel_auth
+                chosen_proxy_auth = proxy_authorization
             self._cond.notify_all()
 
         if duplicate_to_close:
@@ -1635,6 +1830,8 @@ class SocksBridgePool:
             bridged=True,
             tunnel_port=chosen_v4_port,
             tunnel_v6_port=chosen_v6_port,
+            tunnel_auth=chosen_tunnel_auth,
+            proxy_authorization=chosen_proxy_auth,
         )
 
     def _release_key(self, key: str) -> None:

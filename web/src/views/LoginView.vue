@@ -232,11 +232,12 @@ const noticeType = computed(() =>
 );
 
 function redirectTarget() {
-  const target = String(route.query.redirect || "");
+  const target = String(route.query.redirect || "").trim();
   if (
     target.startsWith("/") &&
     !target.startsWith("/login") &&
-    !target.startsWith("//")
+    !target.startsWith("//") &&
+    !target.includes("\\")
   ) {
     return target;
   }
@@ -403,6 +404,9 @@ onMounted(() => {
     expectedHrefs: [community.qq.url, community.telegram.url],
     onViolation: () => {
       integrityBlocked.value = true;
+    },
+    onRestore: () => {
+      integrityBlocked.value = false;
     },
   });
   csrfRefreshTimer = setInterval(silentRefreshLoginCsrf, 420_000);

@@ -29,7 +29,7 @@ func TestNativeIMAPHostForRegion(t *testing.T) {
 	}
 }
 
-func TestArchiveCNFallbackPublishesClient(t *testing.T) {
+func TestArchiveNeverFallsBackAcrossRegionToCN(t *testing.T) {
 	for _, native := range []bool{true, false} {
 		t.Run(fmt.Sprintf("native=%t", native), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -38,80 +38,85 @@ func TestArchiveCNFallbackPublishesClient(t *testing.T) {
 			defer session.close()
 			settings := fetchSettings{timeout: 2 * time.Second, connection: session}
 			host, command := "imap.mail.me.com", "LOGIN"
+			refreshCalled := false
 			if native {
 				host, command = "p12-imap.mail.icloud.com", "AUTHENTICATE ATOKEN"
 				settings.nativeAuth = &NativeIMAPAuth{
-					DSID: "123", MailToken: "fixture-token", MachineID: "fixture-machine",
-					OneTimePassword: "fixture-otp", ClientInfo: "fixture-client",
+					AccountID: 1, DSID: "123", MailToken: "fixture-token",
+					MachineID: "fixture-machine", OneTimePassword: "fixture-otp", ClientInfo: "fixture-client",
+					LocalCache: true, Host: host, Port: 1993, Username: "fixture",
+				}
+				settings.nativeRefresh = func(context.Context) (NativeIMAPAuth, error) {
+					refreshCalled = true
+					return NativeIMAPAuth{
+						AccountID: 1, DSID: "123", MailToken: "refreshed-token",
+						MachineID: "fixture-machine", OneTimePassword: "fixture-otp-2", ClientInfo: "fixture-client",
+						LocalCache: false, Host: host, Port: 1993, Username: "fixture",
+					}, nil
 				}
 			}
-			settings.nativeDeny = func(context.Context) error {
-				t.Error("successful CN fallback must not record native denial")
-				return nil
-			}
 			var hosts []string
-			serverDone := make(chan error, 2)
 			dial := func(_ context.Context, address, serverName string, _ fetchSettings) (*imapclient.Client, error) {
 				hosts = append(hosts, serverName)
-				if address != net.JoinHostPort(serverName, "1993") || len(hosts) > 2 {
-					return nil, fmt.Errorf("unexpected endpoint %s (%s)", address, serverName)
+				if serverName == cnICloudIMAPHost {
+					return nil, fmt.Errorf("global partition must never replay credentials to %s", cnICloudIMAPHost)
 				}
 				clientConn, server := net.Pipe()
 				t.Cleanup(func() { _ = server.Close() })
 				_ = server.SetDeadline(time.Now().Add(3 * time.Second))
 				client := imapclient.New(clientConn, nil)
+				attempt := len(hosts)
 				go func() {
-					serverDone <- func() error {
-						const caps = "[CAPABILITY IMAP4rev1 SASL-IR AUTH=ATOKEN]"
-						if _, err := fmt.Fprint(server, "* OK "+caps+" ready\r\n"); err != nil {
-							return err
-						}
-						line, err := bufio.NewReader(server).ReadString('\n')
-						if err != nil {
-							return err
-						}
-						tag, body, ok := strings.Cut(line, " ")
-						if !ok || !strings.HasPrefix(body, command+" ") {
-							return fmt.Errorf("expected IMAP command %s", command)
-						}
-						if serverName == cnICloudIMAPHost {
-							session.mu.Lock()
-							published := session.client == client
-							session.mu.Unlock()
-							if !published {
-								_ = server.Close()
-								return fmt.Errorf("CN client was not published before authentication")
-							}
-							_, err = fmt.Fprintf(server, "%s OK %s accepted\r\n", tag, caps)
-						} else {
-							_, err = fmt.Fprintf(server, "%s NO [AUTHENTICATIONFAILED] rejected\r\n", tag)
-						}
-						return err
-					}()
+					const caps = "[CAPABILITY IMAP4rev1 SASL-IR AUTH=ATOKEN]"
+					if _, err := fmt.Fprint(server, "* OK "+caps+" ready\r\n"); err != nil {
+						return
+					}
+					line, err := bufio.NewReader(server).ReadString('\n')
+					if err != nil {
+						return
+					}
+					tag, body, ok := strings.Cut(line, " ")
+					if !ok || !strings.HasPrefix(body, command+" ") {
+						return
+					}
+					if native && attempt == 2 {
+						_, _ = fmt.Fprintf(server, "%s OK %s accepted\r\n", tag, caps)
+					} else {
+						_, _ = fmt.Fprintf(server, "%s NO [AUTHENTICATIONFAILED] rejected\r\n", tag)
+					}
 				}()
 				return client, nil
 			}
 			address := net.JoinHostPort(host, "1993")
-			client, reused, release, err := leaseArchiveConnectionWithDial(ctx, 1, address, host, "fixture", "fixture-password", settings, dial)
-			if err != nil {
-				t.Fatal(err)
-			}
-			release(true)
-			if reused || len(hosts) != 2 || hosts[0] != host || hosts[1] != cnICloudIMAPHost {
-				t.Fatalf("reused=%t, dialed hosts=%v", reused, hosts)
-			}
-			for range 2 {
-				if err := <-serverDone; err != nil {
-					t.Fatal(err)
+			client, _, release, err := leaseArchiveConnectionWithDial(ctx, 1, address, host, "fixture", "fixture-password", settings, dial)
+			if native {
+				if err != nil {
+					t.Fatalf("expected refreshed native auth on same partition to succeed, got %v", err)
 				}
-			}
-			borrowed, reused, release, err := leaseArchiveConnectionWithDial(ctx, 1, address, host, "fixture", "fixture-password", settings, dial)
-			if err != nil {
-				t.Fatal(err)
-			}
-			release(false)
-			if borrowed != client || !reused || len(hosts) != 2 {
-				t.Fatal("the next lease did not reuse the CN client")
+				if !refreshCalled {
+					t.Fatalf("expected native auth failure to refresh token before failing")
+				}
+				release(true)
+				if len(hosts) != 2 || hosts[0] != host || hosts[1] != host {
+					t.Fatalf("expected same-partition retry on %s, got hosts=%v", host, hosts)
+				}
+				// Verify subsequent lease reuses the same-partition client.
+				borrowed, reused, release2, err := leaseArchiveConnectionWithDial(ctx, 1, address, host, "fixture", "fixture-password", settings, dial)
+				if err != nil {
+					t.Fatalf("second lease failed: %v", err)
+				}
+				release2(false)
+				if borrowed != client || !reused {
+					t.Fatalf("expected reused client on second lease")
+				}
+			} else {
+				if err == nil {
+					release(false)
+					t.Fatalf("expected password auth failure without CN fallback")
+				}
+				if len(hosts) != 1 || hosts[0] != host {
+					t.Fatalf("expected single global attempt without CN replay, got hosts=%v", hosts)
+				}
 			}
 		})
 	}

@@ -18,7 +18,8 @@ const (
 
 var otpKeywords = []string{
 	"verification code", "security code", "one-time", "one time", "otp", "verify", "code",
-	"passcode", "sign-in code", "signin code", "access code", "authorization code", "auth code",
+	"passcode", "pass code", "sign-in code", "signin code", "access code", "authorization code", "auth code",
+	"verification pin", "security pin", "login pin", "one-time pin", "pin",
 	"验证码", "校验码", "动态码", "安全码", "一次性密码", "一次性验证码", "确认码", "动态密码", "身份验证", "登录验证",
 	"驗證碼", "驗證代碼", "安全代碼", "確認碼", "一次性驗證碼",
 	"verification number", "confirmation code", "authentication code", "login code",
@@ -35,6 +36,17 @@ var otpKeywords = []string{
 	"код подтверждения", "код безопасности", "код входа",
 }
 
+var otpNegativeKeywords = []string{
+	"order #", "order no", "order id", "order number", "order:",
+	"invoice #", "invoice no", "invoice id", "invoice number", "invoice:",
+	"receipt #", "receipt no", "tracking #", "tracking no", "tracking number", "shipment",
+	"zip code", "zipcode", "postal code", "postcode", "zip:", "zip ",
+	"ticket #", "ticket id", "case #", "case id", "ref #", "reference #", "reference no", "reference number",
+	"tel:", "tel ", "phone:", "phone ", "fax:", "ext.", "ext ",
+	"total:", "subtotal", "amount:", "price:", "usd", "eur", "gbp", "cny", "rmb", "jpy",
+	"订单号", "订单编号", "运单号", "快递单号", "物流单号", "邮编", "邮政编码", "发票号", "发票代码", "金额", "合计", "电话", "客服热线",
+}
+
 type otpCandidate struct {
 	value string
 	score int
@@ -42,9 +54,10 @@ type otpCandidate struct {
 }
 
 // ExtractOTP returns one bounded numeric code. A candidate must contain exactly
-// six ASCII digits and must not touch another letter or number.
+// six ASCII digits, must not touch another letter or number, and must be backed
+// by a nearby OTP keyword (except for ultra-minimal standalone code snippets).
 func ExtractOTP(subject, textBody, htmlBody string) string {
-	sources := []string{subject, maskURLsForOTP(textBody)}
+	sources := []string{maskURLsForOTP(subject), maskURLsForOTP(textBody)}
 	if strings.TrimSpace(htmlBody) != "" {
 		plain := maskURLsForOTP(readableHTMLText(htmlBody))
 		sources = append(sources, plain)
@@ -76,10 +89,22 @@ func ExtractOTP(subject, textBody, htmlBody string) string {
 			}
 			windowStart := alignUTF8Start(source, max(0, start-otpKeywordWindowBytes))
 			windowEnd := alignUTF8End(source, min(len(source), index+otpKeywordWindowBytes))
-			score := 100 - sourceIndex
 			window := source[windowStart:windowEnd]
-			if distance, found := nearestOTPKeyword(window, start-windowStart, index-windowStart); found {
-				score += 10_000 - min(distance, 9_000)
+			candStart := start - windowStart
+			candEnd := index - windowStart
+			posDist, posFound := nearestOTPKeyword(window, candStart, candEnd)
+			negDist, negFound := nearestNegativeOTPKeyword(window, candStart, candEnd)
+			if negFound && (!posFound || negDist <= posDist) {
+				continue
+			}
+			score := 100 - sourceIndex
+			if posFound {
+				score += 10_000 - min(posDist, 9_000)
+				if negFound {
+					score -= 1_000
+				}
+			} else if !isMinimalStandaloneOTPSource(source, start, index) {
+				continue
 			}
 			candidate := otpCandidate{value: source[start:index], score: score, order: order}
 			order++
@@ -89,6 +114,59 @@ func ExtractOTP(subject, textBody, htmlBody string) string {
 		}
 	}
 	return best.value
+}
+
+func isMinimalStandaloneOTPSource(source string, start, end int) bool {
+	trimmed := strings.TrimSpace(source)
+	if len(trimmed) == 0 || len(trimmed) > 32 {
+		return false
+	}
+	// Accept minimal standalone numeric cards (e.g. "<p>456789</p>" or digit
+	// tables) where the visible text contains essentially only the code itself.
+	if trimmed == source[start:end] {
+		return true
+	}
+	return false
+}
+
+func nearestNegativeOTPKeyword(window string, candidateStart, candidateEnd int) (int, bool) {
+	best := 0
+	found := false
+	for _, keyword := range otpNegativeKeywords {
+		for offset := 0; offset <= len(window); {
+			index := strings.Index(window[offset:], keyword)
+			if index < 0 {
+				break
+			}
+			start := offset + index
+			end := start + len(keyword)
+			offset = start + 1
+			trimmed := strings.TrimSpace(keyword)
+			if isShortASCIIKeyword(trimmed) && start > 0 {
+				prev, _ := utf8.DecodeLastRuneInString(window[:start])
+				if unicode.IsLetter(prev) || unicode.IsNumber(prev) {
+					continue
+				}
+			}
+			distance := 0
+			switch {
+			case end <= candidateStart:
+				if otpSentenceBreak(window, end, candidateStart) {
+					continue
+				}
+				distance = candidateStart - end
+			case start >= candidateEnd:
+				if otpSentenceBreak(window, candidateEnd, start) {
+					continue
+				}
+				distance = start - candidateEnd + 32
+			}
+			if !found || distance < best {
+				best, found = distance, true
+			}
+		}
+	}
+	return best, found
 }
 
 func alignUTF8Start(s string, pos int) int {
@@ -243,7 +321,7 @@ func isShortASCIIKeyword(keyword string) bool {
 
 func readableHTMLText(source string) string {
 	if len(source) > maxOTPHTMLInputBytes {
-		source = source[:maxOTPHTMLInputBytes]
+		source = source[:alignUTF8Start(source, maxOTPHTMLInputBytes)]
 	}
 	doc, err := xhtml.Parse(strings.NewReader(source))
 	if err != nil {
@@ -277,6 +355,7 @@ func readableHTMLText(source string) string {
 			return true
 		}
 		block := n.Data == "br" || n.Data == "td" || n.Data == "th" || isOTPHTMLBlockTag(n.Data)
+		blockStart := len(out)
 		if block {
 			pendingSpace = true
 		}
@@ -303,6 +382,22 @@ func readableHTMLText(source string) string {
 			}
 		}
 		if block {
+			// When a standalone 6-digit code block immediately follows a
+			// sentence-ending block (e.g. "<p>Enter the code below.</p><p>123456</p>"),
+			// bridge the trailing period so keyword proximity is preserved.
+			if blockStart > 0 && blockStart < len(out) {
+				added := out[blockStart:]
+				if len(added) > 0 && added[0] == ' ' {
+					added = added[1:]
+				}
+				if domain.IsSixDigitOTP(string(added)) {
+					if out[blockStart-1] == '.' {
+						out[blockStart-1] = ':'
+					} else if blockStart >= 3 && string(out[blockStart-3:blockStart]) == "。" {
+						out = append(out[:blockStart-3], append([]byte(":"), out[blockStart:]...)...)
+					}
+				}
+			}
 			pendingSpace = true
 		}
 		return true

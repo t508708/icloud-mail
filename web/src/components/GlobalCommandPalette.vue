@@ -151,6 +151,7 @@ const requestGate = createLatestRequestGate();
 let debounceTimer = null;
 let activeAbortController = null;
 let cachedPoolClients = null;
+let cachedPoolClientsPrincipal = "";
 
 const storageScope = computed(() => ({
   username: auth.state.username || "default",
@@ -265,11 +266,19 @@ function cancelPendingRemote() {
 }
 
 async function fetchPoolClients(signal) {
+  const principal = `${auth.state.id || ""}:${auth.state.username || ""}`;
+  if (cachedPoolClientsPrincipal !== principal) {
+    cachedPoolClients = null;
+    cachedPoolClientsPrincipal = principal;
+  }
   if (Array.isArray(cachedPoolClients)) return cachedPoolClients;
   const raw = await apiRequest("/pool/clients", { method: "GET", signal });
   const list = listFrom(raw?.data || raw, "clients", "items");
-  cachedPoolClients = Array.isArray(list) ? list : [];
-  return cachedPoolClients;
+  if (cachedPoolClientsPrincipal === principal) {
+    cachedPoolClients = Array.isArray(list) ? list : [];
+    return cachedPoolClients;
+  }
+  return Array.isArray(list) ? list : [];
 }
 
 async function runCrossEntitySearch(keyword) {
@@ -279,17 +288,20 @@ async function runCrossEntitySearch(keyword) {
   remoteLoading.value = true;
 
   const canView = auth.can("view");
-  const canManageKeys = auth.can("manage_keys");
+  const canGlobalManageKeys =
+    typeof auth.canGlobal === "function"
+      ? auth.canGlobal("manage_keys")
+      : auth.canAccount(0, "manage_keys");
   const canApproveSignin = auth.can("approve_signin");
   const lowerKeyword = keyword.toLowerCase();
 
   try {
     const [accRes, aliasRes, poolRes] = await Promise.allSettled([
       canView ? getAccountPage({ query: keyword, limit: 5, signal: controller.signal }) : Promise.resolve({ items: [] }),
-      canView && canManageKeys
+      canView
         ? getAliasPage("", { query: keyword, limit: 5, view: "summary", signal: controller.signal })
         : Promise.resolve({ items: [] }),
-      canView || canManageKeys ? fetchPoolClients(controller.signal) : Promise.resolve([]),
+      canGlobalManageKeys ? fetchPoolClients(controller.signal) : Promise.resolve([]),
     ]);
 
     if (!requestGate.isCurrent(ticket, trimmedQuery.value)) return;

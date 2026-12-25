@@ -15,7 +15,6 @@ import (
 	"icloud-api/internal/applefamily"
 	"icloud-api/internal/applenative"
 	"icloud-api/internal/domain"
-	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 )
 
@@ -265,24 +264,11 @@ func (s *Server) adminDevicePosture(c *gin.Context) {
 	local := applefamily.LocalDeviceStatus{}
 	if s.familyService != nil {
 		local, err = s.familyService.GetLocalDeviceStatus(c.Request.Context(), id)
-		if err == nil && !local.OnboardingCompleted && local.NativeSessionStatus == "authenticated" {
-			if migrated, migErr := s.familyService.MigrateLegacyTrustedDevice(c.Request.Context(), id); migErr == nil && migrated {
-				local, err = s.familyService.GetLocalDeviceStatus(c.Request.Context(), id)
-			}
-		}
 		if err != nil {
 			checks = append(checks, "device_status_unavailable")
 		}
 	} else {
 		checks = append(checks, "device_service_unavailable")
-	}
-	if s.familyService != nil && !localPlusVerified && plus.NativeAuthenticated {
-		familySvc := s.familyService
-		go func(accountID, operatorID int64) {
-			bgCtx, cancel := context.WithTimeout(netproxy.WithoutManualEgress(context.Background()), 10*time.Second)
-			defer cancel()
-			_, _ = familySvc.LoadPlusOverview(bgCtx, accountID, operatorID, true)
-		}(id, adminID)
 	}
 	generation, genErr := s.store.GetActiveDeviceGeneration(c.Request.Context(), id)
 	device, deviceErr := s.store.GetNativeDevice(c.Request.Context(), id)
@@ -409,9 +395,6 @@ func (s *Server) devicePostureChannels(ctx context.Context, account domain.Accou
 		} else {
 			region = "global"
 		}
-	}
-	if (region == "cn" || region == "global") && autoErr == nil && auto.AccountID > 0 && domain.NormalizeAuthoritativeRegion(auto.Region) != region {
-		_ = s.store.SyncAccountAutoLoginRegion(ctx, account.ID, region)
 	}
 	headers := map[string]string{}
 	if region == "cn" {

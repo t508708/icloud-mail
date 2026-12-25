@@ -625,6 +625,9 @@ func (s *Store) saveAppleSessionTx(
 	if table != appleWebSessionTable && table != appleAccountSessionTable {
 		return fmt.Errorf("save Apple session: invalid session table")
 	}
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, session.Ciphertext); err != nil {
+		return err
+	}
 	validatedAt := session.LastValidatedAt
 	if validatedAt == nil || validatedAt.IsZero() {
 		validatedAt = &now

@@ -43,10 +43,27 @@ func BuildRequestBlob(certDER []byte, pearKey16 []byte, rng io.Reader) (blob []b
 	return BuildRequestBlobWithKey(pub, pearKey16, rng)
 }
 
+// ValidateCertChain verifies that raw is a valid X.509 RSA-2048 validation certificate
+// or a complete, verified Apple step-1 cert-1.0.plist certificate chain container.
+func ValidateCertChain(raw []byte) error {
+	if len(raw) == 0 {
+		return newError("nac_request_invalid_cert", "certificate DER is empty")
+	}
+	cert, err := parseValidationLeafCert(raw)
+	if err != nil {
+		return err
+	}
+	pub, ok := cert.PublicKey.(*rsa.PublicKey)
+	if !ok || pub == nil || pub.N == nil || pub.Size() != rsa2048CipherBytes {
+		return newError("nac_request_invalid_rsa_key", "certificate public key must be RSA-2048")
+	}
+	return nil
+}
+
 // parseValidationLeafCert accepts either a raw single X.509 DER certificate or Apple's
 // step-1 cert-1.0.plist wire container: version(u8=1) || count(u8>=1) || (len(u32be) || der)*.
-// For multi-cert chains, it extracts the non-CA leaf certificate and verifies its signature
-// against the accompanying CA certificate when present.
+// For multi-cert chains, it requires a unique non-CA leaf certificate and verifies every
+// signature hop up the chain with no disconnected or extra unverified certificates.
 func parseValidationLeafCert(raw []byte) (*x509.Certificate, error) {
 	if cert, err := x509.ParseCertificate(raw); err == nil {
 		return cert, nil
@@ -55,6 +72,9 @@ func parseValidationLeafCert(raw []byte) (*x509.Certificate, error) {
 		return nil, newError("nac_request_invalid_cert", "failed to parse X.509 certificate")
 	}
 	count := int(raw[1])
+	if count > 16 {
+		return nil, newError("nac_request_invalid_cert", "certificate chain exceeds maximum depth")
+	}
 	pos := 2
 	certs := make([]*x509.Certificate, 0, count)
 	for i := 0; i < count; i++ {
@@ -76,24 +96,57 @@ func parseValidationLeafCert(raw []byte) (*x509.Certificate, error) {
 	if pos != len(raw) || len(certs) == 0 {
 		return nil, newError("nac_request_invalid_cert", "certificate chain has trailing data")
 	}
-	var leaf *x509.Certificate
-	var ca *x509.Certificate
-	for _, c := range certs {
+	if len(certs) == 1 {
+		return certs[0], nil
+	}
+
+	leafIdx := -1
+	for i, c := range certs {
 		if !c.IsCA {
-			leaf = c
-		} else if ca == nil {
-			ca = c
+			if leafIdx >= 0 {
+				return nil, newError("nac_request_invalid_cert", "certificate chain contains multiple leaf certificates")
+			}
+			leafIdx = i
 		}
 	}
-	if leaf == nil {
-		leaf = certs[len(certs)-1]
+	if leafIdx < 0 {
+		return nil, newError("nac_request_invalid_cert", "certificate chain missing non-CA leaf certificate")
 	}
-	if ca != nil && leaf != ca {
-		if err := verifyValidationLeafSignature(leaf, ca); err != nil {
-			return nil, newError("nac_request_invalid_cert", "leaf certificate signature verification failed")
+
+	used := make([]bool, len(certs))
+	used[leafIdx] = true
+	usedCount := 1
+	cur := certs[leafIdx]
+
+	for usedCount < len(certs) {
+		parentIdx := -1
+		for i, cand := range certs {
+			if used[i] || !cand.IsCA {
+				continue
+			}
+			if !bytes.Equal(cur.RawIssuer, cand.RawSubject) {
+				continue
+			}
+			if err := verifyValidationLeafSignature(cur, cand); err == nil {
+				parentIdx = i
+				break
+			}
+		}
+		if parentIdx < 0 {
+			return nil, newError("nac_request_invalid_cert", "certificate chain signature verification failed")
+		}
+		used[parentIdx] = true
+		usedCount++
+		cur = certs[parentIdx]
+	}
+
+	if bytes.Equal(cur.RawIssuer, cur.RawSubject) {
+		if err := verifyValidationLeafSignature(cur, cur); err != nil {
+			return nil, newError("nac_request_invalid_cert", "root certificate self-signature verification failed")
 		}
 	}
-	return leaf, nil
+
+	return certs[leafIdx], nil
 }
 
 // verifyValidationLeafSignature verifies leaf against ca, including Apple's legacy 2011

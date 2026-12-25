@@ -26,7 +26,14 @@ func (s *Server) registerBrandAssetRoutes(router *gin.Engine) {
 	} {
 		body, err := brandAssets.ReadFile("brand_assets/" + name)
 		if err != nil {
-			panic(err)
+			handler := func(c *gin.Context) {
+				c.Status(http.StatusServiceUnavailable)
+			}
+			for _, prefix := range prefixes {
+				router.GET(prefix+"/"+name, handler)
+				router.HEAD(prefix+"/"+name, handler)
+			}
+			continue
 		}
 		handler := brandAssetHandler(media, body)
 		for _, prefix := range prefixes {

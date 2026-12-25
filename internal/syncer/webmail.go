@@ -173,3 +173,64 @@ func nativeReceiverOwnerAccount(ctx context.Context, repo interface {
 	}
 	return account, nil
 }
+
+// pinSharedReceiverAccount binds a shared receiver's egress proxy to a single
+// deterministic account (receiver owner first, else the lowest-ID enabled bound
+// member, else direct/default egress) so a shared physical IMAP connection does
+// not drift across triggering member proxies.
+func pinSharedReceiverAccount(ctx context.Context, repo any, receiver domain.MailReceiver, fallback domain.Account) (domain.Account, error) {
+	if receiver.ReceiverType == domain.ReceiveModeNative {
+		getter, ok := repo.(interface {
+			GetAccount(context.Context, int64) (domain.Account, error)
+		})
+		if !ok {
+			return fallback, errors.New("native receiver owner is unavailable")
+		}
+		return nativeReceiverOwnerAccount(ctx, getter, receiver, fallback)
+	}
+	if !receiver.Shared {
+		return fallback, nil
+	}
+	pinned := fallback
+	pinned.Proxy = nil
+	assignProxy := func(owner domain.Account) {
+		if owner.Proxy != nil && owner.Proxy.Enabled {
+			proxyCopy := *owner.Proxy
+			if proxyCopy.AccountID == 0 {
+				proxyCopy.AccountID = owner.ID
+			}
+			pinned.Proxy = &proxyCopy
+		}
+	}
+	if receiver.OwnerAccountID != nil && *receiver.OwnerAccountID > 0 {
+		if getter, ok := repo.(interface {
+			GetAccount(context.Context, int64) (domain.Account, error)
+		}); ok {
+			if owner, err := getter.GetAccount(ctx, *receiver.OwnerAccountID); err == nil && owner.ID == *receiver.OwnerAccountID && owner.Enabled {
+				assignProxy(owner)
+			}
+		}
+		return pinned, nil
+	}
+	if lister, ok := repo.(interface {
+		ListAccountsByReceiver(context.Context, int64) ([]domain.Account, error)
+	}); ok {
+		if members, err := lister.ListAccountsByReceiver(ctx, receiver.ID); err == nil {
+			var anchor *domain.Account
+			for i := range members {
+				member := members[i]
+				if !member.Enabled || member.ID < 1 {
+					continue
+				}
+				if anchor == nil || member.ID < anchor.ID {
+					copyMember := member
+					anchor = &copyMember
+				}
+			}
+			if anchor != nil {
+				assignProxy(*anchor)
+			}
+		}
+	}
+	return pinned, nil
+}

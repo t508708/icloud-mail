@@ -152,6 +152,8 @@ export function installCommunityDomGuard({
   selectors = [],
   expectedHrefs = [],
   onViolation = () => {},
+  onRestore = () => {},
+  shouldEnforce = () => true,
   initialDelayMs = 800,
   intervalMs = 12_000,
 } = {}) {
@@ -164,10 +166,20 @@ export function installCommunityDomGuard({
 
   let stopped = false;
   let consecutiveFailures = 0;
+  let violated = false;
   let observer = null;
   let initTimer = null;
   let pollTimer = null;
   let debounceTimer = null;
+  let confirmTimer = null;
+
+  const markRestored = () => {
+    consecutiveFailures = 0;
+    if (violated) {
+      violated = false;
+      onRestore();
+    }
+  };
 
   const check = () => {
     if (stopped || document.hidden) return;
@@ -176,7 +188,13 @@ export function installCommunityDomGuard({
     try {
       verifyCommunityIntegrity();
     } catch {
+      violated = true;
       onViolation("payload_tampered");
+      return;
+    }
+
+    if (typeof shouldEnforce === "function" && !shouldEnforce()) {
+      markRestored();
       return;
     }
 
@@ -193,10 +211,11 @@ export function installCommunityDomGuard({
     }
 
     if (anyValid) {
-      consecutiveFailures = 0;
+      markRestored();
     } else {
       consecutiveFailures += 1;
       if (consecutiveFailures >= 2) {
+        violated = true;
         onViolation("anchor_missing_or_hidden");
       }
     }
@@ -214,11 +233,16 @@ export function installCommunityDomGuard({
     check();
     // 二次确认避免首帧过渡动画抖动误伤
     if (!stopped && consecutiveFailures === 1) {
-      setTimeout(() => check(), 450);
+      confirmTimer = setTimeout(() => {
+        confirmTimer = null;
+        check();
+      }, 450);
     }
   }, initialDelayMs);
 
   pollTimer = setInterval(check, intervalMs);
+  window.addEventListener("resize", scheduleCheck, { passive: true });
+  document.addEventListener("visibilitychange", scheduleCheck);
 
   if (typeof MutationObserver === "function" && document.body) {
     observer = new MutationObserver(scheduleCheck);
@@ -233,8 +257,11 @@ export function installCommunityDomGuard({
   return () => {
     stopped = true;
     if (initTimer) clearTimeout(initTimer);
+    if (confirmTimer) clearTimeout(confirmTimer);
     if (pollTimer) clearInterval(pollTimer);
     if (debounceTimer) clearTimeout(debounceTimer);
+    window.removeEventListener("resize", scheduleCheck);
+    document.removeEventListener("visibilitychange", scheduleCheck);
     if (observer) observer.disconnect();
   };
 }

@@ -34,6 +34,8 @@ services:
       ICLOUD_API_STRICT_SECRET_PERMS: ${ICLOUD_API_STRICT_SECRET_PERMS:-false}
       # Emergency legacy management API compatibility expires 2027-01-05.
       ICLOUD_API_ENABLE_LEGACY_ADMIN_API_COMPAT: ${ICLOUD_API_ENABLE_LEGACY_ADMIN_API_COMPAT:-false}
+      # Emergency raw API key query-string compatibility expires 2027-01-05. Keep false to prevent query/log leakage.
+      ICLOUD_API_ALLOW_RAW_API_KEY_IN_QUERY: ${ICLOUD_API_ALLOW_RAW_API_KEY_IN_QUERY:-false}
       # Read-only pickup endpoints serve archives when enforcement limits refreshes.
       ICLOUD_API_PUBLIC_RATE_LIMIT_MODE: ${ICLOUD_API_PUBLIC_RATE_LIMIT_MODE:-enforce}
       ICLOUD_API_PUBLIC_RATE_LIMIT_IP_PER_MIN: ${ICLOUD_API_PUBLIC_RATE_LIMIT_IP_PER_MIN:-120}
@@ -95,10 +97,9 @@ services:
       ICLOUD_API_OTP_RETURN_LAST_ONLY: ${ICLOUD_API_OTP_RETURN_LAST_ONLY:-false}
       ICLOUD_API_OTP_RETURN_LATEST_ONLY: ${ICLOUD_API_OTP_RETURN_LATEST_ONLY:-}
       ICLOUD_API_ALLOW_WEAK_RECIPIENT_HEADERS: ${ICLOUD_API_ALLOW_WEAK_RECIPIENT_HEADERS:-false}
-      # The port is published on host loopback only. Trust the Docker bridge so
-      # your reverse proxy's X-Forwarded-For value can restore the client IP.
-      # Override this with the exact bridge gateway or CIDR when known.
-      ICLOUD_API_TRUSTED_PROXIES: ${ICLOUD_API_TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      # Default trusts loopback only. When behind a reverse proxy, set the exact
+      # reverse proxy IP or Docker bridge gateway CIDR explicitly (do not trust all RFC1918 ranges).
+      ICLOUD_API_TRUSTED_PROXIES: ${ICLOUD_API_TRUSTED_PROXIES:-127.0.0.1,::1}
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - postgres_socket:/var/run/postgresql:ro
@@ -131,9 +132,45 @@ services:
       icloud-api:
         condition: service_healthy
     environment:
-      <<: *icloud-api-environment
+      GIN_MODE: release
+      ICLOUD_API_DATABASE_CONFIG_DIR: /run/icloud-api-database
+      ICLOUD_API_WEB_ROOT: /app/web
+      ICLOUD_API_MASTER_KEY: ${ICLOUD_API_MASTER_KEY:-}
+      ICLOUD_API_MASTER_KEY_FILE: ${ICLOUD_API_MASTER_KEY_FILE:-/app/keys/master.key}
+      ICLOUD_API_MASTER_KEY_RING: ${ICLOUD_API_MASTER_KEY_RING:-}
+      ICLOUD_API_MASTER_KEY_RING_FILE: ${ICLOUD_API_MASTER_KEY_RING_FILE:-}
+      ICLOUD_API_ACTIVE_KEY_ID: ${ICLOUD_API_ACTIVE_KEY_ID:-primary}
+      ICLOUD_API_ENABLE_V2_CRYPTO_WRITES: ${ICLOUD_API_ENABLE_V2_CRYPTO_WRITES:-false}
+      ICLOUD_API_REJECT_UNKEYED_TOKENS: ${ICLOUD_API_REJECT_UNKEYED_TOKENS:-false}
+      ICLOUD_API_STRICT_SECRET_PERMS: ${ICLOUD_API_STRICT_SECRET_PERMS:-false}
+      ICLOUD_API_ENABLE_LEGACY_ADMIN_API_COMPAT: ${ICLOUD_API_ENABLE_LEGACY_ADMIN_API_COMPAT:-false}
+      ICLOUD_API_ADMIN_PATH_FILE: /app/keys/admin-path
+      ICLOUD_API_ADMIN_PATH: ${ICLOUD_API_ADMIN_PATH:-}
+      ICLOUD_API_LOG_LEVEL: ${ICLOUD_API_LOG_LEVEL:-info}
+      ICLOUD_DB_SLOW_QUERY_MS: ${ICLOUD_DB_SLOW_QUERY_MS:-500}
+      ICLOUD_API_DB_MAX_OPEN_CONNS: ${ICLOUD_API_DB_MAX_OPEN_CONNS:-}
+      ICLOUD_API_COOKIE_SECURE: ${ICLOUD_API_COOKIE_SECURE:-false}
+      ICLOUD_API_SESSION_TTL: ${ICLOUD_API_SESSION_TTL:-8h}
+      ICLOUD_API_TRUSTED_PROXIES: ${ICLOUD_API_TRUSTED_PROXIES:-127.0.0.1,::1}
+      ICLOUD_API_ANISETTE_SERVERS: ${ICLOUD_API_ANISETTE_SERVERS:-}
+      ICLOUD_API_DEFAULT_PROXY_URL: ${ICLOUD_API_DEFAULT_PROXY_URL:-}
+      ICLOUD_API_DEFAULT_UPSTREAM_PROXY_URL: ${ICLOUD_API_DEFAULT_UPSTREAM_PROXY_URL:-}
+      ICLOUD_API_APPLE_TLS_PROFILE: ${ICLOUD_API_APPLE_TLS_PROFILE:-apple_safari}
+      ICLOUD_API_DEVICE_SIDECAR_URL: ${ICLOUD_API_DEVICE_SIDECAR_URL:-}
+      ICLOUD_API_DEVICE_SIDECAR_TOKEN: ${ICLOUD_API_DEVICE_SIDECAR_TOKEN:-}
+      ICLOUD_API_DEVICE_SIDECAR_NODES: ${ICLOUD_API_DEVICE_SIDECAR_NODES:-}
+      ICLOUD_API_DEVICE_SIDECAR_EGRESS_GROUPS: ${ICLOUD_API_DEVICE_SIDECAR_EGRESS_GROUPS:-}
+      ICLOUD_API_NATIVE_BREAKER_THRESHOLD: ${ICLOUD_API_NATIVE_BREAKER_THRESHOLD:-5}
+      ICLOUD_API_NATIVE_BREAKER_WINDOW: ${ICLOUD_API_NATIVE_BREAKER_WINDOW:-5m}
+      ICLOUD_API_FAMILY_CACHE_TTL: ${ICLOUD_API_FAMILY_CACHE_TTL:-15m}
+      ICLOUD_FAMILY_NAME_REPAIRS: ${ICLOUD_FAMILY_NAME_REPAIRS:-}
+      ICLOUD_API_NATIVE_TIMEOUT: ${ICLOUD_API_NATIVE_TIMEOUT:-30s}
+      ICLOUD_API_CODE_REPLAY_WINDOW: ${ICLOUD_API_CODE_REPLAY_WINDOW:-90s}
+      ICLOUD_API_LOCAL_CODE_POLL_INTERVAL: ${ICLOUD_API_LOCAL_CODE_POLL_INTERVAL:-2s}
       ICLOUD_API_DEVICE_RUNTIME_MODE: worker
       ICLOUD_API_DEVICE_RUNTIME_ADDR: 0.0.0.0:8091
+      ICLOUD_API_DEVICE_RUNTIME_TOKEN: ${ICLOUD_API_DEVICE_RUNTIME_TOKEN:-}
+      TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - postgres_socket:/var/run/postgresql:ro
       - postgres_config:/run/icloud-api-database:ro
@@ -146,7 +183,7 @@ services:
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O /dev/null --header=\"X-Apple-Runtime-Token: $$ICLOUD_API_DEVICE_RUNTIME_TOKEN\" http://127.0.0.1:8091/internal/apple-runtime/health"]
+      test: ["CMD-SHELL", "printf 'GET /internal/apple-runtime/health HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\nX-Apple-Runtime-Token: %s\\r\\n\\r\\n' \"$$ICLOUD_API_DEVICE_RUNTIME_TOKEN\" | nc -w 5 127.0.0.1 8091 | head -n 1 | grep -q ' 200 '"]
       interval: 30s
       timeout: 5s
       retries: 3

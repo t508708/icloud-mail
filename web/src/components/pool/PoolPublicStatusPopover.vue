@@ -15,26 +15,26 @@
     <div class="pool-status-menu" role="region" :aria-label="t('poolSec.publicPopover.regionAria')">
       <div class="pool-status-menu__header">{{ t("poolSec.publicPopover.header") }}</div>
       <a
-        href="/status"
+        :href="statusPageHref"
         target="_blank"
         rel="noopener noreferrer"
         class="pool-status-menu__item lg-crystal-subrow"
       >
         <div class="pool-status-menu__title">
-          {{ t("poolSec.publicPopover.statusTitle", {}, "查看对外服务状态页") }} (<code>/status</code>)
+          {{ t("poolSec.publicPopover.statusTitle", {}, "查看对外服务状态页") }} (<code>{{ statusPageHref }}</code>)
         </div>
         <p class="pool-status-menu__desc">
           {{ t("poolSec.publicPopover.statusDesc", {}, "向外部调用方公开展示服务健康度与库存水位，不含主号隐私") }}
         </p>
       </a>
       <a
-        href="/status/changelog.xml"
+        :href="changelogRssHref"
         target="_blank"
         rel="noopener noreferrer"
         class="pool-status-menu__item lg-crystal-subrow"
       >
         <div class="pool-status-menu__title">
-          {{ t("poolSec.publicPopover.rssTitle", {}, "状态公告 RSS 订阅源") }} (<code>/status/changelog.xml</code>)
+          {{ t("poolSec.publicPopover.rssTitle", {}, "状态公告 RSS 订阅源") }} (<code>{{ changelogRssHref }}</code>)
         </div>
         <p class="pool-status-menu__desc">
           {{ t("poolSec.publicPopover.rssDesc", {}, "供外部系统通过 RSS 订阅故障与恢复通知") }}
@@ -47,8 +47,11 @@
 <script setup>
 import { ArrowDown } from "@element-plus/icons-vue";
 import { useI18n } from "../../i18n/index.js";
+import { buildAppPublicPath } from "../../utils/runtimePath.js";
 
 const { t } = useI18n();
+const statusPageHref = buildAppPublicPath("/status");
+const changelogRssHref = buildAppPublicPath("/status/changelog.xml");
 </script>
 
 <style scoped>

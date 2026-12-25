@@ -102,6 +102,9 @@ func (s *Service) readWebMailSourceWithAliasLocked(ctx context.Context, account,
 		account.IMAPHost, account.IMAPPort = domain.DefaultIMAPHost, domain.DefaultIMAPPort
 		account.IMAPUsername = account.Email
 	}
+	if err := s.checkAntiBanGuard(ctx, account, false); err != nil {
+		return apple.WebMailResult{}, err
+	}
 	appleCtx, err := s.accountProxyForAccount(ctx, account)
 	if err != nil {
 		return apple.WebMailResult{}, err
@@ -188,6 +191,12 @@ func (s *Service) readWebMailSourceWithAliasLocked(ctx context.Context, account,
 		return apple.WebMailResult{}, ErrAccountMismatch
 	}
 	var saved domain.AppleWebSession
+	priorCursor := session.WebMailCursor
+	priorState := session.WebMailState
+	// 归档发布前仅落盘刷新后的会话/认证态，保留读信前的游标与同步态，防止崩溃丢信。
+	prePublish := updated
+	prePublish.WebMailCursor = priorCursor
+	prePublish.WebMailState = priorState
 	publish := func() error {
 		if shared {
 			current, err := s.repo.GetAccount(ctx, account.ID)
@@ -206,10 +215,16 @@ func (s *Service) readWebMailSourceWithAliasLocked(ctx context.Context, account,
 			}
 		}
 		var saveErr error
-		saved, saveErr = s.saveWebSessionIfCurrent(ctx, expected, record, updated)
+		saved, saveErr = s.saveWebSessionIfCurrent(ctx, expected, record, prePublish)
 		return saveErr
 	}
 	if shared {
+		// 遵守全仓唯一锁序（AccountLock -> operationLock）：释放 operation 槽位后再获取 AccountLock，
+		// 避免与常规同步路径（持 AccountLock 等 operationLock）构成 AB-BA 死锁。
+		if release != nil {
+			release()
+			release = nil
+		}
 		err = s.locker.WithAccountLock(ctx, account.ID, publish)
 	} else {
 		err = publish()
@@ -217,35 +232,53 @@ func (s *Service) readWebMailSourceWithAliasLocked(ctx context.Context, account,
 	if err != nil {
 		return apple.WebMailResult{}, err
 	}
-	var once sync.Once
-	var publishErr error
+	var publishMu sync.Mutex
+	published := false
 	nextCursor := result.NextCursor
 	nextState := result.NextState
-	priorCursor := session.WebMailCursor
 	result.AfterPublish = func(publishCtx context.Context) error {
-		once.Do(func() {
+		publishMu.Lock()
+		defer publishMu.Unlock()
+		if published {
+			return nil
+		}
+		commit := func() error {
 			current, err := s.repo.GetAccount(publishCtx, account.ID)
 			if err != nil {
-				publishErr = err
-				return
+				return err
 			}
 			// Archive publication changes sync timestamps. Configuration and identity
 			// still have to match the account that produced this page.
 			if !current.Enabled || current.MailboxConfigVersion != expected.MailboxConfigVersion || current.MailTransportVersion != expected.MailTransportVersion || !sameIdentity(identityOf(current), identityOf(expected)) || !sameAccountProxy(current.Proxy, expected.Proxy) {
-				publishErr = wrapError(CodeAccountChanged, ErrAccountChanged, nil)
-				return
+				return wrapError(CodeAccountChanged, ErrAccountChanged, nil)
 			}
+			nextSession := updated
 			if headOnly {
-				updated.WebMailCursor = priorCursor
+				nextSession.WebMailCursor = priorCursor
 			} else {
-				updated.WebMailCursor = nextCursor
+				nextSession.WebMailCursor = nextCursor
 			}
 			if nextState != nil {
-				updated.WebMailState = nextState
+				nextSession.WebMailState = nextState
 			}
-			_, publishErr = s.saveWebSessionIfCurrent(publishCtx, current, saved, updated)
-		})
-		return publishErr
+			newSaved, err := s.saveWebSessionIfCurrent(publishCtx, current, saved, nextSession)
+			if err != nil {
+				return err
+			}
+			saved = newSaved
+			updated = nextSession
+			return nil
+		}
+		var err error
+		if shared {
+			err = s.locker.WithAccountLock(publishCtx, account.ID, commit)
+		} else {
+			err = commit()
+		}
+		if err == nil {
+			published = true
+		}
+		return err
 	}
 	result.DeliveryEmails = domain.MergeDirectDeliveryEmails(
 		result.DeliveryEmails,

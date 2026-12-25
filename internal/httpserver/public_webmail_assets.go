@@ -13,7 +13,7 @@ import (
 //go:embed webmail_assets/webmail.css webmail_assets/webmail-mail.css webmail_assets/webmail.js webmail_assets/webmailModel.js webmail_assets/webmailFrame.js
 var webmailAssets embed.FS
 
-const publicWebmailCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https: http: data: cid:; connect-src 'self'; frame-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+const publicWebmailCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https: data: cid:; connect-src 'self'; frame-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 
 func (s *Server) publicInboxViewScript(c *gin.Context) {
 	s.serveWebmailAsset(c, "webmail.js")

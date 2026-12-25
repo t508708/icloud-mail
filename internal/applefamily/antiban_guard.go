@@ -177,35 +177,38 @@ type antiBanEventRepository interface {
 }
 
 type antiBanGuardState struct {
-	mu                    sync.Mutex
-	policyCached          bool
-	policy                domain.AntiBanPolicy
-	policyLoadedAt        time.Time
-	lastSensitiveOp       map[int64]time.Time
-	lastEgressSensitiveOp map[string]egressPaceRecord
-	egressPaceConfigured  bool
-	egressPaceBaseMs      int
-	egressPaceMaxJitterMs int
-	randIntn              func(int) int
-	proxyTimezoneResolver func(context.Context, int64) string
-	familyGroupResolver   func(context.Context, int64) (string, []int64, error)
-	familyRiskObserver    FamilyRiskCooldownObserver
-	accountRiskWake       func(int64)
-	familyObservationMu   sync.Mutex
-	familyObservations    map[int64]FamilyRiskObservation
-	familyObserveRestored bool
-	familyObserveDur      time.Duration
+	mu                       sync.Mutex
+	policyCached             bool
+	policy                   domain.AntiBanPolicy
+	policyLoadedAt           time.Time
+	lastSensitiveOp          map[int64]time.Time
+	lastEgressSensitiveOp    map[string]egressPaceRecord
+	egressPaceConfigured     bool
+	egressPaceBaseMs         int
+	egressPaceMaxJitterMs    int
+	randIntn                 func(int) int
+	proxyTimezoneResolver    func(context.Context, int64) string
+	familyGroupResolver      func(context.Context, int64) (string, []int64, error)
+	familyRiskObserver       FamilyRiskCooldownObserver
+	accountRiskWake          func(int64)
+	familyObservationMu      sync.Mutex
+	familyObservations       map[int64]FamilyRiskObservation
+	familyObserveRestored    bool
+	familyObserveDur         time.Duration
 	breakerPersistBound      bool
 	breakerRestored          bool
 	unsupportedDeviceCleaned bool
 	breakerPersistLocks      map[string]*egressPersistLock
-	sensitiveOpEventSem   chan struct{}
-	reprovisionBound      bool
-	proxyGeoEndpoints     []string
-	proxyGeoFetcher       proxyGeoFetcher
-	proxyDNSFetcher       proxyGeoFetcher
-	proxyGeoGen           map[int64]uint64
-	proxyGeoInFlight      map[int64]uint64
+	sensitiveOpEventSem      chan struct{}
+	reprovisionBound         bool
+	reprovisionMu            sync.Mutex
+	reprovisionInFlight      map[int64][]time.Time
+	reprovisionFallbackLog   map[int64][]time.Time
+	proxyGeoEndpoints        []string
+	proxyGeoFetcher          proxyGeoFetcher
+	proxyDNSFetcher          proxyGeoFetcher
+	proxyGeoGen              map[int64]uint64
+	proxyGeoInFlight         map[int64]uint64
 }
 
 func (s *Service) clock() time.Time {
@@ -372,6 +375,22 @@ func (s *Service) attachReprovisionPersistence() {
 	s.antiBan.reprovisionBound = true
 	s.antiBan.mu.Unlock()
 
+	pruneTimes := func(items []time.Time, cutoff time.Time) []time.Time {
+		if len(items) == 0 {
+			return nil
+		}
+		kept := items[:0]
+		for _, ts := range items {
+			if !ts.Before(cutoff) {
+				kept = append(kept, ts)
+			}
+		}
+		if len(kept) == 0 {
+			return nil
+		}
+		return kept
+	}
+
 	remote.SetReprovisionLimiter(anisetteReprovisionLimiterFunc(func(ctx context.Context, accountID int64, deviceKey, reason string, now time.Time) error {
 		policy := s.AntiBanPolicy(ctx)
 		limit := policy.ReprovisionDailyLimit
@@ -380,8 +399,24 @@ func (s *Service) attachReprovisionPersistence() {
 		}
 		if accountID > 0 {
 			if repo, ok := s.repo.(antiBanEventRepository); ok {
+				s.antiBan.reprovisionMu.Lock()
+				defer s.antiBan.reprovisionMu.Unlock()
 				windowStart := now.Add(-defaultAnisetteReprovisionWindow)
-				count, err := repo.CountAccountAntiBanEventsSince(ctx, accountID, domain.AntiBanEventKindReprovision, windowStart)
+				if s.antiBan.reprovisionInFlight != nil {
+					if pruned := pruneTimes(s.antiBan.reprovisionInFlight[accountID], windowStart); len(pruned) > 0 {
+						s.antiBan.reprovisionInFlight[accountID] = pruned
+					} else {
+						delete(s.antiBan.reprovisionInFlight, accountID)
+					}
+				}
+				if s.antiBan.reprovisionFallbackLog != nil {
+					if pruned := pruneTimes(s.antiBan.reprovisionFallbackLog[accountID], windowStart); len(pruned) > 0 {
+						s.antiBan.reprovisionFallbackLog[accountID] = pruned
+					} else {
+						delete(s.antiBan.reprovisionFallbackLog, accountID)
+					}
+				}
+				dbCount, err := repo.CountAccountAntiBanEventsSince(ctx, accountID, domain.AntiBanEventKindReprovision, windowStart)
 				if err != nil {
 					slog.ErrorContext(ctx, "antiban_reprovision_count_failed_fail_closed",
 						slog.Int64("account_id", accountID),
@@ -389,24 +424,34 @@ func (s *Service) attachReprovisionPersistence() {
 						slog.String("error", err.Error()))
 					return wrapRetryAfterSentinel(ErrAnisetteReprovisionRateLimited, 0)
 				}
-				if count >= limit {
+				inFlight := s.antiBan.reprovisionInFlight[accountID]
+				fallbackLog := s.antiBan.reprovisionFallbackLog[accountID]
+				totalCount := dbCount + len(inFlight) + len(fallbackLog)
+				if totalCount >= limit {
 					retryAfter := defaultAnisetteReprovisionWindow
+					times := make([]time.Time, 0, totalCount)
+					times = append(times, inFlight...)
+					times = append(times, fallbackLog...)
 					if events, listErr := repo.ListAccountAntiBanEventsSince(ctx, domain.AntiBanEventKindReprovision, windowStart); listErr == nil {
-						times := make([]time.Time, 0, count)
 						for _, ev := range events {
 							if ev.AccountID == accountID && !ev.CreatedAt.Before(windowStart) {
 								times = append(times, ev.CreatedAt)
 							}
 						}
-						if len(times) >= limit {
-							retryAfter = reprovisionRetryAfter(times, limit, defaultAnisetteReprovisionWindow, now)
-							if retryAfter <= 0 {
-								retryAfter = time.Second
-							}
+					}
+					if len(times) >= limit {
+						retryAfter = reprovisionRetryAfter(times, limit, defaultAnisetteReprovisionWindow, now)
+						if retryAfter <= 0 {
+							retryAfter = time.Second
 						}
 					}
 					return wrapRetryAfterSentinel(ErrAnisetteReprovisionRateLimited, retryAfter)
 				}
+				// 原子预留本次配额槽位，防止并发 reprovision 同时通过计数检查穿透日限流。
+				if s.antiBan.reprovisionInFlight == nil {
+					s.antiBan.reprovisionInFlight = make(map[int64][]time.Time)
+				}
+				s.antiBan.reprovisionInFlight[accountID] = append(s.antiBan.reprovisionInFlight[accountID], now)
 				return nil
 			}
 		}
@@ -427,18 +472,37 @@ func (s *Service) attachReprovisionPersistence() {
 		}
 		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
-		if err := repo.RecordAccountAntiBanEvent(writeCtx, domain.AccountAntiBanEvent{
+		recordErr := repo.RecordAccountAntiBanEvent(writeCtx, domain.AccountAntiBanEvent{
 			AccountID: event.AccountID,
 			Kind:      domain.AntiBanEventKindReprovision,
 			Reason:    event.Reason,
 			Detail:    detail,
 			EgressKey: event.Endpoint,
 			CreatedAt: event.At,
-		}); err != nil {
+		})
+		if recordErr != nil {
 			slog.WarnContext(writeCtx, "antiban_reprovision_event_record_failed",
 				slog.Int64("account_id", event.AccountID),
-				slog.String("error", err.Error()))
+				slog.String("error", recordErr.Error()))
 		}
+		// 消费一条内存预留槽位；若数据库落库失败则保留时间戳到 fallback 计数直至窗口过期，避免失败绕过限流。
+		s.antiBan.reprovisionMu.Lock()
+		if slots := s.antiBan.reprovisionInFlight[event.AccountID]; len(slots) > 1 {
+			s.antiBan.reprovisionInFlight[event.AccountID] = slots[1:]
+		} else {
+			delete(s.antiBan.reprovisionInFlight, event.AccountID)
+		}
+		if recordErr != nil {
+			ts := event.At
+			if ts.IsZero() {
+				ts = s.clock()
+			}
+			if s.antiBan.reprovisionFallbackLog == nil {
+				s.antiBan.reprovisionFallbackLog = make(map[int64][]time.Time)
+			}
+			s.antiBan.reprovisionFallbackLog[event.AccountID] = append(s.antiBan.reprovisionFallbackLog[event.AccountID], ts)
+		}
+		s.antiBan.reprovisionMu.Unlock()
 	}))
 }
 
@@ -519,6 +583,15 @@ func (s *Service) syncBreakerRiskPolicy(policy domain.AntiBanPolicy) {
 	)
 }
 
+func failClosedAntiBanPolicy() domain.AntiBanPolicy {
+	p := domain.DefaultAntiBanPolicy()
+	p.PanicStop = true
+	p.RequireDedicatedProxy = true
+	p.BlockCrossRegionSensitive = true
+	p.BlockDatacenterSensitive = true
+	return p.Normalize()
+}
+
 func (s *Service) AntiBanPolicy(ctx context.Context) domain.AntiBanPolicy {
 	if s == nil {
 		return domain.DefaultAntiBanPolicy()
@@ -533,20 +606,23 @@ func (s *Service) AntiBanPolicy(ctx context.Context) domain.AntiBanPolicy {
 		s.antiBan.mu.Unlock()
 		return cached
 	}
-	fallback := domain.DefaultAntiBanPolicy()
-	if s.antiBan.policyCached {
-		fallback = s.antiBan.policy
-	}
+	hadCached := s.antiBan.policyCached
+	cachedPolicy := s.antiBan.policy
 	s.antiBan.mu.Unlock()
 
-	policy := fallback
+	policy := domain.DefaultAntiBanPolicy()
 	if repo, ok := s.repo.(antiBanRepository); ok {
 		loaded, err := repo.GetAntiBanPolicy(ctx)
-		if err == nil {
-			policy = loaded.Normalize()
-		} else {
+		if err != nil {
 			slog.ErrorContext(ctx, "antiban policy load failed", slog.String("error", err.Error()))
+			if !hadCached {
+				// 首次加载防封策略遇 DB 失败必须 fail-closed，且绝不缓存 3s，确保 DB 恢复后立即生效。
+				return failClosedAntiBanPolicy()
+			}
+			// 已有历史缓存时继续沿用旧缓存，不延长 policyLoadedAt，以便 DB 恢复后第一时间刷新。
+			return cachedPolicy
 		}
+		policy = loaded.Normalize()
 	}
 
 	s.antiBan.mu.Lock()
@@ -671,6 +747,9 @@ func (s *Service) CheckAntiBanGuard(ctx context.Context, account domain.Account,
 	if err := s.accountRiskPause(ctx, account.ID); err != nil {
 		return err
 	}
+	if !netproxy.ManualEgress(ctx) && s.IsAccountEgressOpen(account) {
+		return ErrEgressOpen
+	}
 	if writeOp && policy.RequireDedicatedProxy {
 		if account.Proxy == nil || !account.Proxy.Enabled || strings.TrimSpace(account.Proxy.EndpointCiphertext) == "" {
 			return ErrDedicatedProxyRequired
@@ -686,11 +765,23 @@ func (s *Service) CheckAntiBanGuard(ctx context.Context, account domain.Account,
 		}
 	}
 	if writeOp && account.ID > 0 && (policy.BlockCrossRegionSensitive || policy.BlockDatacenterSensitive) {
-		if profile, ok := s.getCurrentProxyEgressProfileForAccount(ctx, account); ok {
-			if policy.BlockCrossRegionSensitive && profile.MatchStatus == domain.GeoMatchStatusRegionMismatch {
+		if _, hasGeoRepo := s.repo.(proxyEgressProfileRepository); hasGeoRepo {
+			profile, ok := s.getCurrentProxyEgressProfileForAccount(ctx, account)
+			if !ok {
+				// 敏感写操作在 GeoIP 画像未就绪（未探测、探测失败、代理切换后旧画像已失效或直连无画像）时 fail-closed。
+				if policy.BlockCrossRegionSensitive {
+					return errors.Join(ErrProxyGeoNotReady, ErrCrossRegionSensitiveBlocked)
+				}
+				return errors.Join(ErrProxyGeoNotReady, ErrDatacenterSensitiveBlocked)
+			}
+			if policy.BlockCrossRegionSensitive && (profile.MatchStatus == domain.GeoMatchStatusRegionMismatch ||
+				profile.MatchStatus == domain.GeoMatchStatusUnknown ||
+				strings.TrimSpace(profile.CountryCode) == "") {
 				return ErrCrossRegionSensitiveBlocked
 			}
-			if policy.BlockDatacenterSensitive && profile.IPType == domain.ProxyIPTypeDatacenter {
+			if policy.BlockDatacenterSensitive && (profile.IPType == domain.ProxyIPTypeDatacenter ||
+				profile.IPType == "" ||
+				profile.IPType == domain.ProxyIPTypeUnknown) {
 				return ErrDatacenterSensitiveBlocked
 			}
 		}
@@ -1048,6 +1139,23 @@ func (s *Service) waitSensitiveOpPace(ctx context.Context, accountID int64, egre
 				for fp, rec := range s.antiBan.lastEgressSensitiveOp {
 					if rec.at.Before(cutoff) {
 						delete(s.antiBan.lastEgressSensitiveOp, fp)
+					}
+				}
+				// 清理 1h 过期条目后仍超限时，按最旧时间淘汰多余条目以严格保证有界。
+				if _, exists := s.antiBan.lastEgressSensitiveOp[egressFP]; !exists {
+					for len(s.antiBan.lastEgressSensitiveOp) >= maxTrackedEgressPaceEntries {
+						oldestKey := ""
+						var oldestAt time.Time
+						for fp, rec := range s.antiBan.lastEgressSensitiveOp {
+							if oldestKey == "" || rec.at.Before(oldestAt) {
+								oldestKey = fp
+								oldestAt = rec.at
+							}
+						}
+						if oldestKey == "" {
+							break
+						}
+						delete(s.antiBan.lastEgressSensitiveOp, oldestKey)
 					}
 				}
 			}

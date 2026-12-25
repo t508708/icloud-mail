@@ -239,7 +239,7 @@ func (s *Service) checkStoreCredentials(ctx context.Context, ch *storeChallenge)
 	if err != nil {
 		return err
 	}
-	if (config.Enabled == false && ctx.Value(storeAutoContextKey{}) != ch.account.ID) || config.Revision != ch.savedCredentialsRevision {
+	if !config.Enabled || !ch.account.Enabled || config.Revision != ch.savedCredentialsRevision {
 		return ErrChallengeExpired
 	}
 	return nil
@@ -337,10 +337,11 @@ func (s *Service) StartStoreSessionWithOptions(ctx context.Context, accountID, a
 }
 
 func (s *Service) startStoreSession(ctx context.Context, accountID, adminID int64, password []byte, options StoreLoginOptions) (StoreSession, *StoreChallenge, error) {
-	if err := s.enterLifecycle(ctx); err != nil {
+	ctx, releaseLifecycle, err := s.enterLifecycleContext(ctx)
+	if err != nil {
 		return StoreSession{}, nil, err
 	}
-	defer s.lifecycle.RUnlock()
+	defer releaseLifecycle()
 	prior, priorErr := s.repo.GetAppleStoreSession(ctx, accountID)
 	if priorErr != nil && !readinessMissing(priorErr) {
 		return StoreSession{}, nil, priorErr
@@ -349,7 +350,7 @@ func (s *Service) startStoreSession(ctx context.Context, accountID, adminID int6
 	ctx = context.WithValue(ctx, storeExpectedContextKey{}, &expected)
 	var session StoreSession
 	var pending *StoreChallenge
-	err := func() error {
+	err = func() error {
 		account, err := s.repo.GetAccount(ctx, accountID)
 		if err != nil {
 			return err
@@ -370,7 +371,7 @@ func (s *Service) startStoreSession(ctx context.Context, accountID, adminID int6
 				}
 				return err
 			}
-			if (config.Enabled == false && ctx.Value(storeAutoContextKey{}) != accountID) || config.Revision < 1 {
+			if !config.Enabled || !account.Enabled || config.Revision < 1 {
 				return ErrStoreCredentialsRequired
 			}
 			credentials, err := s.cipher.DecryptAccountAutoLoginV2(account.ID, accountAppleLoginID(account), config.CredentialsCiphertext)

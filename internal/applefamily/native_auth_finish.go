@@ -339,7 +339,7 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 		state, loginErr := loginAfter2FA()
 		if errors.Is(loginErr, applenative.ErrAccountRepairRequired) {
 			if repairBridge := s.accountRepairBridge(); repairBridge != nil {
-				if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
+				if paceErr := s.WaitSensitiveOpPaceForAccount(ctx, ch.account); paceErr != nil {
 					return NativeAuthResult{}, paceErr
 				}
 				res, bridgeErr := repairBridge.BridgeStartAccountRepair(ctx, ch.adminID, ch.account.ID, string(plainPassword), false, ch.localCodeEligible, riskRegion, "")
@@ -429,7 +429,7 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 	if err != nil {
 		return NativeAuthResult{}, err
 	}
-	if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
+	if paceErr := s.WaitSensitiveOpPaceForAccount(ctx, ch.account); paceErr != nil {
 		return NativeAuthResult{}, paceErr
 	}
 	state := ch.state
@@ -466,7 +466,7 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 			bootstrappedMailbox = existing
 			return nil
 		}
-		if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
+		if paceErr := s.WaitSensitiveOpPaceForAccount(ctx, ch.account); paceErr != nil {
 			return paceErr
 		}
 		claimedMail, nativeMailErr := s.bootstrapFirstICloudMailboxNatively(ctx, account, state, ch.transport, activeHeaders, ch.client.Headers, &delegate)
@@ -504,7 +504,7 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 				plainPassword = dec
 			}
 		}
-		if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
+		if paceErr := s.WaitSensitiveOpPaceForAccount(ctx, ch.account); paceErr != nil {
 			return paceErr
 		}
 		bootDelegate, claimedMail, bootErr := s.bootstrapFirstICloudMailboxForNativeLogin(
@@ -575,7 +575,7 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 					plainPassword = dec
 				}
 			}
-			if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
+			if paceErr := s.WaitSensitiveOpPaceForAccount(ctx, ch.account); paceErr != nil {
 				return NativeAuthResult{}, paceErr
 			}
 			if accepted, termsErr := repairBridge.BridgeAcceptTermsPre2FA(ctx, account.ID, string(plainPassword), riskRegion, ""); termsErr == nil && accepted {
@@ -705,29 +705,7 @@ func (s *Service) fuseAutoLoginAfterNativeAuth(ctx context.Context, account doma
 		existing, err := repo.GetAccountAutoLoginConfig(ctx, acc.ID)
 		switch {
 		case errors.Is(err, store.ErrNotFound) || errors.Is(err, sql.ErrNoRows):
-			creds := secure.AccountAutoLoginCredentials{
-				Password:             string(rawPassword),
-				CodeSource:           domain.AutoLoginCodeSourceTrustedDeviceLocal,
-				WebChannelPolicy:     domain.AutoLoginWebChannelPolicyOnDemand,
-				DeviceOnboardPending: false,
-			}
-			defer func() { creds = secure.AccountAutoLoginCredentials{} }()
-			box, encErr := s.cipher.EncryptAccountAutoLoginV2(acc.ID, accountAppleLoginID(acc), creds)
-			if encErr != nil {
-				return encErr
-			}
-			cfg := domain.AccountAutoLoginConfig{
-				AccountID:             acc.ID,
-				Enabled:               acc.Enabled,
-				Region:                region,
-				CodeSource:            domain.AutoLoginCodeSourceTrustedDeviceLocal,
-				CredentialsCiphertext: box,
-				Revision:              0,
-			}
-			if saveErr := repo.UpdateAccountAutoLoginConfig(ctx, cfg); saveErr != nil {
-				return saveErr
-			}
-			notify = true
+			// 普通手动原生登录（onboarding == false）绝不静默新建自动登录配置、持久化密码或擅自开启自动登录。
 			return nil
 		case err != nil:
 			return err
@@ -761,7 +739,8 @@ func (s *Service) fuseAutoLoginAfterNativeAuth(ctx context.Context, account doma
 			notify = acc.Enabled
 			return nil
 		}
-		if (existing.Enabled || !acc.Enabled) && strings.TrimSpace(creds.Password) == "" {
+		// 仅在账号与自动登录均已显式启用时，才允许补充/刷新已启用自动登录配置中的缺失密码。
+		if existing.Enabled && acc.Enabled && strings.TrimSpace(creds.Password) == "" {
 			creds.Password = string(rawPassword)
 			box, encErr := s.cipher.EncryptAccountAutoLoginV2(acc.ID, accountAppleLoginID(acc), creds)
 			if encErr != nil {

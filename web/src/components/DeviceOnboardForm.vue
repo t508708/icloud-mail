@@ -796,7 +796,25 @@ async function startCircle() {
   }
 }
 
-function pollCircleCompletion(accountId, targetCircleId, remaining = 20) {
+function resolveCirclePollRetryDelayMs(pollErr, failureCount) {
+  const explicitMs = Number(pollErr?.retryAfterMs || pollErr?.details?.retry_after_ms || 0);
+  const explicitSeconds = Number(
+    pollErr?.retryAfterSeconds ||
+      pollErr?.details?.retry_after_seconds ||
+      pollErr?.details?.retryAfterSeconds ||
+      0,
+  );
+  const retryAfterMs =
+    Number.isFinite(explicitMs) && explicitMs > 0
+      ? explicitMs
+      : Number.isFinite(explicitSeconds) && explicitSeconds > 0
+        ? explicitSeconds * 1000
+        : 0;
+  const backoffMs = Math.min(30_000, 2000 * 2 ** Math.min(4, Math.max(1, failureCount)));
+  return Math.max(retryAfterMs, backoffMs);
+}
+
+function pollCircleCompletion(accountId, targetCircleId, remaining = 20, failureCount = 0, delayMs = 2000) {
   stopCirclePoll();
   if (unmounted || !targetCircleId || targetCircleId !== circleId.value || stage.value !== "verify") {
     circleWaitingApproval.value = false;
@@ -809,6 +827,8 @@ function pollCircleCompletion(accountId, targetCircleId, remaining = 20) {
   }
   circlePollTimer = setTimeout(async () => {
     if (unmounted || targetCircleId !== circleId.value || stage.value !== "verify") return;
+    let nextFailureCount = 0;
+    let nextDelayMs = 2000;
     try {
       const circleRes = await getAccountCircleLoginStatus(accountId, targetCircleId);
       if (unmounted || targetCircleId !== circleId.value || stage.value !== "verify") return;
@@ -830,14 +850,24 @@ function pollCircleCompletion(accountId, targetCircleId, remaining = 20) {
     } catch (pollErr) {
       if (unmounted || targetCircleId !== circleId.value || stage.value !== "verify") return;
       const httpStatus = Number(pollErr?.status || 0);
-      if (httpStatus === 404 || httpStatus === 410) {
+      if (httpStatus === 401 || httpStatus === 403 || httpStatus === 404 || httpStatus === 410 || httpStatus === 422) {
         circleWaitingApproval.value = false;
-        error.value = new Error(tt("配对会话已失效，请重新发起配对", "Pairing session expired; start pairing again"));
+        if (httpStatus === 404 || httpStatus === 410) {
+          error.value = new Error(tt("配对会话已失效，请重新发起配对", "Pairing session expired; start pairing again"));
+        } else {
+          error.value = pollErr;
+        }
         return;
       }
+      nextFailureCount = failureCount + 1;
+      if (httpStatus === 429 || httpStatus === 502 || httpStatus === 503) {
+        nextDelayMs = resolveCirclePollRetryDelayMs(pollErr, nextFailureCount);
+      } else {
+        nextDelayMs = Math.min(30_000, 2000 * 2 ** Math.min(4, nextFailureCount));
+      }
     }
-    pollCircleCompletion(accountId, targetCircleId, remaining - 1);
-  }, 2000);
+    pollCircleCompletion(accountId, targetCircleId, remaining - 1, nextFailureCount, nextDelayMs);
+  }, Math.max(2000, Math.round(Number(delayMs) || 2000)));
 }
 
 async function submitCircle() {

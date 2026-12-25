@@ -13,11 +13,12 @@ import (
 )
 
 const (
-	defaultSeenTaskBatchSize    = 256
-	defaultSeenAccountWorkers   = 16
-	defaultSeenPollInterval     = time.Minute
-	defaultSeenAcquireTimeout   = 30 * time.Second
-	defaultSeenOperationTimeout = 2 * time.Minute
+	defaultSeenTaskBatchSize        = 256
+	defaultSeenAccountWorkers       = 16
+	defaultSeenPollInterval         = time.Minute
+	defaultSeenAcquireTimeout       = 30 * time.Second
+	defaultSeenOperationTimeout     = 2 * time.Minute
+	defaultSeenAuthFailureRetryWait = 30 * time.Minute
 )
 
 // SeenTaskRepository persists the durable handoff between a successful API
@@ -58,8 +59,10 @@ type SeenWorker struct {
 	DecryptReceiverPassword func(receiverID int64, ct string) (string, error)
 	marker                  SeenMarker
 	locker                  SeenAccountLocker
+	egressGuard             func(context.Context, int64) error
 	logger                  *slog.Logger
 	interval                time.Duration
+	authFailureRetryDelay   time.Duration
 	batchSize               int
 	accountWorkers          int
 	acquireTimeout          time.Duration
@@ -83,19 +86,38 @@ func NewSeenWorker(
 		interval = defaultSeenPollInterval
 	}
 	return &SeenWorker{
-		repo:             repo,
-		cipher:           cipher,
-		marker:           marker,
-		locker:           locker,
-		logger:           logger,
-		interval:         interval,
-		batchSize:        defaultSeenTaskBatchSize,
-		accountWorkers:   defaultSeenAccountWorkers,
-		acquireTimeout:   defaultSeenAcquireTimeout,
-		operationTimeout: defaultSeenOperationTimeout,
-		notifications:    make(chan struct{}, 1),
-		retryAfter:       make(map[int64]time.Time),
+		repo:                  repo,
+		cipher:                cipher,
+		marker:                marker,
+		locker:                locker,
+		logger:                logger,
+		interval:              interval,
+		authFailureRetryDelay: defaultSeenAuthFailureRetryWait,
+		batchSize:             defaultSeenTaskBatchSize,
+		accountWorkers:        defaultSeenAccountWorkers,
+		acquireTimeout:        defaultSeenAcquireTimeout,
+		operationTimeout:      defaultSeenOperationTimeout,
+		notifications:         make(chan struct{}, 1),
+		retryAfter:            make(map[int64]time.Time),
 	}
+}
+
+// SetEgressGuard installs a panic-stop / anti-ban gate checked before any
+// outbound IMAP MarkSeen call.
+func (w *SeenWorker) SetEgressGuard(guard func(context.Context, int64) error) {
+	w.egressGuard = guard
+}
+
+func (w *SeenWorker) checkMarkSeenAllowed(ctx context.Context, accountID int64) error {
+	if accountID > 0 && isAccountSelfHealIsolated(ctx, w.repo, accountID) {
+		return ErrAccountQuarantined
+	}
+	if w.egressGuard != nil && accountID > 0 {
+		if err := w.egressGuard(ctx, accountID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (w *SeenWorker) SetDecryptAccountPassword(decrypt func(accountID int64, ct string) (string, error)) {
@@ -327,7 +349,12 @@ func (w *SeenWorker) processPending(ctx context.Context) (bool, error) {
 				processErrors,
 				fmt.Errorf("account %d: %w", result.accountID, result.err),
 			)
-			w.deferAccount(result.accountID)
+			if domain.IsIMAPAuthenticationFailure(result.err.Error()) || errors.Is(result.err, domain.ErrIMAPAuthenticationPaused) {
+				delay := max(w.interval*30, w.authFailureRetryDelay)
+				w.deferAccountFor(result.accountID, delay)
+			} else {
+				w.deferAccount(result.accountID)
+			}
 			continue
 		}
 		if result.taskCount >= w.batchSize {
@@ -342,6 +369,13 @@ func (w *SeenWorker) processPending(ctx context.Context) (bool, error) {
 
 func (w *SeenWorker) deferAccount(accountID int64) {
 	w.retryAfter[accountID] = time.Now().Add(w.interval)
+}
+
+func (w *SeenWorker) deferAccountFor(accountID int64, delay time.Duration) {
+	if delay <= 0 {
+		delay = w.interval
+	}
+	w.retryAfter[accountID] = time.Now().Add(delay)
 }
 
 type seenUIDBatch struct {
@@ -514,6 +548,9 @@ func (w *SeenWorker) processReceiverSeenIMAP(ctx context.Context, pending *seenA
 		if !account.Enabled {
 			return ErrSyncDeferred
 		}
+		if err := w.checkMarkSeenAllowed(operationCtx, account.ID); err != nil {
+			return err
+		}
 		if account.ReceiverID == nil {
 			// Legacy tasks retain the established source checks and locking.
 			return nil
@@ -604,7 +641,11 @@ func (w *SeenWorker) processReceiverSeenIMAP(ctx context.Context, pending *seenA
 				err := w.marker.MarkSeen(operationCtx, pinned, password, batch.uidValidity, batch.uids)
 				var mismatch *mail.UIDValidityMismatchError
 				if err != nil && !errors.As(err, &mismatch) {
-					failures = append(failures, errors.New("receiver seen write failed"))
+					if receiver.ReceiverType != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(err.Error()) {
+						failures = append(failures, fmt.Errorf("receiver seen authentication failed: %w", domain.ErrIMAPAuthenticationPaused))
+					} else {
+						failures = append(failures, errors.New("receiver seen write failed"))
+					}
 					break
 				}
 				if err := repo.DeleteForwardDrainSeenTasks(operationCtx, accountID, receiver.ID, receiver.SourceVersion, batch.uidValidity, batch.uids); err != nil {
@@ -667,8 +708,16 @@ func (w *SeenWorker) processSharedReceiverSeen(ctx context.Context, pending *see
 	if len(work.batches) == 0 {
 		return nil
 	}
+	if err := w.checkMarkSeenAllowed(ctx, account.ID); err != nil {
+		return err
+	}
+	if receiver.OwnerAccountID != nil && *receiver.OwnerAccountID > 0 && *receiver.OwnerAccountID != account.ID {
+		if err := w.checkMarkSeenAllowed(ctx, *receiver.OwnerAccountID); err != nil {
+			return err
+		}
+	}
 	pinned := account
-	pinned, err = nativeReceiverOwnerAccount(ctx, w.repo, receiver, pinned)
+	pinned, err = pinSharedReceiverAccount(ctx, w.repo, receiver, pinned)
 	if err != nil {
 		return err
 	}
@@ -696,6 +745,9 @@ func (w *SeenWorker) processSharedReceiverSeen(ctx context.Context, pending *see
 		err := w.marker.MarkSeen(ctx, pinned, password, batch.uidValidity, batch.uids)
 		var mismatch *mail.UIDValidityMismatchError
 		if err != nil && !errors.As(err, &mismatch) {
+			if receiver.ReceiverType != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(err.Error()) {
+				return fmt.Errorf("shared receiver seen authentication failed: %w", domain.ErrIMAPAuthenticationPaused)
+			}
 			return errors.New("shared receiver seen write failed")
 		}
 		if err := check(); err != nil {
@@ -764,6 +816,9 @@ func (w *SeenWorker) processAccountIMAP(ctx context.Context, work *seenAccountBa
 		if !account.Enabled {
 			return errors.New("account is disabled")
 		}
+		if err := w.checkMarkSeenAllowed(operationCtx, account.ID); err != nil {
+			return err
+		}
 		transport, err := accountMailTransport(operationCtx, w.repo, account.ID)
 		if err != nil {
 			return err
@@ -795,7 +850,8 @@ func (w *SeenWorker) processAccountIMAP(ctx context.Context, work *seenAccountBa
 				if !errors.As(err, &mismatch) {
 					if domain.IsIMAPAuthenticationFailure(err.Error()) {
 						if recorder, ok := w.repo.(SeenSyncFailureRecorder); ok && !account.UpdatedAt.IsZero() {
-							if recordErr := recorder.RecordMailboxSyncFailure(operationCtx, work.id, account.UpdatedAt, err.Error(), time.Now().UTC()); recordErr != nil {
+							scrubbed := redactSyncErrorMessage(err.Error(), account.Email, account.IMAPUsername, account.PasswordCiphertext, account.AppleLoginID, password)
+							if recordErr := recorder.RecordMailboxSyncFailure(operationCtx, work.id, account.UpdatedAt, scrubbed, time.Now().UTC()); recordErr != nil {
 								w.logger.Error("记录 seen worker IMAP 认证失败状态失败", "account_id", work.id, "error", recordErr)
 							}
 						}

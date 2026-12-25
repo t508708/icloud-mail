@@ -3,9 +3,7 @@ package applenative
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,10 +20,97 @@ import (
 const (
 	delegateV2LoginPath           = "/setup/signin/v2/login"
 	delegatePrefpaneLoginPath     = "/setup/prefpane/loginDelegates"
-	delegateV2UserAgent           = "com.apple.iCloudHelper/282 CFNetwork/1408.0.4 Darwin/22.5.0"
 	delegateV2ClientInfoApp       = "<com.apple.AOSKit/282 (com.apple.accountsd/113)>"
 	delegatePrefpaneClientInfoApp = "<com.apple.AOSKit/282 (com.apple.iCloudHelper/282)>"
 )
+
+func delegateHelperUserAgentForVersion(osVersion, osBuild string) string {
+	build := strings.TrimSpace(osBuild)
+	if build != "" {
+		for _, preset := range devicePresets {
+			if preset.Platform == "macos" && strings.EqualFold(preset.HardwareProfile.OSBuild, build) && preset.HardwareProfile.HelperUserAgent != "" {
+				return preset.HardwareProfile.HelperUserAgent
+			}
+		}
+	}
+	ver := strings.TrimSpace(osVersion)
+	if ver != "" {
+		if known, ok := hardwareProfileForOSVersion(ver); ok && known.HelperUserAgent != "" {
+			return known.HelperUserAgent
+		}
+		// Match by major.minor prefix first (e.g. 15.4.1 -> 15.4), then major prefix (e.g. 14.7.4 -> 14.x).
+		parts := strings.Split(ver, ".")
+		if len(parts) >= 2 {
+			minorPrefix := parts[0] + "." + parts[1]
+			for _, preset := range devicePresets {
+				if preset.Platform == "macos" && preset.HardwareProfile.HelperUserAgent != "" &&
+					(preset.HardwareProfile.OSVersion == minorPrefix || strings.HasPrefix(preset.HardwareProfile.OSVersion, minorPrefix+".")) {
+					return preset.HardwareProfile.HelperUserAgent
+				}
+			}
+		}
+		majorPrefix := parts[0] + "."
+		for _, preset := range devicePresets {
+			if preset.Platform == "macos" && preset.HardwareProfile.HelperUserAgent != "" &&
+				strings.HasPrefix(preset.HardwareProfile.OSVersion, majorPrefix) {
+				return preset.HardwareProfile.HelperUserAgent
+			}
+		}
+	}
+	// Fallback by Apple build train prefix (24* -> macOS 15 / Darwin 24, 23* -> macOS 14 / Darwin 23, 22* -> macOS 13 / Darwin 22).
+	if len(build) >= 2 {
+		train := build[:2]
+		for _, preset := range devicePresets {
+			if preset.Platform == "macos" && preset.HardwareProfile.HelperUserAgent != "" &&
+				strings.HasPrefix(preset.HardwareProfile.OSBuild, train) {
+				return preset.HardwareProfile.HelperUserAgent
+			}
+		}
+	}
+	return ""
+}
+
+func delegateHelperUserAgent(clientInfo string, headers map[string]string, osBuild string) string {
+	var parsedVer, parsedBuild string
+	if ci := normalizeGSAClientInfo(clientInfo); ci != "" {
+		if profile, ok := hardwareProfileFromClientInfo(ci); ok {
+			parsedVer = profile.OSVersion
+			parsedBuild = profile.OSBuild
+		} else {
+			// Also support "<Model> <macOS;15.4.1;24E263> ..." syntax.
+			for _, segment := range strings.Split(ci, ">") {
+				segment = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(segment), "<"))
+				fields := strings.Split(segment, ";")
+				if len(fields) == 3 && (strings.EqualFold(fields[0], "Mac OS X") || strings.EqualFold(fields[0], "macOS")) {
+					parsedVer = strings.TrimSpace(fields[1])
+					parsedBuild = strings.TrimSpace(fields[2])
+					break
+				}
+			}
+		}
+	}
+	effectiveBuild := strings.TrimSpace(osBuild)
+	if effectiveBuild == "" {
+		effectiveBuild = parsedBuild
+	}
+	if ua := delegateHelperUserAgentForVersion(parsedVer, effectiveBuild); ua != "" {
+		return ua
+	}
+	if hdrInfo := normalizeGSAClientInfo(lookupFamilyHeader(headers, "X-MMe-Client-Info")); hdrInfo != "" && hdrInfo != clientInfo {
+		if profile, ok := hardwareProfileFromClientInfo(hdrInfo); ok {
+			if ua := delegateHelperUserAgentForVersion(profile.OSVersion, profile.OSBuild); ua != "" {
+				return ua
+			}
+		}
+	}
+	if suffix := providerNetworkUA.FindStringSubmatch(lookupFamilyHeader(headers, "User-Agent")); len(suffix) == 2 {
+		return "com.apple.iCloudHelper/282 " + suffix[1]
+	}
+	if def := defaultDeviceHardwareProfile().HelperUserAgent; def != "" {
+		return def
+	}
+	return nativeMailUserAgent(headers)
+}
 
 // DelegateV2Input configures a macOS /setup/prefpane/loginDelegates or /setup/signin/v2/login delegate exchange.
 type DelegateV2Input struct {
@@ -505,8 +590,7 @@ func applyAlignedNACPlatformUUID(req *http.Request, platformUUID string) {
 		return
 	}
 	req.Header.Set("X-Mme-Device-Id", clean)
-	sum := sha256.Sum256([]byte(strings.ToUpper(clean)))
-	lu := hex.EncodeToString(sum[:])
+	lu := anisetteMDLUFromUUID(clean)
 	req.Header.Set("X-Apple-I-MD-LU", lu)
 	if req.Header.Get("X-Apple-MD-LU") != "" {
 		req.Header.Set("X-Apple-MD-LU", lu)
@@ -623,7 +707,6 @@ func LoginDelegatesPrefpane(ctx context.Context, input DelegateV2Input) (Delegat
 			return DelegateTokens{}, ErrUpstreamService
 		}
 		applyNativeAnisetteAndDeviceHeaders(req, input.Headers, input.DeviceID, delegatePrefpaneClientInfoApp, china)
-		req.Header.Set("User-Agent", delegateV2UserAgent)
 		req.Header.Set("Content-Type", "text/plist")
 		req.Header.Set("Accept-Encoding", "gzip")
 		req.Header.Set("X-Apple-ADSID", altDSID)
@@ -640,6 +723,7 @@ func LoginDelegatesPrefpane(ctx context.Context, input DelegateV2Input) (Delegat
 				applyAlignedNACPlatformUUID(req, activePlatformUUID)
 			}
 		}
+		req.Header.Set("User-Agent", delegateHelperUserAgent(req.Header.Get("X-MMe-Client-Info"), input.Headers, activeOSBuild))
 		req.SetBasicAuth(email, pet)
 
 		resp, err := client.Do(req)
@@ -828,7 +912,6 @@ func LoginDelegatesV2(ctx context.Context, input DelegateV2Input) (DelegateToken
 			return DelegateTokens{}, ErrUpstreamService
 		}
 		applyNativeAnisetteAndDeviceHeaders(req, input.Headers, input.DeviceID, delegateV2ClientInfoApp, china)
-		req.Header.Set("User-Agent", delegateV2UserAgent)
 		req.Header.Set("Content-Type", "text/plist")
 		req.Header.Set("Accept-Encoding", "gzip")
 		req.Header.Set("X-Apple-ADSID", altDSID)
@@ -843,6 +926,7 @@ func LoginDelegatesV2(ctx context.Context, input DelegateV2Input) (DelegateToken
 				applyAlignedNACPlatformUUID(req, activePlatformUUID)
 			}
 		}
+		req.Header.Set("User-Agent", delegateHelperUserAgent(req.Header.Get("X-MMe-Client-Info"), input.Headers, activeOSBuild))
 		if acceptedHdr := strings.TrimSpace(input.AcceptedTermsHeader); acceptedHdr != "" {
 			req.Header.Set("X-Apple-I-Accepted-Terms", acceptedHdr)
 		}

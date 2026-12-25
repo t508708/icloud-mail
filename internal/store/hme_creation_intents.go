@@ -123,6 +123,9 @@ func (s *Store) ReserveHMECreationIntent(ctx context.Context, account domain.Acc
 	if hmeIntentIdentity(current) != hmeIntentIdentity(account) {
 		return HMECreationIntent{}, false, ErrNativeAccountChanged
 	}
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, proposed.APIKeyCiphertext); err != nil {
+		return HMECreationIntent{}, false, err
+	}
 	// Another writer may have filled the account since the scheduler claimed it.
 	if domain.ScheduledCreationChannel(ctx) != "" {
 		if err := s.requireAutoCreationCapacity(ctx, tx, account.ID); err != nil {

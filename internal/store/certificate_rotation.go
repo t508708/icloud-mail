@@ -82,6 +82,9 @@ func (s *Store) CommitAPSCertificateRotation(ctx context.Context, change APSCert
 	}
 	var challengesExpired int64
 	if err := s.nativeWriteTx(ctx, id, change.LoginID, &change.ProxyRevision, func(tx *sql.Tx) error {
+		if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, aps.Ciphertext, native.DeviceCiphertext, candidate.EncryptedBundle); err != nil {
+			return err
+		}
 		challengesExpired = 0
 		if err := s.fenceCertificateRotationTx(ctx, tx, change); err != nil {
 			return err

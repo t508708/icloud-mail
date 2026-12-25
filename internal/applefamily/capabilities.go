@@ -216,7 +216,8 @@ func calculateFamilyCapabilitiesWithCapacity(account domain.Account, native stri
 		}
 		c.Items = []CapabilityItem{free, join}
 	} else {
-		c.CanPurchasePlus, c.CanManageFamily = c.AppleRole != "member", c.AppleRole != "member"
+		isPrimaryRole := c.AppleRole == "organizer" || c.AppleRole == "standalone"
+		c.CanPurchasePlus, c.CanManageFamily = isPrimaryRole, isPrimaryRole
 		purchase := capability("subscribe_50gb", "开通 iCloud+ 50 GB", "Subscribe to iCloud+ 50 GB")
 		create := capability("create_family", "创建家庭组", "Create Family")
 		share := capability("share_storage", "开启家庭存储共享", "Enable Family Storage Sharing")
@@ -225,6 +226,8 @@ func calculateFamilyCapabilitiesWithCapacity(account domain.Account, native stri
 			purchase.stop("completed", "已开通", "Already subscribed", "", "")
 		} else if c.AppleRole == "member" {
 			purchase.stop("blocked", "当前是家庭成员", "Currently a family member", "请先处理现有 Apple 家庭成员身份", "Resolve the existing Apple family membership first")
+		} else if !isPrimaryRole {
+			purchase.stop("disabled", "家庭状态待确认", "Family status is unconfirmed", "请先读取 Apple 家庭状态", "Read the Apple family status first")
 		} else if plus.StoreSession.Status != "authenticated" {
 			purchase.stop("disabled", "请先连接商店", "Connect the Store first", "连接商店并读取当前订阅与报价后开通", "Connect the Store and read the current subscription and price first")
 		}

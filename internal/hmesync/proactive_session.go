@@ -46,7 +46,26 @@ func (s *Service) nextAutomaticLoginWake(ctx context.Context, config domain.Acco
 		return time.Time{}
 	}
 	var next time.Time
-	if info.ExpiresAt != nil && info.ExpiresAt.After(s.now()) {
+	now := s.now()
+	if channel == domain.AutoLoginChannelAppleAccount {
+		// apple_account 的 ExpiresAt 通常是 15 分钟短生命周期 caw-at 访问令牌，由
+		// RefreshAccountSession 免密刷新；自动登录仅按根会话真实周期调度，避免 13 分钟唤醒风暴。
+		anchor := info.LastRefreshedAt
+		if anchor == nil || anchor.IsZero() {
+			anchor = info.AuthenticatedAt
+		}
+		if anchor != nil && !anchor.IsZero() {
+			rootDeadline := anchor.Add(accountRootSessionLifetime)
+			if info.ExpiresAt != nil && info.ExpiresAt.After(anchor.Add(2*time.Hour)) && info.ExpiresAt.Before(rootDeadline) {
+				rootDeadline = *info.ExpiresAt
+			}
+			if rootDeadline.After(now) {
+				next = rootDeadline
+			}
+		} else if info.ExpiresAt != nil && info.ExpiresAt.After(now.Add(2*time.Hour)) {
+			next = *info.ExpiresAt
+		}
+	} else if info.ExpiresAt != nil && info.ExpiresAt.After(now) {
 		next = *info.ExpiresAt
 	}
 	if !config.Enabled || info.Status != StatusAuthenticated || info.AuthenticatedAt == nil || info.AuthenticatedAt.IsZero() ||

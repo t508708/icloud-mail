@@ -24,6 +24,8 @@ func ResolveUserAgent(userAgent, osVersion string) string {
 	if cleanOS != "" && !strings.ContainsAny(cleanOS, "\r\n\x00;()") {
 		build := "23G93"
 		switch {
+		case strings.HasPrefix(cleanOS, "26.") || cleanOS == "26" || strings.HasPrefix(cleanOS, "16.") || cleanOS == "16":
+			build = "25A354"
 		case strings.HasPrefix(cleanOS, "15.") || cleanOS == "15":
 			build = "24C101"
 		case strings.HasPrefix(cleanOS, "14.") || cleanOS == "14":
@@ -45,10 +47,11 @@ const (
 type setupProtocol struct {
 	client    *http.Client
 	userAgent string
+	osVersion string
 }
 
 func (p setupProtocol) effectiveUserAgent() string {
-	return ResolveUserAgent(p.userAgent, "")
+	return ResolveUserAgent(p.userAgent, p.osVersion)
 }
 
 func (p setupProtocol) certificate(ctx context.Context, endpoint string) ([]byte, error) {

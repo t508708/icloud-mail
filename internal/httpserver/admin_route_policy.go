@@ -197,8 +197,10 @@ func adminResourceRoutePolicy(method, route string) adminResourcePolicy {
 			return adminResourcePolicy{permissions: []string{adminPermissionView}, global: true}
 		case "/pool/intents/stats":
 			return adminResourcePolicy{permissions: []string{adminPermissionView, adminPermissionManageKeys}, global: true, anyPermission: true}
-		case "/aliases", "/pool/projects/:clientID/mailboxes", "/inbox/lookup":
-			return adminResourcePolicy{permissions: []string{adminPermissionView, adminPermissionManageKeys}}
+		case "/aliases", "/pool/projects/:clientID/mailboxes":
+			return adminResourcePolicy{permissions: []string{adminPermissionView, adminPermissionManageKeys}, anyPermission: true}
+		case "/inbox/lookup", "/aliases/:id/messages":
+			return adminResourcePolicy{permissions: []string{adminPermissionView}, anyPermission: true}
 		case "/pool/usage-summary":
 			return adminResourcePolicy{permissions: []string{adminPermissionView, adminPermissionManageKeys}, anyPermission: true}
 		case "/groups", "/inbox/suggest", "/pool/accounts", "/pool/accounts/available", "/pool/members", "/pool/leases":
@@ -224,8 +226,10 @@ func adminResourceRoutePolicy(method, route string) adminResourcePolicy {
 
 func adminResourceAliasPolicy(method, suffix string) adminResourcePolicy {
 	switch method + " " + suffix {
-	case "GET ", "HEAD ", "GET /messages", "HEAD /messages":
+	case "GET ", "HEAD ":
 		return adminResourcePolicy{permissions: []string{adminPermissionView, adminPermissionManageKeys}}
+	case "GET /messages", "HEAD /messages":
+		return adminResourcePolicy{permissions: []string{adminPermissionView}}
 	case "POST /rotate-key", "POST /rotate-credentials":
 		return adminPolicy(adminPermissionManageKeys)
 	case "PATCH ", "PATCH /group", "POST /messages/sync":

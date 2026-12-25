@@ -79,6 +79,9 @@ func (s *Store) SaveAppleWebSessionIfCurrent(ctx context.Context, account domain
 	if version != timestamp(account.UpdatedAt) {
 		return domain.AppleWebSession{}, ErrNativeAccountChanged
 	}
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, next.Ciphertext); err != nil {
+		return domain.AppleWebSession{}, err
+	}
 	var current domain.Account
 	if err = s.txQueryRowContext(ctx, tx, `SELECT email,apple_login_id,imap_username,enabled FROM accounts WHERE id=?`, account.ID).Scan(&current.Email, &current.AppleLoginID, &current.IMAPUsername, &current.Enabled); err != nil {
 		return domain.AppleWebSession{}, err

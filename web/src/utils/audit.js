@@ -532,12 +532,26 @@ export function formatAuditResultDisplay(result, row = null) {
     return dict[key];
   }
   if (!key || key === "-") {
-    return isFailedAuditRow(row) ? tt("失败", "Failed") : tt("成功", "Succeeded");
+    return isFailedAuditRow(row) ? tt("失败", "Failed") : tt("已记录/未知", "Recorded / Unknown");
   }
   if (/[_.]/.test(key)) return humanizeCodeToken(key, english);
   if (english && /[\u4e00-\u9fff]/.test(String(result))) return "Recorded";
   return String(result);
 }
+
+const ROUTINE_SESSION_ACTIONS = new Set([
+  "login",
+  "admin_login",
+  "logout",
+  "admin_logout",
+  "session_refresh",
+  "session_heartbeat",
+  "session_check",
+  "admin_session_refresh",
+]);
+
+const SENSITIVE_AUDIT_ACTION_RE =
+  /(?:revoke|delete|remove|rotate|permission|rbac|role|antiban|anti_ban|key|secret|password|native|apple|device|operator|policy|export|reveal)/i;
 
 export function isRoutineAuditEntry(row) {
   if (!row || typeof row !== "object") return false;
@@ -556,22 +570,12 @@ export function isRoutineAuditEntry(row) {
     return true;
   }
 
-  // 2. Keep failed/blocked logins visible for security auditing; filter routine successful logins & sessions
-  if (isFailedAuditRow(row)) {
+  // 2. Keep failed/blocked events and security-sensitive actions visible for auditing
+  if (isFailedAuditRow(row) || SENSITIVE_AUDIT_ACTION_RE.test(act)) {
     return false;
   }
 
-  if (
-    act === "login" ||
-    act === "admin_login" ||
-    act === "logout" ||
-    act === "admin_logout" ||
-    act.includes("login") ||
-    act.includes("session")
-  ) {
-    return true;
-  }
-  return false;
+  return ROUTINE_SESSION_ACTIONS.has(act);
 }
 
 const auditDetailLabelsZh = {

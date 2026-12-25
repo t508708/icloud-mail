@@ -322,6 +322,16 @@ func (s *Store) validateStoredCiphertexts(ctx context.Context, tx *sql.Tx, valid
 	} else if exists {
 		query += ` UNION ALL SELECT 'device_app_password', account_id, password_ciphertext, '', '' FROM device_app_passwords WHERE password_ciphertext <> ''`
 	}
+	if exists, err := s.tableExistsTx(ctx, tx, "apple_app_passwords"); err != nil {
+		return err
+	} else if exists {
+		query += ` UNION ALL SELECT 'apple_app_password', account_id, password_enc, login_id_snapshot, dsid_snapshot FROM apple_app_passwords WHERE password_enc <> ''`
+	}
+	if exists, err := s.tableExistsTx(ctx, tx, "apple_store_sessions"); err != nil {
+		return err
+	} else if exists {
+		query += ` UNION ALL SELECT 'store_framework', account_id, store_framework_state_enc, apple_id, '' FROM apple_store_sessions WHERE store_framework_state_enc <> ''`
+	}
 	rows, err := tx.QueryContext(ctx, query+` ORDER BY 1, 2`)
 	if err != nil {
 		return fmt.Errorf("read encrypted data before binding master key: %w", err)
@@ -342,6 +352,16 @@ func (s *Store) validateStoredCiphertexts(ctx context.Context, tx *sql.Tx, valid
 
 		var decryptErr error
 		switch kind {
+		case "apple_app_password", "store_framework":
+			bound, ok := validator.(accountBoundAppleSessionCipherValidator)
+			if !ok {
+				return fmt.Errorf("validate stored %s ciphertext for account %d: validator does not support account-bound sessions", kind, accountID)
+			}
+			channel := storeFrameworkStateChannel
+			if kind == "apple_app_password" {
+				channel = appleAppPasswordChannel(identity.AppleLoginID)
+			}
+			_, decryptErr = bound.DecryptAppleSessionForAccount(accountID, identity.Email, channel, ciphertext)
 		case "device_app_password":
 			bound, ok := validator.(interface {
 				DecryptAppPassword(int64, string) (string, error)

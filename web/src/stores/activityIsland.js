@@ -63,6 +63,17 @@ export function clearIslandActivity(id) {
   }
 }
 
+export function resetActivityIsland() {
+  if (doneHideTimer) {
+    clearTimeout(doneHideTimer);
+    doneHideTimer = null;
+  }
+  activities.clear();
+  state.recentDoneLabel = "";
+  state.recentDoneVisible = false;
+  state.version += 1;
+}
+
 export function useActivityIsland() {
   const activeList = computed(() => {
     void state.version;
@@ -77,5 +88,6 @@ export function useActivityIsland() {
     isExpanded,
     reportIslandActivity,
     clearIslandActivity,
+    resetActivityIsland,
   };
 }

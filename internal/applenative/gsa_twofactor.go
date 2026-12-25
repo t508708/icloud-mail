@@ -419,11 +419,7 @@ func (c *GSAClient) twoFactorHeaders(ctx context.Context, state *GSALogin) (map[
 	}
 	route := ResolveServiceRoute(h)
 	_, defaultLang, _, _, _ := CountryLocaleDefaults(route.Region)
-	lang := primaryLanguage(route.Language)
-	if lang == "" {
-		lang = defaultLang
-	}
-	headers["Accept-Language"] = strings.ToLower(strings.ReplaceAll(lang, "_", "-"))
+	headers["Accept-Language"] = acceptLanguageHeader(route.Language, defaultLang)
 	return headers, nil
 }
 

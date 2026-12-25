@@ -41,6 +41,8 @@ const (
 
 	defaultPollInterval                  = time.Second
 	defaultOverdueGrace                  = 2 * time.Minute
+	defaultPrecheckBackoffBase           = 10 * time.Second
+	defaultPrecheckBackoffMax            = 10 * time.Minute
 	initialPlanLead                      = 30 * time.Second
 	terminalStatePersistTimeout          = 5 * time.Second
 	appleServiceCodeFingerprintHexLength = 16
@@ -164,6 +166,15 @@ type Manager struct {
 	warmupMu            sync.RWMutex
 	warmupProvider      WarmupLimitProvider
 	warmupRecent        map[int64][]time.Time
+	precheckBackoffBase time.Duration
+	precheckBackoffMax  time.Duration
+	backoffMu           sync.Mutex
+	precheckBackoff     map[int64]precheckBackoffEntry
+}
+
+type precheckBackoffEntry struct {
+	failures int
+	until    time.Time
 }
 
 type aliasCreationScheduleDiagnosticError struct {
@@ -192,16 +203,19 @@ func New(repo Repository, creator Creator, logger *slog.Logger, options ...Optio
 		logger = slog.Default()
 	}
 	manager := &Manager{
-		repo:         repo,
-		creator:      creator,
-		logger:       logger,
-		clock:        func() time.Time { return time.Now().UTC() },
-		random:       defaultRandom{},
-		wait:         waitForInterval,
-		pollInterval: defaultPollInterval,
-		overdueGrace: defaultOverdueGrace,
-		concurrency:  3,
-		inFlight:     make(map[int64]struct{}),
+		repo:                repo,
+		creator:             creator,
+		logger:              logger,
+		clock:               func() time.Time { return time.Now().UTC() },
+		random:              defaultRandom{},
+		wait:                waitForInterval,
+		pollInterval:        defaultPollInterval,
+		overdueGrace:        defaultOverdueGrace,
+		precheckBackoffBase: defaultPrecheckBackoffBase,
+		precheckBackoffMax:  defaultPrecheckBackoffMax,
+		concurrency:         3,
+		inFlight:            make(map[int64]struct{}),
+		precheckBackoff:     make(map[int64]precheckBackoffEntry),
 	}
 	for _, option := range options {
 		if option == nil {
@@ -302,7 +316,75 @@ func (m *Manager) SetEnabled(ctx context.Context, accountID int64, enabled bool)
 	} else if err := m.repo.DisableAliasCreation(ctx, accountID, now); err != nil {
 		return domain.AliasCreationSchedule{}, fmt.Errorf("disable alias creation: %w", err)
 	}
+	m.clearPrecheckBackoff(accountID)
 	return m.GetSchedule(ctx, accountID)
+}
+
+func (m *Manager) inPrecheckBackoff(accountID int64, now time.Time) bool {
+	if accountID < 1 {
+		return false
+	}
+	maxDelay := m.precheckBackoffMax
+	if maxDelay <= 0 {
+		maxDelay = defaultPrecheckBackoffMax
+	}
+	m.backoffMu.Lock()
+	defer m.backoffMu.Unlock()
+	entry, ok := m.precheckBackoff[accountID]
+	if !ok {
+		return false
+	}
+	if now.Before(entry.until) {
+		return true
+	}
+	if now.Sub(entry.until) > maxDelay*2 {
+		delete(m.precheckBackoff, accountID)
+	}
+	return false
+}
+
+func (m *Manager) recordPrecheckBackoff(accountID int64, now time.Time) time.Duration {
+	if accountID < 1 {
+		return 0
+	}
+	base := m.precheckBackoffBase
+	if base <= 0 {
+		base = defaultPrecheckBackoffBase
+	}
+	maxDelay := m.precheckBackoffMax
+	if maxDelay <= 0 {
+		maxDelay = defaultPrecheckBackoffMax
+	}
+	if maxDelay < base {
+		maxDelay = base
+	}
+	m.backoffMu.Lock()
+	defer m.backoffMu.Unlock()
+	if m.precheckBackoff == nil {
+		m.precheckBackoff = make(map[int64]precheckBackoffEntry)
+	}
+	entry := m.precheckBackoff[accountID]
+	entry.failures++
+	shift := entry.failures - 1
+	if shift > 10 {
+		shift = 10
+	}
+	delay := base << shift
+	if delay <= 0 || delay > maxDelay {
+		delay = maxDelay
+	}
+	entry.until = now.Add(delay)
+	m.precheckBackoff[accountID] = entry
+	return delay
+}
+
+func (m *Manager) clearPrecheckBackoff(accountID int64) {
+	if accountID < 1 {
+		return
+	}
+	m.backoffMu.Lock()
+	delete(m.precheckBackoff, accountID)
+	m.backoffMu.Unlock()
 }
 
 func (m *Manager) ensureAsyncState() {
@@ -335,6 +417,9 @@ func (m *Manager) dispatchDue(ctx context.Context) {
 			continue
 		}
 		seen[schedule.AccountID] = struct{}{}
+		if m.inPrecheckBackoff(schedule.AccountID, now) {
+			continue
+		}
 		m.inFlightMu.Lock()
 		if _, busy := m.inFlight[schedule.AccountID]; busy {
 			m.inFlightMu.Unlock()

@@ -25,8 +25,12 @@ const staleAccountCandidateReviewAge = 24 * time.Hour
 func (s *Service) reviewOldAccountCandidate(ctx context.Context, account domain.Account, pending domain.PendingAliasAPIKey, web apple.ListResult, session apple.Session, persist func(context.Context, apple.AccountSession) error) (bool, *apple.Alias, apple.Session, error) {
 	repo, ok := s.repo.(candidateReviewRepository)
 	lister, canList := s.client.(accountDirectoryLister)
+	pendingCreatedAt := pending.CreatedAt
+	if pendingCreatedAt.IsZero() {
+		pendingCreatedAt = pending.Alias.CreatedAt
+	}
 	if !ok || !canList || pending.CreationChannel != "apple_account" || pending.CreationRemoteID != "" ||
-		pending.CreatedAt.IsZero() || pending.CreatedAt.After(s.now().Add(-staleAccountCandidateReviewAge)) || session.Account == nil {
+		pendingCreatedAt.IsZero() || pendingCreatedAt.After(s.now().Add(-staleAccountCandidateReviewAge)) || session.Account == nil {
 		return false, nil, session, nil
 	}
 	if _, present := findAppleAlias(web.Aliases, pending.Address); present {

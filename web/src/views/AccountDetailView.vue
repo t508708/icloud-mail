@@ -152,7 +152,7 @@
 
 <script setup>
 import { Back, EditPen, Refresh } from "@element-plus/icons-vue";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import { computed, defineAsyncComponent, h, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import GlassSkeleton from "../components/common/GlassSkeleton.vue";
@@ -728,9 +728,57 @@ watch(
     const key = `${id}:${act}`;
     if (consumedDetailActionKey === key) return;
     consumedDetailActionKey = key;
-    if (act === "connect_all") nextTick(() => { if (isCurrentAccount(id)) void connectAllAppleServices(); });
+    const stripActionQuery = () => {
+      if (!route.query?.action) return;
+      const nextQuery = { ...route.query };
+      delete nextQuery.action;
+      void router.replace({ name: route.name || "account-detail", params: route.params, query: nextQuery }).catch(() => {});
+    };
+    if (act === "connect_all") {
+      stripActionQuery();
+      nextTick(() => {
+        if (!isCurrentAccount(id)) return;
+        void ElMessageBox.confirm(
+          tt(
+            "链接请求一键连接该账号的 Apple 通道（推送、家庭共享、隐藏邮箱与商店会话）。确认立即执行吗？",
+            "This link requests connecting all Apple channels (Push, Family, HME, and Store) for this account. Continue?",
+          ),
+          tt("确认一键连接 Apple 通道", "Confirm Connect All Apple Channels"),
+          {
+            type: "warning",
+            confirmButtonText: tt("确认连接", "Connect"),
+            cancelButtonText: tt("取消", "Cancel"),
+          },
+        )
+          .then(() => {
+            if (isCurrentAccount(id)) void connectAllAppleServices();
+          })
+          .catch(() => {});
+      });
+    }
     else if (act === "open_doctor") nextTick(() => readinessCardRef.value?.openDoctor?.());
-    else if (act === "refresh_device_credentials") handleReadinessRepair({ actionKey: "refresh_device_credentials" });
+    else if (act === "refresh_device_credentials") {
+      stripActionQuery();
+      nextTick(() => {
+        if (!isCurrentAccount(id)) return;
+        void ElMessageBox.confirm(
+          tt(
+            "链接请求刷新该账号的虚拟设备凭据。确认继续执行吗？",
+            "This link requests refreshing virtual device credentials for this account. Continue?",
+          ),
+          tt("确认刷新设备凭据", "Confirm Refresh Device Credentials"),
+          {
+            type: "warning",
+            confirmButtonText: tt("确认刷新", "Refresh"),
+            cancelButtonText: tt("取消", "Cancel"),
+          },
+        )
+          .then(() => {
+            if (isCurrentAccount(id)) handleReadinessRepair({ actionKey: "refresh_device_credentials" });
+          })
+          .catch(() => {});
+      });
+    }
     else if (act === "open_native_login") handleReadinessRepair({ actionKey: "login_native", capability: section === "family" ? "family" : "gsa_native" });
     else if (act === "open_web_login") { detailSection.value = "mail"; nextTick(() => openAppleLogin()); }
   },

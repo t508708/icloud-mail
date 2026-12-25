@@ -20,8 +20,10 @@ from bridge import (
     Bridge,
     build_joined_os_config_bytes,
     encode_string,
+    fsync_directory,
     merge_hardware_profile_overrides,
     normalize_hardware_profile,
+    validate_hw_info_plist,
 )
 from store_http import _release_subprocess_proxy_lease, activate_native_proxy_bridge
 
@@ -58,60 +60,79 @@ def main():
     )
 
     b = Bridge(req["library"])
+    identity_version = req.get("identity_version", 0)
+    rom_hex = req.get("rom_hex")
     generated = None
     initial_hw = plistlib.loads(hw_path.read_bytes()) if hw_path.exists() else None
     has_existing_keypair = bool(initial_hw and initial_hw.get("push", {}).get("keypair"))
     if initial_hw is not None:
-        cfg_map = initial_hw.get("os_config", {})
-        inner_map = cfg_map.get("inner", {})
-        existing_device_id = str(uuid.UUID(cfg_map.get("device_id", "")))
-        existing_serial = inner_map.get("platform_serial_number")
-        if existing_device_id != device_id:
-            raise RuntimeError("existing profile hardware binding mismatch")
-        if has_existing_keypair:
-            if existing_serial != serial:
-                raise RuntimeError("existing profile hardware binding mismatch")
-            if explicit_profile and (
-                inner_map.get("product_name") != hardware_profile["model_identifier"]
-                or inner_map.get("os_build_num") not in (None, hardware_profile["os_build"])
-            ):
-                raise RuntimeError("existing activated profile hardware preset mismatch")
+        try:
+            validate_hw_info_plist(
+                initial_hw,
+                device_id=device_id,
+                serial=serial,
+                mac_address=mac_address,
+                hardware_profile=hardware_profile,
+                explicit_profile=explicit_profile and has_existing_keypair,
+                identity_version=identity_version,
+                rom_hex=rom_hex,
+                check_serial=has_existing_keypair,
+            )
+        except RuntimeError as exc:
+            if has_existing_keypair:
+                raise RuntimeError(f"existing activated profile {exc}") from exc
+            raise RuntimeError(f"existing profile {exc}") from exc
 
-    if initial_hw is None or not has_existing_keypair:
-        encoded = build_joined_os_config_bytes(
-            mac_address,
-            serial,
-            device_id,
-            hardware_profile,
-            req.get("identity_version", 0),
-            rom_hex=req.get("rom_hex"),
-        )
-        config = b.handle(b.call(51, struct.pack("<i", len(encoded)) + encoded), "JoinedOSConfig")
-        identity = b.handle(b.sync(150), "IDSNGMIdentity")
-        b.call(198, encode_string(str(profile)) + config.pack() + identity.pack())
-        generated = (config, identity)
+    config = None
+    identity = None
+    state = None
+    try:
+        if initial_hw is None or not has_existing_keypair:
+            encoded = build_joined_os_config_bytes(
+                mac_address,
+                serial,
+                device_id,
+                hardware_profile,
+                identity_version,
+                rom_hex=rom_hex,
+            )
+            config = b.handle(b.call(51, struct.pack("<i", len(encoded)) + encoded), "JoinedOSConfig")
+            identity = b.handle(b.sync(150), "IDSNGMIdentity")
+            b.call(198, encode_string(str(profile)) + config.pack() + identity.pack())
+            generated = (config, identity)
 
-    hw = plistlib.loads(hw_path.read_bytes())
-    if generated:
-        config, identity = generated
-        state_arg = b"\x00"
-    else:
-        raw_hw = b.sync(166, encode_string(str(profile)))
-        if not raw_hw or raw_hw[0] != 1:
-            raise RuntimeError("saved hardware state unreadable")
-        hardware = b.handle(raw_hw[1:], "SavedHardwareState")
-        config = b.handle(b.sync(18, hardware.pack()), "JoinedOSConfig")
-        identity = b.handle(b.sync(17, hardware.pack()), "IDSNGMIdentity")
-        if hw.get("push", {}).get("keypair"):
-            state = b.handle(b.sync(19, hardware.pack()), "APSState")
-            state_arg = b"\x01" + state.pack(owned=True)
-        else:
+        hw = plistlib.loads(hw_path.read_bytes())
+        if generated:
+            config, identity = generated
             state_arg = b"\x00"
+        else:
+            raw_hw = b.sync(166, encode_string(str(profile)))
+            if not raw_hw or raw_hw[0] != 1:
+                raise RuntimeError("saved hardware state unreadable")
+            with b.handle(raw_hw[1:], "SavedHardwareState") as hardware:
+                config = b.handle(b.sync(18, hardware.pack()), "JoinedOSConfig")
+                identity = b.handle(b.sync(17, hardware.pack()), "IDSNGMIdentity")
+                if hw.get("push", {}).get("keypair"):
+                    state = b.handle(b.sync(19, hardware.pack()), "APSState")
+                    state_arg = b"\x01" + state.pack(owned=True)
+                else:
+                    state_arg = b"\x00"
 
-    res = b.call(201, config.pack() + identity.pack() + state_arg + encode_string(str(profile)), timeout=60.0)
-    if len(res) < 13 or res[12] != 0:
-        raise RuntimeError("Mac APS certificate provisioning failed")
+        res = b.call(201, config.pack() + identity.pack() + state_arg + encode_string(str(profile)), timeout=60.0)
+        if len(res) < 13 or res[12] != 0:
+            raise RuntimeError("Mac APS certificate provisioning failed")
+        if len(res) >= 12:
+            with b.handle(res[:12], "APSConnection"):
+                pass
+    finally:
+        if state is not None:
+            state.close()
+        if identity is not None:
+            identity.close()
+        if config is not None:
+            config.close()
 
+    fsync_directory(profile)
     fresh = plistlib.loads(hw_path.read_bytes())
     push = fresh.get("push", {})
     token = push.get("token") or b""

@@ -675,14 +675,34 @@ func StorageOfferBytes(offer string) uint64 {
 	}
 }
 
+func storageCurrencyMillisFactor(currency string) int64 {
+	switch giftCardCurrencyMinorDigits(currency) {
+	case 0:
+		return 1000
+	case 3:
+		return 1
+	default:
+		return 10
+	}
+}
+
 func SupportedStorageOffer(offer, currency string, bytes uint64, price int64) bool {
-	// Storefront prices must round-trip from hundredths to thousandths.
-	return bytes != 0 && StorageOfferBytes(offer) == bytes && price > 0 && price <= math.MaxInt64/10 &&
+	// Storefront prices must round-trip between minor units and thousandths (10^(3-minorDigits)).
+	factor := storageCurrencyMillisFactor(currency)
+	return bytes != 0 && StorageOfferBytes(offer) == bytes && price > 0 && price <= math.MaxInt64/factor &&
 		currency != "" && knownStoreCurrency(currency) == currency
 }
 
 func (p *StoragePlan) setDisplay() {
-	if p.Currency != "" && p.PriceMinor >= 0 {
+	if p.Currency == "" || p.PriceMinor < 0 {
+		return
+	}
+	switch giftCardCurrencyMinorDigits(p.Currency) {
+	case 0:
+		p.PriceDisplay = fmt.Sprintf("%s %d", p.Currency, p.PriceMinor)
+	case 3:
+		p.PriceDisplay = fmt.Sprintf("%s %d.%03d", p.Currency, p.PriceMinor/1000, p.PriceMinor%1000)
+	default:
 		p.PriceDisplay = fmt.Sprintf("%s %d.%02d", p.Currency, p.PriceMinor/100, p.PriceMinor%100)
 	}
 }
@@ -731,12 +751,14 @@ func parseStorefrontPlans(body []byte) (StoragePlans, error) {
 			case country != cc:
 				countryConflict = true
 			}
-			p := StoragePlan{ID: id, Bytes: size, Currency: StoreCountryCurrency(q.Get("cc")),
-				PriceMinor: int64(price / 10), Available: id != "" && size > 5<<30}
+			currency := StoreCountryCurrency(q.Get("cc"))
+			factor := uint64(storageCurrencyMillisFactor(currency))
+			p := StoragePlan{ID: id, Bytes: size, Currency: currency,
+				PriceMinor: int64(price / factor), Available: id != "" && size > 5<<30}
 			if strings.HasSuffix(id, "_monthly") {
 				p.Period = "month"
 			}
-			p.SupportedForPurchase = p.Available && price%10 == 0 && q.Get("salableAdamId") == strconv.Itoa(StoreProductID) &&
+			p.SupportedForPurchase = p.Available && price%factor == 0 && q.Get("salableAdamId") == strconv.Itoa(StoreProductID) &&
 				SupportedStorageOffer(p.ID, p.Currency, p.Bytes, p.PriceMinor)
 			if p.SupportedForPurchase {
 				if prior, ok := prices[id]; ok && prior != p.PriceMinor {
@@ -899,7 +921,8 @@ func knownStoreCurrency(value string) string {
 		}
 	}
 	switch value {
-	case "BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND":
+	case "BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "TWD", "UGX", "VND", "VUV", "XAF", "XOF", "XPF",
+		"BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND":
 		return value
 	}
 	return StoreCountryCurrency(value)

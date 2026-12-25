@@ -284,6 +284,19 @@ export function recordObservedAccountDevices(accountId, devices = []) {
   return true;
 }
 
+export function clearObservedAccountDevices() {
+  const hadData =
+    crossAccountDeviceMap.size > 0 ||
+    accountObservedKeys.size > 0 ||
+    accountObservedDeviceMeta.size > 0;
+  crossAccountDeviceMap.clear();
+  accountObservedKeys.clear();
+  accountObservedDeviceMeta.clear();
+  if (hadData) {
+    notifyRegistryListeners();
+  }
+}
+
 export function subscribeObservedAccountDevices(listener) {
   if (typeof listener !== "function") return () => {};
   registryListeners.add(listener);

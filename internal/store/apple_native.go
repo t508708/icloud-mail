@@ -112,6 +112,9 @@ func (s *Store) saveNativeDevice(ctx context.Context, device domain.NativeDevice
 	}
 	now := timestamp(s.now())
 	return s.nativeWriteTx(ctx, device.AccountID, appleID, proxyRevision, func(tx *sql.Tx) error {
+		if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, device.DeviceCiphertext); err != nil {
+			return err
+		}
 		_, err := s.txExecContext(ctx, tx, `INSERT INTO apple_native_devices
 		(account_id,provider,device_id_hash,provisioned,has_aps_credential,device_ciphertext,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account_id) DO UPDATE SET
@@ -192,6 +195,9 @@ func (s *Store) saveNativeSession(ctx context.Context, session domain.NativeSess
 	}
 	now := timestamp(s.now())
 	return s.nativeWriteTx(ctx, session.AccountID, session.AppleID, proxyRevision, func(tx *sql.Tx) error {
+		if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, session.SessionCiphertext); err != nil {
+			return err
+		}
 		_, err := s.txExecContext(ctx, tx, `INSERT INTO apple_native_sessions
 		(account_id,apple_id,status,has_mme_token,has_family_token,delegate_profile,last_error_code,
 		session_ciphertext,authenticated_at,last_validated_at,created_at,updated_at)
@@ -774,8 +780,8 @@ func (s *Store) ListFamilyOverview(ctx context.Context, query, role string, limi
 		WHERE ` + accountEnabledFilter + `COALESCE(ams.mailbox_type,'icloud') = 'icloud'`
 	var args []any
 	if query != "" {
-		from += ` AND (LOWER(a.email) LIKE ? OR LOWER(a.name) LIKE ?)`
-		pattern := "%" + strings.ToLower(sanitizePostgresText(query)) + "%"
+		from += ` AND (LOWER(a.email) LIKE ? ESCAPE '!' OR LOWER(a.name) LIKE ? ESCAPE '!')`
+		pattern := "%" + escapeLikePattern(strings.ToLower(sanitizePostgresText(query))) + "%"
 		args = append(args, pattern, pattern)
 	}
 	prefix := ""

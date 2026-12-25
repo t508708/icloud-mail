@@ -88,18 +88,17 @@ func (f *Fetcher) ArchiveSharedWebMail(ctx context.Context, receiver domain.Mail
 			out.Pending = append(out.Pending, p)
 			continue
 		}
-		parsedHeader, err := stdmail.ReadMessage(strings.NewReader(strings.TrimRight(message.LongHeader, "\r\n") + "\r\n\r\n"))
+		rawHeader := strings.TrimRight(message.LongHeader, "\r\n") + "\r\n\r\n"
+		parsedHeader, err := stdmail.ReadMessage(strings.NewReader(rawHeader))
 		if err != nil {
 			out.Pending = append(out.Pending, p)
 			continue
 		}
+		trustedHeader := trustedDeliveryHeader([]byte(rawHeader), parsedHeader.Header)
 		p.MessageID, p.Subject, p.FromAddr = parsedHeader.Header.Get("Message-ID"), parsedHeader.Header.Get("Subject"), parsedHeader.Header.Get("From")
-		p.ToHeadersJSON = sharedRecipientHeadersJSON(parsedHeader.Header)
-		p.Snippet = message.TextBody
-		if len(p.Snippet) > 4096 {
-			p.Snippet = p.Snippet[:4096]
-		}
-		alias, reason := recipients.recipient(parsedHeader.Header, f.AllowWeakRecipientHeaders)
+		p.ToHeadersJSON = sharedRecipientHeadersJSON(trustedHeader)
+		p.Snippet, _ = truncateUTF8(message.TextBody, 4096)
+		alias, reason := recipients.recipient(trustedHeader, f.AllowWeakRecipientHeaders)
 		if reason != "" {
 			p.Reason = reason
 			out.Pending = append(out.Pending, p)
@@ -113,10 +112,14 @@ func (f *Fetcher) ArchiveSharedWebMail(ctx context.Context, receiver domain.Mail
 		if err != nil {
 			return SharedReceiverBatch{}, err
 		}
-		if message.ReceivedAt.IsZero() {
-			return SharedReceiverBatch{}, errors.New("shared webmail received time missing")
+		received := message.ReceivedAt
+		if received.IsZero() && parsed.headerDate != nil {
+			received = *parsed.headerDate
 		}
-		archived := domain.ArchivedMessage{AccountID: alias.AccountID, ReceiverID: receiver.ID, SourceVersion: receiver.SourceVersion, UIDValidity: remote.UIDValidity, UID: message.UID, InternalDate: message.ReceivedAt.UTC(), RawMIME: raw, RawSize: int64(len(raw)), ContentState: domain.ArchiveContentAvailable, AliasIDs: []int64{alias.ID}, SyncedAt: out.State.UpdatedAt}
+		if received.IsZero() {
+			received = out.State.UpdatedAt
+		}
+		archived := domain.ArchivedMessage{AccountID: alias.AccountID, ReceiverID: receiver.ID, SourceVersion: receiver.SourceVersion, UIDValidity: remote.UIDValidity, UID: message.UID, InternalDate: received.UTC(), RawMIME: raw, RawSize: int64(len(raw)), ContentState: domain.ArchiveContentAvailable, AliasIDs: []int64{alias.ID}, SyncedAt: out.State.UpdatedAt}
 		projectParsedArchiveContent(&archived, parsed)
 		archived.BodyTruncated = archived.BodyTruncated || message.BodyTruncated
 		archived.OTP = ExtractOTP(archived.Subject, archived.TextBody, archived.HTMLBody)
@@ -436,11 +439,12 @@ func sharedCandidateHeaders(client *imapclient.Client, uids []uint32, recipients
 		if len(raw) > 0 && len(raw) <= settings.maxHeaderBytes {
 			parsed, err := stdmail.ReadMessage(bytes.NewReader(raw))
 			if err == nil {
+				trustedHeader := trustedDeliveryHeader(raw, parsed.Header)
 				p.MessageID = parsed.Header.Get("Message-ID")
 				p.Subject = parsed.Header.Get("Subject")
 				p.FromAddr = parsed.Header.Get("From")
-				p.ToHeadersJSON = sharedRecipientHeadersJSON(parsed.Header)
-				alias, reason := recipients.recipient(parsed.Header, settings.allowWeakRecipientHeaders)
+				p.ToHeadersJSON = sharedRecipientHeadersJSON(trustedHeader)
+				alias, reason := recipients.recipient(trustedHeader, settings.allowWeakRecipientHeaders)
 				p.Reason = reason
 				if reason == "" {
 					c.parsed, err = parseMIMEMessageWithOptions(raw, defaultMIMELimits(0, defaultMetadataResultBytes), true)

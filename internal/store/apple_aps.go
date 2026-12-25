@@ -49,6 +49,9 @@ func (s *Store) SaveAppleAPSDevice(ctx context.Context, d AppleAPSDevice, email 
 		return ErrNativeAccountChanged
 	}
 	return s.nativeWriteTx(ctx, d.AccountID, email, &revision, func(tx *sql.Tx) error {
+		if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, d.Ciphertext); err != nil {
+			return err
+		}
 		_, err := s.txExecContext(ctx, tx, `INSERT INTO apple_aps_devices
 			(account_id,enabled,cert_subject,cert_not_after,push_token_fingerprint,encrypted_payload,updated_at)
 			VALUES(?,?,?,?,?,?,?) ON CONFLICT(account_id) DO UPDATE SET
@@ -62,6 +65,9 @@ func (s *Store) SaveAppleAPSDevice(ctx context.Context, d AppleAPSDevice, email 
 
 func (s *Store) UpdateAppleAPSConnection(ctx context.Context, d AppleAPSDevice, previous, email string, revision int64) error {
 	return s.nativeWriteTx(ctx, d.AccountID, email, &revision, func(tx *sql.Tx) error {
+		if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, d.Ciphertext); err != nil {
+			return err
+		}
 		var connected any
 		if d.LastConnectedAt != nil {
 			connected = timestamp(*d.LastConnectedAt)
@@ -105,11 +111,14 @@ func (s *Store) ClearAppleAPSRegistration(ctx context.Context, accountID int64, 
 }
 
 func (s *Store) DeleteAppleAPSDevice(ctx context.Context, accountID int64) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.poolTx(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if _, err := s.lockAccountVersionForUpdate(ctx, tx, accountID); err != nil {
+		return err
+	}
 	if _, err := s.txExecContext(ctx, tx, `DELETE FROM apple_device_list_snapshots WHERE account_id=?`, accountID); err != nil {
 		return err
 	}

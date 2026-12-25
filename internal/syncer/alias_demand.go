@@ -124,10 +124,14 @@ func (m *Manager) waitAliasDemand(ctx context.Context, aliasID int64, flight *al
 	select {
 	case <-ctx.Done():
 		m.demandMu.Lock()
-		flight.waiters--
-		if flight.waiters == 0 && flight.cancel != nil {
-			delete(m.demandFlights, aliasID)
-			flight.cancel()
+		if flight.finished.IsZero() {
+			flight.waiters--
+			if flight.waiters == 0 && flight.cancel != nil {
+				if m.demandFlights[aliasID] == flight {
+					delete(m.demandFlights, aliasID)
+				}
+				flight.cancel()
+			}
 		}
 		m.demandMu.Unlock()
 		return ctx.Err()
@@ -204,107 +208,14 @@ func (m *Manager) syncAliasDemand(ctx context.Context, aliasID int64) (retErr er
 	failedOperation = "wait_for_account"
 	ctx, cancel := context.WithTimeout(ctx, m.syncTimeout)
 	defer cancel()
-	drained := false
-	oldPending := false
-	batch := func() error {
-		failedOperation = "load_account"
-		account, err := m.repo.GetAccount(ctx, alias.AccountID)
-		if err != nil {
-			return err
-		}
-		sensitive = append(sensitive, account.Email, account.IMAPUsername, account.PasswordCiphertext)
-		current, err := repo.GetAlias(ctx, aliasID)
-		if err != nil {
-			return err
-		}
-		if !account.Enabled || !current.Enabled || current.AccountID != account.ID {
-			return store.ErrAccountDisabled
-		}
-		if err := m.allowSelfHealSync(ctx, account.ID); err != nil {
-			return err
-		}
-		if !drained {
-			oldPending = m.drainBeforeReceiveLocked(ctx, account.ID)
-			drained = true
-		}
-		transport, err = accountMailTransport(ctx, m.repo, account.ID)
-		if err != nil {
-			return err
-		}
-		if sharedRepo, ok := m.repo.(sharedReceiverRepository); ok && account.ReceiverID != nil {
-			receiver, err := sharedRepo.GetMailReceiver(ctx, *account.ReceiverID)
-			if err != nil {
-				return err
-			}
-			if receiver.Shared {
-				return m.syncSharedReceiver(withNativeRoute(ctx, m.repo, m.cipher, account, &receiver), account, receiver)
-			}
-		}
-		useWebMail := transport == store.MailTransportWebmail || m.NativeMailFallback(ctx, account)
-		if !useWebMail && domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
-			return domain.ErrIMAPAuthenticationPaused
-		}
-		failedOperation = "wait_for_fetch_interval"
-		if err := m.waitForFetchInterval(ctx, account.ID); err != nil {
-			return err
-		}
-		failedOperation = "load_mailbox_state"
-		state, err := repo.GetAliasIMAPSyncState(ctx, aliasID)
-		var previous *domain.IMAPSyncState
-		if err == nil {
-			previous = &state
-		} else if !errors.Is(err, store.ErrNotFound) {
-			return err
-		}
-		allPositions, err := m.repo.ListMailboxSnapshotPositions(ctx, account.ID)
-		if err != nil {
-			return err
-		}
-		positions := make(map[int64]domain.MailboxSnapshotPosition)
-		if position, exists := allPositions[aliasID]; exists {
-			positions[aliasID] = position
-		}
-		knownAliases, err := m.repo.ListEnabledAliasesByAccount(ctx, account.ID)
-		if err != nil {
-			return err
-		}
-		var result domain.MailboxSyncResult
-		failedOperation = "fetch"
-		if useWebMail {
-			if m.webMailFetcher == nil {
-				return errors.New("web mail receiver unavailable")
-			}
-			result, err = m.webMailFetcher(ctx, account, current, knownAliases)
-		} else {
-			fetcher, ok := m.fetcher.(aliasDemandFetcher)
-			if !ok {
-				return errors.New("alias demand fetcher unavailable")
-			}
-			failedOperation = "decrypt_credentials"
-			password, decryptErr := m.decryptAccountPassword(account)
-			if decryptErr != nil {
-				return fmt.Errorf("decrypt demand mailbox credentials: %w", decryptErr)
-			}
-			sensitive = append(sensitive, password)
-			failedOperation = "fetch"
-			fetchCtx := m.archiveFetchContext(ctx, account)
-			result, err = fetcher.FetchAliasIncremental(fetchCtx, account, password, current, knownAliases, previous, positions)
-			password = ""
-			if err != nil && m.useNativeMailFallback(fetchCtx, account, err) {
-				useWebMail = true
-				result, err = m.fetchNativeGatewayAlias(ctx, account, current, knownAliases)
-			}
-		}
-		if err != nil {
-			if useWebMail || domain.IsIMAPAuthenticationFailure(err.Error()) || store.SelfHealErrorCode(err.Error()) != "" {
-				failures := newFailureRecorder(m, ctx, account.ID, account.UpdatedAt)
-				failures.account = &account
-				defer failures.close()
-				failures.record(err)
-			}
-			return err
-		}
+	if err := m.allowSelfHealSync(ctx, accountID); err != nil {
+		return err
+	}
+	oldPending := m.drainBeforeReceiveUnlocked(ctx, accountID)
+
+	publishAliasResult := func(account domain.Account, current domain.Alias, result domain.MailboxSyncResult, useWebMail bool) error {
 		failedOperation = "publish"
+		var err error
 		if observed, ok := m.repo.(interface {
 			ApplyObservedAliasMailboxSync(context.Context, domain.Account, domain.Alias, domain.MailboxSyncResult, time.Time, bool) error
 		}); ok {
@@ -337,7 +248,186 @@ func (m *Manager) syncAliasDemand(ctx context.Context, aliasID int64) (retErr er
 		}
 		return nil
 	}
-	return m.WithAccountIMAPSlot(ctx, alias.AccountID, func() error {
+
+	runWebMailAliasDemand := func() error {
+		return m.WithAccountWebMailLock(ctx, accountID, func() error {
+			err := runReceiveBatches(ctx, func() error {
+				failedOperation = "load_account"
+				account, err := m.repo.GetAccount(ctx, accountID)
+				if err != nil {
+					return err
+				}
+				sensitive = append(sensitive, account.Email, account.IMAPUsername, account.PasswordCiphertext)
+				current, err := repo.GetAlias(ctx, aliasID)
+				if err != nil {
+					return err
+				}
+				if !account.Enabled || !current.Enabled || current.AccountID != account.ID {
+					return store.ErrAccountDisabled
+				}
+				if err := m.allowSelfHealSync(ctx, account.ID); err != nil {
+					return err
+				}
+				transport, err = accountMailTransport(ctx, m.repo, account.ID)
+				if err != nil {
+					return err
+				}
+				failedOperation = "wait_for_fetch_interval"
+				if err := m.waitForFetchInterval(ctx, account.ID); err != nil {
+					return err
+				}
+				knownAliases, err := m.repo.ListEnabledAliasesByAccount(ctx, account.ID)
+				if err != nil {
+					return err
+				}
+				failedOperation = "prepare_webmail"
+				if err := m.prepareWebMailSession(ctx, account.ID); err != nil {
+					failures := newFailureRecorder(m, ctx, account.ID, account.UpdatedAt)
+					failures.account = &account
+					defer failures.close()
+					failures.record(err)
+					return err
+				}
+				failedOperation = "fetch"
+				if m.webMailFetcher == nil {
+					return errors.New("web mail receiver unavailable")
+				}
+				result, err := m.webMailFetcher(ctx, account, current, knownAliases)
+				if err != nil {
+					failures := newFailureRecorder(m, ctx, account.ID, account.UpdatedAt)
+					failures.account = &account
+					defer failures.close()
+					failures.record(err)
+					return err
+				}
+				return publishAliasResult(account, current, result, true)
+			})
+			if err != nil {
+				return err
+			}
+			if oldPending {
+				return ErrSyncPending
+			}
+			return nil
+		})
+	}
+
+	kind, preAccount, preReceiver, routeErr := m.classifyCurrentMailRoute(ctx, accountID)
+	if routeErr == nil {
+		switch kind {
+		case mailRouteSharedWebmail:
+			transport = store.MailTransportWebmail
+			if !preAccount.Enabled {
+				return store.ErrAccountDisabled
+			}
+			err := runReceiveBatches(ctx, func() error {
+				return m.syncSharedWebMailReceiver(ctx, preAccount, *preReceiver, false)
+			})
+			if err != nil {
+				return err
+			}
+			if oldPending {
+				return ErrSyncPending
+			}
+			return nil
+		case mailRouteWebmail, mailRouteNativeFallback:
+			transport = store.MailTransportWebmail
+			return runWebMailAliasDemand()
+		}
+	}
+
+	batch := func() error {
+		failedOperation = "load_account"
+		account, err := m.repo.GetAccount(ctx, alias.AccountID)
+		if err != nil {
+			return err
+		}
+		sensitive = append(sensitive, account.Email, account.IMAPUsername, account.PasswordCiphertext)
+		current, err := repo.GetAlias(ctx, aliasID)
+		if err != nil {
+			return err
+		}
+		if !account.Enabled || !current.Enabled || current.AccountID != account.ID {
+			return store.ErrAccountDisabled
+		}
+		if err := m.allowSelfHealSync(ctx, account.ID); err != nil {
+			return err
+		}
+		transport, err = accountMailTransport(ctx, m.repo, account.ID)
+		if err != nil {
+			return err
+		}
+		if sharedRepo, ok := m.repo.(sharedReceiverRepository); ok && account.ReceiverID != nil {
+			receiver, err := sharedRepo.GetMailReceiver(ctx, *account.ReceiverID)
+			if err != nil {
+				return err
+			}
+			if receiver.Shared {
+				if receiver.ReceiverType == domain.ReceiveModeWebmail {
+					return &fallbackToSharedWebMailError{account: account, receiver: receiver}
+				}
+				return m.syncSharedReceiver(withNativeRoute(ctx, m.repo, m.cipher, account, &receiver), account, receiver)
+			}
+		}
+		if transport == store.MailTransportWebmail || m.NativeMailFallback(ctx, account) {
+			return &fallbackToNativeGatewayError{account: account}
+		}
+		if domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
+			return domain.ErrIMAPAuthenticationPaused
+		}
+		failedOperation = "wait_for_fetch_interval"
+		if err := m.waitForFetchInterval(ctx, account.ID); err != nil {
+			return err
+		}
+		failedOperation = "load_mailbox_state"
+		state, err := repo.GetAliasIMAPSyncState(ctx, aliasID)
+		var previous *domain.IMAPSyncState
+		if err == nil {
+			previous = &state
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		allPositions, err := m.repo.ListMailboxSnapshotPositions(ctx, account.ID)
+		if err != nil {
+			return err
+		}
+		positions := make(map[int64]domain.MailboxSnapshotPosition)
+		if position, exists := allPositions[aliasID]; exists {
+			positions[aliasID] = position
+		}
+		knownAliases, err := m.repo.ListEnabledAliasesByAccount(ctx, account.ID)
+		if err != nil {
+			return err
+		}
+		fetcher, ok := m.fetcher.(aliasDemandFetcher)
+		if !ok {
+			return errors.New("alias demand fetcher unavailable")
+		}
+		failedOperation = "decrypt_credentials"
+		password, decryptErr := m.decryptAccountPassword(account)
+		if decryptErr != nil {
+			return fmt.Errorf("decrypt demand mailbox credentials: %w", decryptErr)
+		}
+		sensitive = append(sensitive, password)
+		failedOperation = "fetch"
+		fetchCtx := m.archiveFetchContext(ctx, account)
+		result, err := fetcher.FetchAliasIncremental(fetchCtx, account, password, current, knownAliases, previous, positions)
+		password = ""
+		if err != nil {
+			if m.useNativeMailFallback(fetchCtx, account, err) {
+				return &fallbackToNativeGatewayError{account: account, aliases: knownAliases}
+			}
+			if domain.IsIMAPAuthenticationFailure(err.Error()) || store.SelfHealErrorCode(err.Error()) != "" {
+				failures := newFailureRecorder(m, ctx, account.ID, account.UpdatedAt)
+				failures.account = &account
+				defer failures.close()
+				failures.record(err)
+			}
+			return err
+		}
+		return publishAliasResult(account, current, result, false)
+	}
+	err = m.WithAccountIMAPSlot(ctx, alias.AccountID, func() error {
 		if err := runReceiveBatches(ctx, batch); err != nil {
 			return err
 		}
@@ -346,4 +436,24 @@ func (m *Manager) syncAliasDemand(ctx context.Context, aliasID int64) (retErr er
 		}
 		return nil
 	})
+	var fbNative *fallbackToNativeGatewayError
+	if errors.As(err, &fbNative) {
+		transport = store.MailTransportWebmail
+		return runWebMailAliasDemand()
+	}
+	var fbShared *fallbackToSharedWebMailError
+	if errors.As(err, &fbShared) {
+		transport = store.MailTransportWebmail
+		err := runReceiveBatches(ctx, func() error {
+			return m.syncSharedWebMailReceiver(ctx, fbShared.account, fbShared.receiver, false)
+		})
+		if err != nil {
+			return err
+		}
+		if oldPending {
+			return ErrSyncPending
+		}
+		return nil
+	}
+	return err
 }

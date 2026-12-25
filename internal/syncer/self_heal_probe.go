@@ -38,6 +38,9 @@ func (m *Manager) syncWebMailSelfHealProbeLocked(ctx context.Context, accountID 
 	if err := m.waitForFetchInterval(ctx, accountID); err != nil {
 		return err
 	}
+	if err := m.prepareWebMailSession(ctx, account.ID); err != nil {
+		return err
+	}
 	if m.accountWebMailFetcher != nil {
 		result, err := m.accountWebMailFetcher(ctx, account, enabled)
 		if err != nil {

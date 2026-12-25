@@ -26,8 +26,7 @@ export function validHmeSenderAddress(value) {
   );
 }
 
-const RECIPIENT_HEADER_PRIORITY = [
-  "to",
+const ENVELOPE_RECIPIENT_HEADER_PRIORITY = [
   "x-original-to",
   "x-apple-original-to",
   "original-recipient",
@@ -41,6 +40,10 @@ const RECIPIENT_HEADER_PRIORITY = [
   "delivered-to",
   "x-delivered-to",
   "x-rcpt-to",
+];
+
+const DISPLAY_RECIPIENT_HEADER_PRIORITY = [
+  "to",
   "cc",
   "apparently-to",
   "resent-to",
@@ -305,17 +308,14 @@ function extractEmailFromRecipientValue(raw, fieldName = "") {
 
   const segments = splitRecipientHeaderList(text);
   if (!segments) return "";
-  const resolved = [];
   for (const segment of segments) {
     if (!segment.trim()) continue;
     const tokens = tokenizeMailboxSegment(segment);
-    if (!tokens) return "";
-    if (tokens.length === 0) continue;
+    if (!tokens || tokens.length === 0) continue;
     const parsedAddr = parseMailboxTokens(tokens);
-    if (!parsedAddr) return "";
-    resolved.push(parsedAddr);
+    if (parsedAddr) return parsedAddr;
   }
-  return resolved[0] ?? "";
+  return "";
 }
 
 function parseBareHmeRouteAddress(raw) {
@@ -374,7 +374,7 @@ export function extractFirstHeaderRecipient(parsed) {
   }
 
   if (hasNamedEntries) {
-    for (const field of RECIPIENT_HEADER_PRIORITY) {
+    for (const field of ENVELOPE_RECIPIENT_HEADER_PRIORITY) {
       const values = namedHeaders.get(field);
       if (!values) continue;
       for (const val of values) {
@@ -386,6 +386,14 @@ export function extractFirstHeaderRecipient(parsed) {
     if (hmeValues) {
       const aliasEmail = extractPrivateAliasFromHmeValues(hmeValues);
       if (aliasEmail) return aliasEmail;
+    }
+    for (const field of DISPLAY_RECIPIENT_HEADER_PRIORITY) {
+      const values = namedHeaders.get(field);
+      if (!values) continue;
+      for (const val of values) {
+        const email = extractEmailFromRecipientValue(val, field);
+        if (email) return email;
+      }
     }
   }
 

@@ -379,6 +379,7 @@ import { createActionLock, createLatestRequestGate } from "../../utils/asyncStat
 import { copyText } from "../../utils/clipboard.js";
 import { isCompletedStatus, useCompletionShimmer } from "../../utils/completionState.js";
 import { formatNumber, formatTime } from "../../utils/format.js";
+import { createLiveRefresh } from "../../utils/liveRefresh.js";
 import CompletionBadge from "../common/CompletionBadge.vue";
 import ElasticSlider from "../common/ElasticSlider.vue";
 import GlassSkeleton from "../common/GlassSkeleton.vue";
@@ -459,7 +460,6 @@ const draftIdempotency = reactive({ signature: "", key: "" });
 const loadGate = createLatestRequestGate();
 const itemsGate = createLatestRequestGate();
 const actionLock = createActionLock();
-let pollTimer = null;
 let disposed = false;
 const canReadJobs = computed(() => auth.isAuthenticated.value && auth.can("view"));
 
@@ -678,13 +678,13 @@ const queueTimestampLabel = computed(() => {
 });
 
 async function loadJobs() {
-  if (disposed || !canReadJobs.value) return;
+  if (disposed || !canReadJobs.value) return true;
   const reqKey = `jobs:${statusFilter.value}:${jobsOffset.value}`;
   const ticket = loadGate.begin(reqKey);
   loading.value = true;
   try {
     const res = await listBatchJobs({ status: statusFilter.value, limit: JOBS_LIMIT, offset: jobsOffset.value });
-    if (!loadGate.isCurrent(ticket, reqKey)) return;
+    if (!loadGate.isCurrent(ticket, reqKey)) return true;
     jobs.value = Array.isArray(res?.items) ? res.items : [];
     jobsTotal.value = Number(res?.pagination?.total ?? jobs.value.length) || 0;
     checkedAt.value = res?.checked_at || new Date().toISOString();
@@ -706,17 +706,22 @@ async function loadJobs() {
     } else {
       clearIslandActivity("batch-queue");
     }
-    if (!batch.state.drawerOpen) return;
+    if (!batch.state.drawerOpen) return true;
     if (batch.state.focusJobId) {
-      expandedJobId.value = batch.state.focusJobId;
+      const targetFocusId = Number(batch.state.focusJobId);
       batch.state.focusJobId = null;
-      itemsOffset.value = 0;
-      void loadJobItems(expandedJobId.value);
-    } else if (expandedJobId.value) {
+      if (jobs.value.some((j) => Number(j?.id) === targetFocusId)) {
+        expandedJobId.value = targetFocusId;
+        itemsOffset.value = 0;
+        void loadJobItems(expandedJobId.value);
+      }
+    } else if (expandedJobId.value && jobs.value.some((j) => Number(j?.id) === Number(expandedJobId.value))) {
       void loadJobItems(expandedJobId.value);
     }
+    return true;
   } catch (err) {
     if (loadGate.isCurrent(ticket, reqKey) && err?.status !== 403) errorMsg.value = err;
+    return err?.status === 403 || err?.name === "AbortError";
   } finally {
     if (loadGate.isCurrent(ticket, reqKey)) loading.value = false;
   }
@@ -857,24 +862,34 @@ watch([canReadJobs, () => batch.state.drawerOpen], ([allowed, open]) => {
   }
 }, { immediate: true });
 
-// 轮询策略：抽屉打开时 4s；仅后台有活跃任务、抽屉关闭时降到 15s（只为角标计数）；页面隐藏时暂停，回到前台立即补刷。
-function onBatchVisibilityChange() {
-  if (document.hidden || disposed || !pollTimer) return;
-  if (!loading.value && !submitting.value && !actingId.value) void loadJobs();
-}
-if (typeof document !== "undefined") document.addEventListener("visibilitychange", onBatchVisibilityChange);
+// 轮询策略：使用 createLiveRefresh 统一管理退避与页面可见性；抽屉打开时 4s，后台有活跃任务时 15s。
+const batchLiveRefresh = createLiveRefresh(
+  () => {
+    if (disposed || !canReadJobs.value) return true;
+    if (loading.value || submitting.value || actingId.value) return true;
+    return loadJobs();
+  },
+  {
+    intervalMs: 4000,
+    getIntervalMs: () => (batch.state.drawerOpen ? 4000 : 15000),
+  },
+);
 watch(() => [
   canReadJobs.value && (batch.state.activeCount > 0 ||
     (batch.state.drawerOpen && batch.state.activeTab === "queue")),
   Boolean(batch.state.drawerOpen),
-], ([poll, open]) => {
-  clearInterval(pollTimer);
-  pollTimer = poll ? setInterval(() => {
-    if (typeof document !== "undefined" && document.hidden) return;
-    if (!loading.value && !submitting.value && !actingId.value) void loadJobs();
-  }, open ? 4000 : 15000) : null;
+], ([poll], prev) => {
+  if (!poll) {
+    batchLiveRefresh.stop();
+    return;
+  }
+  const wasPolling = Boolean(prev?.[0]);
+  if (wasPolling) {
+    batchLiveRefresh.stop();
+  }
+  void batchLiveRefresh.start({ immediate: false });
 }, { immediate: true });
-onBeforeUnmount(() => { disposed = true; clearInterval(pollTimer); if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onBatchVisibilityChange); if (submitDoneTimer) clearTimeout(submitDoneTimer); loadGate.deactivate(); itemsGate.deactivate(); });
+onBeforeUnmount(() => { disposed = true; batchLiveRefresh.stop(); if (submitDoneTimer) clearTimeout(submitDoneTimer); loadGate.deactivate(); itemsGate.deactivate(); });
 </script>
 
 <style scoped>

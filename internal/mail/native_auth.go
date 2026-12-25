@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -259,22 +260,70 @@ func authenticatePreparedNativeIMAP(client *imapclient.Client, prepared prepared
 	return nil
 }
 
-// Keep the original error chain for typed IMAP errors and cancellation.
+// Keep typed IMAP errors and sentinel matching without exposing raw unredacted
+// credentials via errors.Unwrap.
 type nativeRedactedError struct {
-	cause error
-	text  string
+	cause   error
+	text    string
+	imapErr *imap.Error
+	netErr  *redactedNetError
 }
 
+type redactedNetError struct {
+	text      string
+	timeout   bool
+	temporary bool
+}
+
+func (e *redactedNetError) Error() string   { return e.text }
+func (e *redactedNetError) Timeout() bool   { return e.timeout }
+func (e *redactedNetError) Temporary() bool { return e.temporary }
+
 func (e *nativeRedactedError) Error() string { return e.text }
-func (e *nativeRedactedError) Unwrap() error { return e.cause }
+
+func (e *nativeRedactedError) Is(target error) bool {
+	if e == nil || e.cause == nil {
+		return false
+	}
+	return errors.Is(e.cause, target)
+}
+
+func (e *nativeRedactedError) As(target any) bool {
+	if e == nil {
+		return false
+	}
+	switch dst := target.(type) {
+	case **imap.Error:
+		if e.imapErr != nil {
+			copied := *e.imapErr
+			*dst = &copied
+			return true
+		}
+	case *net.Error:
+		if e.netErr != nil {
+			copied := *e.netErr
+			*dst = &copied
+			return true
+		}
+	}
+	return false
+}
+
+func redactSecretsInString(text string, secrets []string) string {
+	for _, secret := range secrets {
+		if secret != "" {
+			text = strings.ReplaceAll(text, secret, "[redacted]")
+		}
+	}
+	return text
+}
 
 func redactNativeError(err error, auths ...NativeIMAPAuth) error {
 	if err == nil {
 		return nil
 	}
-	text := err.Error()
+	var secrets []string
 	for _, auth := range auths {
-		var secrets []string
 		for _, token := range []string{auth.MMEAuthToken, auth.MailToken} {
 			if token == "" {
 				continue
@@ -286,15 +335,38 @@ func redactNativeError(err error, auths ...NativeIMAPAuth) error {
 			legacy := []byte(auth.DSID + "\x00" + auth.DSID + "\x00" + token)
 			secrets = append(secrets, base64.StdEncoding.EncodeToString(legacy), string(legacy))
 		}
-		secrets = append(secrets, auth.MMEAuthToken, auth.MailToken, auth.OneTimePassword, auth.MachineID, auth.DSID, auth.Username, auth.AppleLoginID, auth.PrimaryEmail)
+		secrets = append(secrets,
+			auth.MMEAuthToken,
+			auth.MailToken,
+			auth.OneTimePassword,
+			auth.MachineID,
+			auth.ClientInfo,
+			auth.SessionIdentity,
+			auth.DSID,
+			auth.Username,
+			auth.AppleLoginID,
+			auth.PrimaryEmail,
+		)
 		secrets = append(secrets, auth.DeliveryEmails...)
-		for _, secret := range secrets {
-			if secret != "" {
-				text = strings.ReplaceAll(text, secret, "[redacted]")
-			}
+	}
+	text := redactSecretsInString(err.Error(), secrets)
+	var redactedIMAP *imap.Error
+	var rawIMAP *imap.Error
+	if errors.As(err, &rawIMAP) && rawIMAP != nil {
+		copied := *rawIMAP
+		copied.Text = redactSecretsInString(copied.Text, secrets)
+		redactedIMAP = &copied
+	}
+	var redactedNet *redactedNetError
+	var rawNet net.Error
+	if errors.As(err, &rawNet) && rawNet != nil {
+		redactedNet = &redactedNetError{
+			text:      text,
+			timeout:   rawNet.Timeout(),
+			temporary: rawNet.Temporary(),
 		}
 	}
-	return &nativeRedactedError{cause: err, text: text}
+	return &nativeRedactedError{cause: err, text: text, imapErr: redactedIMAP, netErr: redactedNet}
 }
 
 // Try the other delegated token before refreshing the native session once.

@@ -94,6 +94,13 @@
           </div>
         </div>
 
+        <RequestAlert
+          v-if="nativeError"
+          :error="nativeError"
+          closable
+          @close="nativeError = null"
+        />
+
         <AppleAPSPanel
           :key="selectedAccount.id"
           ref="apsPanelRef"
@@ -174,6 +181,7 @@
 
 <script setup>
 import { Plus, Refresh } from "@element-plus/icons-vue";
+import { ElMessageBox } from "element-plus";
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 
@@ -219,6 +227,8 @@ const appliedSearch = ref("");
 const selectedAccountId = ref(0);
 const mobileSwitcherOpen = ref(false);
 const nativeAuth = shallowRef(null);
+const nativeAuthAccountId = ref(0);
+const nativeError = ref(null);
 const nativeLoading = ref(false);
 const nativeLoadedOnce = ref(false);
 const apsPanelRef = ref(null);
@@ -270,17 +280,34 @@ async function loadNativeState() {
   const id = selectedAccount.value?.id;
   const currentSeq = ++nativeSeq;
   if (!id) {
-    nativeAuth.value = null; nativeLoading.value = false; nativeLoadedOnce.value = false;
+    nativeAuth.value = null;
+    nativeAuthAccountId.value = 0;
+    nativeError.value = null;
+    nativeLoading.value = false;
+    nativeLoadedOnce.value = false;
     return;
   }
   nativeLoading.value = true;
+  nativeError.value = null;
   try {
     const res = await getAccountNativeAuth(id);
-    if (alive && currentSeq === nativeSeq) nativeAuth.value = res;
-  } catch {
-    if (alive && currentSeq === nativeSeq) nativeAuth.value = null;
+    if (alive && currentSeq === nativeSeq) {
+      nativeAuth.value = res;
+      nativeAuthAccountId.value = id;
+      nativeError.value = null;
+      nativeLoadedOnce.value = true;
+    }
+  } catch (err) {
+    if (alive && currentSeq === nativeSeq) {
+      if (nativeAuthAccountId.value !== id) {
+        nativeAuth.value = null;
+      }
+      nativeError.value = err;
+    }
   } finally {
-    if (alive && currentSeq === nativeSeq) { nativeLoading.value = false; nativeLoadedOnce.value = true; }
+    if (alive && currentSeq === nativeSeq) {
+      nativeLoading.value = false;
+    }
   }
   if (alive && currentSeq === nativeSeq) {
     if (pendingFilterTargetId && pendingFilterTargetId === id) pendingFilterTargetId = 0;
@@ -434,7 +461,10 @@ async function loadAccounts({ query = searchText.value, append = false } = {}) {
 
     if (deferToFilter) await applyRouteFilterSelection({ fallbackFirst: true });
     if (accounts.value.length > 1) {
-      void warmCrossAccountDeviceSnapshots(accounts.value, fetchAccountAPSStatus, { prewarmedIds: prewarmedDeviceAccountIds, isAlive: () => alive });
+      void warmCrossAccountDeviceSnapshots(accounts.value, fetchAccountAPSStatus, {
+        prewarmedIds: prewarmedDeviceAccountIds,
+        isAlive: () => alive && pageActive,
+      });
     }
   } catch (err) {
     if (alive && err?.name !== "AbortError" && accountLoadGate.isCurrent(ticket, ticketKey)) error.value = err;
@@ -447,6 +477,51 @@ async function loadAccounts({ query = searchText.value, append = false } = {}) {
       }
     }
     if (accountAbortController === controller) accountAbortController = null;
+  }
+}
+
+function clearRouteActionQuery() {
+  if (!route.query?.action) return;
+  const nextQuery = { ...route.query };
+  delete nextQuery.action;
+  void router.replace({ query: nextQuery });
+}
+
+async function confirmAndRunRouteDeviceAction(action, targetAccountId) {
+  const accountLabel =
+    selectedAccount.value?.appleLoginId ||
+    selectedAccount.value?.email ||
+    `#${targetAccountId}`;
+  const isRegister = action === "register_device";
+  const title = isRegister
+    ? tt("确认注册虚拟受信任设备", "Confirm Trusted Device Registration")
+    : tt("确认生成 6 位登录验证码", "Confirm 6-Digit Verification Code");
+  const message = isRegister
+    ? tt(
+        `链接请求为账号 ${accountLabel} 注册虚拟受信任设备，该操作会向 Apple 发起写入请求。是否继续？`,
+        `This link requests registering a virtual trusted device for ${accountLabel}, which sends a write request to Apple. Continue?`,
+      )
+    : tt(
+        `链接请求为账号 ${accountLabel} 生成本机 6 位登录验证码。是否继续？`,
+        `This link requests generating a local 6-digit verification code for ${accountLabel}. Continue?`,
+      );
+  clearRouteActionQuery();
+  try {
+    await ElMessageBox.confirm(message, title, {
+      type: "warning",
+      confirmButtonText: tt("确认执行", "Confirm"),
+      cancelButtonText: tt("取消", "Cancel"),
+    });
+  } catch {
+    return;
+  }
+  if (!alive || !pageActive || Number(selectedAccount.value?.id || 0) !== targetAccountId) {
+    return;
+  }
+  if (isRegister) {
+    void apsPanelRef.value?.registerDevice?.();
+  } else {
+    void apsPanelRef.value?.generateCode?.();
   }
 }
 
@@ -466,8 +541,9 @@ function applyRouteActionIfNeeded() {
   if (action === "open_doctor") doctorDrawerVisible.value = true;
   else if (action === "refresh_device_credentials") openNativeLoginDialog({ mode: "refresh_device_credentials" });
   else if (action === "open_native_login") openNativeLoginDialog({ mode: "login" });
-  else if (action === "generate_code") void apsPanelRef.value?.generateCode?.();
-  else if (action === "register_device") void apsPanelRef.value?.registerDevice?.();
+  else if (action === "generate_code" || action === "register_device") {
+    void confirmAndRunRouteDeviceAction(action, id);
+  }
 }
 
 async function applyRouteFilterSelection({ fallbackFirst = false } = {}) {
@@ -524,6 +600,8 @@ watch(
   () => selectedAccount.value?.id,
   () => {
     nativeAuth.value = null;
+    nativeAuthAccountId.value = 0;
+    nativeError.value = null;
     loginDialogVisible.value = false;
     resetLoginDialog();
     doctorDrawerVisible.value = false;

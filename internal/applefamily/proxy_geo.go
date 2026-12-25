@@ -22,6 +22,7 @@ import (
 var (
 	ErrCrossRegionSensitiveBlocked = errors.New("CROSS_REGION_SENSITIVE_BLOCKED")
 	ErrDatacenterSensitiveBlocked  = errors.New("DATACENTER_SENSITIVE_BLOCKED")
+	ErrProxyGeoNotReady            = errors.New("PROXY_GEO_NOT_READY")
 )
 
 const (
@@ -714,11 +715,15 @@ func deriveIPv4Subnet24(rawIP string) string {
 	if ip == nil {
 		return ""
 	}
-	v4 := ip.To4()
-	if v4 == nil {
-		return ""
+	if v4 := ip.To4(); v4 != nil {
+		return fmt.Sprintf("%d.%d.%d.0/24", v4[0], v4[1], v4[2])
 	}
-	return fmt.Sprintf("%d.%d.%d.0/24", v4[0], v4[1], v4[2])
+	if v6 := ip.To16(); v6 != nil {
+		if masked := v6.Mask(net.CIDRMask(64, 128)); masked != nil {
+			return masked.String() + "/64"
+		}
+	}
+	return ""
 }
 
 func splitASNAndOrg(raw string) (asn string, org string) {
@@ -778,6 +783,7 @@ var datacenterOrgKeywords = []string{
 	"ucloud", "racknerd", "hostinger", "kamatera", "scaleway", "upcloud",
 	"ionos", "dreamhost", "godaddy", "softlayer", "ibm cloud", "equinix",
 	"quadranet", "frantech", "buyvm", "stark industries", "aeza", "b2 net",
+	"colocrossing", "it7", "bandwagon", "dmit", "multacom", "cogent", "hurricane electric", "clawcloud",
 }
 
 var residentialISPKeywords = []string{

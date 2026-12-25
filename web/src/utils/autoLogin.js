@@ -86,14 +86,18 @@ export function autoLoginValidation(form, saved = {}) {
 
 export function autoLoginPayload(form) {
   const enabled = form.mailboxType !== "custom" && Boolean(form.autoLoginEnabled);
+  const codeSource =
+    form.autoLoginCodeSource === "trusted_device_local"
+      ? "trusted_device_local"
+      : "external_url";
   const payload = {
     enabled,
     region: normalizeAutoLoginRegion(form.autoLoginRegion),
+    code_source: codeSource,
     password: enabled ? String(form.autoLoginPassword || "") : "",
     code_url: enabled ? String(form.autoLoginCodeURL || "").trim() : "",
   };
-  if (form.autoLoginCodeSource === "trusted_device_local") {
-    payload.code_source = "trusted_device_local";
+  if (codeSource === "trusted_device_local") {
     payload.code_url = "";
     if (enabled) {
       const fallbackURL = String(form.autoLoginFallbackCodeURL || "").trim();

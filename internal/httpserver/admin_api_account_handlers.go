@@ -529,6 +529,9 @@ func (s *Server) adminAPIMoveAliasToGroup(c *gin.Context) {
 		s.writeAdminAPIInternalError(c, err)
 		return
 	}
+	if aliasDTO.APIKey != "" || aliasDTO.IMAPPassword != "" || aliasDTO.RefreshToken != "" {
+		c.Set(aliasCredentialAuditKey, aliasCredentialAudit{action: "get_credentials", resourceID: strconv.FormatInt(id, 10)})
+	}
 	writeAdminAPIData(c, http.StatusOK, aliasDTO)
 }
 

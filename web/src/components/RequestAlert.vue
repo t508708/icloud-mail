@@ -37,7 +37,7 @@ import { computed } from "vue";
 import { useCommunityDialog } from "../composables/useCommunityDialog.js";
 import { useI18n } from "../i18n/index.js";
 import { copyText } from "../utils/clipboard.js";
-import { buildRedactedDiagnosticText } from "../utils/communityDiag.js";
+import { buildRedactedDiagnosticText, redactEndpointUrl, redactSensitiveText } from "../utils/communityDiag.js";
 import { resolveActionableApiErrorMessage } from "../utils/twoFactorCopy.js";
 
 const props = defineProps({
@@ -65,19 +65,19 @@ const diagnosticSummary = computed(() => {
   if (d.precondition_check) parts.push(`precondition=${d.precondition_check}`);
   if (d.operation) parts.push(`op=${d.operation}`);
   if (d.stage) parts.push(`stage=${d.stage}`);
-  if (d.endpoint) parts.push(`endpoint=${d.endpoint}`);
+  if (d.endpoint) parts.push(`endpoint=${redactEndpointUrl(d.endpoint)}`);
   if (d.upstream_status) parts.push(`status=${d.upstream_status}`);
   if (d.apple_error_code) parts.push(`apple_code=${d.apple_error_code}`);
   else if (d.apple_status) parts.push(`apple_status=${d.apple_status}`);
   if (d.apple_message && d.apple_message !== displayMessage.value) {
-    parts.push(`apple_msg=${d.apple_message}`);
+    parts.push(`apple_msg=${redactSensitiveText(d.apple_message)}`);
   }
   if (d.summary && d.summary !== displayMessage.value) {
-    parts.push(`reason=${d.summary}`);
+    parts.push(`reason=${redactSensitiveText(d.summary)}`);
   }
   if (d.originating_system) parts.push(`sys=${d.originating_system}`);
   if (d.transport) parts.push(`transport=${d.transport}`);
-  if (d.route_summary) parts.push(`route=${d.route_summary}`);
+  if (d.route_summary) parts.push(`route=${redactSensitiveText(d.route_summary)}`);
   return parts.join(" · ");
 });
 const visible = computed(() => Boolean(props.message || props.error));

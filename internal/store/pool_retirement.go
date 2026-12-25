@@ -267,7 +267,7 @@ func (s *Store) StartPoolAliasRetirement(ctx context.Context, clientID, operatio
 		return PoolAliasRetirementJob{}, false, err
 	}
 	var tx *sql.Tx
-	tx, err = s.db.BeginTx(ctx, nil)
+	tx, err = s.poolTx(ctx)
 	if err != nil {
 		return PoolAliasRetirementJob{}, false, err
 	}
@@ -289,6 +289,12 @@ func (s *Store) StartPoolAliasRetirement(ctx context.Context, clientID, operatio
 	}
 	if !errors.Is(existingErr, ErrNotFound) {
 		return PoolAliasRetirementJob{}, false, existingErr
+	}
+	var project string
+	var active bool
+	clientQuery := `SELECT project,enabled FROM pool_clients WHERE id=? FOR UPDATE`
+	if err := s.txQueryRowContext(ctx, tx, clientQuery, clientID).Scan(&project, &active); err != nil {
+		return PoolAliasRetirementJob{}, false, err
 	}
 
 	accountByAlias := make(map[int64]int64, len(items))
@@ -330,13 +336,6 @@ func (s *Store) StartPoolAliasRetirement(ctx context.Context, clientID, operatio
 		}
 	}
 
-	var project string
-	var active bool
-	clientQuery := `SELECT project,enabled FROM pool_clients WHERE id=?`
-	clientQuery += ` FOR UPDATE`
-	if err := s.txQueryRowContext(ctx, tx, clientQuery, clientID).Scan(&project, &active); err != nil {
-		return PoolAliasRetirementJob{}, false, err
-	}
 	// A concurrent request may have published this operation while accounts waited.
 	existing, existingErr = s.poolAliasRetirementJobTx(ctx, tx, operationID)
 	if existingErr == nil {

@@ -1,5 +1,5 @@
-import { tt } from "../i18n/index.js";
-import { ApiError } from "./client.js";
+import { getCurrentLocale, tt } from "../i18n/index.js";
+import { ApiError, notifyUnauthorizedError, resolveLocalizedEnvelopeMessage } from "./client.js";
 import { ADMIN_API_PREFIX } from "../utils/runtimePath.js";
 import {
   POOL_ACCOUNTS_SORT_KEYS,
@@ -94,9 +94,20 @@ export async function downloadPoolUsageSummaryCsv(days = 7, options = {}) {
   const url = buildPoolUsageSummaryCsvPath(normalizedDays, options);
   const filename = `pool-usage-summary-${normalizedDays}d.csv`;
   const fetchFn = options.fetchImpl || globalThis.fetch;
+  const activeLocale = getCurrentLocale();
   let response;
   try {
-    response = await fetchFn(url, { method: "GET", headers: { Accept: "text/csv, application/json;q=0.9" }, credentials: "same-origin", signal: options.signal });
+    response = await fetchFn(url, {
+      method: "GET",
+      headers: {
+        Accept: "text/csv, application/json;q=0.9",
+        "Accept-Language": activeLocale,
+        "X-Locale": activeLocale,
+        "X-UI-Locale": activeLocale,
+      },
+      credentials: "same-origin",
+      signal: options.signal,
+    });
   } catch (error) {
     if (options.signal?.aborted || error?.name === "AbortError") throw error;
     throw new ApiError({ status: 0, code: "NETWORK_ERROR", message: tt("无法连接到服务，请检查网络后重试。", "Unable to reach the server. Check your network and try again.") });
@@ -106,12 +117,19 @@ export async function downloadPoolUsageSummaryCsv(days = 7, options = {}) {
     try {
       if ((response.headers?.get?.("content-type") || "").includes("application/json")) envelope = (await response.json())?.error || {};
     } catch { envelope = {}; }
-    throw new ApiError({
+    const fallbackMessage = tt("导出 CSV 对账单失败，请稍后重试。", "Failed to export CSV billing summary. Please try again.");
+    const apiErr = new ApiError({
       status: response.status,
-      code: envelope.code || "EXPORT_CSV_FAILED",
-      message: envelope.message || tt("导出 CSV 对账单失败，请稍后重试。", "Failed to export CSV billing summary. Please try again."),
+      code: envelope.code || (response.status === 401 ? "AUTH_REQUIRED" : "EXPORT_CSV_FAILED"),
+      message: resolveLocalizedEnvelopeMessage(envelope, fallbackMessage, activeLocale),
       requestId: envelope.request_id || response.headers?.get?.("X-Request-ID") || "",
+      details: envelope.details || null,
     });
+    notifyUnauthorizedError(apiErr, {
+      handleUnauthorized: options.handleUnauthorized !== false,
+      treatBare401AsSession: true,
+    });
+    throw apiErr;
   }
   const rawBlob = await response.blob();
   const blob = rawBlob.type ? rawBlob : new Blob([rawBlob], { type: "text/csv;charset=utf-8" });

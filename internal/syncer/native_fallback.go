@@ -145,6 +145,9 @@ func (m *Manager) fetchNativeGatewayAlias(ctx context.Context, account domain.Ac
 }
 
 func (m *Manager) syncNativeGatewayAccount(ctx context.Context, account domain.Account, aliases []domain.Alias) error {
+	if err := m.prepareWebMailSession(ctx, account.ID); err != nil {
+		return err
+	}
 	if m.accountWebMailFetcher != nil {
 		result, err := m.accountWebMailFetcher(ctx, account, aliases)
 		if err != nil {
@@ -169,10 +172,16 @@ func (m *Manager) syncNativeGatewayAccount(ctx context.Context, account domain.A
 		}
 		return nil
 	}
+	var anyHasMore bool
+	var errs []error
 	for _, alias := range aliases {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		result, err := m.fetchNativeGatewayAlias(ctx, account, alias, aliases)
 		if err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		now := time.Now().UTC()
 		if observed, ok := m.repo.(interface {
@@ -185,16 +194,24 @@ func (m *Manager) syncNativeGatewayAccount(ctx context.Context, account domain.A
 			err = errors.New("managed native mail persistence unavailable")
 		}
 		if err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		if result.AfterPublish != nil {
 			if err := result.AfterPublish(ctx); err != nil {
-				return err
+				errs = append(errs, err)
+				continue
 			}
 		}
 		if result.HasMore {
-			return ErrSyncPending
+			anyHasMore = true
 		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	if anyHasMore {
+		return ErrSyncPending
 	}
 	return nil
 }

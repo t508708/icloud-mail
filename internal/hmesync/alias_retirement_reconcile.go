@@ -124,16 +124,6 @@ func (s *Service) retirementDirectory(ctx context.Context, accountID int64) (*al
 	// Leave recovery nil even if the caller enabled deletion recovery. Its
 	// beforeRequest requires a surviving local alias, unlike retirement reads.
 	batch := &aliasDeletionBatch{s: s, accountID: accountID, account: account, appleCtx: appleCtx}
-	batch.record, batch.session, err = s.loadSession(ctx, accountID)
-	if err != nil {
-		if errors.Is(err, ErrSessionExpired) {
-			err = batch.expire(ctx, err)
-		}
-		return nil, err
-	}
-	if batch.record.AccountID != accountID || strings.TrimSpace(batch.record.AppleID) == "" {
-		return nil, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
-	}
 	checkAccount := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -149,6 +139,43 @@ func (s *Service) retirementDirectory(ctx context.Context, accountID int64) (*al
 			return wrapError(CodeAccountChanged, ErrAccountChanged, nil)
 		}
 		return nil
+	}
+	if direct, nativeErr := s.nativeHMEDirectReady(ctx, accountID); nativeErr != nil && !errors.Is(nativeErr, ErrSessionExpired) {
+		return nil, nativeErr
+	} else if direct && nativeErr == nil && s.nativeHME != nil {
+		directory, remoteErr := s.nativeHME.NativeHMEList(ctx, accountID)
+		if remoteErr != nil {
+			s.rememberRetirementReadCooldown(accountID, remoteErr)
+			if !s.rememberNativeHMEUnavailable(ctx, accountID, remoteErr) {
+				return nil, mapAppleError(remoteErr, false)
+			}
+		} else {
+			if err := checkAccount(); err != nil {
+				return nil, err
+			}
+			if _, _, err := filterNativeAliases(directory, account.Email); err != nil {
+				return nil, err
+			}
+			batch.directory = make(map[string]apple.Alias, len(directory.Aliases))
+			for _, remote := range directory.Aliases {
+				batch.directory[domain.NormalizeEmail(remote.HME)] = remote
+			}
+			batch.valid = true
+			s.operationMu.Lock()
+			delete(s.retirementReadCooldowns, accountID)
+			s.operationMu.Unlock()
+			return batch, nil
+		}
+	}
+	batch.record, batch.session, err = s.loadSession(ctx, accountID)
+	if err != nil {
+		if errors.Is(err, ErrSessionExpired) {
+			err = batch.expire(ctx, err)
+		}
+		return nil, err
+	}
+	if batch.record.AccountID != accountID || strings.TrimSpace(batch.record.AppleID) == "" {
+		return nil, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
 	}
 	accept := func(returned apple.Session, remoteErr error) error {
 		s.rememberRetirementReadCooldown(accountID, remoteErr)

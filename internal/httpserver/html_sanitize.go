@@ -467,19 +467,21 @@ func stripHTMLInlineStyleAttrs(raw string) string {
 				continue
 			}
 
+			attrs, _, dropElement := sanitizeEmailAttributes(tag, tokenizer, hasAttr, true)
+			if dropElement {
+				continue
+			}
+
 			out.WriteByte('<')
 			out.WriteString(tag)
-			for hasAttr {
-				rawKey, rawVal, more := tokenizer.TagAttr()
-				hasAttr = more
-				key := strings.ToLower(strings.TrimSpace(string(rawKey)))
-				if key == "" || key == "style" || strings.HasPrefix(key, "on") || key == "srcdoc" || key == "formaction" || strings.Contains(key, ":") {
+			for _, attr := range attrs {
+				if attr[0] == "style" {
 					continue
 				}
 				out.WriteByte(' ')
-				out.WriteString(key)
+				out.WriteString(attr[0])
 				out.WriteString(`="`)
-				out.WriteString(html.EscapeString(string(rawVal)))
+				out.WriteString(html.EscapeString(attr[1]))
 				out.WriteByte('"')
 			}
 			if isVoidHTMLElement(tag) {

@@ -307,15 +307,18 @@ func (s *Service) ensureDeviceIdentityOnce(ctx context.Context, account domain.A
 		return identity, ErrAuthRequired
 	}
 	digest := sha256.Sum256(raw)
-	ciphertext, err := s.cipher.EncryptNativeDevice(account.ID, identity, accountAppleLoginID(account))
-	if err != nil {
-		return identity, err
-	}
 	if provider == "" {
 		provider = "remote_v3"
 	}
 	if previousErr == nil && (!hasAPS || provider == "") && previous.Provider != "" {
 		provider = previous.Provider
+	}
+	if provider == "sidecar_adi" && identity.AdiPBB64 != "" {
+		identity.AdiPBB64 = ""
+	}
+	ciphertext, err := s.cipher.EncryptNativeDevice(account.ID, identity, accountAppleLoginID(account))
+	if err != nil {
+		return identity, err
 	}
 	provisioned := identity.AdiPBB64 != "" || hasAPS && provider == "sidecar_adi"
 	hasCredential := hasAPS || identity.APSTokenB64 != ""
@@ -475,6 +478,7 @@ func (s *Service) provisionAPSMode(ctx context.Context, accountID, adminID int64
 	var rawID []byte
 	defer func() { clear(rawID) }()
 	alreadyReady := false
+	var stoppedWorker *apsWorker
 	err := s.withAccountLock(ctx, accountID, func() error {
 		var err error
 		account, err = s.apsAccount(ctx, accountID)
@@ -498,7 +502,7 @@ func (s *Service) provisionAPSMode(ctx context.Context, accountID, adminID int64
 				return nil
 			}
 		}
-		s.stopAPS(accountID, true)
+		stoppedWorker = s.detachAPSWorker(accountID, true)
 		identity, rawID, err = s.loadOrCreateDeviceSecrets(ctx, account)
 		if err != nil {
 			return err
@@ -513,6 +517,7 @@ func (s *Service) provisionAPSMode(ctx context.Context, accountID, adminID int64
 		}
 		return err
 	})
+	s.waitAPSWorkerStopped(stoppedWorker)
 	if err != nil {
 		return APSStatus{}, err
 	}
@@ -551,6 +556,7 @@ func (s *Service) provisionAPSMode(ctx context.Context, accountID, adminID int64
 		return APSStatus{}, err
 	}
 	identity.APSTokenB64 = base64.StdEncoding.EncodeToString(pushToken)
+	identity.AdiPBB64 = ""
 	nativeCiphertext, err := s.cipher.EncryptNativeDevice(accountID, identity, accountAppleLoginID(account))
 	if err != nil {
 		return APSStatus{}, err
@@ -716,6 +722,10 @@ func (s *Service) registerTrustedDeviceOnce(ctx context.Context, accountID int64
 	var result TrustedDeviceRegisterResult
 	err := func() (operationErr error) {
 		defer func() {
+			if operationErr != nil && ctx.Err() != nil {
+				// 当调用上下文（如正在关闭的 APS worker）已被取消时，绝不反向回抢 accountLock 写入取消错误。
+				return
+			}
 			if recordFailure || operationErr == nil {
 				recCtx, recCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				defer recCancel()

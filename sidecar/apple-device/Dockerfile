@@ -17,7 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
 WORKDIR /build
 COPY fence.c ./
 COPY sap-cache/ /build/sap-cache/
-RUN gcc -shared -fPIC -O2 -o /build/libfence.so /build/fence.c -ldl \
+RUN gcc -shared -fPIC -O2 -o /build/libfence.so /build/fence.c -ldl -lpthread \
     && chmod 0755 /build/libfence.so \
     && chmod -R u+rwX,go+rX /build/sap-cache \
     && find /build/sap-cache -name 'libunicorn.so*' -exec chmod 0755 {} +

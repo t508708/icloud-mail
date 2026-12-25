@@ -127,6 +127,9 @@ func (s *Store) installGeneratedAliasCredentialsTx(
 	if err := validateAliasCredentialMaterialVersion(material, version); err != nil {
 		return domain.AliasCredentialMaterial{}, fmt.Errorf("issue alias credentials: %w", err)
 	}
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, material.Ciphertext); err != nil {
+		return domain.AliasCredentialMaterial{}, err
+	}
 	uidValidity := uint32(0)
 	if initializeMailbox {
 		var currentUIDValidity int64
@@ -312,6 +315,9 @@ func (s *Store) installAliasCredentialMaterialTx(
 		return err
 	}
 	if err := validateAliasCredentialMaterialVersion(material, version); err != nil {
+		return err
+	}
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, material.Ciphertext, pendingCiphertext); err != nil {
 		return err
 	}
 	if len(expectedAPIKeyHash) != 32 {

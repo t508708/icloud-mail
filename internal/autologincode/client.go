@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -38,10 +39,47 @@ type Client struct {
 }
 
 type proxyContextKey struct{}
+type allowInsecureHTTPKey struct{}
 
 // WithProxy routes a code-provider fetch through the account's proxy chain.
 func WithProxy(ctx context.Context, config netproxy.Config) context.Context {
 	return context.WithValue(ctx, proxyContextKey{}, config)
+}
+
+// WithAllowInsecureHTTP explicitly permits plain HTTP code-provider URLs for
+// local development or opt-in compatibility without weakening HTTPS defaults.
+func WithAllowInsecureHTTP(ctx context.Context) context.Context {
+	return context.WithValue(ctx, allowInsecureHTTPKey{}, true)
+}
+
+func allowInsecureHTTPByEnv() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ICLOUD_API_AUTOLOGIN_ALLOW_INSECURE_HTTP"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func allowInsecureHTTP(ctx context.Context) bool {
+	if ctx != nil {
+		if allowed, ok := ctx.Value(allowInsecureHTTPKey{}).(bool); ok && allowed {
+			return true
+		}
+	}
+	return allowInsecureHTTPByEnv()
+}
+
+func isLoopbackOrLocalHost(host string) bool {
+	lower := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") || strings.HasSuffix(lower, ".local") || strings.HasSuffix(lower, ".internal") {
+		return true
+	}
+	if ip, err := netip.ParseAddr(lower); err == nil {
+		ip = ip.Unmap()
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 func NewClient() *Client {
@@ -61,14 +99,29 @@ func NewClient() *Client {
 }
 
 // ValidateURL validates syntax without contacting the provider or resolving DNS.
+// Plain HTTP is rejected by default unless explicitly opted in via
+// ICLOUD_API_AUTOLOGIN_ALLOW_INSECURE_HTTP=true (or local loopback development).
 // DNS destinations are checked again at the actual connection boundary.
 func ValidateURL(raw string) error {
+	return validateURL(raw, allowInsecureHTTPByEnv())
+}
+
+func validateURL(raw string, allowHTTP bool) error {
 	u, err := url.Parse(raw)
-	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" || u.User != nil || u.Fragment != "" || u.Host == "" || strings.TrimSpace(raw) != raw {
+	if err != nil || u == nil || u.Opaque != "" || u.User != nil || u.Fragment != "" || u.Host == "" || strings.TrimSpace(raw) != raw {
 		return ErrInvalidURL
 	}
 	host := u.Hostname()
 	if host == "" || strings.ContainsAny(host, "%\\\t\r\n ") || strings.HasSuffix(u.Host, ":") {
+		return ErrInvalidURL
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !allowHTTP {
+			return ErrInvalidURL
+		}
+	default:
 		return ErrInvalidURL
 	}
 	if port := u.Port(); port != "" {
@@ -78,15 +131,22 @@ func ValidateURL(raw string) error {
 		}
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
 		if !isPublicIP(ip) {
-			return ErrInvalidURL
+			if !(allowHTTP && ip.IsLoopback()) {
+				return ErrInvalidURL
+			}
 		}
 		return nil
 	}
 	if strings.ContainsAny(host, ":[]") || len(host) > 253 {
 		return ErrInvalidURL
 	}
-	for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
+	trimmedHost := strings.TrimSuffix(host, ".")
+	if !allowHTTP && (isLoopbackOrLocalHost(trimmedHost) || !strings.Contains(trimmedHost, ".")) {
+		return ErrInvalidURL
+	}
+	for _, label := range strings.Split(trimmedHost, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return ErrInvalidURL
 		}
@@ -140,6 +200,7 @@ func dialPublic(ctx context.Context, network, address string, lookup func(contex
 	if err != nil {
 		return nil, ErrInvalidURL
 	}
+	allowLoopback := allowInsecureHTTP(ctx)
 	ips, err := lookup(ctx, "ip", host)
 	if err != nil || len(ips) == 0 {
 		return nil, ErrUnavailable
@@ -149,7 +210,7 @@ func dialPublic(ctx context.Context, network, address string, lookup func(contex
 		// LookupNetIP wraps net.IP and can represent an ordinary A record as
 		// IPv4-mapped IPv6. Classify and pin its canonical IPv4 destination.
 		ips[index] = ip.Unmap()
-		if !isPublicIP(ips[index]) {
+		if !isPublicIP(ips[index]) && !(allowLoopback && ips[index].IsLoopback()) {
 			return nil, ErrInvalidURL
 		}
 	}
@@ -177,13 +238,17 @@ func dialThroughProxy(ctx context.Context, network, address string, proxy netpro
 		}
 		return proxy.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 	}
+	if isLoopbackOrLocalHost(host) || !strings.Contains(strings.TrimSuffix(host, "."), ".") {
+		return nil, ErrInvalidURL
+	}
 	// Forward validated public hostnames directly to the remote proxy (CONNECT /
 	// SOCKS5 ATYP=0x03) so the host never leaks code-provider DNS queries locally.
 	return proxy.DialContext(ctx, network, net.JoinHostPort(host, port))
 }
 
 func (c *Client) Fetch(ctx context.Context, rawURL string) (Result, error) {
-	if ValidateURL(rawURL) != nil {
+	allowHTTP := allowInsecureHTTP(ctx)
+	if validateURL(rawURL, allowHTTP) != nil {
 		return Result{}, ErrInvalidURL
 	}
 	if c == nil || c.httpClient == nil {
@@ -228,6 +293,14 @@ func (c *Client) Fetch(ctx context.Context, rawURL string) (Result, error) {
 		return Result{}, ErrUnavailable
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
+			if target, parseErr := req.URL.Parse(loc); parseErr == nil && target.Scheme == "http" && req.URL.Scheme == "https" {
+				return Result{}, ErrInvalidURL
+			}
+		}
+		return Result{}, ErrUnavailable
+	}
 	if resp.StatusCode == http.StatusNoContent {
 		return Result{}, ErrNoCode
 	}

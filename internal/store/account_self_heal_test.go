@@ -38,6 +38,10 @@ func newSelfHealTestHarness(now time.Time) *selfHealTestHarness {
 	conn := &stubConn{}
 	conn.queryFn = func(query string, args []driver.NamedValue) (driver.Rows, error) {
 		switch {
+		case strings.Contains(query, "to_regclass") && len(args) == 1 && args[0].Value == "app_metadata":
+			return &stubRows{cols: []string{"exists"}, data: [][]driver.Value{{true}}}, nil
+		case strings.Contains(query, "SELECT value FROM app_metadata WHERE name"):
+			return &stubRows{cols: []string{"value"}}, nil
 		case strings.Contains(query, "SELECT updated_at FROM accounts"):
 			return &stubRows{cols: []string{"updated_at"}, data: [][]driver.Value{{timestamp(h.now)}}}, nil
 		case strings.Contains(query, "SELECT enabled FROM accounts"):

@@ -38,3 +38,32 @@ func TestUsesForwardedICloudIMAPShortUsername(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeIMAPEndpointBlocksInternalAddresses(t *testing.T) {
+	blocked := []string{
+		"127.0.0.1",
+		"10.0.0.1",
+		"172.16.0.1",
+		"192.168.1.1",
+		"169.254.169.254",
+		"100.100.100.200",
+		"100.64.0.1",
+		"0.0.0.0",
+		"::1",
+		"fe80::1",
+		"fd00:ec2::254",
+		"::ffff:127.0.0.1",
+		"localhost",
+		"sub.localhost",
+	}
+	for _, host := range blocked {
+		if _, _, err := NormalizeIMAPEndpoint(host, 993); err == nil {
+			t.Errorf("NormalizeIMAPEndpoint(%q, 993) unexpectedly succeeded", host)
+		}
+	}
+	for _, host := range []string{"imap.mail.me.com", "imap.example.net", "8.8.8.8", "2606:4700:4700::1111"} {
+		if _, _, err := NormalizeIMAPEndpoint(host, 993); err != nil {
+			t.Errorf("NormalizeIMAPEndpoint(%q, 993) failed: %v", host, err)
+		}
+	}
+}

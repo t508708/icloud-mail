@@ -7,8 +7,8 @@ import (
 )
 
 var (
-	termsIDPattern      = regexp.MustCompile(`^[0-9]{1,16}$`)
-	safeStoreCodeRe     = regexp.MustCompile(`^-?[A-Za-z0-9_.-]{1,32}$`)
+	termsIDPattern  = regexp.MustCompile(`^[0-9]{1,16}$`)
+	safeStoreCodeRe = regexp.MustCompile(`^-?[A-Za-z0-9_.-]{1,32}$`)
 )
 
 type PurchaseTermsError struct{ Version string }

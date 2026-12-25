@@ -77,6 +77,11 @@ func AuditSecretFilePermissions(cfg Config) []SecretFilePermissionIssue {
 	}
 	var issues []SecretFilePermissionIssue
 	for _, item := range secretFileCandidates(cfg) {
+		linkInfo, lstatErr := os.Lstat(item.path)
+		if lstatErr == nil && linkInfo.Mode()&os.ModeSymlink != 0 {
+			issues = append(issues, SecretFilePermissionIssue{Name: item.name, Path: item.path, Mode: linkInfo.Mode().String(), Message: fmt.Sprintf("secret file %s must not be a symbolic link", item.path)})
+			continue
+		}
 		info, err := os.Stat(item.path)
 		if os.IsNotExist(err) {
 			continue
@@ -120,6 +125,13 @@ func EnforceSecretFilePermissions(cfg Config, readOnly bool, logger *slog.Logger
 	}
 	var issues []SecretFilePermissionIssue
 	for _, item := range secretFileCandidates(cfg) {
+		linkInfo, lstatErr := os.Lstat(item.path)
+		if lstatErr == nil && linkInfo.Mode()&os.ModeSymlink != 0 {
+			issue := SecretFilePermissionIssue{Name: item.name, Path: item.path, Mode: linkInfo.Mode().String(), Message: fmt.Sprintf("secret file %s must not be a symbolic link", item.path)}
+			issues = append(issues, issue)
+			logger.Warn("密钥文件为符号链接，拒绝使用", "secret_name", item.name, "path", item.path, "read_only_process", readOnly)
+			continue
+		}
 		info, err := os.Stat(item.path)
 		if os.IsNotExist(err) {
 			continue
@@ -218,6 +230,13 @@ func AuditSecurityConfigWarnings(cfg Config) []SecurityConfigWarning {
 			Code:    "release_raw_api_key_in_query",
 			Message: "GIN_MODE=release 下启用了 ICLOUD_API_ALLOW_RAW_API_KEY_IN_QUERY，明文 API Key 可能被代理与访问日志记录",
 			Detail:  "请尽快迁移为请求头认证并关闭 ICLOUD_API_ALLOW_RAW_API_KEY_IN_QUERY",
+		})
+	}
+	if HasBroadPrivateTrustedProxies(cfg) {
+		warnings = append(warnings, SecurityConfigWarning{
+			Code:    "release_broad_trusted_proxies",
+			Message: "GIN_MODE=release 下 ICLOUD_API_TRUSTED_PROXIES 配置了宽泛私有网段，同网段来源可能伪造 X-Forwarded-For",
+			Detail:  "请将 ICLOUD_API_TRUSTED_PROXIES 收紧为具体反向代理网关 IP 或精确 CIDR（如 127.0.0.1,::1）",
 		})
 	}
 	return warnings

@@ -227,13 +227,57 @@ if [[ "$verify_only" != true ]]; then
 
         if ! try_reuse_local "$rel_so" 0755; then
             printf '[sidecar-fetch] Downloading OpenBubbles %s Linux x86_64 archive...\n' "$OPENBUBBLES_TAG"
+            ob_archive="$work_tmp/openbubbles-linux.tar.gz"
             ob_extract="$work_tmp/openbubbles"
             mkdir -p "$ob_extract"
-            curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 "$OPENBUBBLES_RELEASE_URL" \
-                | tar -xf - -C "$ob_extract" --wildcards --no-anchored 'librust_lib_bluebubbles.so'
-            found_so=$(find "$ob_extract" -type f -name 'librust_lib_bluebubbles.so' | head -n 1)
-            [[ -n "$found_so" ]] || {
-                printf 'Failed to locate librust_lib_bluebubbles.so inside archive: %s\n' "$OPENBUBBLES_RELEASE_URL" >&2
+            curl -fL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+                --connect-timeout 20 --max-time 600 --max-filesize 524288000 \
+                "$OPENBUBBLES_RELEASE_URL" -o "$ob_archive"
+            [[ -s "$ob_archive" && ! -L "$ob_archive" ]] || {
+                printf 'Downloaded OpenBubbles archive is missing or empty: %s\n' "$OPENBUBBLES_RELEASE_URL" >&2
+                exit 1
+            }
+            # Inspect archive TOC before extraction: reject traversal/absolute paths and select only a regular file member.
+            ob_member=""
+            ob_match_count=0
+            while IFS= read -r entry_line; do
+                entry_mode="${entry_line%% *}"
+                entry_rest="$(printf '%s\n' "$entry_line" | awk '{for (i=6; i<=NF; i++) printf "%s%s", $i, (i<NF ? " " : ""); print ""}')"
+                entry_path="${entry_rest%% -> *}"
+                case "$entry_path" in
+                    /*|..|../*|*/..|*/../*)
+                        printf 'Refusing archive with unsafe member path: %s\n' "$entry_path" >&2
+                        exit 1
+                        ;;
+                esac
+                if [[ "$entry_rest" == *" -> "* ]]; then
+                    link_target="${entry_rest#* -> }"
+                    case "$link_target" in
+                        /*|..|../*|*/..|*/../*)
+                            printf 'Refusing archive with unsafe link target: %s\n' "$entry_rest" >&2
+                            exit 1
+                            ;;
+                    esac
+                fi
+                if [[ "$(basename -- "$entry_path")" == "librust_lib_bluebubbles.so" ]]; then
+                    if [[ "${entry_mode:0:1}" != "-" ]]; then
+                        printf 'Refusing non-regular archive member for librust_lib_bluebubbles.so: %s\n' "$entry_line" >&2
+                        exit 1
+                    fi
+                    ob_member="$entry_path"
+                    ob_match_count=$((ob_match_count + 1))
+                fi
+            done < <(tar -tvf "$ob_archive")
+            [[ "$ob_match_count" -eq 1 && -n "$ob_member" ]] || {
+                printf 'Expected exactly one regular librust_lib_bluebubbles.so in archive (found %d): %s\n' \
+                    "$ob_match_count" "$OPENBUBBLES_RELEASE_URL" >&2
+                exit 1
+            }
+            tar -xf "$ob_archive" -C "$ob_extract" --no-same-owner --no-same-permissions -- "$ob_member"
+            rm -f "$ob_archive"
+            found_so="$ob_extract/$ob_member"
+            [[ -f "$found_so" && ! -L "$found_so" ]] || {
+                printf 'Failed to locate extracted regular librust_lib_bluebubbles.so: %s\n' "$ob_member" >&2
                 exit 1
             }
             if ! file_valid "$rel_so" "$found_so"; then
@@ -248,7 +292,9 @@ if [[ "$verify_only" != true ]]; then
         if ! try_reuse_local "$rel_dart" 0644; then
             printf '[sidecar-fetch] Downloading OpenBubbles %s frb_generated.dart...\n' "$OPENBUBBLES_TAG"
             tmp_dart="$work_tmp/frb_generated.dart"
-            curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 "$OPENBUBBLES_DART_URL" -o "$tmp_dart"
+            curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+                --connect-timeout 20 --max-time 120 --max-filesize 10485760 \
+                "$OPENBUBBLES_DART_URL" -o "$tmp_dart"
             if ! file_valid "$rel_dart" "$tmp_dart"; then
                 printf 'Downloaded %s failed size/SHA-256 verification (got %s)\n' \
                     "$rel_dart" "$(sha256sum "$tmp_dart" | awk '{print $1}')" >&2

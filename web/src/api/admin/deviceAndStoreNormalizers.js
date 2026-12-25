@@ -146,7 +146,7 @@ export function normalizeICloudPlusOverview(raw = {}) {
   return {
     nativeAuthenticated: Boolean(
       firstDefined(source, "native_authenticated", "nativeAuthenticated", "NativeAuthenticated") ??
-        true,
+        false,
     ),
     storage: {
       available: Boolean(firstDefined(storageRaw, "available", "Available")),
@@ -493,10 +493,10 @@ export function normalizeAPSStatus(raw = {}) {
       firstDefined(source, "device_id_hash", "deviceIdHash", "DeviceIDHash") || "",
     ),
     apsVerified: Boolean(
-      firstDefined(source, "aps_verified", "apsVerified", "APSVerified") ?? true,
+      firstDefined(source, "aps_verified", "apsVerified", "APSVerified") ?? false,
     ),
     gsaInitVerified: Boolean(
-      firstDefined(source, "gsa_init_verified", "gsaInitVerified", "GSAInitVerified") ?? true,
+      firstDefined(source, "gsa_init_verified", "gsaInitVerified", "GSAInitVerified") ?? false,
     ),
     replaceRequiresConfirm: Boolean(
       firstDefined(
@@ -650,11 +650,31 @@ export function normalizeWebKeepaliveMeta(raw = {}) {
     "succeeded",
   ].includes(normStatus);
   const statusIndicatesDisabled = ["disabled", "off", "none", "not_configured"].includes(normStatus);
+  const statusIndicatesInactive = [
+    "failed",
+    "error",
+    "stopped",
+    "expired",
+    "revoked",
+    "backoff",
+    "retry_backoff",
+    "retry_wait",
+    "degraded",
+    "unauthenticated",
+    "not_authenticated",
+    "action_required",
+    "login_required",
+    "unknown",
+  ].includes(normStatus);
   const enabled =
     rawEnabled !== undefined && rawEnabled !== null
       ? Boolean(rawEnabled)
-      : statusIndicatesActive || Boolean(lastAt);
-  const active = Boolean((enabled || statusIndicatesActive || lastAt) && !statusIndicatesDisabled);
+      : statusIndicatesActive || (Boolean(lastAt) && !statusIndicatesDisabled && !statusIndicatesInactive);
+  const active = Boolean(
+    !statusIndicatesDisabled &&
+      !statusIndicatesInactive &&
+      (statusIndicatesActive || (enabled && (!normStatus || Boolean(lastAt)))),
+  );
 
   return {
     enabled,

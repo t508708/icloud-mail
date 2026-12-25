@@ -542,6 +542,87 @@ case "${1:-}" in
 				die "恢复归档缺少项目必需表或数据段：public.$required_table"
 			fi
 		done
+		# Verify every public TABLE declared in the archive also has a corresponding TABLE DATA section.
+		missing_table_data="$(awk '
+			$1 ~ /^[0-9]+;$/ && $4 == "TABLE" && $5 == "public" { tables[$6] = 1 }
+			$1 ~ /^[0-9]+;$/ && $4 == "TABLE" && $5 == "DATA" && $6 == "public" { has_data[$7] = 1 }
+			END {
+				for (t in tables) {
+					if (!(t in has_data)) {
+						print t
+						exit 0
+					}
+				}
+			}
+		' "$restore_toc")"
+		if [ -n "$missing_table_data" ]; then
+			die "恢复归档包含无数据段的残缺表：public.$missing_table_data"
+		fi
+		# When schema_migration_revisions is present (modern schema), enforce core domain table groups in TOC.
+		if awk '
+			$1 ~ /^[0-9]+;$/ && $4 == "TABLE" && $5 == "public" && \
+				$6 == "schema_migration_revisions" { found = 1 }
+			END { exit(found ? 0 : 1) }
+		' "$restore_toc"; then
+			for required_modern_table in \
+				schema_migration_revisions \
+				pool_clients pool_accounts pool_members pool_leases pool_requests \
+				pool_consumed_addresses pool_project_aliases pool_suspended_members pool_lock \
+				apple_native_devices apple_native_sessions apple_family_snapshots \
+				apple_family_invitations apple_aps_devices apple_store_sessions \
+				device_generations account_grants account_jobs account_runtime_leases \
+				auth_challenges capability_sessions \
+				mail_receivers forward_routes receiver_imap_sync_states \
+				account_proxy_configs account_auto_login_configs account_auto_login_states \
+				apple_account_sessions hme_creation_intents runtime_instances; do
+				if ! awk -v required_table="$required_modern_table" '
+					$1 ~ /^[0-9]+;$/ && $4 == "TABLE" && $5 == "public" && \
+						$6 == required_table { found_table = 1 }
+					$1 ~ /^[0-9]+;$/ && $4 == "TABLE" && $5 == "DATA" && \
+						$6 == "public" && $7 == required_table { found_data = 1 }
+					END { exit(found_table && found_data ? 0 : 1) }
+				' "$restore_toc"; then
+					die "现代恢复归档缺少核心域表或数据段：public.$required_modern_table"
+				fi
+			done
+			if ! awk '
+				$1 ~ /^[0-9]+;$/ && $4 == "CONSTRAINT" && $5 == "public" && \
+					$6 == "schema_migration_revisions" && $7 == "schema_migration_revisions_pkey" { found = 1 }
+				END { exit(found ? 0 : 1) }
+			' "$restore_toc"; then
+				die "恢复归档缺少项目必需主键或唯一约束：public.schema_migration_revisions_pkey"
+			fi
+			# Enforce atomic group completeness for optional newer extension groups whenever any member appears.
+			for domain_group in \
+				"batch_jobs batch_job_items" \
+				"pool_client_daily_stats pool_webhook_deliveries" \
+				"pool_alias_retirement_jobs pool_alias_retirement_job_items" \
+				"account_self_heal account_self_heal_transitions" \
+				"account_pacing_events account_pacing_state" \
+				"account_antiban_events account_warmup_exemptions"; do
+				group_present=0
+				for grp_table in $domain_group; do
+					if awk -v t="$grp_table" '
+						$1 ~ /^[0-9]+;$/ && $4 == "TABLE" && $5 == "public" && $6 == t { found = 1 }
+						END { exit(found ? 0 : 1) }
+					' "$restore_toc"; then
+						group_present=1
+						break
+					fi
+				done
+				if [ "$group_present" -eq 1 ]; then
+					for grp_table in $domain_group; do
+						if ! awk -v t="$grp_table" '
+							$1 ~ /^[0-9]+;$/ && $4 == "TABLE" && $5 == "public" && $6 == t { found_table = 1 }
+							$1 ~ /^[0-9]+;$/ && $4 == "TABLE" && $5 == "DATA" && $6 == "public" && $7 == t { found_data = 1 }
+							END { exit(found_table && found_data ? 0 : 1) }
+						' "$restore_toc"; then
+							die "恢复归档中的扩展域表组不完整：缺少 public.$grp_table"
+						fi
+					done
+				fi
+			done
+		fi
 		for required_sequence in admins_id_seq accounts_id_seq aliases_id_seq audit_logs_id_seq \
 			$optional_required_sequences; do
 			if ! awk -v required_sequence="$required_sequence" '
@@ -1051,6 +1132,109 @@ BEGIN
 			) = 'mailbox_type=''custom''::text'
 	) THEN
 		RAISE EXCEPTION 'restored schema has invalid index account_mailbox_settings.account_mailbox_settings_custom_suffix_idx';
+	END IF;
+
+	-- Dynamic domain-table integrity validation driven by restored schema_migration_revisions.
+	IF pg_catalog.to_regclass('public.schema_migration_revisions') IS NOT NULL THEN
+		IF NOT EXISTS (SELECT 1 FROM public.schema_migration_revisions) THEN
+			RAISE EXCEPTION 'restored schema_migration_revisions is empty';
+		END IF;
+		SELECT rev.slug || ':' || expected.table_name
+		INTO missing_object
+		FROM public.schema_migration_revisions AS rev
+		JOIN (VALUES
+			('pool', 'pool_accounts'),
+			('pool', 'pool_clients'),
+			('pool', 'pool_consumed_addresses'),
+			('pool', 'pool_leases'),
+			('pool', 'pool_lock'),
+			('pool', 'pool_members'),
+			('pool', 'pool_project_aliases'),
+			('pool', 'pool_requests'),
+			('pool', 'pool_suspended_members'),
+			('alias_creation_events', 'apple_alias_candidate_reviews'),
+			('alias_creation_events', 'apple_alias_creation_candidates'),
+			('alias_creation_events', 'apple_alias_creation_events'),
+			('hme_creation_intents', 'hme_creation_intents'),
+			('hme_creation_intents', 'runtime_instances'),
+			('alias_imap_sync', 'alias_imap_sync_states'),
+			('alias_receive_revisions', 'alias_receive_revisions'),
+			('apple_account_session', 'apple_account_sessions'),
+			('mail_transport', 'account_mail_transports'),
+			('account_auto_login', 'account_auto_login_configs'),
+			('account_auto_login', 'account_auto_login_states'),
+			('mail_receivers', 'mail_receivers'),
+			('mail_receivers', 'forward_routes'),
+			('mail_receivers', 'receiver_imap_sync_states'),
+			('account_proxy', 'account_proxy_configs'),
+			('apple_native', 'apple_native_devices'),
+			('apple_native', 'apple_native_sessions'),
+			('apple_native', 'apple_family_snapshots'),
+			('apple_native', 'apple_family_invitations'),
+			('apple_native', 'apple_aps_devices'),
+			('apple_native', 'apple_store_sessions'),
+			('apple_native', 'apple_device_list_snapshots'),
+			('apple_native', 'apple_purchase_attempts'),
+			('apple_native', 'hme_forwarding_snapshots'),
+			('apple_native', 'mail_forward_intents'),
+			('apple_native', 'mail_setup_progress'),
+			('device_first', 'account_grants'),
+			('device_first', 'account_jobs'),
+			('device_first', 'account_runtime_leases'),
+			('device_first', 'auth_challenges'),
+			('device_first', 'capability_sessions'),
+			('device_first', 'device_generations'),
+			('forward_sources', 'receiver_consumed_messages'),
+			('forward_sources', 'receiver_seen_tasks'),
+			('p2_commercial_and_security', 'shared_receiver_sync_states'),
+			('p2_commercial_and_security', 'unattributed_messages'),
+			('p2_commercial_and_security', 'account_sidecar_affinities'),
+			('p2_commercial_and_security', 'key_rotation_jobs'),
+			('p2_commercial_and_security', 'credential_publication_generation'),
+			('p2_commercial_and_security', 'credential_publish_drains'),
+			('p2_commercial_and_security', 'credential_publish_leases'),
+			('p2_commercial_and_security', 'credential_publish_lock'),
+			('p2_commercial_and_security', 'pool_binding_sequence'),
+			('wave3_batch_rbac_roi', 'batch_jobs'),
+			('wave3_batch_rbac_roi', 'batch_job_items'),
+			('device_app_passwords', 'device_app_passwords'),
+			('mail_journey_events', 'mail_journey_events'),
+			('account_self_heal', 'account_self_heal'),
+			('account_self_heal', 'account_self_heal_transitions'),
+			('webhook_delivery_journal', 'webhook_deliveries'),
+			('pool_intents', 'pool_intents'),
+			('pool_intents', 'pool_client_daily_stats'),
+			('pool_intents', 'pool_webhook_deliveries'),
+			('pool_intents', 'pool_alias_retirement_jobs'),
+			('pool_intents', 'pool_alias_retirement_job_items'),
+			('account_adaptive_pacing', 'account_pacing_events'),
+			('account_adaptive_pacing', 'account_pacing_state'),
+			('family_storage_source', 'account_family_storage_preferences'),
+			('system_settings', 'system_settings'),
+			('account_risk_states', 'account_risk_states'),
+			('egress_breaker_states', 'egress_breaker_states'),
+			('account_proxy_egress_profiles', 'account_proxy_egress_profiles'),
+			('account_antiban_events_and_warmup', 'account_antiban_events'),
+			('account_antiban_events_and_warmup', 'account_warmup_exemptions'),
+			('system_default_proxy_config', 'system_default_proxy_config'),
+			('system_default_proxy_config', 'apple_app_passwords')
+		) AS expected(slug, table_name)
+			ON expected.slug = rev.slug
+		WHERE pg_catalog.to_regclass('public.' || expected.table_name) IS NULL
+			OR NOT EXISTS (
+				SELECT 1
+				FROM pg_catalog.pg_constraint AS c
+				JOIN pg_catalog.pg_class AS tbl ON tbl.oid = c.conrelid
+				JOIN pg_catalog.pg_namespace AS ns ON ns.oid = tbl.relnamespace
+				WHERE ns.nspname = 'public'
+					AND tbl.relname = expected.table_name
+					AND c.contype = 'p'
+					AND c.convalidated
+			)
+		LIMIT 1;
+		IF missing_object IS NOT NULL THEN
+			RAISE EXCEPTION 'restored schema is missing domain table or primary key for revision %', missing_object;
+		END IF;
 	END IF;
 END
 $icloud_api_restore_validation$;

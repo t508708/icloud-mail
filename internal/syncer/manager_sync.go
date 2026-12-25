@@ -25,6 +25,316 @@ func (m *Manager) SyncAccountFromNotification(ctx context.Context, accountID int
 	return m.syncAccountWithTrigger(ctx, accountID, domain.MailboxSyncTriggerNotification)
 }
 
+type currentMailRouteKind uint8
+
+const (
+	mailRouteIMAP currentMailRouteKind = iota
+	mailRouteSharedWebmail
+	mailRouteWebmail
+	mailRouteNativeFallback
+)
+
+type fallbackToNativeGatewayError struct {
+	account domain.Account
+	aliases []domain.Alias
+}
+
+func (e *fallbackToNativeGatewayError) Error() string {
+	return "native mail fallback requires lock-free webmail path"
+}
+
+func (m *Manager) classifyCurrentMailRoute(ctx context.Context, accountID int64) (currentMailRouteKind, domain.Account, *domain.MailReceiver, error) {
+	account, err := m.repo.GetAccount(ctx, accountID)
+	if err != nil {
+		return mailRouteIMAP, domain.Account{}, nil, err
+	}
+	if sharedRepo, ok := m.repo.(sharedReceiverRepository); ok && account.ReceiverID != nil {
+		receiver, err := sharedRepo.GetMailReceiver(ctx, *account.ReceiverID)
+		if err != nil {
+			return mailRouteIMAP, account, nil, err
+		}
+		if receiver.Shared {
+			if receiver.ReceiverType == domain.ReceiveModeWebmail {
+				return mailRouteSharedWebmail, account, &receiver, nil
+			}
+			return mailRouteIMAP, account, &receiver, nil
+		}
+	}
+	transport, err := accountMailTransport(ctx, m.repo, accountID)
+	if err != nil {
+		return mailRouteIMAP, account, nil, err
+	}
+	if transport == store.MailTransportWebmail {
+		return mailRouteWebmail, account, nil, nil
+	}
+	if m.NativeMailFallback(ctx, account) {
+		return mailRouteNativeFallback, account, nil, nil
+	}
+	return mailRouteIMAP, account, nil, nil
+}
+
+func (m *Manager) resetManualSelfHeal(ctx context.Context, accountID int64) {
+	if resetter, ok := m.repo.(interface {
+		ResetAccountSelfHeal(context.Context, int64, string, time.Time) error
+	}); ok {
+		if resetErr := resetter.ResetAccountSelfHeal(ctx, accountID, "manual_sync_succeeded", time.Now().UTC()); resetErr != nil {
+			slog.WarnContext(ctx, "manual_sync_self_heal_reset_failed",
+				slog.Int64("account_id", accountID),
+				slog.String("error", resetErr.Error()))
+		}
+	}
+}
+
+func (m *Manager) syncNativeGatewayWithLifecycle(
+	ctx context.Context,
+	accountID int64,
+	trigger domain.MailboxSyncTrigger,
+	flow syncFlowSnapshot,
+	manual bool,
+	prefetched *fallbackToNativeGatewayError,
+) (syncErr error) {
+	defer func() { m.observePacingFailure(ctx, accountID, syncErr) }()
+	if manual {
+		defer func() {
+			if syncErr == nil {
+				m.resetManualSelfHeal(ctx, accountID)
+			}
+		}()
+	} else if err := m.allowSelfHealSync(ctx, accountID); err != nil {
+		return err
+	}
+	failedOperation := "load_account"
+	sensitiveValues := make([]string, 0, 4)
+	defer func() {
+		if errors.Is(syncErr, ErrSyncDeferred) {
+			m.logSyncDeferred(ctx, accountID, trigger, flow, failedOperation)
+			return
+		}
+		if syncErr != nil && !errors.Is(syncErr, ErrSyncPending) && !errors.Is(syncErr, ErrSyncDeferred) &&
+			retryWindowInterrupted(ctx, syncErr) {
+			m.logSyncDeferred(ctx, accountID, trigger, flow, failedOperation)
+			return
+		}
+		m.logSyncFailure(ctx, accountID, trigger, flow, failedOperation, syncErr, sensitiveValues...)
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var account domain.Account
+	var enabled []domain.Alias
+	var err error
+	if prefetched != nil {
+		account = prefetched.account
+		enabled = prefetched.aliases
+	} else {
+		account, err = m.repo.GetAccount(ctx, accountID)
+		if err != nil {
+			return err
+		}
+	}
+	sensitiveValues = append(sensitiveValues, account.Email, account.PasswordCiphertext)
+	if !account.Enabled {
+		m.evictMailConnection(accountID)
+		return store.ErrAccountDisabled
+	}
+	failures := newFailureRecorder(m, ctx, accountID, account.UpdatedAt)
+	failures.account = &account
+	defer failures.close()
+	defer func() {
+		if syncErr != nil && !errors.Is(syncErr, ErrSyncPending) && !errors.Is(syncErr, ErrSyncDeferred) &&
+			!retryWindowInterrupted(ctx, syncErr) {
+			failures.record(syncErr)
+		}
+	}()
+	if prefetched == nil {
+		failedOperation = "load_enabled_aliases"
+		enabled, err = m.repo.ListEnabledAliasesByAccount(ctx, accountID)
+		if err != nil {
+			return err
+		}
+	}
+	for _, alias := range enabled {
+		sensitiveValues = append(sensitiveValues, alias.Address)
+	}
+	failedOperation = "sync_native_webmail"
+	return m.syncNativeGatewayAccount(ctx, account, enabled)
+}
+
+func (m *Manager) executeAccountSync(
+	ctx context.Context,
+	waitCtx context.Context,
+	accountID int64,
+	trigger domain.MailboxSyncTrigger,
+	seed syncFlowSeed,
+	waiting syncFlowSnapshot,
+	cancelWait func(),
+	useSyncTimeout bool,
+) (retErr error) {
+	manual := trigger == domain.MailboxSyncTriggerManual && netproxy.ManualEgress(ctx)
+	if !manual {
+		if err := m.allowSelfHealSync(ctx, accountID); err != nil {
+			m.observePacingFailure(ctx, accountID, err)
+			return err
+		}
+	}
+	if trigger != domain.MailboxSyncTriggerAutomatic {
+		drainCtx := ctx
+		var cancelDrain context.CancelFunc
+		if useSyncTimeout {
+			drainCtx, cancelDrain = m.withTimeout(ctx, m.syncTimeout)
+		}
+		m.drainBeforeReceiveUnlocked(drainCtx, accountID)
+		if cancelDrain != nil {
+			cancelDrain()
+		}
+	}
+
+	kind, account, receiver, routeErr := m.classifyCurrentMailRoute(ctx, accountID)
+	if routeErr == nil {
+		switch kind {
+		case mailRouteSharedWebmail:
+			if !account.Enabled {
+				m.evictMailConnection(accountID)
+				return store.ErrAccountDisabled
+			}
+			if cancelWait != nil {
+				cancelWait()
+			}
+			flow := m.beginProgress(accountID, trigger, domain.MailboxSyncPhasePreparing, 3, seed)
+			if trigger == domain.MailboxSyncTriggerManual {
+				m.logSyncBatchStarted(ctx, accountID, trigger, flow)
+			}
+			syncCtx := ctx
+			var cancelSync context.CancelFunc
+			if useSyncTimeout {
+				syncCtx, cancelSync = m.withTimeout(ctx, m.syncTimeout)
+				defer cancelSync()
+			}
+			err := m.syncSharedWebMailReceiver(syncCtx, account, *receiver, manual)
+			m.observePacingFailure(syncCtx, accountID, err)
+			if err == nil && manual {
+				m.resetManualSelfHeal(syncCtx, accountID)
+			}
+			return err
+
+		case mailRouteWebmail:
+			if !m.isValidSelfHealProbe(ctx, accountID) {
+				return ErrSyncDeferred
+			}
+			started := false
+			err := m.WithAccountWebMailLock(waitCtx, accountID, func() error {
+				if cancelWait != nil {
+					cancelWait()
+				}
+				flow := m.beginProgress(accountID, trigger, domain.MailboxSyncPhasePreparing, 3, seed)
+				started = true
+				if trigger == domain.MailboxSyncTriggerManual {
+					m.logSyncBatchStarted(ctx, accountID, trigger, flow)
+				}
+				syncCtx := ctx
+				var cancelSync context.CancelFunc
+				if useSyncTimeout {
+					syncCtx, cancelSync = m.withTimeout(ctx, m.syncTimeout)
+					defer cancelSync()
+				}
+				probeErr := m.syncWebMailSelfHealProbeLocked(syncCtx, accountID)
+				m.observePacingFailure(syncCtx, accountID, probeErr)
+				if probeErr == nil && manual {
+					m.resetManualSelfHeal(syncCtx, accountID)
+				}
+				return probeErr
+			})
+			if err != nil && !started {
+				m.logSyncFailure(ctx, accountID, trigger, waiting, "wait_sync_resources", err)
+			}
+			return err
+
+		case mailRouteNativeFallback:
+			started := false
+			err := m.WithAccountWebMailLock(waitCtx, accountID, func() error {
+				if cancelWait != nil {
+					cancelWait()
+				}
+				flow := m.beginProgress(accountID, trigger, domain.MailboxSyncPhasePreparing, 3, seed)
+				started = true
+				if trigger == domain.MailboxSyncTriggerManual {
+					m.logSyncBatchStarted(ctx, accountID, trigger, flow)
+				}
+				syncCtx := ctx
+				var cancelSync context.CancelFunc
+				if useSyncTimeout {
+					syncCtx, cancelSync = m.withTimeout(ctx, m.syncTimeout)
+					defer cancelSync()
+				}
+				return m.syncNativeGatewayWithLifecycle(syncCtx, accountID, trigger, flow, manual, nil)
+			})
+			if err != nil && !started {
+				m.logSyncFailure(ctx, accountID, trigger, waiting, "wait_sync_resources", err)
+			}
+			return err
+		}
+	}
+
+	started := false
+	var lastFlow syncFlowSnapshot
+	err := m.WithAccountIMAPSlot(waitCtx, accountID, func() error {
+		if cancelWait != nil {
+			cancelWait()
+		}
+		flow := m.beginProgress(
+			accountID,
+			trigger,
+			domain.MailboxSyncPhasePreparing,
+			3,
+			seed,
+		)
+		lastFlow = flow
+		started = true
+		if trigger == domain.MailboxSyncTriggerManual {
+			m.logSyncBatchStarted(ctx, accountID, trigger, flow)
+		}
+		syncCtx := ctx
+		var cancelSync context.CancelFunc
+		if useSyncTimeout {
+			syncCtx, cancelSync = m.withTimeout(ctx, m.syncTimeout)
+			defer cancelSync()
+		}
+		return m.syncAccountLocked(syncCtx, accountID, trigger, flow)
+	})
+	if err != nil && !started {
+		m.logSyncFailure(ctx, accountID, trigger, waiting, "wait_sync_resources", err)
+		return err
+	}
+	var fbNative *fallbackToNativeGatewayError
+	if errors.As(err, &fbNative) {
+		return m.WithAccountWebMailLock(ctx, accountID, func() error {
+			syncCtx := ctx
+			var cancelSync context.CancelFunc
+			if useSyncTimeout {
+				syncCtx, cancelSync = m.withTimeout(ctx, m.syncTimeout)
+				defer cancelSync()
+			}
+			return m.syncNativeGatewayWithLifecycle(syncCtx, accountID, trigger, lastFlow, manual, fbNative)
+		})
+	}
+	var fbShared *fallbackToSharedWebMailError
+	if errors.As(err, &fbShared) {
+		syncCtx := ctx
+		var cancelSync context.CancelFunc
+		if useSyncTimeout {
+			syncCtx, cancelSync = m.withTimeout(ctx, m.syncTimeout)
+			defer cancelSync()
+		}
+		sharedErr := m.syncSharedWebMailReceiver(syncCtx, fbShared.account, fbShared.receiver, fbShared.manual)
+		m.observePacingFailure(syncCtx, accountID, sharedErr)
+		if sharedErr == nil && manual {
+			m.resetManualSelfHeal(syncCtx, accountID)
+		}
+		return sharedErr
+	}
+	return err
+}
+
 func (m *Manager) syncAccountWithTrigger(ctx context.Context, accountID int64, trigger domain.MailboxSyncTrigger) error {
 	seed := m.newSyncFlowSeed()
 	waiting := m.ensureProgress(
@@ -47,28 +357,7 @@ func (m *Manager) syncAccountWithTrigger(ctx context.Context, accountID int64, t
 	defer m.finishProgress(accountID, trigger)
 	waitCtx, cancelWait := m.withTimeout(ctx, m.syncTimeout)
 	defer cancelWait()
-	started := false
-	err := m.WithAccountIMAPSlot(waitCtx, accountID, func() error {
-		cancelWait()
-		flow := m.beginProgress(
-			accountID,
-			trigger,
-			domain.MailboxSyncPhasePreparing,
-			3,
-			seed,
-		)
-		started = true
-		if trigger == domain.MailboxSyncTriggerManual {
-			m.logSyncBatchStarted(ctx, accountID, trigger, flow)
-		}
-		syncCtx, cancelSync := m.withTimeout(ctx, m.syncTimeout)
-		defer cancelSync()
-		return m.syncAccountLocked(syncCtx, accountID, trigger, flow)
-	})
-	if err != nil && !started {
-		m.logSyncFailure(ctx, accountID, trigger, waiting, "wait_sync_resources", err)
-	}
-	return err
+	return m.executeAccountSync(ctx, waitCtx, accountID, trigger, seed, waiting, cancelWait, true)
 }
 
 // QueueAccountSync starts a deduplicated manual sync outside the HTTP request
@@ -168,25 +457,7 @@ func (m *Manager) syncQueuedAccount(ctx context.Context, accountID int64, seed s
 		waiting,
 		slog.String("wait_for", "account_lock_and_global_imap_slot"),
 	)
-	started := false
-	err := m.WithAccountIMAPSlot(ctx, accountID, func() error {
-		flow := m.beginProgress(
-			accountID,
-			domain.MailboxSyncTriggerManual,
-			domain.MailboxSyncPhasePreparing,
-			3,
-			seed,
-		)
-		started = true
-		m.logSyncBatchStarted(ctx, accountID, domain.MailboxSyncTriggerManual, flow)
-		syncCtx, cancelSync := m.withTimeout(ctx, m.syncTimeout)
-		defer cancelSync()
-		return m.syncAccountLocked(syncCtx, accountID, domain.MailboxSyncTriggerManual, flow)
-	})
-	if err != nil && !started {
-		m.logSyncFailure(ctx, accountID, domain.MailboxSyncTriggerManual, waiting, "wait_sync_resources", err)
-	}
-	return err
+	return m.executeAccountSync(ctx, ctx, accountID, domain.MailboxSyncTriggerManual, seed, waiting, nil, true)
 }
 
 func (m *Manager) finishManualJob(accountID int64) {
@@ -235,23 +506,7 @@ func (m *Manager) SyncAccount(ctx context.Context, accountID int64) error {
 		slog.String("wait_for", "account_lock_and_global_imap_slot"),
 	)
 	defer m.finishProgress(accountID, domain.MailboxSyncTriggerManual)
-	started := false
-	err := m.WithAccountIMAPSlot(ctx, accountID, func() error {
-		flow := m.beginProgress(
-			accountID,
-			domain.MailboxSyncTriggerManual,
-			domain.MailboxSyncPhasePreparing,
-			3,
-			seed,
-		)
-		started = true
-		m.logSyncBatchStarted(ctx, accountID, domain.MailboxSyncTriggerManual, flow)
-		return m.syncAccountLocked(ctx, accountID, domain.MailboxSyncTriggerManual, flow)
-	})
-	if err != nil && !started {
-		m.logSyncFailure(ctx, accountID, domain.MailboxSyncTriggerManual, waiting, "wait_sync_resources", err)
-	}
-	return err
+	return m.executeAccountSync(ctx, ctx, accountID, domain.MailboxSyncTriggerManual, seed, waiting, nil, false)
 }
 
 // WithAccountIMAPSlot serializes work for one account and includes it in the
@@ -284,29 +539,26 @@ func (m *Manager) syncAccountLocked(
 	trigger domain.MailboxSyncTrigger,
 	flow syncFlowSnapshot,
 ) (syncErr error) {
-	defer func() { m.observePacingFailure(ctx, accountID, syncErr) }()
+	isHandoffError := func(err error) bool {
+		var fbNative *fallbackToNativeGatewayError
+		var fbShared *fallbackToSharedWebMailError
+		return errors.As(err, &fbNative) || errors.As(err, &fbShared)
+	}
+	defer func() {
+		if !isHandoffError(syncErr) {
+			m.observePacingFailure(ctx, accountID, syncErr)
+		}
+	}()
 	manual := trigger == domain.MailboxSyncTriggerManual && netproxy.ManualEgress(ctx)
 	if manual {
 		defer func() {
 			if syncErr != nil {
 				return
 			}
-			if resetter, ok := m.repo.(interface {
-				ResetAccountSelfHeal(context.Context, int64, string, time.Time) error
-			}); ok {
-				if resetErr := resetter.ResetAccountSelfHeal(ctx, accountID, "manual_sync_succeeded", time.Now().UTC()); resetErr != nil {
-					slog.WarnContext(ctx, "manual_sync_self_heal_reset_failed",
-						slog.Int64("account_id", accountID),
-						slog.String("error", resetErr.Error()))
-				}
-			}
+			m.resetManualSelfHeal(ctx, accountID)
 		}()
 	} else if err := m.allowSelfHealSync(ctx, accountID); err != nil {
 		return err
-	}
-	// The automatic round drains before filtering or deduplicating receivers.
-	if trigger != domain.MailboxSyncTriggerAutomatic {
-		m.drainBeforeReceiveLocked(ctx, accountID)
 	}
 	if repository, ok := m.repo.(sharedReceiverRepository); ok {
 		account, err := m.repo.GetAccount(ctx, accountID)
@@ -323,6 +575,9 @@ func (m *Manager) syncAccountLocked(
 					m.evictMailConnection(accountID)
 					return store.ErrAccountDisabled
 				}
+				if receiver.ReceiverType == domain.ReceiveModeWebmail {
+					return &fallbackToSharedWebMailError{account: account, receiver: receiver, manual: manual}
+				}
 				return m.syncSharedReceiverForTarget(withNativeRoute(ctx, m.repo, m.cipher, account, &receiver), account, receiver, manual)
 			}
 		}
@@ -332,14 +587,14 @@ func (m *Manager) syncAccountLocked(
 		return err
 	}
 	if transport == "webmail" {
-		if m.isValidSelfHealProbe(ctx, accountID) {
-			return m.syncWebMailSelfHealProbeLocked(ctx, accountID)
-		}
 		return ErrSyncDeferred
 	}
 	failedOperation := "check_context"
 	sensitiveValues := make([]string, 0, 4)
 	defer func() {
+		if isHandoffError(syncErr) {
+			return
+		}
 		if errors.Is(syncErr, ErrSyncDeferred) {
 			m.logSyncDeferred(ctx, accountID, trigger, flow, failedOperation)
 			return
@@ -366,7 +621,7 @@ func (m *Manager) syncAccountLocked(
 		m.evictMailConnection(accountID)
 		return store.ErrAccountDisabled
 	}
-	if !m.selfHealManaged() && domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
+	if !manual && !m.isValidSelfHealProbe(ctx, accountID) && domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
 		return domain.ErrIMAPAuthenticationPaused
 	}
 	m.logSyncFlow(
@@ -382,7 +637,7 @@ func (m *Manager) syncAccountLocked(
 	failures.account = &account
 	defer failures.close()
 	defer func() {
-		if syncErr != nil && !errors.Is(syncErr, ErrSyncPending) && !errors.Is(syncErr, ErrSyncDeferred) &&
+		if syncErr != nil && !isHandoffError(syncErr) && !errors.Is(syncErr, ErrSyncPending) && !errors.Is(syncErr, ErrSyncDeferred) &&
 			!retryWindowInterrupted(ctx, syncErr) {
 			failures.record(syncErr)
 		}
@@ -397,7 +652,7 @@ func (m *Manager) syncAccountLocked(
 		sensitiveValues = append(sensitiveValues, alias.Address)
 	}
 	if m.NativeMailFallback(ctx, account) {
-		return m.syncNativeGatewayAccount(ctx, account, enabled)
+		return &fallbackToNativeGatewayError{account: account, aliases: enabled}
 	}
 	failedOperation = "load_legacy_snapshot_positions"
 	snapshotPositions, err := m.repo.ListMailboxSnapshotPositions(ctx, accountID)
@@ -464,7 +719,7 @@ func (m *Manager) syncAccountLocked(
 	password = ""
 	if err != nil {
 		if m.useNativeMailFallback(fetchCtx, account, err) {
-			return m.syncNativeGatewayAccount(fetchCtx, account, enabled)
+			return &fallbackToNativeGatewayError{account: account, aliases: enabled}
 		}
 		wrapped := fmt.Errorf("fetch IMAP mailbox increment: %w", err)
 		if isTransientIMAPTransportError(err) {

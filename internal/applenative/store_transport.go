@@ -57,6 +57,17 @@ func validStoreHTTPURL(u *url.URL) bool {
 	if host == "speedysub.itunes.apple.com" {
 		return strings.HasPrefix(u.Path, "/subscription/")
 	}
+	if host == "finance-app.itunes.apple.com" {
+		if strings.Contains(u.Path, "..") || strings.Contains(u.Path, `\`) {
+			return false
+		}
+		return u.Path == "/redeem" ||
+			strings.HasPrefix(u.Path, "/redeem/") ||
+			strings.HasPrefix(u.Path, "/WebObjects/MZFinance.woa/wa/") ||
+			u.Path == "/WebObjects/MZFinance.woa/DirectAction/termsPage" ||
+			strings.HasPrefix(u.Path, "/account/") ||
+			u.Path == "/bag.xml"
+	}
 	return storeBuyHost(host) && (strings.HasPrefix(u.Path, "/WebObjects/MZFinance.woa/wa/") || u.Path == "/WebObjects/MZFinance.woa/DirectAction/termsPage")
 }
 
@@ -83,16 +94,67 @@ func validStoreAuthURL(raw string) bool {
 	return (host == "auth.itunes.apple.com" || storeBuyHost(host)) && storeAuthPath(u.Path, host == "auth.itunes.apple.com")
 }
 
+// StoreHTTPTransportOptions configures optional double-hop proxy and session
+// keying metadata forwarded to the sidecar /v1/store/http endpoint.
+type StoreHTTPTransportOptions struct {
+	ProxyURL         string
+	UpstreamProxyURL string
+	AccountKey       string
+	DirectEgress     bool
+	Timeout          time.Duration
+}
+
 type storeSidecarTransport struct {
-	client   *DeviceSidecarClient
-	proxyURL string
-	timeout  time.Duration
+	client           *DeviceSidecarClient
+	proxyURL         string
+	upstreamProxyURL string
+	accountKey       string
+	directEgress     bool
+	timeout          time.Duration
 }
 
 // StoreHTTPTransport forwards finalized bytes; the sidecar never chooses a bag
 // endpoint, rewrites a plist, or follows redirects on behalf of the Go client.
 func (c *DeviceSidecarClient) StoreHTTPTransport(proxyURL string, timeout time.Duration) http.RoundTripper {
-	return &storeSidecarTransport{client: c, proxyURL: proxyURL, timeout: timeout}
+	return c.StoreHTTPTransportWithOptions(StoreHTTPTransportOptions{
+		ProxyURL: proxyURL,
+		Timeout:  timeout,
+	})
+}
+
+// StoreHTTPTransportWithOptions constructs a sidecar Store HTTP transport with
+// explicit double-hop proxy and per-account session key passthrough.
+func (c *DeviceSidecarClient) StoreHTTPTransportWithOptions(opts StoreHTTPTransportOptions) http.RoundTripper {
+	upstreamProxyURL := strings.TrimSpace(opts.UpstreamProxyURL)
+	if upstreamProxyURL == "" && !opts.DirectEgress && c != nil && c.deviceOptions != nil {
+		upstreamProxyURL = strings.TrimSpace(c.deviceOptions.UpstreamProxyURL)
+	}
+	return &storeSidecarTransport{
+		client:           c,
+		proxyURL:         strings.TrimSpace(opts.ProxyURL),
+		upstreamProxyURL: upstreamProxyURL,
+		accountKey:       strings.TrimSpace(opts.AccountKey),
+		directEgress:     opts.DirectEgress,
+		timeout:          opts.Timeout,
+	}
+}
+
+func (t *storeSidecarTransport) WithUpstreamProxyURL(upstreamProxyURL string) http.RoundTripper {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	cp.upstreamProxyURL = strings.TrimSpace(upstreamProxyURL)
+	return &cp
+}
+
+func (t *storeSidecarTransport) WithAccountKey(accountKey string) http.RoundTripper {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	cp.accountKey = strings.TrimSpace(accountKey)
+	return &cp
 }
 
 const (
@@ -151,14 +213,17 @@ func (t *storeSidecarTransport) RoundTrip(req *http.Request) (*http.Response, er
 		defer cancel()
 	}
 	input := struct {
-		Method    string      `json:"method"`
-		URL       string      `json:"url"`
-		Headers   http.Header `json:"headers"`
-		Body      string      `json:"body_b64"`
-		ProxyURL  string      `json:"proxy_url"`
-		TimeoutMS int64       `json:"timeout_ms"`
-	}{req.Method, req.URL.String(), req.Header.Clone(), base64.StdEncoding.EncodeToString(body), t.proxyURL, wireTimeoutMS}
-	defer func() { input.Body, input.ProxyURL = "", "" }()
+		Method           string      `json:"method"`
+		URL              string      `json:"url"`
+		Headers          http.Header `json:"headers"`
+		Body             string      `json:"body_b64"`
+		ProxyURL         string      `json:"proxy_url"`
+		UpstreamProxyURL string      `json:"upstream_proxy_url,omitempty"`
+		AccountKey       string      `json:"account_key,omitempty"`
+		DirectEgress     bool        `json:"direct_egress,omitempty"`
+		TimeoutMS        int64       `json:"timeout_ms"`
+	}{req.Method, req.URL.String(), req.Header.Clone(), base64.StdEncoding.EncodeToString(body), t.proxyURL, t.upstreamProxyURL, t.accountKey, t.directEgress, wireTimeoutMS}
+	defer func() { input.Body, input.ProxyURL, input.UpstreamProxyURL = "", "", "" }()
 	var output struct {
 		Status  int         `json:"status"`
 		Proto   string      `json:"proto"`

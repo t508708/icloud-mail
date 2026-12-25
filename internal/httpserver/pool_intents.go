@@ -12,18 +12,37 @@ import (
 )
 
 func (s *Server) mutatePoolIntent(c *gin.Context, operation func() error) bool {
+	var finishDrains []func()
+	releaseDrains := func() {
+		for i := len(finishDrains) - 1; i >= 0; i-- {
+			finishDrains[i]()
+		}
+		finishDrains = nil
+	}
+	defer releaseDrains()
+	drainedScopes := make(map[string]struct{})
 	for attempt := 0; attempt < 3; attempt++ {
 		err := operation()
 		if err == nil {
+			releaseDrains()
 			return true
 		}
 		var busy *store.PoolAliasPublishBusyError
-		if errors.As(err, &busy) && attempt < 2 {
-			finish, ok := s.drainCredentialPublicationScopes(c, false, "alias:"+strconv.FormatInt(busy.AliasID, 10))
+		if errors.As(err, &busy) && busy.AliasID > 0 && attempt < 2 {
+			scope := "alias:" + strconv.FormatInt(busy.AliasID, 10)
+			if _, already := drainedScopes[scope]; already {
+				if waitErr := s.store.WaitPublicationDrain(c.Request.Context(), scope); waitErr != nil {
+					s.poolError(c, waitErr)
+					return false
+				}
+				continue
+			}
+			finish, ok := s.drainCredentialPublicationScopes(c, false, scope)
 			if !ok {
 				return false
 			}
-			defer finish()
+			drainedScopes[scope] = struct{}{}
+			finishDrains = append(finishDrains, finish)
 			continue
 		}
 		s.poolError(c, err)

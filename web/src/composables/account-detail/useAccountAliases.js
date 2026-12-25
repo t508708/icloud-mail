@@ -498,28 +498,30 @@ export function useAccountAliases({
       const res = await adminApi.revealAliasCredentials(alias.id, auth.state.csrfToken);
       revealedRaw = res?.alias || res || null;
     } else {
-      try {
-        const data = await apiRequest(`/aliases/${encodeURIComponent(alias.id)}/reveal`, {
-          method: "POST",
-          body: {},
-          csrfToken: auth.state.csrfToken,
-        });
-        revealedRaw = data?.alias || data || null;
-      } catch (err) {
-        if (err?.status === 404 || err?.status === 405) {
-          const fallback = await apiRequest(`/aliases/${encodeURIComponent(alias.id)}`);
-          revealedRaw = fallback?.alias || fallback || null;
-        } else {
-          throw err;
-        }
-      }
+      const data = await apiRequest(`/aliases/${encodeURIComponent(alias.id)}/reveal`, {
+        method: "POST",
+        body: {},
+        csrfToken: auth.state.csrfToken,
+      });
+      revealedRaw = data?.alias || data || null;
     }
     if (!revealedRaw) return alias;
     const normalized =
       typeof adminApi.normalizeAlias === "function"
         ? adminApi.normalizeAlias(revealedRaw)
         : revealedRaw;
-    const merged = { ...alias, ...normalized };
+    const merged = {
+      ...alias,
+      ...normalized,
+      apiKey: normalized.apiKey || alias.apiKey || "",
+      imapPassword: normalized.imapPassword || alias.imapPassword || "",
+      clientId: normalized.clientId || alias.clientId || "",
+      refreshToken: normalized.refreshToken || alias.refreshToken || "",
+      otpUrlPath: normalized.otpUrlPath || alias.otpUrlPath || "",
+      inboxSharePath: normalized.inboxSharePath || alias.inboxSharePath || "",
+      directLinkPath: normalized.directLinkPath || alias.directLinkPath || "",
+      legacyDirectLinkPath: normalized.legacyDirectLinkPath || alias.legacyDirectLinkPath || "",
+    };
     if (isCurrentAccount(accountId)) replaceAlias(merged);
     return merged;
   }

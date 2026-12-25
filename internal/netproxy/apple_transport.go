@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/andybalholm/brotli"
@@ -33,16 +34,16 @@ const (
 	// Apple endpoints. Defaults to AppleTLSProfileSafari.
 	EnvAppleTLSProfile = "ICLOUD_API_APPLE_TLS_PROFILE"
 
-	appleDefaultAcceptEncoding     = "gzip, deflate, br"
-	appleDefaultHandshakeTimeout   = 20 * time.Second
-	appleDefaultIdleConnTimeout    = 45 * time.Second
-	appleDefaultReadIdleTimeout    = 30 * time.Second
-	appleDefaultPingTimeout        = 10 * time.Second
-	appleDefaultWriteByteTimeout   = 30 * time.Second
-	appleSafariH2MaxReadFrameSize  = 16384
-	appleSafariH2HeaderTableSize   = 4096
-	appleDefaultDialTimeout        = 30 * time.Second
-	appleDefaultDialKeepAlive      = 30 * time.Second
+	appleDefaultAcceptEncoding    = "gzip, deflate, br"
+	appleDefaultHandshakeTimeout  = 20 * time.Second
+	appleDefaultIdleConnTimeout   = 45 * time.Second
+	appleDefaultReadIdleTimeout   = 30 * time.Second
+	appleDefaultPingTimeout       = 10 * time.Second
+	appleDefaultWriteByteTimeout  = 30 * time.Second
+	appleSafariH2MaxReadFrameSize = 16384
+	appleSafariH2HeaderTableSize  = 4096
+	appleDefaultDialTimeout       = 30 * time.Second
+	appleDefaultDialKeepAlive     = 30 * time.Second
 )
 
 // AppleTLSProfile identifies which TLS fingerprint profile is active for
@@ -80,48 +81,67 @@ func EffectiveAppleTLSProfile() AppleTLSProfile {
 }
 
 var exactSensitiveAppleHosts = map[string]struct{}{
-	"gsa.apple.com":           {},
-	"gsa-cn.apple.com":        {},
-	"gsas.apple.com":          {},
-	"idmsa.apple.com":         {},
-	"appleid.apple.com":       {},
-	"appleid.apple.com.cn":    {},
-	"account.apple.com":       {},
-	"account.apple.com.cn":    {},
-	"www.apple.com":           {},
-	"iforgot.apple.com":       {},
-	"id.apple.com":            {},
-	"static.ess.apple.com":    {},
-	"init.ess.apple.com":      {},
-	"identity.ess.apple.com":  {},
-	"swcdn.apple.com":         {},
-	"s.mzstatic.com":          {},
-	"albert.apple.com":        {},
-	"setup.icloud.com":        {},
-	"setup.icloud.com.cn":     {},
-	"buy.itunes.apple.com":    {},
-	"itunes.apple.com":        {},
+	"gsa.apple.com":                {},
+	"gsa.apple.com.cn":             {},
+	"gsa-cn.apple.com":             {},
+	"gsas.apple.com":               {},
+	"gsas.apple.com.cn":            {},
+	"idmsa.apple.com":              {},
+	"idmsa.apple.com.cn":           {},
+	"appleid.apple.com":            {},
+	"appleid.apple.com.cn":         {},
+	"account.apple.com":            {},
+	"account.apple.com.cn":         {},
+	"www.apple.com":                {},
+	"www.apple.com.cn":             {},
+	"iforgot.apple.com":            {},
+	"iforgot.apple.com.cn":         {},
+	"id.apple.com":                 {},
+	"id.apple.com.cn":              {},
+	"static.ess.apple.com":         {},
+	"init.ess.apple.com":           {},
+	"identity.ess.apple.com":       {},
+	"swcdn.apple.com":              {},
+	"s.mzstatic.com":               {},
+	"albert.apple.com":             {},
+	"albert.apple.com.cn":          {},
+	"setup.icloud.com":             {},
+	"setup.icloud.com.cn":          {},
+	"mail.icloud.com":              {},
+	"mail.icloud.com.cn":           {},
+	"buy.itunes.apple.com":         {},
+	"itunes.apple.com":             {},
+	"finance-app.itunes.apple.com": {},
 }
 
 var sensitiveICloudSubdomainKeywords = map[string]struct{}{
-	"buy":          {},
-	"setup":        {},
-	"auth":         {},
-	"gsa":          {},
-	"acsegateway":  {},
-	"www":          {},
-	"www-mail":     {},
-	"mailws":       {},
-	"maildomainws": {},
-	"mccgateway":   {},
-	"quota":        {},
-	"family":       {},
-	"fresno":       {},
-	"gateway":      {},
-	"caldav":       {},
-	"contacts":     {},
-	"fmip":         {},
-	"fmf":          {},
+	"buy":             {},
+	"setup":           {},
+	"auth":            {},
+	"gsa":             {},
+	"acsegateway":     {},
+	"www":             {},
+	"www-mail":        {},
+	"mail":            {},
+	"mailws":          {},
+	"maildomainws":    {},
+	"mccgateway":      {},
+	"quota":           {},
+	"family":          {},
+	"fresno":          {},
+	"gateway":         {},
+	"caldav":          {},
+	"contacts":        {},
+	"fmip":            {},
+	"fmf":             {},
+	"ckdatabasews":    {},
+	"ckdevice":        {},
+	"docws":           {},
+	"pushws":          {},
+	"keyvalueservice": {},
+	"sharedstreams":   {},
+	"ubiquityws":      {},
+	"ws":              {},
 }
 
 var sensitiveITunesSubdomainKeywords = map[string]struct{}{
@@ -136,6 +156,16 @@ var sensitiveITunesSubdomainKeywords = map[string]struct{}{
 	"play":        {},
 	"mzfinance":   {},
 	"bag":         {},
+	"finance-app": {},
+	"amp-api":     {},
+}
+
+var wildcardSensitiveAppleSuffixes = []string{
+	".ess.apple.com",
+	".ips.apple.com",
+	".apple-cloudkit.com",
+	".icloud-content.com",
+	".icloud-content.com.cn",
 }
 
 // IsSensitiveAppleHost reports whether host (optionally with port and in any
@@ -150,21 +180,53 @@ func IsSensitiveAppleHost(host string) bool {
 		return true
 	}
 
+	for _, suffix := range wildcardSensitiveAppleSuffixes {
+		if strings.HasSuffix(h, suffix) {
+			sub := strings.TrimSuffix(h, suffix)
+			return isValidMultiLevelSubdomain(sub)
+		}
+	}
+
 	for _, suffix := range []string{".icloud.com", ".icloud.com.cn"} {
 		if strings.HasSuffix(h, suffix) {
 			sub := strings.TrimSuffix(h, suffix)
-			if sub == "" || strings.Contains(sub, ".") {
-				return false
-			}
-			return isSensitiveAppleSubdomainLabel(sub, sensitiveICloudSubdomainKeywords)
+			return isSensitiveAppleSubdomainPath(sub, sensitiveICloudSubdomainKeywords)
 		}
 	}
 	if strings.HasSuffix(h, ".itunes.apple.com") {
 		sub := strings.TrimSuffix(h, ".itunes.apple.com")
-		if sub == "" || strings.Contains(sub, ".") {
+		return isSensitiveAppleSubdomainPath(sub, sensitiveITunesSubdomainKeywords)
+	}
+	return false
+}
+
+func isValidMultiLevelSubdomain(sub string) bool {
+	if sub == "" || strings.HasPrefix(sub, ".") || strings.HasSuffix(sub, ".") || strings.Contains(sub, "..") {
+		return false
+	}
+	for _, label := range strings.Split(sub, ".") {
+		if label == "" || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}
-		return isSensitiveAppleSubdomainLabel(sub, sensitiveITunesSubdomainKeywords)
+	}
+	return true
+}
+
+func isSensitiveAppleSubdomainPath(sub string, keywords map[string]struct{}) bool {
+	if !isValidMultiLevelSubdomain(sub) {
+		return false
+	}
+	if !strings.Contains(sub, ".") {
+		return isSensitiveAppleSubdomainLabel(sub, keywords)
+	}
+	labels := strings.Split(sub, ".")
+	// Match multi-level iCloud/CloudKit/iTunes subdomains where the partition or
+	// service label (e.g. a.p12-setup.icloud.com, ws.p12-ckdatabasews.icloud.com)
+	// belongs to a sensitive Apple service.
+	for _, label := range labels {
+		if isSensitiveAppleSubdomainLabel(label, keywords) {
+			return true
+		}
 	}
 	return false
 }
@@ -270,6 +332,27 @@ func guardedDirectDialContext(ctx context.Context, network, addr string) (net.Co
 		Timeout:   appleDefaultDialTimeout,
 		KeepAlive: appleDefaultDialKeepAlive,
 		Control:   guardControl(DefaultPolicy(), nil),
+	}
+	return d.DialContext(ctx, network, addr)
+}
+
+// GuardedDirectDialContext dials a direct TCP connection constrained by the
+// process-wide proxy network policy (blocking loopback/link-local/metadata by
+// default, plus private ranges in strict mode unless allow-listed).
+func GuardedDirectDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return guardedDirectDialContext(ctx, network, addr)
+}
+
+// GuardedPublicDialContext dials a direct TCP connection with strict private
+// range blocking enabled (blocking loopback, link-local, metadata, RFC 1918,
+// ULA, CGNAT, and reserved ranges unless explicitly allow-listed in DefaultPolicy).
+func GuardedPublicDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	policy := DefaultPolicy()
+	policy.BlockPrivate = true
+	d := net.Dialer{
+		Timeout:   appleDefaultDialTimeout,
+		KeepAlive: appleDefaultDialKeepAlive,
+		Control:   guardControl(policy, nil),
 	}
 	return d.DialContext(ctx, network, addr)
 }
@@ -473,7 +556,7 @@ func (rt *appleRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 		return nil, err
 	}
 
-	decompressAppleResponse(resp, outReq.Method, addedAcceptEncoding, disableCompression)
+	decompressAppleResponseForRequest(resp, origReq, addedAcceptEncoding, disableCompression)
 	return resp, nil
 }
 
@@ -493,30 +576,24 @@ func (rt *appleRoundTripper) CloseIdleConnections() {
 	var toClose []*http2.ClientConn
 	rt.mu.Lock()
 	for addr, list := range rt.h2Conns {
-		kept := list[:0]
 		for _, cc := range list {
 			st := cc.State()
 			if st.Closed || st.Closing {
 				continue
 			}
+			// Mark every pooled connection as non-reusable so in-flight connections
+			// can finish their current streams without accepting new requests after
+			// proxy/account eviction.
+			cc.SetDoNotReuse()
 			if st.StreamsActive == 0 && st.StreamsReserved == 0 && st.StreamsPending == 0 {
-				cc.SetDoNotReuse()
 				toClose = append(toClose, cc)
-				continue
 			}
-			kept = append(kept, cc)
 		}
-		if len(kept) == 0 {
-			delete(rt.h2Conns, addr)
-			delete(rt.protoCache, addr)
-		} else {
-			rt.h2Conns[addr] = kept
-		}
+		delete(rt.h2Conns, addr)
+		delete(rt.protoCache, addr)
 	}
-	for addr, proto := range rt.protoCache {
-		if proto == appleProtoH1 || len(rt.h2Conns[addr]) == 0 {
-			delete(rt.protoCache, addr)
-		}
+	for addr := range rt.protoCache {
+		delete(rt.protoCache, addr)
 	}
 	rt.mu.Unlock()
 
@@ -844,15 +921,11 @@ func (rt *appleRoundTripper) dialUTLS(ctx context.Context, req *http.Request, ne
 
 	utlsCfg := rt.buildUTLSConfig(serverName, forceHTTP1ALPN)
 
-	spec, specErr := utls.UTLSIdToSpec(utls.HelloSafari_Auto)
+	spec, specErr := buildSafariClientHelloSpec(utlsCfg.NextProtos, utlsCfg.MinVersion, utlsCfg.MaxVersion)
 	if specErr != nil {
 		_ = rawConn.Close()
 		return nil, &utlsHandshakeError{err: specErr}
 	}
-	if forceHTTP1ALPN {
-		applySafariALPN(&spec, []string{"http/1.1"})
-	}
-	applySafariTLSBounds(&spec, utlsCfg.MinVersion, utlsCfg.MaxVersion)
 	uconn := utls.UClient(rawConn, utlsCfg, utls.HelloCustom)
 	if applyErr := uconn.ApplyPreset(&spec); applyErr != nil {
 		_ = rawConn.Close()
@@ -868,9 +941,43 @@ func (rt *appleRoundTripper) dialUTLS(ctx context.Context, req *http.Request, ne
 
 	if err := uconn.HandshakeContext(handshakeCtx); err != nil {
 		_ = rawConn.Close()
+		if isUTLSNetworkTransportError(err) {
+			return nil, err
+		}
 		return nil, &utlsHandshakeError{err: err}
 	}
 	return uconn, nil
+}
+
+// isUTLSNetworkTransportError identifies transient network/proxy disconnect or
+// timeout errors during a uTLS handshake. These must never trigger a silent
+// downgrade from Safari uTLS to Go stdlib TLS mid-session.
+func isUTLSNetworkTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ETIMEDOUT) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		// crypto/tls and utls wrap remote TLS alerts (e.g. handshake_failure)
+		// in *net.OpError{Op: "remote error"}. Those are genuine TLS protocol
+		// rejections, not transient network/proxy drops.
+		if opErr.Op != "remote error" {
+			return true
+		}
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return false
 }
 
 func (rt *appleRoundTripper) resolveServerName(targetHost string) string {
@@ -939,9 +1046,10 @@ func shouldFallbackToBase(err error) bool {
 	if !errors.As(err, &hsErr) && !errors.As(err, &h2Err) {
 		return false
 	}
-	// Never treat caller cancellation, proxy/policy rejection, or certificate
-	// chain verification failure as a uTLS compatibility fallback trigger.
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	// Never treat caller cancellation, transient network/proxy drops,
+	// proxy/policy rejection, or certificate chain verification failure as a
+	// uTLS compatibility fallback trigger.
+	if isUTLSNetworkTransportError(err) {
 		return false
 	}
 	if errors.Is(err, ErrBlockedAddress) || errors.Is(err, ErrAuthentication) {
@@ -1074,7 +1182,23 @@ func prepareAppleRequest(req *http.Request, disableCompression bool) (*http.Requ
 }
 
 func decompressAppleResponse(resp *http.Response, method string, addedAcceptEncoding, disableCompression bool) {
-	if resp == nil || resp.Body == nil || disableCompression {
+	decompressAppleResponseWithFlags(resp, method, addedAcceptEncoding, true, false, disableCompression)
+}
+
+func decompressAppleResponseForRequest(resp *http.Response, origReq *http.Request, addedAcceptEncoding, disableCompression bool) {
+	method := ""
+	hasRange := false
+	explicitBR := false
+	if origReq != nil {
+		method = origReq.Method
+		hasRange = origReq.Header.Get("Range") != ""
+		explicitBR = requestExplicitlyAcceptsToken(origReq, "br")
+	}
+	decompressAppleResponseWithFlags(resp, method, addedAcceptEncoding, addedAcceptEncoding || explicitBR, hasRange, disableCompression)
+}
+
+func decompressAppleResponseWithFlags(resp *http.Response, method string, addedAcceptEncoding, allowBrotli, hasRange, disableCompression bool) {
+	if resp == nil || resp.Body == nil || disableCompression || hasRange {
 		return
 	}
 	if method == http.MethodHead ||
@@ -1086,11 +1210,13 @@ func decompressAppleResponse(resp *http.Response, method string, addedAcceptEnco
 	encoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
 	switch encoding {
 	case "br":
-		resp.Body = &brotliReadCloser{
-			reader: brotli.NewReader(resp.Body),
-			closer: resp.Body,
+		if allowBrotli {
+			resp.Body = &brotliReadCloser{
+				reader: brotli.NewReader(resp.Body),
+				closer: resp.Body,
+			}
+			clearEncodingHeaders(resp)
 		}
-		clearEncodingHeaders(resp)
 	case "gzip", "x-gzip":
 		if addedAcceptEncoding {
 			resp.Body = &lazyGzipReadCloser{body: resp.Body}
@@ -1102,6 +1228,25 @@ func decompressAppleResponse(resp *http.Response, method string, addedAcceptEnco
 			clearEncodingHeaders(resp)
 		}
 	}
+}
+
+func requestExplicitlyAcceptsToken(req *http.Request, token string) bool {
+	if req == nil {
+		return false
+	}
+	for _, raw := range req.Header.Values("Accept-Encoding") {
+		for _, item := range strings.Split(raw, ",") {
+			name, params, _ := strings.Cut(item, ";")
+			if strings.EqualFold(strings.TrimSpace(name), token) {
+				if strings.Contains(strings.ToLower(strings.ReplaceAll(params, " ", "")), "q=0") &&
+					!strings.Contains(strings.ToLower(strings.ReplaceAll(params, " ", "")), "q=0.") {
+					return false
+				}
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func clearEncodingHeaders(resp *http.Response) {

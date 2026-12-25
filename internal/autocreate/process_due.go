@@ -69,9 +69,13 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 		return
 	}
 	if stopped, err := m.repo.StopAliasCreationIfFull(ctx, schedule.AccountID, now); err != nil {
+		if ctx.Err() == nil {
+			m.recordPrecheckBackoff(schedule.AccountID, m.now())
+		}
 		m.logAutomaticScheduleError(ctx, schedule.AccountID, "stop_full_schedule", domain.AliasCreationPhaseCheckingCapacity, expected, err)
 		return
 	} else if stopped {
+		m.clearPrecheckBackoff(schedule.AccountID)
 		return
 	}
 	guardErr := error(nil)
@@ -103,16 +107,23 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 			if ctx.Err() != nil {
 				m.logAutomaticScheduleCancellation(ctx, schedule.AccountID, expected, now)
 			} else {
+				m.recordPrecheckBackoff(schedule.AccountID, m.now())
 				m.logAutomaticScheduleError(ctx, schedule.AccountID, "reschedule_guarded_schedule", domain.AliasCreationPhasePreparing, expected, planErr)
 			}
 		} else {
+			m.clearPrecheckBackoff(schedule.AccountID)
 			m.logAutomaticScheduleError(ctx, schedule.AccountID, "creation_guard_blocked", domain.AliasCreationPhasePreparing, expected, guardErr)
 		}
 		return
 	}
 	if deferred, err := m.deferForPacing(ctx, schedule, now); deferred {
 		if err != nil {
+			if ctx.Err() == nil {
+				m.recordPrecheckBackoff(schedule.AccountID, m.now())
+			}
 			m.logAutomaticScheduleError(ctx, schedule.AccountID, "read_account_pacing", domain.AliasCreationPhasePreparing, expected, err)
+		} else {
+			m.clearPrecheckBackoff(schedule.AccountID)
 		}
 		return
 	}
@@ -121,14 +132,20 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 			if ctx.Err() != nil {
 				m.logAutomaticScheduleCancellation(ctx, schedule.AccountID, expected, now)
 			} else {
+				m.recordPrecheckBackoff(schedule.AccountID, m.now())
 				m.logAutomaticScheduleError(ctx, schedule.AccountID, "reschedule_warmup_schedule", domain.AliasCreationPhasePreparing, expected, err)
 			}
+		} else {
+			m.clearPrecheckBackoff(schedule.AccountID)
 		}
 		return
 	}
 	if now.Sub(expected) > m.overdueGrace {
 		planned, err := m.newPlan(now)
 		if err != nil {
+			if ctx.Err() == nil {
+				m.recordPrecheckBackoff(schedule.AccountID, m.now())
+			}
 			m.logAutomaticScheduleError(ctx, schedule.AccountID, "build_overdue_schedule", domain.AliasCreationPhasePreparing, expected, err)
 			return
 		}
@@ -136,8 +153,11 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 			if ctx.Err() != nil {
 				m.logAutomaticScheduleCancellation(ctx, schedule.AccountID, expected, now)
 			} else {
+				m.recordPrecheckBackoff(schedule.AccountID, m.now())
 				m.logAutomaticScheduleError(ctx, schedule.AccountID, "reschedule_overdue_schedule", domain.AliasCreationPhasePreparing, expected, err)
 			}
+		} else {
+			m.clearPrecheckBackoff(schedule.AccountID)
 		}
 		return
 	}
@@ -147,6 +167,9 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 		if now.Before(earliest) {
 			planned, err := m.shiftCurrentPlan(schedule, expected, earliest)
 			if err != nil {
+				if ctx.Err() == nil {
+					m.recordPrecheckBackoff(schedule.AccountID, m.now())
+				}
 				m.logAutomaticScheduleError(ctx, schedule.AccountID, "build_minimum_interval_schedule", domain.AliasCreationPhasePreparing, expected, err)
 				return
 			}
@@ -154,8 +177,11 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 				if ctx.Err() != nil {
 					m.logAutomaticScheduleCancellation(ctx, schedule.AccountID, expected, now)
 				} else {
+					m.recordPrecheckBackoff(schedule.AccountID, m.now())
 					m.logAutomaticScheduleError(ctx, schedule.AccountID, "reschedule_minimum_interval", domain.AliasCreationPhasePreparing, expected, err)
 				}
+			} else {
+				m.clearPrecheckBackoff(schedule.AccountID)
 			}
 			return
 		}
@@ -166,6 +192,9 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 	}); ok {
 		allowed, err := gate.PoolCreationAllowed(ctx, schedule.AccountID)
 		if err != nil {
+			if ctx.Err() == nil {
+				m.recordPrecheckBackoff(schedule.AccountID, m.now())
+			}
 			m.logAutomaticScheduleError(ctx, schedule.AccountID, "check_pool_inventory", domain.AliasCreationPhasePreparing, expected, err)
 			return
 		}
@@ -175,7 +204,12 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 				_, err = m.repo.RescheduleAliasCreation(ctx, schedule.AccountID, expected, planned, now)
 			}
 			if err != nil {
+				if ctx.Err() == nil {
+					m.recordPrecheckBackoff(schedule.AccountID, m.now())
+				}
 				m.logAutomaticScheduleError(ctx, schedule.AccountID, "reschedule_pool_inventory", domain.AliasCreationPhasePreparing, expected, err)
+			} else {
+				m.clearPrecheckBackoff(schedule.AccountID)
 			}
 			return
 		}
@@ -185,6 +219,9 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 		var err error
 		channels, err = m.channelAvailability(ctx, schedule.AccountID)
 		if err != nil {
+			if ctx.Err() == nil {
+				m.recordPrecheckBackoff(schedule.AccountID, m.now())
+			}
 			m.logAutomaticScheduleError(ctx, schedule.AccountID, "read_creation_channels", domain.AliasCreationPhasePreparing, expected, err)
 			return
 		}
@@ -193,6 +230,9 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 	claimAt := now
 	planned, err := m.planAfterClaim(ctx, schedule, expected, claimAt)
 	if err != nil {
+		if ctx.Err() == nil {
+			m.recordPrecheckBackoff(schedule.AccountID, m.now())
+		}
 		m.logAutomaticScheduleError(ctx, schedule.AccountID, "build_next_schedule", domain.AliasCreationPhasePreparing, expected, err)
 		return
 	}
@@ -215,6 +255,9 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 	if !skipped && m.egressRoute != nil {
 		key, routeErr := m.egressRoute(ctx, schedule.AccountID)
 		if routeErr != nil {
+			if ctx.Err() == nil {
+				m.recordPrecheckBackoff(schedule.AccountID, m.now())
+			}
 			m.logAutomaticScheduleError(ctx, schedule.AccountID, "resolve_creation_egress", domain.AliasCreationPhasePreparing, expected, routeErr)
 			return
 		}
@@ -226,7 +269,12 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 				_, delayErr = m.repo.RescheduleAliasCreation(ctx, schedule.AccountID, expected, delayed, m.now())
 			}
 			if delayErr != nil {
+				if ctx.Err() == nil {
+					m.recordPrecheckBackoff(schedule.AccountID, m.now())
+				}
 				m.logAutomaticScheduleError(ctx, schedule.AccountID, "defer_creation_egress", domain.AliasCreationPhasePreparing, expected, delayErr)
+			} else {
+				m.clearPrecheckBackoff(schedule.AccountID)
 			}
 			return
 		}
@@ -239,6 +287,7 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 	}
 	if err != nil {
 		if ctx.Err() == nil {
+			m.recordPrecheckBackoff(schedule.AccountID, m.now())
 			m.logAutomaticScheduleError(ctx, schedule.AccountID, "claim_schedule_slot", domain.AliasCreationPhasePreparing, expected, err)
 		} else {
 			m.logAutomaticScheduleCancellation(ctx, schedule.AccountID, expected, claimAt)
@@ -248,6 +297,7 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 	if !claimed {
 		return
 	}
+	m.clearPrecheckBackoff(schedule.AccountID)
 	// Consume deadlines lacking a usable creation and confirmation channel,
 	// keeping operator opt-in and slot order.
 	if skipped {

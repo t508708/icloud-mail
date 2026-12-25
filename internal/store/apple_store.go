@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -102,11 +103,14 @@ func (s *Store) GetAppleStoreSession(ctx context.Context, accountID int64) (Appl
 	}
 	if fwEnc.Valid && fwEnc.String != "" {
 		session.FrameworkStateEnc = fwEnc.String
-		if s.rowCipher != nil {
-			if plain, decErr := s.decryptStoreFrameworkState(session.AccountID, session.AppleID, fwEnc.String); decErr == nil {
-				session.FrameworkState = plain
-			}
+		if s.rowCipher == nil {
+			return session, errors.New("row cipher required for store framework state")
 		}
+		plain, decErr := s.decryptStoreFrameworkState(session.AccountID, session.AppleID, fwEnc.String)
+		if decErr != nil {
+			return session, fmt.Errorf("decrypt store framework state: %w", decErr)
+		}
+		session.FrameworkState = plain
 	}
 	return session, nil
 }
@@ -131,6 +135,9 @@ func (s *Store) SaveAppleStoreSession(ctx context.Context, session AppleStoreSes
 		fwEnc = sql.NullString{String: session.FrameworkStateEnc, Valid: true}
 	}
 	return s.nativeWriteTx(ctx, session.AccountID, session.AppleID, &revision, func(tx *sql.Tx) error {
+		if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, fwEnc.String); err != nil {
+			return err
+		}
 		if session.ExpectedCiphertext != nil {
 			var current string
 			err := s.txQueryRowContext(ctx, tx, `SELECT encrypted_payload FROM apple_store_sessions WHERE account_id=?`, session.AccountID).Scan(&current)
@@ -155,7 +162,7 @@ func (s *Store) SaveAppleStoreSession(ctx context.Context, session AppleStoreSes
 			VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id) DO UPDATE SET
 			apple_id=excluded.apple_id,guid=excluded.guid,store_front=excluded.store_front,pod=excluded.pod,
 			currency=excluded.currency,status=excluded.status,encrypted_payload=excluded.encrypted_payload,
-			store_framework_state_enc=COALESCE(excluded.store_framework_state_enc,apple_store_sessions.store_framework_state_enc),
+			store_framework_state_enc=CASE WHEN excluded.apple_id<>apple_store_sessions.apple_id THEN excluded.store_framework_state_enc ELSE COALESCE(excluded.store_framework_state_enc,apple_store_sessions.store_framework_state_enc) END,
 			last_error_code='',last_error_message='',updated_at=excluded.updated_at`,
 			session.AccountID, session.AppleID, session.GUID, session.StoreFront, session.Pod, session.Currency,
 			session.Status, session.Ciphertext, fwEnc, timestamp(s.now()))
@@ -177,6 +184,9 @@ func (s *Store) SaveAppleStoreFrameworkState(ctx context.Context, accountID int6
 		fwEnc = sql.NullString{String: enc, Valid: true}
 	}
 	return s.nativeWriteTx(ctx, accountID, appleID, &revision, func(tx *sql.Tx) error {
+		if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, fwEnc.String); err != nil {
+			return err
+		}
 		res, err := s.txExecContext(ctx, tx, `UPDATE apple_store_sessions
 			SET store_framework_state_enc=? WHERE account_id=? AND apple_id=?`,
 			fwEnc, accountID, appleID)

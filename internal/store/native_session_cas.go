@@ -19,6 +19,9 @@ func (s *Store) CompareAndSwapNativeSessionForDevice(ctx context.Context, expect
 		return ErrNativeAccountChanged
 	}
 	return s.nativeWriteTx(ctx, row.AccountID, row.AppleID, &revision, func(tx *sql.Tx) error {
+		if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, row.SessionCiphertext); err != nil {
+			return err
+		}
 		if device != "" {
 			var current string
 			if err := s.txQueryRowContext(ctx, tx, `SELECT device_ciphertext FROM apple_native_devices WHERE account_id=?`, row.AccountID).Scan(&current); err != nil {

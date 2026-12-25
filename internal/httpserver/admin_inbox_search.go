@@ -16,7 +16,10 @@ import (
 	"icloud-api/internal/store"
 )
 
-const adminInboxMaxScan = 600
+const (
+	adminInboxMaxScan      = 600
+	adminInboxMaxScanBytes = 64 << 20
+)
 
 // The embedded preview keeps mailbox_uid/otp/content_bytes as compatibility
 // fields; uid/extracted_code/size_bytes are their list-facing counterparts.
@@ -145,10 +148,22 @@ func (s *Server) adminAPIInboxMessages(c *gin.Context) {
 	}
 	items := make([]adminInboxSearchItem, 0, len(rows))
 	matched := 0
+	scannedFiles, scannedBytes := 0, int64(0)
+	scannedCapped := false
 	for {
 		for _, row := range rows {
 			if err := c.Request.Context().Err(); err != nil {
 				return
+			}
+			if fallback {
+				if scannedFiles >= adminInboxMaxScan || scannedBytes > adminInboxMaxScanBytes-row.ContentBytes {
+					scannedCapped = true
+					break
+				}
+				scannedFiles++
+				if row.ContentBytes > 0 {
+					scannedBytes += row.ContentBytes
+				}
 			}
 			preview, err := s.previewFromArchivedMessageContext(c.Request.Context(), row.AliasAddress, row.ArchivedMailboxMessage, nil, false)
 			if err != nil {
@@ -178,6 +193,9 @@ func (s *Server) adminAPIInboxMessages(c *gin.Context) {
 				UID: preview.MailboxUID, ExtractedCode: preview.OTP, HTMLBody: preview.SafeHTML, HasAttachments: len(preview.Attachments) > 0, SizeBytes: preview.ContentBytes,
 				AliasID: row.AliasID, AliasAddress: row.AliasAddress, AliasLabel: row.AliasLabel, AccountID: row.AccountID, AccountEmail: row.AccountEmail})
 		}
+		if scannedCapped {
+			break
+		}
 		if fallback {
 			sortAdminInboxSearchItems(items, filter)
 			keep := offset + min(limit, math.MaxInt-offset)
@@ -203,7 +221,7 @@ func (s *Server) adminAPIInboxMessages(c *gin.Context) {
 		items = items[start : start+min(limit, len(items)-start)]
 	}
 	syncWarning, dataAsOf := s.inboxOnDemandFreshness(c.Request.Context(), ids, aliasAccountID)
-	writeAdminAPIData(c, http.StatusOK, gin.H{"items": items, "total": total, "limit": limit, "offset": offset, "scanned_capped": false, "sync_warning": syncWarning, "data_as_of": dataAsOf})
+	writeAdminAPIData(c, http.StatusOK, gin.H{"items": items, "total": total, "limit": limit, "offset": offset, "scanned_capped": scannedCapped, "sync_warning": syncWarning, "data_as_of": dataAsOf})
 }
 
 func sortAdminInboxSearchItems(items []adminInboxSearchItem, filter adminInboxFilter) {

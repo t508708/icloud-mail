@@ -532,8 +532,8 @@ func (c *DeviceSidecarClient) addDeviceOptions(payload map[string]any, identifie
 		payload["identity_version"] = c.deviceOptions.IdentityVersion
 		if len(c.deviceOptions.MACAddress) == 6 {
 			payload["mac_address_b64"] = base64.StdEncoding.EncodeToString(c.deviceOptions.MACAddress)
-		} else if c.deviceOptions.IdentityVersion >= 3 && len(identifier) == 16 {
-			payload["mac_address_b64"] = base64.StdEncoding.EncodeToString(DeriveProfileMAC(identifier, 3))
+		} else if c.deviceOptions.IdentityVersion >= 2 && len(identifier) == 16 {
+			payload["mac_address_b64"] = base64.StdEncoding.EncodeToString(DeriveProfileMAC(identifier, c.deviceOptions.IdentityVersion))
 		}
 	}
 	return nil

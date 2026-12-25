@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -20,7 +23,7 @@ type fakeSigner struct {
 	closed bool
 }
 
-func (f *fakeSigner) Sign(input []byte) ([]byte, error) {
+func (f *fakeSigner) Sign(_ context.Context, _ []byte) ([]byte, error) {
 	return f.sig, nil
 }
 
@@ -123,8 +126,8 @@ func TestHandleSignForwardsDynamicUserAgentAndOSVersion(t *testing.T) {
 
 type trackedSigner struct{ closes atomic.Int32 }
 
-func (s *trackedSigner) Sign([]byte) ([]byte, error) { return []byte("ok"), nil }
-func (s *trackedSigner) Close() error                { s.closes.Add(1); return nil }
+func (s *trackedSigner) Sign(context.Context, []byte) ([]byte, error) { return []byte("ok"), nil }
+func (s *trackedSigner) Close() error                                 { s.closes.Add(1); return nil }
 
 func TestPoolEvictsRoutesAndIdleSigners(t *testing.T) {
 	p := newSignerPool(1, time.Minute)
@@ -233,5 +236,152 @@ func TestPoolReleasesFailedFactoryResult(t *testing.T) {
 	creating, _, _, _, _ = p.stats()
 	if creating != 0 {
 		t.Fatal("invalid proxy leaked a slot")
+	}
+}
+
+type blockingSignSigner struct {
+	started chan struct{}
+	closes  atomic.Int32
+}
+
+func (b *blockingSignSigner) Sign(ctx context.Context, _ []byte) ([]byte, error) {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (b *blockingSignSigner) Close() error {
+	b.closes.Add(1)
+	return nil
+}
+
+func TestHandleSignEnforcesSignTimeout(t *testing.T) {
+	p := newSignerPool(2, time.Minute)
+	defer p.closeAll()
+
+	blocker := &blockingSignSigner{started: make(chan struct{}, 1)}
+	p.newSignerFn = func(context.Context, sap.Config) (sap.ActionSigner, error) {
+		return blocker, nil
+	}
+
+	req := rpcRequest{
+		ID:          7,
+		HardwareHex: "AABBCCDDEEFF",
+		SetupURL:    "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/signSapSetup",
+		CertURL:     "https://static.ips.apple.com/sap/cert.plist",
+		Version:     200,
+		BodyB64:     base64.StdEncoding.EncodeToString([]byte("payload")),
+		TimeoutMS:   120,
+	}
+	start := time.Now()
+	_, err := handleSignContext(context.Background(), p, req)
+	elapsed := time.Since(start)
+	if err == nil || err.Error() != "sap_sign_timeout" {
+		t.Fatalf("expected sap_sign_timeout, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("sign timeout took too long: %v", elapsed)
+	}
+	if blocker.closes.Load() != 1 {
+		t.Fatalf("expected timed-out signer to be discarded/closed once, got %d", blocker.closes.Load())
+	}
+	creating, idle, inUse, closing, _ := p.stats()
+	if creating+idle+inUse+closing != 0 {
+		t.Fatalf("pool leaked slots after sign timeout: creating=%d idle=%d inUse=%d closing=%d", creating, idle, inUse, closing)
+	}
+}
+
+func TestServeRPCShutdownNotBlockedByFullSlots(t *testing.T) {
+	p := newSignerPool(1, time.Minute)
+	defer p.closeAll()
+
+	blocker := &blockingSignSigner{started: make(chan struct{}, 2)}
+	p.newSignerFn = func(context.Context, sap.Config) (sap.ActionSigner, error) {
+		return blocker, nil
+	}
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	defer inR.Close()
+	defer outR.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer outW.Close()
+		serveRPC(inR, outW, p)
+	}()
+
+	reader := bufio.NewScanner(outR)
+	if !reader.Scan() {
+		t.Fatal("missing ready banner")
+	}
+	var ready rpcResponse
+	if err := json.Unmarshal(reader.Bytes(), &ready); err != nil || !ready.Ready {
+		t.Fatalf("unexpected ready banner: %s (%v)", reader.Text(), err)
+	}
+
+	// Saturate the single slot with two in-flight requests (1 active + 1 queued on slots).
+	signReq1 := rpcRequest{
+		ID:          1,
+		HardwareHex: "AABBCCDDEEFF",
+		SetupURL:    "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/signSapSetup",
+		CertURL:     "https://static.ips.apple.com/sap/cert.plist",
+		Version:     200,
+		BodyB64:     base64.StdEncoding.EncodeToString([]byte("payload-1")),
+		TimeoutMS:   30000,
+	}
+	signReq2 := signReq1
+	signReq2.ID = 2
+
+	enc := json.NewEncoder(inW)
+	if err := enc.Encode(signReq1); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-blocker.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first sign request did not reach Sign()")
+	}
+	if err := enc.Encode(signReq2); err != nil {
+		t.Fatal(err)
+	}
+	// Send shutdown while slots are completely saturated; stdin loop must NOT block.
+	if err := enc.Encode(rpcRequest{ID: 99, Op: "shutdown"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = inW.Close()
+
+	responses := make(map[int64]rpcResponse)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		for reader.Scan() {
+			var resp rpcResponse
+			if err := json.Unmarshal(reader.Bytes(), &resp); err == nil {
+				responses[resp.ID] = resp
+			}
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveRPC shutdown hung when worker slots were saturated")
+	}
+	<-readDone
+
+	shutdownResp, ok := responses[99]
+	if !ok || !shutdownResp.OK {
+		t.Fatalf("expected shutdown ok:true, got %+v (all=%+v)", shutdownResp, responses)
+	}
+	if responses[1].Error != "sap_pool_closed" {
+		t.Fatalf("expected req 1 cancelled with sap_pool_closed, got %+v", responses[1])
+	}
+	if responses[2].Error != "sap_pool_closed" {
+		t.Fatalf("expected req 2 cancelled with sap_pool_closed, got %+v", responses[2])
 	}
 }

@@ -91,20 +91,20 @@ type Store struct {
 	archiveMaintenanceGate   chan struct{}
 	archiveMaintenanceInit   sync.Once
 	archiveMaintenanceRounds atomic.Int64
-	archiveDirSync          sync.Map
-	webhookActivity         atomic.Pointer[webhookActivity]
-	mailboxCache            mailboxHotCache
-	slowQueryThresholdNS    atomic.Int64
-	slowQueryLogger         atomic.Pointer[slog.Logger]
-	mailboxChangesMu        sync.Mutex
-	mailboxChanges          map[int64]chan struct{}
-	mailJourneyMu           sync.Mutex
-	mailJourneyQueue        chan func(context.Context)
-	mailJourneyDone         chan struct{}
-	mailJourneyCancel       context.CancelFunc
-	mailJourneyClosed       bool
-	analyzeCancel           context.CancelFunc
-	analyzeDone             chan struct{}
+	archiveDirSync           sync.Map
+	webhookActivity          atomic.Pointer[webhookActivity]
+	mailboxCache             mailboxHotCache
+	slowQueryThresholdNS     atomic.Int64
+	slowQueryLogger          atomic.Pointer[slog.Logger]
+	mailboxChangesMu         sync.Mutex
+	mailboxChanges           map[int64]chan struct{}
+	mailJourneyMu            sync.Mutex
+	mailJourneyQueue         chan func(context.Context)
+	mailJourneyDone          chan struct{}
+	mailJourneyCancel        context.CancelFunc
+	mailJourneyClosed        bool
+	analyzeCancel            context.CancelFunc
+	analyzeDone              chan struct{}
 }
 
 // Open opens a PostgreSQL database and applies all migrations.
@@ -662,9 +662,10 @@ func rebindPostgres(query string) string {
 		switch query[index] {
 		case '\'':
 			start := index
+			escapeString := start > 0 && (query[start-1] == 'E' || query[start-1] == 'e')
 			index++
 			for index < len(query) {
-				if query[index] == '\\' && index+1 < len(query) {
+				if escapeString && query[index] == '\\' && index+1 < len(query) {
 					index += 2
 					continue
 				}

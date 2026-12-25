@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -434,17 +435,18 @@ func buildHTTPClient(rawProxy string, timeout time.Duration) (*http.Client, erro
 }
 
 type rpcRequest struct {
-	ID          int64  `json:"id"`
-	Op          string `json:"op,omitempty"`
-	HardwareHex string `json:"hardware_hex"`
-	SetupURL    string `json:"setup_url"`
-	CertURL     string `json:"cert_url"`
-	Version     uint32 `json:"version"`
-	BodyB64     string `json:"body_b64"`
-	ProxyURL    string `json:"proxy_url"`
-	UserAgent   string `json:"user_agent,omitempty"`
-	OSVersion   string `json:"os_version,omitempty"`
-	TimeoutMS   int64  `json:"timeout_ms"`
+	ID            int64  `json:"id"`
+	Op            string `json:"op,omitempty"`
+	HardwareHex   string `json:"hardware_hex"`
+	SetupURL      string `json:"setup_url"`
+	CertURL       string `json:"cert_url"`
+	Version       uint32 `json:"version"`
+	BodyB64       string `json:"body_b64"`
+	ProxyURL      string `json:"proxy_url"`
+	ProxyCacheKey string `json:"proxy_cache_key,omitempty"`
+	UserAgent     string `json:"user_agent,omitempty"`
+	OSVersion     string `json:"os_version,omitempty"`
+	TimeoutMS     int64  `json:"timeout_ms"`
 }
 
 type rpcResponse struct {
@@ -463,6 +465,13 @@ func writeJSON(w *bufio.Writer, resp rpcResponse) {
 }
 
 func handleSign(pool *signerPool, req rpcRequest) (string, error) {
+	return handleSignContext(context.Background(), pool, req)
+}
+
+func handleSignContext(parentCtx context.Context, pool *signerPool, req rpcRequest) (string, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	hwHex := strings.ToUpper(strings.TrimSpace(req.HardwareHex))
 	hw, err := hex.DecodeString(hwHex)
 	if err != nil || len(hw) != 6 {
@@ -491,20 +500,28 @@ func handleSign(pool *signerPool, req rpcRequest) (string, error) {
 		timeout = time.Duration(max(100, min(req.TimeoutMS, 45000))) * time.Millisecond
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
 	effectiveUA := sap.ResolveUserAgent(req.UserAgent, req.OSVersion)
-	keyBytes, _ := json.Marshal([]any{hwHex, req.SetupURL, req.CertURL, req.Version, strings.TrimSpace(req.ProxyURL), effectiveUA})
+	proxyKey := strings.TrimSpace(req.ProxyCacheKey)
+	if proxyKey == "" {
+		proxyKey = strings.TrimSpace(req.ProxyURL)
+	}
+	keyBytes, _ := json.Marshal([]any{hwHex, req.SetupURL, req.CertURL, req.Version, proxyKey, effectiveUA})
 	key := string(keyBytes)
 	if cached := pool.checkout(key); cached != nil {
-		if sig, signErr := cached.Sign(body); signErr == nil && len(sig) > 0 {
+		sig, signErr := cached.Sign(ctx, body)
+		if signErr == nil && len(sig) > 0 {
 			pool.checkin(key, cached)
 			return base64.StdEncoding.EncodeToString(sig), nil
 		}
 		pool.discardInUse(cached)
-		if ctx.Err() != nil {
-			return "", errors.New("sap_setup_timeout")
+		if errors.Is(signErr, context.DeadlineExceeded) || errors.Is(signErr, context.Canceled) || ctx.Err() != nil {
+			if parentCtx.Err() != nil {
+				return "", errors.New("sap_pool_closed")
+			}
+			return "", errors.New("sap_sign_timeout")
 		}
 	}
 
@@ -531,6 +548,9 @@ func handleSign(pool *signerPool, req rpcRequest) (string, error) {
 			_ = signer.Close()
 		}
 		pool.abortCreate()
+		if parentCtx.Err() != nil {
+			return "", errors.New("sap_pool_closed")
+		}
 		if errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 			return "", errors.New("sap_setup_timeout")
 		}
@@ -544,21 +564,23 @@ func handleSign(pool *signerPool, req rpcRequest) (string, error) {
 		return "", errors.New("sap_pool_closed")
 	}
 
-	sig, err := signer.Sign(body)
+	sig, err := signer.Sign(ctx, body)
 	if err != nil || len(sig) == 0 {
 		pool.discardInUse(signer)
+		if parentCtx.Err() != nil {
+			return "", errors.New("sap_pool_closed")
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return "", errors.New("sap_sign_timeout")
+		}
 		return "", errors.New("sap_sign_failed")
 	}
 	pool.checkin(key, signer)
 	return base64.StdEncoding.EncodeToString(sig), nil
 }
 
-func main() {
-	pool := newSignerPool(configuredMaxSigners(), signerIdleTTL)
-	pool.startJanitor(signerSweepInterval)
-	defer pool.closeAll()
-
-	out := bufio.NewWriterSize(os.Stdout, 32768)
+func serveRPC(in io.Reader, outWriter io.Writer, pool *signerPool) {
+	out := bufio.NewWriterSize(outWriter, 32768)
 	var writeMu sync.Mutex
 	reply := func(resp rpcResponse) {
 		writeMu.Lock()
@@ -567,10 +589,17 @@ func main() {
 	}
 	reply(rpcResponse{Ready: true})
 
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+
 	slots := make(chan struct{}, pool.maxSigners)
+	pendingLimit := max(pool.maxSigners*4, 32)
+	pending := make(chan struct{}, pendingLimit)
+
 	var jobs sync.WaitGroup
 	defer jobs.Wait()
-	scanner := bufio.NewScanner(os.Stdin)
+
+	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
 	for scanner.Scan() {
 		var req rpcRequest
@@ -579,16 +608,29 @@ func main() {
 			continue
 		}
 		if req.Op == "shutdown" {
+			cancelRun()
 			jobs.Wait()
 			reply(rpcResponse{ID: req.ID, OK: true})
 			return
 		}
-		slots <- struct{}{}
+		select {
+		case pending <- struct{}{}:
+		default:
+			reply(rpcResponse{ID: req.ID, Error: "sap_worker_busy"})
+			continue
+		}
 		jobs.Add(1)
 		go func(req rpcRequest) {
 			defer jobs.Done()
-			defer func() { <-slots }()
-			sigB64, err := handleSign(pool, req)
+			defer func() { <-pending }()
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-runCtx.Done():
+				reply(rpcResponse{ID: req.ID, Error: "sap_pool_closed"})
+				return
+			}
+			sigB64, err := handleSignContext(runCtx, pool, req)
 			if err != nil {
 				reply(rpcResponse{ID: req.ID, Error: err.Error()})
 				return
@@ -596,4 +638,15 @@ func main() {
 			reply(rpcResponse{ID: req.ID, OK: true, SignatureB64: sigB64})
 		}(req)
 	}
+	if err := scanner.Err(); err != nil {
+		reply(rpcResponse{OK: false, Error: "invalid_input_stream"})
+	}
+	cancelRun()
+}
+
+func main() {
+	pool := newSignerPool(configuredMaxSigners(), signerIdleTTL)
+	pool.startJanitor(signerSweepInterval)
+	defer pool.closeAll()
+	serveRPC(os.Stdin, os.Stdout, pool)
 }

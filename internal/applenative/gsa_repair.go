@@ -495,26 +495,43 @@ func (o gsaRepairOptionsDoc) hasOtherActions() bool {
 }
 
 type gsaPrivacySignals struct {
-	crossBorder           bool
-	appleCrossBorder      bool
-	gcbdCrossBorder       bool
-	countrySpecific       bool
-	adiConsent            bool
-	privacyRequired       bool
-	mentionsGCBD          bool
-	mentionsPrivacyNotice bool
-	mentionsADI           bool
+	crossBorder      bool
+	appleCrossBorder bool
+	gcbdCrossBorder  bool
+	countrySpecific  bool
+	adiConsent       bool
+	privacyRequired  bool
 }
 
 func isGSAPrivacyStepName(step string) bool {
-	s := strings.ToLower(strings.TrimSpace(step))
-	return s == "crossborderprivacyconsent" ||
-		s == "privacyconsent" ||
-		s == "gcbdcrossborderprivacyconsent" ||
-		s == "applecrossborderprivacyconsent" ||
-		s == "countryspecificprivacyconsent" ||
-		s == "aditoaspprivacyconsent" ||
-		strings.Contains(s, "privacy")
+	switch strings.ToLower(strings.TrimSpace(step)) {
+	case "crossborderprivacyconsent",
+		"privacyconsent",
+		"gcbdcrossborderprivacyconsent",
+		"applecrossborderprivacyconsent",
+		"countryspecificprivacyconsent",
+		"aditoaspprivacyconsent":
+		return true
+	default:
+		return false
+	}
+}
+
+func applyGSAPrivacyEnumSignal(val string, sig *gsaPrivacySignals) {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "crossborderprivacyconsent":
+		sig.crossBorder = true
+	case "applecrossborderprivacyconsent":
+		sig.appleCrossBorder = true
+	case "gcbdcrossborderprivacyconsent":
+		sig.gcbdCrossBorder = true
+	case "countryspecificprivacyconsent":
+		sig.countrySpecific = true
+	case "aditoaspprivacyconsent":
+		sig.adiConsent = true
+	case "privacyconsent":
+		sig.privacyRequired = true
+	}
 }
 
 func scanGSAPrivacySignals(v any, depth int, sig *gsaPrivacySignals) {
@@ -525,14 +542,6 @@ func scanGSAPrivacySignals(v any, depth int, sig *gsaPrivacySignals) {
 	case map[string]any:
 		for k, child := range typed {
 			kl := strings.ToLower(strings.TrimSpace(k))
-			if strings.Contains(kl, "gcbd") {
-				if b, ok := child.(bool); !ok || b {
-					sig.mentionsGCBD = true
-				}
-			}
-			if kl == "privacynoticeaccepted" {
-				sig.mentionsPrivacyNotice = true
-			}
 			if b, ok := child.(bool); ok && b {
 				switch kl {
 				case "crossborderprivacyconsentrequired":
@@ -541,7 +550,6 @@ func scanGSAPrivacySignals(v any, depth int, sig *gsaPrivacySignals) {
 					sig.appleCrossBorder = true
 				case "gcbdcrossborderprivacyconsentrequired":
 					sig.gcbdCrossBorder = true
-					sig.mentionsGCBD = true
 				case "countryspecificprivacyconsentrequired":
 					sig.countrySpecific = true
 				case "aditoaspprivacyconsentrequired":
@@ -550,22 +558,25 @@ func scanGSAPrivacySignals(v any, depth int, sig *gsaPrivacySignals) {
 					sig.privacyRequired = true
 				}
 			}
+			switch kl {
+			case "repairtype", "type", "step":
+				if s, ok := child.(string); ok {
+					applyGSAPrivacyEnumSignal(s, sig)
+				}
+			case "requiredsteps", "repairitems":
+				if list, ok := child.([]any); ok {
+					for _, elem := range list {
+						if s, ok := elem.(string); ok {
+							applyGSAPrivacyEnumSignal(s, sig)
+						}
+					}
+				}
+			}
 			scanGSAPrivacySignals(child, depth+1, sig)
 		}
 	case []any:
 		for _, child := range typed {
 			scanGSAPrivacySignals(child, depth+1, sig)
-		}
-	case string:
-		sl := strings.ToLower(strings.TrimSpace(typed))
-		if strings.Contains(sl, "gcbd") {
-			sig.mentionsGCBD = true
-		}
-		if sl == "privacynoticeaccepted" {
-			sig.mentionsPrivacyNotice = true
-		}
-		if sl == "aditoaspprivacyconsent" {
-			sig.mentionsADI = true
 		}
 	}
 }
@@ -653,16 +664,16 @@ func parseGSAPrivacyConsentPlan(body []byte, akRepairType string, isCN bool) (gs
 	prefs := map[string]any{
 		"appleCrossBorderPrivacyNoticeAccepted": true,
 	}
-	if isCN || opts.GCBDConsentRequired || sig.gcbdCrossBorder || sig.mentionsGCBD || strings.Contains(rtLower, "gcbd") {
+	if isCN || opts.GCBDConsentRequired || sig.gcbdCrossBorder || rtLower == "gcbdcrossborderprivacyconsent" {
 		prefs["gcbdCrossBorderPrivacyNoticeAccepted"] = true
 	}
-	if opts.PrivacyConsentRequired || sig.privacyRequired || sig.mentionsPrivacyNotice || rtLower == "privacyconsent" {
+	if opts.PrivacyConsentRequired || sig.privacyRequired || rtLower == "privacyconsent" {
 		prefs["privacyNoticeAccepted"] = true
 	}
 	if opts.CountrySpecificConsentRequired || sig.countrySpecific || rtLower == "countryspecificprivacyconsent" {
 		prefs["countrySpecificPrivacyNoticeAccepted"] = true
 	}
-	useADI := opts.ADIConsentRequired || sig.adiConsent || sig.mentionsADI || rtLower == "aditoaspprivacyconsent"
+	useADI := opts.ADIConsentRequired || sig.adiConsent || rtLower == "aditoaspprivacyconsent"
 	if useADI {
 		prefs["adiToAspPrivacyNoticeAccepted"] = true
 	}
@@ -1044,6 +1055,9 @@ func (c *GSAClient) completeAccountRepair(ctx context.Context, state *GSALogin, 
 
 	plan, detectedType, ok := parseGSAPrivacyConsentPlan(optBody, akRepairType, isCN)
 	if ok {
+		if !c.AllowAutoPrivacyConsent {
+			return newGSAProtocolError("gsa_repair_consent", "", consentLabel, optStatus, optHeaders, detectedType, "privacy_consent_confirmation_required", ErrAccountRepairRequired)
+		}
 		var repairItems any = []any{}
 		if trimmed := bytes.TrimSpace(plan.RepairItems); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 			repairItems = plan.RepairItems

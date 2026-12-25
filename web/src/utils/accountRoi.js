@@ -18,6 +18,7 @@ export const DISPOSITION_META = Object.freeze({
   idle: bilingualMeta("长期闲置", "Long Idle", { badgeTone: "lg-badge--info", tagType: "info" }),
   low_yield: bilingualMeta("低产预警", "Low Yield", { badgeTone: "lg-badge--warn", tagType: "warning" }),
   healthy_core: bilingualMeta("高产主力", "Healthy Core", { badgeTone: "lg-badge--ok", tagType: "success" }),
+  unknown: bilingualMeta("状态未知", "Unknown", { badgeTone: "lg-badge--warn", tagType: "warning" }),
 });
 
 export const VALID_ROI_DISPOSITIONS = Object.freeze([
@@ -27,6 +28,7 @@ export const VALID_ROI_DISPOSITIONS = Object.freeze([
   "low_yield",
   "throttled",
   "healthy_core",
+  "unknown",
 ]);
 
 export const VALID_ROI_ROLES = Object.freeze(["all", "primary", "member"]);
@@ -47,6 +49,7 @@ const LABEL_TO_DISPOSITION = Object.freeze({
   低产预警: "low_yield",
   冷却受限: "throttled",
   高产主力: "healthy_core",
+  状态未知: "unknown",
 });
 
 export const ROLE_TEMPLATE_META = Object.freeze({
@@ -127,6 +130,18 @@ export function resolveNextRoiDisposition(currentFilter, clickedValue) {
   return current === target ? "all" : target;
 }
 
+function parseStrictBoolean(value, fallback = false) {
+  if (typeof value === "boolean") return value;
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === "number") return Number.isFinite(value) ? value !== 0 : fallback;
+  if (typeof value === "string") {
+    const lower = value.trim().toLowerCase();
+    if (["true", "1", "yes", "on"].includes(lower)) return true;
+    if (["false", "0", "no", "off", ""].includes(lower)) return false;
+  }
+  return fallback;
+}
+
 export function normalizeAccountRoiItem(raw = {}) {
   const rawDisp = String(raw?.disposition ?? raw?.Disposition ?? "").trim();
   const mappedDisp = Object.hasOwn(LABEL_TO_DISPOSITION, rawDisp)
@@ -134,7 +149,7 @@ export function normalizeAccountRoiItem(raw = {}) {
     : rawDisp.toLowerCase();
   const disposition = Object.hasOwn(DISPOSITION_META, mappedDisp)
     ? mappedDisp
-    : "healthy_core";
+    : "unknown";
   const roiScore = Math.max(0, Math.min(100, Math.round(num(raw.roi_score ?? raw.roiScore, 0))));
   const accountRole =
     String(raw.account_role || raw.accountRole || raw.role || "primary").trim().toLowerCase() === "member"
@@ -154,7 +169,7 @@ export function normalizeAccountRoiItem(raw = {}) {
     accountRole,
     roleLabel: accountRole === "member" ? tt("子号", "Member") : tt("主号", "Primary"),
     regionBadge,
-    enabled: Boolean(raw.enabled ?? true),
+    enabled: parseStrictBoolean(raw.enabled, true),
     createdAt: raw.created_at || raw.createdAt || null,
     ageDays: Math.max(0, Number(num(raw.age_days ?? raw.ageDays, 0).toFixed(1))),
     totalAliases: num(raw.total_aliases ?? raw.totalAliases, 0),
@@ -174,7 +189,7 @@ export function normalizeAccountRoiItem(raw = {}) {
     capabilitiesReady: num(raw.capabilities_ready ?? raw.capabilitiesReady, 0),
     availabilityPct: Math.max(0, Math.min(100, num(raw.availability_pct ?? raw.availabilityPct, 0))),
     lastSyncStatus: String(raw.last_sync_status || raw.lastSyncStatus || "pending"),
-    cooldownActive: Boolean(raw.cooldown_active ?? raw.cooldownActive),
+    cooldownActive: parseStrictBoolean(raw.cooldown_active ?? raw.cooldownActive, false),
     cooldownUntil: raw.cooldown_until || raw.cooldownUntil || null,
     throttleCount: num(raw.throttle_count ?? raw.throttleCount, 0),
     lastThrottledAt: raw.last_throttled_at || raw.lastThrottledAt || null,

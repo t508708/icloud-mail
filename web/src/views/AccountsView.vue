@@ -515,8 +515,12 @@ function buildLoadKey() {
 
 let healthRequest = null;
 function readHealthSummary(refresh, bypassCache) {
-  if (healthRequest) return healthRequest.promise;
-  if (!refresh && healthSummary.value) return healthSummary.value;
+  if (!refresh && !bypassCache && healthRequest) return healthRequest.promise;
+  if (!refresh && !bypassCache && healthSummary.value) return Promise.resolve(healthSummary.value);
+  if (healthRequest && (refresh || bypassCache)) {
+    healthRequest.controller.abort();
+    healthRequest = null;
+  }
   const controller = new AbortController();
   const promise = getAccountHealthSummary({ signal: controller.signal, bypassCache }).finally(() => {
     if (healthRequest?.controller === controller) healthRequest = null;
@@ -542,14 +546,20 @@ async function loadAccounts({ silent = false, bypassCache = true, refreshHealth 
   if (!silent) { loading.value = true; loadError.value = null; }
   try {
     const listParams = { query, accountRole: selectedRole, healthBucket: selectedHealth, capability: selectedCap, capabilityState: selectedCapState, sort, order, signal: abortController.signal, bypassCache };
-    const [result, nextHealthSummary] = await Promise.all([
+    const [listRes, healthRes] = await Promise.allSettled([
       (treeMode || selectedPageSize === ALL_PAGE_SIZE)
         ? getAllAccounts(listParams).then((items) => ({ items }))
         : getAccountPage({ limit: selectedPageSize, offset: (page - 1) * selectedPageSize, ...listParams }),
       readHealthSummary(refreshHealth, bypassCache),
     ]);
     if (!viewActive || abortController.signal.aborted || !loadGate.isCurrent(ticket, buildLoadKey())) return true;
-    healthSummary.value = nextHealthSummary;
+    if (healthRes.status === "fulfilled" && healthRes.value) {
+      healthSummary.value = healthRes.value;
+    }
+    if (listRes.status === "rejected") {
+      throw listRes.reason;
+    }
+    const result = listRes.value;
     const nextTotal = Math.max(0, Number(result?.total) || 0);
     const nextItems = Array.isArray(result?.items) ? result.items : [];
     const allItems = treeMode || selectedPageSize === ALL_PAGE_SIZE;

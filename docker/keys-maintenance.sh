@@ -646,20 +646,38 @@ restore_keys() {
 	else
 		rm -f "$keys_directory/admin-password" "$keys_directory/admin-password.source"
 	fi
-	for name in master-key-ring.conf master-key-ring.source admin-path public-imap-cert.pem public-imap-key.pem; do
+	saved_ring_source=""
+	if [ -f "$stage/master-key-ring.source" ]; then
+		saved_ring_source="$(sed -n 's/^source=//p' "$stage/master-key-ring.source" | head -n 1)"
+	fi
+	for name in master-key-ring.source admin-path public-imap-cert.pem public-imap-key.pem; do
 		if [ -f "$stage/$name" ]; then
 			mv -f "$stage/$name" "$keys_directory/$name"
 		else
 			rm -f "$keys_directory/$name"
 		fi
 	done
-	if [ -n "$custom_ring_target" ] && [ "$custom_ring_target" != "$keys_directory/master-key-ring.conf" ] && \
-		[ -f "$keys_directory/master-key-ring.conf" ]; then
-		custom_ring_temp=$(mktemp "$(dirname "$custom_ring_target")/.ring-restore.XXXXXX")
-		cp "$keys_directory/master-key-ring.conf" "$custom_ring_temp"
-		chmod 600 "$custom_ring_temp"
-		custom_ring_published=true
-		mv -f "$custom_ring_temp" "$custom_ring_target"
+	if [ -f "$stage/master-key-ring.conf" ]; then
+		if [ -n "$custom_ring_target" ] && [ "$custom_ring_target" != "$keys_directory/master-key-ring.conf" ]; then
+			custom_ring_temp=$(mktemp "$(dirname "$custom_ring_target")/.ring-restore.XXXXXX")
+			cp "$stage/master-key-ring.conf" "$custom_ring_temp"
+			chmod 600 "$custom_ring_temp"
+			custom_ring_published=true
+			mv -f "$custom_ring_temp" "$custom_ring_target"
+			# Never leave an unreferenced plaintext ring file at the default path when a custom path is active.
+			rm -f "$keys_directory/master-key-ring.conf"
+		elif [ "$saved_ring_source" = inline ] || { [ -z "$custom_ring_target" ] && has_text "${ICLOUD_API_MASTER_KEY_RING:-}"; }; then
+			# Inline key ring comes from environment; avoid materializing an unreferenced plaintext ring file on disk.
+			rm -f "$keys_directory/master-key-ring.conf"
+		else
+			mv -f "$stage/master-key-ring.conf" "$keys_directory/master-key-ring.conf"
+		fi
+	else
+		rm -f "$keys_directory/master-key-ring.conf"
+		if [ -n "$custom_ring_target" ] && [ "$custom_ring_target" != "$keys_directory/master-key-ring.conf" ]; then
+			custom_ring_published=true
+			rm -f "$custom_ring_target"
+		fi
 	fi
 	if [ -f "$stage/oauth-token" ]; then
 		mv -f "$stage/oauth-token" "$keys_directory/oauth-token"

@@ -328,7 +328,7 @@ func (s *Store) CleanupStaleAccountLeases(ctx context.Context, owner string) err
 	}
 	if _, err := s.execContext(ctx, `UPDATE apple_aps_devices SET connection_state='disconnected', updated_at=?
 		WHERE connection_state<>'disconnected'
-		  AND `+fmt.Sprintf(disabledUnauthenticatedAccount, "apple_aps_devices"), nowMs); err != nil {
+		  AND `+fmt.Sprintf(disabledUnauthenticatedAccount, "apple_aps_devices"), timestamp(now)); err != nil {
 		return err
 	}
 	if _, err := s.execContext(ctx, `UPDATE auth_challenges SET status='expired', resolved_at=?

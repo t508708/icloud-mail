@@ -126,7 +126,8 @@ func (s *Server) otpHistory(c *gin.Context) {
 
 func (s *Server) writeOTPHistoryIfReady(c *gin.Context, reqCtx otpRequestContext, final bool) bool {
 	if reqCtx.ProjectID != "" {
-		if _, err := s.store.VerifyPoolProjectOTPAccess(c.Request.Context(), reqCtx.ProjectID, reqCtx.Binding.Alias.ID); err != nil {
+		project, err := s.store.VerifyPoolProjectOTPAccess(c.Request.Context(), reqCtx.ProjectID, reqCtx.Binding.Alias.ID)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				s.writeAPIError(c, http.StatusUnauthorized, "INVALID_API_KEY", "项目取码凭据已失效或已解除共享")
 			} else {
@@ -135,6 +136,8 @@ func (s *Server) writeOTPHistoryIfReady(c *gin.Context, reqCtx otpRequestContext
 			}
 			return true
 		}
+		reqCtx.Filter.ProjectSenderFilter = project.SenderFilter
+		reqCtx.Filter.ProjectSubjectFilter = project.SubjectFilter
 	}
 	current, err := s.store.GetMailboxIdentityByAPIKeyHash(c.Request.Context(), reqCtx.Binding.Alias.APIKeyHash)
 	if err != nil {
@@ -283,9 +286,9 @@ func (s *Server) authenticateOTPRequest(c *gin.Context) (otpRequestContext, bool
 		ProjectID:   projectID,
 		PickupScope: pickupScope,
 		Filter: store.OTPQueryFilter{
-			SenderFilter:  project.SenderFilter,
-			SubjectFilter: project.SubjectFilter,
-			Limit:         100,
+			ProjectSenderFilter:  project.SenderFilter,
+			ProjectSubjectFilter: project.SubjectFilter,
+			Limit:                100,
 		},
 	}
 	if !s.parseOTPQueryModifiers(c, values, binding.Alias.Address, &reqCtx) {

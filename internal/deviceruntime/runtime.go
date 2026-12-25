@@ -265,6 +265,9 @@ func ConfigureDeviceFirst(hme *hmesync.Service, family *applefamily.Service) {
 			resumed, err := family.ResumeReachableAfterAuth(ctx, accountID, adminID, id, result)
 			return publicWebChallengeResult(resumed), err
 		}
+		if purpose != hmesync.LocalCodePurposeICloudWeb {
+			return nil, applefamily.ErrChallengeExpired
+		}
 		result, err := hme.VerifyAuthWithMethod(ctx, adminID, accountID, id, code, method, int64(phoneID))
 		return webChallengeAuthResult(result), err
 	})

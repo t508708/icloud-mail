@@ -1,6 +1,7 @@
 package sap
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"testing"
@@ -26,7 +27,7 @@ func TestSignerCloseConcurrentAndIdempotent(t *testing.T) {
 			t.Fatal("hardware was not cleared")
 		}
 	}
-	if _, err := s.Sign([]byte("x")); !errors.Is(err, errSignerClosed) {
+	if _, err := s.Sign(context.Background(), []byte("x")); !errors.Is(err, errSignerClosed) {
 		t.Fatalf("Sign after Close: %v", err)
 	}
 	if err := (*Signer)(nil).Close(); err != nil {

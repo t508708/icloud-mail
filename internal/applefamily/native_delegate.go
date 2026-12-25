@@ -94,6 +94,9 @@ func (s *Service) checkNativeConnectionSource(ctx context.Context, conn *familyC
 	if curSecrets.DSID != "" && curSecrets.DSID == conn.secrets.DSID &&
 		strings.EqualFold(curSecrets.AppleID, conn.secrets.AppleID) &&
 		curSecrets.MMEAuthToken != "" && curSecrets.MMEAuthToken == conn.secrets.MMEAuthToken {
+		conn.session.SessionCiphertext = current.SessionCiphertext
+		conn.session.AuthenticatedAt = current.AuthenticatedAt
+		conn.session.LastValidatedAt = current.LastValidatedAt
 		return nil
 	}
 	return store.ErrNativeAccountChanged

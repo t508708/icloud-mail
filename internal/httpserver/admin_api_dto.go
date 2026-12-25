@@ -384,7 +384,7 @@ func adminAPICredentialPublicationRequired(c *gin.Context) bool {
 		switch route {
 		case "/accounts/:id", "/aliases", "/aliases/:id":
 			return !adminAPIAliasSummaryRequested(c)
-		case "/accounts/:id/aliases/auto-create/keys", "/pool/projects/:clientID/mailboxes", "/inbox/lookup", "/aliases/:id/messages":
+		case "/accounts/:id/aliases/auto-create/keys", "/pool/projects/:clientID/mailboxes":
 			return true
 		}
 	case http.MethodPost:

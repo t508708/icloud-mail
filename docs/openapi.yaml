@@ -230,6 +230,283 @@ paths:
                             updated_at: {type: string, format: date-time}
         "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
         "403": {$ref: "#/components/responses/AdminForbidden"}
+    post:
+      tags: [Mailbox Pool, Administration]
+      operationId: enrollAdminPoolMembers
+      summary: 将指定隐藏邮箱批量登记加入邮箱池
+      security: [{adminSession: []}]
+      parameters:
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [alias_ids]
+              properties:
+                alias_ids:
+                  type: array
+                  minItems: 1
+                  items: {type: integer, format: int64, minimum: 1}
+      responses:
+        "200": {description: 入池登记已保存}
+        "400": {$ref: "#/components/responses/AdminBadRequest"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+  /api/v1/pool/members/{id}:
+    servers: [{url: "https://HOST/{admin_path}", variables: {admin_path: {default: 00000000000000000000000000000000/admin}}}, {url: "https://HOST/admin"}]
+    patch:
+      tags: [Mailbox Pool, Administration]
+      operationId: updateAdminPoolMember
+      summary: 更新单个邮箱池成员状态
+      security: [{adminSession: []}]
+      parameters:
+        - {$ref: "#/components/parameters/AdminAliasID"}
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [state]
+              properties:
+                state: {type: string, description: 目标成员状态（如 available、suspended、retired）}
+      responses:
+        "200": {description: 成员状态已更新}
+        "400": {$ref: "#/components/responses/AdminBadRequest"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "404": {$ref: "#/components/responses/AdminNotFound"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+  /api/v1/pool/accounts:
+    servers: [{url: "https://HOST/{admin_path}", variables: {admin_path: {default: 00000000000000000000000000000000/admin}}}, {url: "https://HOST/admin"}]
+    get:
+      tags: [Mailbox Pool, Administration]
+      operationId: listAdminPoolAccounts
+      summary: 读取邮箱池主号配额与自动入池状态
+      security: [{adminSession: []}]
+      responses:
+        "200": {description: 邮箱池主号配置及可用余量列表}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminForbidden"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+  /api/v1/pool/accounts/{id}:
+    servers: [{url: "https://HOST/{admin_path}", variables: {admin_path: {default: 00000000000000000000000000000000/admin}}}, {url: "https://HOST/admin"}]
+    put:
+      tags: [Mailbox Pool, Administration]
+      operationId: updateAdminPoolAccount
+      summary: 配置主号邮箱池自动入池策略与目标配额
+      security: [{adminSession: []}]
+      parameters:
+        - {$ref: "#/components/parameters/AdminAccountID"}
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                auto_enroll: {type: boolean}
+                target: {type: integer, minimum: 0}
+                enroll_existing: {type: boolean, default: true}
+      responses:
+        "200": {description: 主号入池配置已保存}
+        "400": {$ref: "#/components/responses/AdminBadRequest"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "404": {$ref: "#/components/responses/AdminAccountNotFound"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+  /api/v1/pool/accounts/{id}/enroll-missing:
+    servers: [{url: "https://HOST/{admin_path}", variables: {admin_path: {default: 00000000000000000000000000000000/admin}}}, {url: "https://HOST/admin"}]
+    post:
+      tags: [Mailbox Pool, Administration]
+      operationId: enrollMissingPoolAccountAliases
+      summary: 将指定主号尚未入池的可用别名批量补录入池
+      security: [{adminSession: []}]
+      parameters:
+        - {$ref: "#/components/parameters/AdminAccountID"}
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
+      responses:
+        "200": {description: 返回补录入池的别名数量}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "404": {$ref: "#/components/responses/AdminAccountNotFound"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+  /api/v1/pool/accounts/auto-enroll-all:
+    servers: [{url: "https://HOST/{admin_path}", variables: {admin_path: {default: 00000000000000000000000000000000/admin}}}, {url: "https://HOST/admin"}]
+    post:
+      tags: [Mailbox Pool, Administration]
+      operationId: enableAllPoolAccountsAutoEnroll
+      summary: 为全部主号开启自动入池并补录现有可用别名
+      security: [{adminSession: []}]
+      parameters:
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
+      responses:
+        "200": {description: 返回更新的主号数量与补录别名总数}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+  /api/v1/pool/clients:
+    servers: [{url: "https://HOST/{admin_path}", variables: {admin_path: {default: 00000000000000000000000000000000/admin}}}, {url: "https://HOST/admin"}]
+    get:
+      tags: [Mailbox Pool, Administration]
+      operationId: listAdminPoolClients
+      summary: 列出邮箱池外部客户端项目
+      security: [{adminSession: []}]
+      responses:
+        "200": {description: 客户端项目列表}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminForbidden"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+    post:
+      tags: [Mailbox Pool, Administration]
+      operationId: createAdminPoolClient
+      summary: 创建新的邮箱池客户端项目并签发初始密钥
+      security: [{adminSession: []}]
+      parameters:
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: {type: string, minLength: 1}
+                enabled: {type: boolean}
+                webhook_url: {type: string}
+      responses:
+        "201": {description: 客户端项目已创建（返回一次性初始密钥，Cache-Control no-store）}
+        "400": {$ref: "#/components/responses/AdminBadRequest"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+  /api/v1/pool/clients/{clientID}:
+    servers: [{url: "https://HOST/{admin_path}", variables: {admin_path: {default: 00000000000000000000000000000000/admin}}}, {url: "https://HOST/admin"}]
+    patch:
+      tags: [Mailbox Pool, Administration]
+      operationId: updateAdminPoolClient
+      summary: 更新邮箱池客户端项目配置与启停状态
+      security: [{adminSession: []}]
+      parameters:
+        - {name: clientID, in: path, required: true, schema: {type: string}}
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object}
+      responses:
+        "200": {description: 客户端项目配置已更新}
+        "400": {$ref: "#/components/responses/AdminBadRequest"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "404": {$ref: "#/components/responses/AdminNotFound"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+    delete:
+      tags: [Mailbox Pool, Administration]
+      operationId: deleteAdminPoolClient
+      summary: 删除邮箱池客户端项目
+      security: [{adminSession: []}]
+      parameters:
+        - {name: clientID, in: path, required: true, schema: {type: string}}
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
+      responses:
+        "200": {description: 客户端项目已删除}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "404": {$ref: "#/components/responses/AdminNotFound"}
+        "409": {description: 客户端仍存在未释放租约或关联约束}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+  /api/v1/pool/clients/{clientID}/key:
+    servers: [{url: "https://HOST/{admin_path}", variables: {admin_path: {default: 00000000000000000000000000000000/admin}}}, {url: "https://HOST/admin"}]
+    post:
+      tags: [Mailbox Pool, Administration]
+      operationId: issueAdminPoolClientKey
+      summary: 签发或轮换指定邮箱池客户端的访问密钥
+      security: [{adminSession: []}]
+      parameters:
+        - {name: clientID, in: path, required: true, schema: {type: string}}
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
+      responses:
+        "200": {description: 新客户端访问密钥（仅本次返回，Cache-Control no-store）}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "404": {$ref: "#/components/responses/AdminNotFound"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+  /api/v1/pool/clients/{clientID}/policy:
+    servers: [{url: "https://HOST/{admin_path}", variables: {admin_path: {default: 00000000000000000000000000000000/admin}}}, {url: "https://HOST/admin"}]
+    put:
+      tags: [Mailbox Pool, Administration]
+      operationId: updateAdminPoolClientPolicy
+      summary: 更新邮箱池客户端配额、租期及速率策略
+      security: [{adminSession: []}]
+      parameters:
+        - {name: clientID, in: path, required: true, schema: {type: string}}
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object}
+      responses:
+        "200": {description: 客户端策略已更新}
+        "400": {$ref: "#/components/responses/AdminBadRequest"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "404": {$ref: "#/components/responses/AdminNotFound"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+  /api/v1/pool/clients/{clientID}/webhook/test:
+    servers: [{url: "https://HOST/{admin_path}", variables: {admin_path: {default: 00000000000000000000000000000000/admin}}}, {url: "https://HOST/admin"}]
+    post:
+      tags: [Mailbox Pool, Administration]
+      operationId: testAdminPoolClientWebhook
+      summary: 向指定邮箱池客户端配置的 Webhook 发送签名测试事件
+      security: [{adminSession: []}]
+      parameters:
+        - {name: clientID, in: path, required: true, schema: {type: string}}
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
+      responses:
+        "200": {description: Webhook 测试投递结果}
+        "400": {$ref: "#/components/responses/AdminBadRequest"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "404": {$ref: "#/components/responses/AdminNotFound"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+  /api/v1/pool/clients/{clientID}/webhook/deliveries:
+    servers: [{url: "https://HOST/{admin_path}", variables: {admin_path: {default: 00000000000000000000000000000000/admin}}}, {url: "https://HOST/admin"}]
+    get:
+      tags: [Mailbox Pool, Administration]
+      operationId: listAdminPoolClientWebhookDeliveries
+      summary: 查询指定邮箱池客户端的 Webhook 投递日志
+      security: [{adminSession: []}]
+      parameters:
+        - {name: clientID, in: path, required: true, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0, default: 0}}
+      responses:
+        "200": {description: 指定客户端的 Webhook 投递记录列表}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminForbidden"}
+        "404": {$ref: "#/components/responses/AdminNotFound"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+  /api/v1/pool/usage-summary:
+    servers: [{url: "https://HOST/{admin_path}", variables: {admin_path: {default: 00000000000000000000000000000000/admin}}}, {url: "https://HOST/admin"}]
+    get:
+      tags: [Mailbox Pool, Administration]
+      operationId: getAdminPoolUsageSummary
+      summary: 查询邮箱池用量汇总统计
+      security: [{adminSession: []}]
+      responses:
+        "200": {description: 按客户端与时间窗口聚合的邮箱池使用汇总}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminForbidden"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
   /api/v1/pool/leases:
     get:
       tags: [Mailbox Pool]
@@ -3195,6 +3472,23 @@ paths:
         "503": {description: Apple 创建服务暂不可用}
   /api/v1/aliases/{id}:
     servers: *icloudPlusAdminServers
+    get:
+      tags: [Administration]
+      operationId: getAdminAlias
+      summary: 读取单个隐藏邮箱详情（默认脱敏不回显敏感凭据）
+      security: [{adminSession: []}]
+      parameters:
+        - $ref: "#/components/parameters/AdminAliasID"
+      responses:
+        "200":
+          description: 返回隐藏邮箱详情
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AdminAliasResponse"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminForbidden"}
+        "404": {$ref: "#/components/responses/AdminAliasOrMailGroupNotFound"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
     patch:
       tags: [Administration]
       operationId: updateAdminAlias
@@ -3234,6 +3528,78 @@ paths:
         "500": {$ref: "#/components/responses/AdminInternalError"}
         "502": {description: 在线 Apple HME 修改失败或尚未确认}
         "503": {description: Apple 会话或管理服务暂不可用}
+    delete:
+      tags: [Administration]
+      operationId: deleteAdminAlias
+      summary: 删除单个隐藏邮箱
+      security: [{adminSession: []}]
+      parameters:
+        - $ref: "#/components/parameters/AdminAliasID"
+        - $ref: "#/components/parameters/AdminCSRFToken"
+      responses:
+        "200": {description: 隐藏邮箱已删除}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "404": {$ref: "#/components/responses/AdminAliasOrMailGroupNotFound"}
+        "409": {description: 邮箱仍处于受保护或进行中的任务状态}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+  /api/v1/aliases/{id}/reveal:
+    servers: *icloudPlusAdminServers
+    post:
+      tags: [Administration]
+      operationId: revealAdminAliasCredentials
+      summary: 显式揭示单个隐藏邮箱的完整取件凭据与直达链接
+      description: 需具备凭据读取权限，响应强制设置 Cache-Control no-store 并记入审计日志。
+      security: [{adminSession: []}]
+      parameters:
+        - $ref: "#/components/parameters/AdminAliasID"
+        - $ref: "#/components/parameters/AdminCSRFToken"
+      responses:
+        "200":
+          description: 返回包含完整凭据信息的隐藏邮箱对象
+          headers:
+            Cache-Control: {$ref: "#/components/headers/AdminNoStore"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AdminAliasResponse"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "404": {$ref: "#/components/responses/AdminAliasOrMailGroupNotFound"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+  /api/v1/aliases/export-credentials:
+    servers: *icloudPlusAdminServers
+    post:
+      tags: [Administration]
+      operationId: exportAdminAliasCredentials
+      summary: 批量导出隐藏邮箱凭据清单
+      description: 可按显式 ids（1 到 2000 个）或筛选条件批量导出凭据；响应强制设置 Cache-Control no-store。
+      security: [{adminSession: []}]
+      parameters:
+        - $ref: "#/components/parameters/AdminCSRFToken"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 2000
+                  items: {type: integer, format: int64, minimum: 1}
+                account_id: {type: integer, format: int64, minimum: 1}
+                group_id: {type: integer, format: int64, minimum: 1}
+                q: {type: string, maxLength: 200}
+      responses:
+        "200":
+          description: 导出的凭据条目集合
+          headers:
+            Cache-Control: {$ref: "#/components/headers/AdminNoStore"}
+        "400": {$ref: "#/components/responses/AdminBadRequest"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
   /api/v1/aliases/group:
     servers:
       - url: https://HOST/{admin_path}
@@ -3679,7 +4045,7 @@ paths:
         "403": {$ref: "#/components/responses/AdminForbidden"}
         "404": {description: 指定隐藏邮箱不存在}
         "500": {$ref: "#/components/responses/AdminInternalError"}
-  /api/v1/aliases/{aliasID}/messages:
+  /api/v1/aliases/{id}/messages:
     servers:
       - url: https://HOST/{admin_path}
         variables:
@@ -3693,10 +4059,7 @@ paths:
       security:
         - adminSession: []
       parameters:
-        - name: aliasID
-          in: path
-          required: true
-          schema: {type: integer, minimum: 1}
+        - $ref: "#/components/parameters/AdminAliasID"
         - name: limit
           in: query
           schema: {type: integer, minimum: 1, maximum: 10, default: 5}
@@ -3720,7 +4083,7 @@ paths:
         "200": {description: 邮箱信息、免登分享路径与最近归档邮件列表}
         "400": {description: 查询参数无效，VALIDATION_FAILED}
         "404": {description: 邮箱不存在}
-  /api/v1/aliases/{aliasID}/messages/sync:
+  /api/v1/aliases/{id}/messages/sync:
     servers:
       - url: https://HOST/{admin_path}
         variables:
@@ -3734,10 +4097,7 @@ paths:
       security:
         - adminSession: []
       parameters:
-        - name: aliasID
-          in: path
-          required: true
-          schema: {type: integer, minimum: 1}
+        - $ref: "#/components/parameters/AdminAliasID"
         - $ref: "#/components/parameters/AdminCSRFToken"
       responses:
         "200": {description: 同步完成}
@@ -5061,6 +5421,62 @@ paths:
         "403": {$ref: "#/components/responses/AdminPermissionForbidden"}
         "500": {$ref: "#/components/responses/AdminInternalError"}
 
+  /api/v1/system/antiban:
+    servers: *icloudPlusAdminServers
+    get:
+      tags: [Administration]
+      operationId: getAdminSystemAntiBanOverview
+      summary: 读取全局反风控总览（当前策略、活跃出口熔断及冻结账号列表）
+      security: [{adminSession: []}]
+      responses:
+        "200":
+          description: 反风控总览数据
+          headers:
+            Cache-Control: {$ref: "#/components/headers/AdminNoStore"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminPermissionForbidden"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+        "503": {description: Apple 原生连接服务未就绪}
+
+  /api/v1/system/antiban/risk-graph:
+    servers: *icloudPlusAdminServers
+    get:
+      tags: [Administration]
+      operationId: getAdminSystemAntiBanRiskGraph
+      summary: 读取账号与出口代理的风险关联图谱
+      security: [{adminSession: []}]
+      responses:
+        "200":
+          description: 反风控风险图谱节点与边
+          headers:
+            Cache-Control: {$ref: "#/components/headers/AdminNoStore"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminPermissionForbidden"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+        "503": {description: Apple 原生连接服务未就绪}
+
+  /api/v1/system/antiban/policy:
+    servers: *icloudPlusAdminServers
+    put:
+      tags: [Administration]
+      operationId: updateAdminSystemAntiBanPolicy
+      summary: 更新并持久化全局反风控策略参数
+      security: [{adminSession: []}]
+      parameters:
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object}
+      responses:
+        "200": {description: 更新后生效的反风控策略}
+        "400": {$ref: "#/components/responses/AdminBadRequest"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+        "503": {description: Apple 原生连接服务未就绪}
+
   /api/v1/system/antiban/default-proxy:
     servers: *icloudPlusAdminServers
     get:
@@ -5494,6 +5910,22 @@ paths:
         "403": {$ref: "#/components/responses/AdminPermissionForbidden"}
         "500": {$ref: "#/components/responses/AdminInternalError"}
 
+  /api/v1/system/self-test:
+    servers: *icloudPlusAdminServers
+    get:
+      tags: [Administration]
+      operationId: runAdminSystemSelfTest
+      summary: 执行系统运行自检（数据库、加密密钥、Sidecar 与运行时健康状态）
+      security: [{adminSession: []}]
+      responses:
+        "200":
+          description: 系统自检诊断结果
+          headers:
+            Cache-Control: {$ref: "#/components/headers/AdminNoStore"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminPermissionForbidden"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
+
   /api/v1/system/egress-health:
     servers:
       - url: https://HOST/{admin_path}
@@ -5526,6 +5958,31 @@ paths:
                         items: {$ref: "#/components/schemas/AdminEgressHealth"}
         "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
         "403": {$ref: "#/components/responses/AdminPermissionForbidden"}
+
+  /api/v1/system/egress-health/reset:
+    servers: *icloudPlusAdminServers
+    post:
+      tags: [Administration]
+      operationId: resetAdminSystemEgressHealth
+      summary: 手动解除指定出口指纹或全部出口熔断状态
+      security: [{adminSession: []}]
+      parameters:
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                fingerprint: {type: string, description: 目标出口指纹（all=false 时必填）}
+                all: {type: boolean, description: 为 true 时解除全部出口熔断}
+      responses:
+        "200": {description: 熔断已解除}
+        "400": {$ref: "#/components/responses/AdminBadRequest"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "500": {$ref: "#/components/responses/AdminInternalError"}
 
   /api/v1/system/key-rotation/status:
     servers:
@@ -5875,6 +6332,103 @@ paths:
         "404": {description: 任务不存在}
         "409": {description: 当前任务状态不允许执行该动作}
         "500": {$ref: "#/components/responses/AdminInternalError"}
+
+  /api/v1/auth/csrf:
+    servers: *icloudPlusAdminServers
+    get:
+      tags: [Administration]
+      operationId: getAdminLoginCSRF
+      summary: 签发登录前 CSRF Cookie 与令牌
+      security: []
+      responses:
+        "200":
+          description: 返回用于登录提交的 CSRF 令牌
+          headers:
+            Cache-Control: {$ref: "#/components/headers/AdminNoStore"}
+        "429": {$ref: "#/components/responses/AdminRateLimited"}
+
+  /api/v1/auth/login:
+    servers: *icloudPlusAdminServers
+    post:
+      tags: [Administration]
+      operationId: loginAdminSession
+      summary: 管理员用户名与密码登录并建立管理会话 Cookie
+      security: []
+      parameters:
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: {type: string, minLength: 1}
+                password: {type: string, minLength: 1}
+      responses:
+        "200":
+          description: 登录成功，下发会话与新 CSRF 令牌
+          headers:
+            Cache-Control: {$ref: "#/components/headers/AdminNoStore"}
+        "400": {$ref: "#/components/responses/AdminBadRequest"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "429": {$ref: "#/components/responses/AdminRateLimited"}
+
+  /api/v1/auth/session:
+    servers: *icloudPlusAdminServers
+    get:
+      tags: [Administration]
+      operationId: getAdminSession
+      summary: 查询当前已登录管理员会话、角色与权限信息
+      security: [{adminSession: []}]
+      responses:
+        "200":
+          description: 当前管理员会话信息与 CSRF 令牌
+          headers:
+            Cache-Control: {$ref: "#/components/headers/AdminNoStore"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+
+  /api/v1/auth/logout:
+    servers: *icloudPlusAdminServers
+    post:
+      tags: [Administration]
+      operationId: logoutAdminSession
+      summary: 退出当前管理员会话并清除会话 Cookie
+      security: [{adminSession: []}]
+      parameters:
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
+      responses:
+        "200": {description: 已退出当前会话}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+
+  /api/v1/auth/password:
+    servers: *icloudPlusAdminServers
+    put:
+      tags: [Administration]
+      operationId: changeAdminPassword
+      summary: 修改当前管理员密码并使全部旧会话失效
+      security: [{adminSession: []}]
+      parameters:
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_password]
+              properties:
+                current_password: {type: string, minLength: 1}
+                new_password: {type: string, minLength: 12}
+      responses:
+        "200": {description: 密码已更新，需使用新密码重新登录}
+        "400": {$ref: "#/components/responses/AdminBadRequest"}
+        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
+        "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
+        "429": {$ref: "#/components/responses/AdminRateLimited"}
 
   /api/v1/auth/sessions:
     servers: [{url: "https://HOST/{admin_path}", variables: {admin_path: {default: admin}}}]
@@ -6284,7 +6838,9 @@ paths:
       tags: [Administration]
       operationId: updateAdminResourceGovernancePolicy
       summary: 更新并持久化邮件归档与元数据自动清理策略
-      security: [{adminSession: [], csrfHeader: []}]
+      security: [{adminSession: []}]
+      parameters:
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
       requestBody:
         required: true
         content:
@@ -6303,7 +6859,9 @@ paths:
       tags: [Administration]
       operationId: pruneAdminResourceGovernance
       summary: 按保留天数与全局容量上限执行邮件归档安全收敛
-      security: [{adminSession: [], csrfHeader: []}]
+      security: [{adminSession: []}]
+      parameters:
+        - {$ref: "#/components/parameters/AdminCSRFToken"}
       requestBody:
         required: false
         content:

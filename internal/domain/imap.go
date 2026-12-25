@@ -3,6 +3,7 @@ package domain
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"unicode"
 )
@@ -11,6 +12,41 @@ const (
 	DefaultIMAPHost = "imap.mail.me.com"
 	DefaultIMAPPort = 993
 )
+
+var blockedIMAPIPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("100.100.100.200/32"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("255.255.255.255/32"),
+	netip.MustParsePrefix("fd00:ec2::/32"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("fec0::/10"),
+}
+
+func isBlockedLiteralIMAPIP(addr netip.Addr) bool {
+	addr = addr.WithZone("").Unmap()
+	if !addr.IsValid() {
+		return true
+	}
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsUnspecified() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() || addr.IsMulticast() {
+		return true
+	}
+	for _, prefix := range blockedIMAPIPPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
 
 // NormalizeIMAPEndpoint validates and normalizes an IMAP host and port.
 func NormalizeIMAPEndpoint(host string, port int) (string, int, error) {
@@ -25,8 +61,8 @@ func NormalizeIMAPEndpoint(host string, port int) (string, int, error) {
 		return "", 0, fmt.Errorf("imap port must be between 1 and 65535")
 	}
 	for _, r := range host {
-		if unicode.IsSpace(r) {
-			return "", 0, fmt.Errorf("imap host contains whitespace")
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", 0, fmt.Errorf("imap host contains whitespace or control characters")
 		}
 	}
 
@@ -34,7 +70,16 @@ func NormalizeIMAPEndpoint(host string, port int) (string, int, error) {
 	if strings.ContainsAny(host, "[]") {
 		return "", 0, fmt.Errorf("imap host must not be bracketed")
 	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if isBlockedLiteralIMAPIP(addr) {
+			return "", 0, fmt.Errorf("imap host cannot be a loopback, private, link-local, or reserved IP address")
+		}
+		return addr.WithZone("").Unmap().String(), port, nil
+	}
 	if ip := net.ParseIP(host); ip != nil {
+		if addr, ok := netip.AddrFromSlice(ip); ok && isBlockedLiteralIMAPIP(addr) {
+			return "", 0, fmt.Errorf("imap host cannot be a loopback, private, link-local, or reserved IP address")
+		}
 		return ip.String(), port, nil
 	}
 
@@ -48,7 +93,12 @@ func NormalizeIMAPEndpoint(host string, port int) (string, int, error) {
 		return "", 0, fmt.Errorf("imap host exceeds 253 bytes")
 	}
 
-	labels := strings.Split(host, ".")
+	lower := strings.ToLower(host)
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
+		return "", 0, fmt.Errorf("imap host cannot target localhost")
+	}
+
+	labels := strings.Split(lower, ".")
 	for _, label := range labels {
 		if len(label) < 1 || len(label) > 63 {
 			return "", 0, fmt.Errorf("invalid imap DNS label")
@@ -58,14 +108,13 @@ func NormalizeIMAPEndpoint(host string, port int) (string, int, error) {
 		}
 		for i := 0; i < len(label); i++ {
 			c := label[i]
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-				(c >= '0' && c <= '9') || c == '-') {
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
 				return "", 0, fmt.Errorf("invalid imap DNS label")
 			}
 		}
 	}
 
-	return strings.ToLower(host), port, nil
+	return lower, port, nil
 }
 
 // UsesForwardedICloudIMAP reports whether an iCloud Hide My Email account is

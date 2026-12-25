@@ -19,10 +19,13 @@ import (
 	"net/http/httptrace"
 	"net/mail"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/net/publicsuffix"
 
 	"icloud-api/internal/netproxy"
 )
@@ -213,6 +216,12 @@ func (c *Client) EvictAllTransports() {
 	for _, tr := range retired {
 		closeIdleRoundTripper(tr)
 	}
+	if c.transport != nil {
+		closeIdleRoundTripper(c.transport)
+	}
+	if c.baseTransport != nil {
+		closeIdleRoundTripper(c.baseTransport)
+	}
 }
 
 // ProxyConfigFromContext returns the proxy configuration bound to ctx.
@@ -231,7 +240,30 @@ func (c *Client) requestTransport(ctx context.Context) (http.RoundTripper, error
 			hasProxy = true
 		}
 	}
-	if !hasProxy && (base == nil || accountID < 1) {
+	if !hasProxy && c.customTransport && (base == nil || accountID < 1) {
+		return c.transport, nil
+	}
+	if accountID < 1 && !c.customTransport {
+		// Without an explicit account scope, never reuse shared HTTP/2 or
+		// keep-alive pools across unrelated Apple IDs.
+		if hasProxy {
+			transport, err := config.AppleHTTPTransport()
+			if err != nil {
+				return nil, fmt.Errorf("configure Apple proxy: %w", err)
+			}
+			return transport, nil
+		}
+		if base != nil {
+			isolated := base.Clone()
+			isolated.Proxy = nil
+			isolated.DisableKeepAlives = true
+			isolated.MaxIdleConns = -1
+			hardenAppleHTTPTransport(isolated)
+			return netproxy.NewDirectAppleTransport(isolated), nil
+		}
+		return c.transport, nil
+	}
+	if !hasProxy && base == nil {
 		return c.transport, nil
 	}
 	key := fmt.Sprintf("acct:%d:direct", accountID)
@@ -288,19 +320,36 @@ func (c *Client) SignIn(ctx context.Context, appleID, password string, region Re
 	}()
 	result, needsTwoFactor, err = c.signInAttempt(ctx, appleID, password, region, previous)
 	if err != nil && ctx.Err() == nil && previous != nil && (len(previous.Cookies) > 0 || strings.TrimSpace(previous.TrustToken) != "") {
-		var appleErr *Error
-		retryStaleTrust := errors.As(err, &appleErr) && (appleErr.StatusCode == http.StatusBadRequest ||
-			(appleErr.Op == "exchange Apple session token" && appleErr.StatusCode == http.StatusMisdirectedRequest && !IsRateLimited(err) && !errors.Is(err, ErrTermsRequired)))
-		if retryStaleTrust && !errors.Is(err, ErrSignInRestricted) && !errors.Is(err, ErrAccountLocked) {
-			cleanPrev := &Session{
+		shouldRetryStale := func(e error) bool {
+			var appleErr *Error
+			if !errors.As(e, &appleErr) || appleErr == nil {
+				return false
+			}
+			if isDeterministicBadCredentialsError(e) || IsRateLimited(e) || errors.Is(e, ErrTermsRequired) {
+				return false
+			}
+			return appleErr.StatusCode == http.StatusBadRequest ||
+				(appleErr.Op == "exchange Apple session token" && appleErr.StatusCode == http.StatusMisdirectedRequest)
+		}
+		if shouldRetryStale(err) {
+			baseClean := Session{
 				AppleID:     previous.AppleID,
 				Region:      previous.Region,
 				CountryCode: previous.CountryCode,
+				ClientID:    previous.ClientID,
 			}
 			if _, setupRegion, ok := normalizeSetupServiceURL(previous.SetupServiceURL); ok && (previous.Region == "" || setupRegion == previous.Region) {
-				cleanPrev.SetupServiceURL = previous.SetupServiceURL
+				baseClean.SetupServiceURL = previous.SetupServiceURL
 			}
-			return c.signInAttempt(ctx, appleID, password, region, cleanPrev)
+			if len(previous.Cookies) > 0 && strings.TrimSpace(previous.TrustToken) != "" {
+				withTrust := baseClean
+				withTrust.TrustToken = previous.TrustToken
+				result, needsTwoFactor, err = c.signInAttempt(ctx, appleID, password, region, &withTrust)
+				if err == nil || ctx.Err() != nil || !shouldRetryStale(err) {
+					return result, needsTwoFactor, err
+				}
+			}
+			return c.signInAttempt(ctx, appleID, password, region, &baseClean)
 		}
 	}
 	return result, needsTwoFactor, err
@@ -1119,6 +1168,8 @@ type operation struct {
 	http        *http.Client
 	endpoints   Endpoints
 	deviceModel string
+	hcBits      int
+	hcChallenge string
 }
 
 type responseData struct {
@@ -1178,6 +1229,18 @@ func (c *Client) newOperation(session *Session) (*operation, error) {
 			if !validAppleURL(request.URL) {
 				return errors.New("Apple redirect left the allowed HTTPS domains")
 			}
+			if len(via) > 0 && !strings.EqualFold(request.URL.Host, via[len(via)-1].URL.Host) {
+				for _, sensitive := range []string{
+					"scnt",
+					"X-Apple-ID-Session-Id",
+					"X-Apple-Session-Token",
+					"X-Apple-OAuth-Context",
+					"X-Apple-Repair-Session-Token",
+					"Authorization",
+				} {
+					request.Header.Del(sensitive)
+				}
+			}
 			return nil
 		},
 	}
@@ -1221,7 +1284,14 @@ func (op *operation) authorize(ctx context.Context) error {
 	query.Set("authVersion", "latest")
 	u.RawQuery = query.Encode()
 	headers := op.authHeaders()
-	headers.Set("Accept", "*/*")
+	headers.Set("Accept", "text/html,application/xhtml+xml")
+	headers.Del("Content-Type")
+	headers.Del("Origin")
+	headers.Del("X-Requested-With")
+	headers.Set("Referer", op.endpoints.Home+"/")
+	headers.Set("Sec-Fetch-Dest", "iframe")
+	headers.Set("Sec-Fetch-Mode", "navigate")
+	headers.Set("Sec-Fetch-Site", computeSecFetchSite(op.endpoints.Home+"/", u.String()))
 	response, err := op.request(ctx, "initialize sign in", http.MethodGet, u.String(), nil, headers)
 	if err != nil {
 		return err
@@ -1229,7 +1299,24 @@ func (op *operation) authorize(ctx context.Context) error {
 	if response.status != http.StatusOK {
 		return response.operationError("initialize sign in", ErrAuthentication, nil)
 	}
+	op.captureHashcash(response.header)
 	return nil
+}
+
+func (op *operation) captureHashcash(header http.Header) {
+	if header == nil {
+		return
+	}
+	bits, err := strconv.Atoi(strings.TrimSpace(header.Get("X-Apple-HC-Bits")))
+	challenge := strings.TrimSpace(header.Get("X-Apple-HC-Challenge"))
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	if err == nil && bits > 0 {
+		op.hcBits = bits
+	}
+	if challenge != "" {
+		op.hcChallenge = challenge
+	}
 }
 
 func (op *operation) authenticateSRP(ctx context.Context, appleID, password string) (int, []byte, error) {
@@ -1300,6 +1387,7 @@ func (op *operation) srpInit(ctx context.Context, appleID string, public []byte)
 		}
 		return srpChallenge{}, response.operationError("initialize SRP", kind, nil)
 	}
+	op.captureHashcash(response.header)
 	var body struct {
 		Salt      string `json:"salt"`
 		B         string `json:"b"`
@@ -1329,6 +1417,17 @@ func (op *operation) srpComplete(ctx context.Context, appleID, challenge string,
 	if op.session.TrustToken != "" {
 		trustTokens = append(trustTokens, op.session.TrustToken)
 	}
+	headers := op.authHeaders()
+	op.mu.Lock()
+	hcBits, hcChallenge := op.hcBits, op.hcChallenge
+	op.mu.Unlock()
+	if hcBits > 0 && hcChallenge != "" {
+		hc, err := accountHashcash(ctx, hcBits, hcChallenge)
+		if err != nil {
+			return 0, nil, err
+		}
+		headers.Set("X-Apple-HC", hc)
+	}
 	response, err := op.request(ctx, "complete SRP sign in", http.MethodPost, op.endpoints.Auth+"/signin/complete?isRememberMeEnabled=true", map[string]any{
 		"accountName": appleID,
 		"c":           challenge,
@@ -1336,7 +1435,7 @@ func (op *operation) srpComplete(ctx context.Context, appleID, challenge string,
 		"m2":          base64.StdEncoding.EncodeToString(m2),
 		"rememberMe":  true,
 		"trustTokens": trustTokens,
-	}, op.authHeaders())
+	}, headers)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -1389,7 +1488,7 @@ func (response responseData) hasSetupRepairCookie(targetURL string) bool {
 		return false
 	}
 	// Apply expiry, domain, path and deletion rules to this response alone.
-	jar, _ := cookiejar.New(nil)
+	jar, _ := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
 	jar.SetCookies(u, repair)
 	for _, cookie := range jar.Cookies(u) {
 		switch strings.ToLower(strings.TrimSpace(cookie.Value)) {
@@ -1821,6 +1920,7 @@ func (op *operation) requestRaw(ctx context.Context, operation, method, rawURL s
 				req.Header.Set("Referer", home+"/")
 			}
 		}
+		normalizeSecFetchHeaders(req.Header, u.String())
 		persona := accountPersonaFromContextForSession(ctx, op.sessionRegion(), op.sessionCountryCode())
 		if strings.HasPrefix(u.Path, "/mailacct/") || strings.HasPrefix(u.Path, "/setup/ws/") {
 			applyBrowserOnlyPersonaHeaders(req.Header, persona)

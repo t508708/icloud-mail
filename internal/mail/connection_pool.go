@@ -58,7 +58,7 @@ func (p *connectionPool) lease(id int64) (*activeConnection, func(), error) {
 	}
 	return s, sync.OnceFunc(func() {
 		p.mu.Lock()
-		s.pinned--
+		s.pinned.Add(-1)
 		p.mu.Unlock()
 	}), nil
 }
@@ -83,7 +83,7 @@ func (p *connectionPool) acquire(id int64, pin bool) (*activeConnection, error) 
 	var oldestUse time.Time
 	for key, s := range p.sessions {
 		s.mu.Lock()
-		idle := s.pinned == 0 && !s.watching && len(s.slot) == 0
+		idle := s.pinned.Load() == 0 && !s.watching && len(s.slot) == 0
 		lastUsed := s.lastUsed
 		stale := s.closed || idle && now.Sub(lastUsed) >= pooledConnectionTTL
 		s.mu.Unlock()
@@ -96,7 +96,7 @@ func (p *connectionPool) acquire(id int64, pin bool) (*activeConnection, error) 
 	}
 	if s := p.sessions[id]; s != nil {
 		if pin {
-			s.pinned++
+			s.pinned.Add(1)
 		}
 		return s, nil
 	}
@@ -110,7 +110,7 @@ func (p *connectionPool) acquire(id int64, pin bool) (*activeConnection, error) 
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &activeConnection{ctx: ctx, cancel: cancel, accountID: id, slot: make(chan struct{}, 1), events: make(chan struct{}, 1), lastUsed: time.Now()}
 	if pin {
-		s.pinned++
+		s.pinned.Add(1)
 	}
 	p.sessions[id] = s
 	// No keepalive traffic is generated for unwatched sessions. Expire them
@@ -131,7 +131,7 @@ func (p *connectionPool) acquire(id int64, pin bool) (*activeConnection, error) 
 					return
 				}
 				s.mu.Lock()
-				stale := s.pinned == 0 && !s.watching && len(s.slot) == 0 && time.Since(s.lastUsed) >= pooledConnectionTTL
+				stale := s.pinned.Load() == 0 && !s.watching && len(s.slot) == 0 && time.Since(s.lastUsed) >= pooledConnectionTTL
 				s.mu.Unlock()
 				if stale {
 					delete(p.sessions, id)
@@ -259,8 +259,10 @@ func acquireArchiveLease(ctx context.Context, accountID int64, address, host, us
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	guardAccountID := accountID
 	if route, ok := ctx.Value(nativeRouteKey{}).(nativeRoute); ok && settings.nativeAuth != nil &&
 		route.ownerID > 0 && route.ownerID == settings.nativeAuth.AccountID {
+		guardAccountID = route.ownerID
 		if route.receiverID > 0 && accountID == route.ownerID {
 			accountID = -route.receiverID
 		}
@@ -270,6 +272,13 @@ func acquireArchiveLease(ctx context.Context, accountID int64, address, host, us
 				return nil, err
 			}
 			host, address = selected, net.JoinHostPort(selected, port)
+		}
+	} else if settings.nativeAuth != nil && settings.nativeAuth.AccountID > 0 {
+		guardAccountID = settings.nativeAuth.AccountID
+	}
+	if settings.egressGuard != nil {
+		if err := settings.egressGuard(ctx, guardAccountID); err != nil {
+			return nil, err
 		}
 	}
 	if ownerID, ok := ctx.Value(activeConnectionKey{}).(int64); settings.activeRecent && ok && ownerID != accountID {

@@ -92,10 +92,16 @@ function toNonNegInt(value) {
   return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : 0;
 }
 
+const FUTURE_CLOCK_SKEW_TOLERANCE_MS = 5_000;
+
 export function formatElapsedDuration(timestampRaw, nowMs = Date.now()) {
   const ts = parseTimestampMs(timestampRaw);
   if (!Number.isFinite(ts)) return "";
-  const diffMs = Math.max(0, nowMs - ts);
+  const rawDiffMs = nowMs - ts;
+  if (rawDiffMs < -FUTURE_CLOCK_SKEW_TOLERANCE_MS) {
+    return tt("未来时间（时钟偏差）", "Future timestamp (clock skew)");
+  }
+  const diffMs = Math.max(0, rawDiffMs);
   const mins = Math.floor(diffMs / 60_000);
   if (mins < 1) return tt("刚刚", "Just now");
   if (mins < 60) return tt(`${mins} 分钟前`, `${mins}m ago`);
@@ -334,7 +340,9 @@ export function classifyCapabilityAccountIssue(
   const lastErrorMessage = String(focus?.lastErrorMessage || "").trim();
   const lastSuccessAt = focus?.lastSuccessAt || null;
   const lastSuccessMs = parseTimestampMs(lastSuccessAt);
-  const hasFreshTimestamp = Number.isFinite(lastSuccessMs) && nowMs - lastSuccessMs <= STANDBY_FRESHNESS_MS;
+  const hasFutureTimestamp = Number.isFinite(lastSuccessMs) && lastSuccessMs > nowMs + FUTURE_CLOCK_SKEW_TOLERANCE_MS;
+  const hasFreshTimestamp =
+    Number.isFinite(lastSuccessMs) && !hasFutureTimestamp && nowMs - lastSuccessMs <= STANDBY_FRESHNESS_MS;
   const isStale72h = Number.isFinite(lastSuccessMs) && nowMs - lastSuccessMs > STANDBY_FRESHNESS_MS;
 
   const attention = attentionById.get(String(account?.id)) || null;

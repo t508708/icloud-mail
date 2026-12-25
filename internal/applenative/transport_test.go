@@ -56,8 +56,10 @@ type testWrapper struct {
 	base http.RoundTripper
 }
 
-func (w testWrapper) RoundTrip(req *http.Request) (*http.Response, error) { return w.base.RoundTrip(req) }
-func (w testWrapper) UnwrapTransport() http.RoundTripper                { return w.base }
+func (w testWrapper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return w.base.RoundTrip(req)
+}
+func (w testWrapper) UnwrapTransport() http.RoundTripper { return w.base }
 func (w testWrapper) WithBaseTransport(b http.RoundTripper) http.RoundTripper {
 	return testWrapper{base: b}
 }

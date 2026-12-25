@@ -372,6 +372,9 @@ func (s *Service) reconcileNativeCandidateLegacy(ctx context.Context, id int64, 
 		return domain.Alias{}, true, markPendingConfirmation(err)
 	}
 	err = s.withNativeHMEOperation(ctx, id, func(ctx context.Context, account domain.Account) error {
+		if err := s.checkAntiBanGuard(ctx, account, false); err != nil {
+			return err
+		}
 		if isoErr := s.checkScheduledSelfHealIsolation(ctx, id, probe); isoErr != nil {
 			return isoErr
 		}
@@ -484,6 +487,9 @@ func (s *Service) createNativeAlias(ctx context.Context, id int64, channel strin
 		}
 	}()
 	err := s.withNativeHMEOperation(ctx, id, func(ctx context.Context, account domain.Account) error {
+		if err := s.checkAntiBanGuard(ctx, account, true); err != nil {
+			return err
+		}
 		if isoErr := s.checkScheduledSelfHealIsolation(ctx, id, probe); isoErr != nil {
 			return isoErr
 		}
@@ -905,6 +911,9 @@ func (s *Service) deleteNativeAlias(ctx context.Context, aliasID int64) error {
 		return err
 	}
 	return s.withNativeHMEOperation(ctx, initial.AccountID, func(ctx context.Context, account domain.Account) error {
+		if err := s.checkAntiBanGuard(ctx, account, true); err != nil {
+			return err
+		}
 		alias, err := repo.GetAlias(ctx, aliasID)
 		if err != nil {
 			return err
@@ -917,6 +926,9 @@ func (s *Service) deleteNativeAlias(ctx context.Context, aliasID int64) error {
 		}
 		remote, found, err := s.nativeRemoteAlias(ctx, account, alias.Address)
 		if err != nil {
+			if risk, ok := classifyAutoLoginRiskError(err); ok {
+				s.recordAntiBanRisk(ctx, account, "", risk)
+			}
 			return err
 		}
 		if found && strings.TrimSpace(remote.AnonymousID) == "" {
@@ -924,6 +936,9 @@ func (s *Service) deleteNativeAlias(ctx context.Context, aliasID int64) error {
 		}
 		if found && remote.IsActive {
 			writeErr := s.nativeHME.NativeHMEDeactivate(ctx, account.ID, remote.AnonymousID)
+			if risk, ok := classifyAutoLoginRiskError(writeErr); ok {
+				s.recordAntiBanRisk(ctx, account, "", risk)
+			}
 			readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreateRecoveryTimeout)
 			remote, found, err = s.nativeRemoteAlias(readCtx, account, alias.Address)
 			cancel()
@@ -933,6 +948,9 @@ func (s *Service) deleteNativeAlias(ctx context.Context, aliasID int64) error {
 		}
 		if found {
 			writeErr := s.nativeHME.NativeHMEDelete(ctx, account.ID, remote.AnonymousID)
+			if risk, ok := classifyAutoLoginRiskError(writeErr); ok {
+				s.recordAntiBanRisk(ctx, account, "", risk)
+			}
 			readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreateRecoveryTimeout)
 			_, present, readErr := s.nativeRemoteAlias(readCtx, account, alias.Address)
 			cancel()

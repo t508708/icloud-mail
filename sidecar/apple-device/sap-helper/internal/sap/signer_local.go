@@ -54,7 +54,7 @@ func NewSigner(ctx context.Context, config Config) (ActionSigner, error) {
 		}
 	}()
 
-	signer.context, err = guest.Initialize(signer.hardware)
+	signer.context, err = guest.Initialize(ctx, signer.hardware)
 	if err != nil {
 		return nil, fmt.Errorf("initialize Apple SAP session: %w", err)
 	}
@@ -69,7 +69,8 @@ func NewSigner(ctx context.Context, config Config) (ActionSigner, error) {
 	}
 	protocol := setupProtocol{
 		client:    httpClient,
-		userAgent: ResolveUserAgent(config.UserAgent, config.OSVersion),
+		userAgent: config.UserAgent,
+		osVersion: config.OSVersion,
 	}
 
 	certificate, err := protocol.certificate(ctx, config.CertificateURL)
@@ -77,7 +78,7 @@ func NewSigner(ctx context.Context, config Config) (ActionSigner, error) {
 		return nil, err
 	}
 
-	request, state, err := guest.Exchange(config.Version, signer.hardware, signer.context, certificate)
+	request, state, err := guest.Exchange(ctx, config.Version, signer.hardware, signer.context, certificate)
 	if err != nil {
 		return nil, fmt.Errorf("create SAP setup message: %w", err)
 	}
@@ -95,7 +96,7 @@ func NewSigner(ctx context.Context, config Config) (ActionSigner, error) {
 		return nil, err
 	}
 
-	_, state, err = guest.Exchange(config.Version, signer.hardware, signer.context, reply)
+	_, state, err = guest.Exchange(ctx, config.Version, signer.hardware, signer.context, reply)
 	if err != nil {
 		return nil, fmt.Errorf("complete SAP setup: %w", err)
 	}
@@ -109,15 +110,25 @@ func NewSigner(ctx context.Context, config Config) (ActionSigner, error) {
 	return signer, nil
 }
 
-func (s *Signer) Sign(input []byte) ([]byte, error) {
+func (s *Signer) Sign(ctx context.Context, input []byte) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("sign Apple request: %w", err)
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.closed {
 		return nil, errSignerClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("sign Apple request: %w", err)
+	}
 
-	signature, err := s.machine.Sign(s.context, input)
+	signature, err := s.machine.Sign(ctx, s.context, input)
 	if err != nil {
 		return nil, fmt.Errorf("sign Apple request: %w", err)
 	}

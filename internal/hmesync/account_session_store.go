@@ -182,12 +182,28 @@ func (s *Service) saveAccountManagementSession(ctx context.Context, id int64, ma
 		return fmt.Errorf("encrypt Apple Account session: %w", err)
 	}
 	now := s.now().UTC()
+	authenticated := !managed.RefreshRejected && strings.TrimSpace(managed.APIKey) != "" && !managed.AuthenticatedAt.IsZero()
+	validatedAt := &now
+	if !authenticated || managed.RefreshFailures > 0 {
+		// 失败/拒绝检查点不伪造最新验证时间，保留既有 LastValidatedAt（或回退到历史刷新/登录时间）。
+		validatedAt = nil
+		if existing, getErr := repo.GetAppleAccountSession(ctx, id); getErr == nil && existing.LastValidatedAt != nil && !existing.LastValidatedAt.IsZero() {
+			ts := existing.LastValidatedAt.UTC()
+			validatedAt = &ts
+		} else if !managed.RefreshedAt.IsZero() {
+			ts := managed.RefreshedAt.UTC()
+			validatedAt = &ts
+		} else if !managed.AuthenticatedAt.IsZero() {
+			ts := managed.AuthenticatedAt.UTC()
+			validatedAt = &ts
+		}
+	}
 	_, err = repo.UpsertAppleAccountSession(ctx, withSessionRefreshProjection(domain.AppleWebSession{
 		AccountID: id, Ciphertext: ciphertext, AppleID: managed.AppleID,
-		Region: publicRegion(string(region)), Authenticated: true, LastValidatedAt: &now,
+		Region: publicRegion(string(region)), Authenticated: authenticated, LastValidatedAt: validatedAt,
 	}, apple.Session{Account: &managed}))
 	if err == nil {
-		if !managed.RefreshRejected && managed.RefreshFailures == 0 && !managed.AuthenticatedAt.IsZero() && len(managed.Cookies) > 0 {
+		if authenticated && managed.RefreshFailures == 0 && len(managed.Cookies) > 0 {
 			s.markWebCapabilityReady(ctx, id, LocalCodePurposeAccountWeb, now)
 		}
 		s.syncAuthoritativeAutoLoginRegion(ctx, id, publicRegion(string(region)))

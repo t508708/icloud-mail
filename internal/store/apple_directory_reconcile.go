@@ -16,6 +16,9 @@ func (s *Store) ReconcileAppleDirectory(ctx context.Context, expected domain.Acc
 	if expected.ID < 1 || startedAt.IsZero() {
 		return 0, fmt.Errorf("invalid directory reconciliation identity")
 	}
+	if len(addresses) == 0 {
+		return 0, nil
+	}
 	present := make(map[string]struct{}, len(addresses))
 	for _, address := range addresses {
 		address = domain.NormalizeEmail(address)

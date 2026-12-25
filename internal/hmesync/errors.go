@@ -37,6 +37,7 @@ const (
 	CodePersistenceError              = "AUTO_CREATION_PERSISTENCE_ERROR"
 	CodeCryptoError                   = "AUTO_CREATION_CRYPTO_ERROR"
 	CodeMailboxAuthenticationPaused   = "IMAP_AUTHENTICATION_PAUSED"
+	CodeEgressCircuitOpen             = "EGRESS_CIRCUIT_OPEN"
 )
 
 var (
@@ -59,6 +60,7 @@ var (
 	ErrAccountDisabled          = errors.New("account is disabled")
 	ErrPersistence              = errors.New("automatic alias creation persistence failed")
 	ErrCrypto                   = errors.New("automatic alias creation cryptographic operation failed")
+	ErrEgressCircuitOpen        = errors.New("EGRESS_CIRCUIT_OPEN")
 )
 
 type codedError struct {

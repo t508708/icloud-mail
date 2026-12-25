@@ -613,6 +613,7 @@ type PurchaseOutcome struct {
 	Cancelled         bool                                `json:"cancelled"`
 	Subscription      *applenative.ICloudSubscriptionInfo `json:"subscription"`
 	writeStarted      bool
+	acceptLatestTerms bool
 	ExistingPaidBytes uint64 `json:"-"`
 }
 
@@ -621,8 +622,8 @@ func (s *Service) SubscribePlus(ctx context.Context, accountID, adminID int64, i
 		(input.ExpectedTermsVersion != "" && !termsVersionPattern.MatchString(input.ExpectedTermsVersion)) {
 		return PurchaseOutcome{}, ErrPurchaseInput
 	}
-	return s.runPlusPurchase(ctx, store.ApplePurchaseAttempt{AccountID: accountID, AdminID: adminID, Key: input.Key,
-		Action: "subscribe", OfferName: input.OfferName, Currency: input.Currency, PriceMinor: input.PriceMinor, TermsVersion: input.ExpectedTermsVersion})
+	return s.runPlusPurchaseWithOptions(ctx, store.ApplePurchaseAttempt{AccountID: accountID, AdminID: adminID, Key: input.Key,
+		Action: "subscribe", OfferName: input.OfferName, Currency: input.Currency, PriceMinor: input.PriceMinor, TermsVersion: input.ExpectedTermsVersion}, input.AcceptLatestTerms)
 }
 
 type ResumeRenewInput struct {
@@ -645,10 +646,25 @@ func (s *Service) CancelPlusAutoRenew(ctx context.Context, accountID, adminID in
 }
 
 func (s *Service) runPlusPurchase(ctx context.Context, input store.ApplePurchaseAttempt) (PurchaseOutcome, error) {
+	return s.runPlusPurchaseWithOptions(ctx, input, false)
+}
+
+func (s *Service) runPlusPurchaseWithOptions(ctx context.Context, input store.ApplePurchaseAttempt, acceptLatestTerms bool) (PurchaseOutcome, error) {
 	if !purchaseKeyPattern.MatchString(input.Key) {
 		return PurchaseOutcome{}, ErrPurchaseInput
 	}
-	var result PurchaseOutcome
+	ctx, releaseLifecycle, err := s.enterLifecycleContext(ctx)
+	if err != nil {
+		return PurchaseOutcome{}, err
+	}
+	defer releaseLifecycle()
+	s.challengeMu.Lock()
+	closed := s.closed
+	s.challengeMu.Unlock()
+	if closed {
+		return PurchaseOutcome{}, ErrAccountUnavailable
+	}
+	result := PurchaseOutcome{acceptLatestTerms: acceptLatestTerms}
 	ctx, stop := context.WithTimeout(ctx, purchaseExecutionTimeout)
 	defer stop()
 	var bound domain.Account
@@ -676,6 +692,9 @@ func (s *Service) runPlusPurchase(ctx context.Context, input store.ApplePurchase
 				}
 				result.ApplePurchaseAttempt = attempt
 				if !created {
+					if attempt.State == "pending" {
+						return errors.Join(store.ErrApplePurchaseConflict, store.ErrApplePurchasePending)
+					}
 					result.Cancelled = attempt.Action == "cancel_auto_renew" && attempt.State == "completed"
 					if attempt.SubscriptionID != "" && result.Cancelled {
 						result.Subscription = &applenative.ICloudSubscriptionInfo{Checked: true, Present: true, SubscriptionID: attempt.SubscriptionID}
@@ -746,6 +765,7 @@ func plusPurchaseCode(err error) string {
 		return ""
 	}
 	for _, known := range []error{ErrAccountUnavailable, ErrAuthRequired, ErrAnisetteNotConfigured, ErrStoreAuthRequired, ErrPurchaseIdentity, ErrFamilyRiskObserveCooldown,
+		store.ErrApplePurchaseConflict, store.ErrApplePurchasePending,
 		ErrAlreadySubscribed, ErrPriceChanged, ErrCancelNotActive, applenative.ErrStoreExpired, applenative.ErrNativeSessionExpired,
 		applenative.ErrSubscriptionUnavailable, applenative.ErrPurchaseTerms, applenative.ErrPurchaseConfirmation,
 		applenative.ErrPurchaseRejected, applenative.ErrStoreRejected, applenative.ErrPlansUnavailable,
@@ -907,21 +927,36 @@ func (s *Service) executePlusPurchase(ctx context.Context, account domain.Accoun
 			eventRecorded = true
 			s.RecordSensitiveBusinessEvent(ctx, account.ID, domain.AntiBanEventKindICloudPlusSub, result.Action)
 		}
+		// 仅在所有角色/会话/风控前置校验通过、真正即将发出远端写请求前标记 writeStarted。
+		result.writeStarted = true
 		return nil
 	}
 	if result.Action == "cancel_auto_renew" {
 		result.SubscriptionID = sub.SubscriptionID
 	}
-	_, submitErr := callAccountEgress(ctx, s, account, func(ctx context.Context) (struct{}, error) {
-		result.writeStarted = true
-		if result.Action == "subscribe" {
-			return struct{}{}, commerce.SubmitICloudPurchase(ctx, identity, plan, result.TermsVersion)
+	submitOnce := func() error {
+		_, err := callAccountEgress(ctx, s, account, func(ctx context.Context) (struct{}, error) {
+			if result.Action == "subscribe" {
+				return struct{}{}, commerce.SubmitICloudPurchase(ctx, identity, plan, result.TermsVersion)
+			}
+			if result.Action == "resume_auto_renew" {
+				return struct{}{}, commerce.ResumeICloudAutoRenew(ctx, identity, sub)
+			}
+			return struct{}{}, commerce.CancelICloudAutoRenew(ctx, identity, sub)
+		})
+		return err
+	}
+	submitErr := submitOnce()
+	if submitErr != nil && result.Action == "subscribe" && result.acceptLatestTerms {
+		var termsErr *applenative.PurchaseTermsError
+		if errors.As(submitErr, &termsErr) && termsErr != nil {
+			latestVersion := strings.TrimSpace(termsErr.Version)
+			if latestVersion != "" && termsVersionPattern.MatchString(latestVersion) && latestVersion != result.TermsVersion {
+				result.TermsVersion = latestVersion
+				submitErr = submitOnce()
+			}
 		}
-		if result.Action == "resume_auto_renew" {
-			return struct{}{}, commerce.ResumeICloudAutoRenew(ctx, identity, sub)
-		}
-		return struct{}{}, commerce.CancelICloudAutoRenew(ctx, identity, sub)
-	})
+	}
 	if submitErr != nil && !errors.Is(submitErr, applenative.ErrPurchaseUnconfirmed) {
 		return s.purchaseStoreError(ctx, row, submitErr)
 	}

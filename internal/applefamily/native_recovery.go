@@ -2,7 +2,6 @@ package applefamily
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -121,7 +120,7 @@ func isNativeRecoveryStopLossError(err error) bool {
 }
 
 func nativeRecoveryBackoff(err error) (time.Duration, bool) {
-	if errors.Is(err, applenative.ErrAccountLocked) || errors.Is(err, applenative.ErrInvalidCredentials) || errors.Is(err, applenative.ErrRiskBlocked) {
+	if errors.Is(err, applenative.ErrAccountLocked) || errors.Is(err, applenative.ErrInvalidCredentials) || errors.Is(err, applenative.ErrRiskBlocked) || errors.Is(err, ErrLocalCodeUnavailable) {
 		return 12 * time.Hour, true
 	}
 	if errors.Is(err, applenative.ErrRateLimited) {
@@ -716,12 +715,22 @@ func (s *Service) recoverNativeSession(ctx context.Context, accountID int64, exp
 		if err != nil {
 			return ErrAuthRequired
 		}
+		markExternalManualRequired := func() error {
+			row := current
+			row.Status = "expired"
+			row.LastErrorCode = "MANUAL_LOGIN_REQUIRED"
+			_ = s.withAccountLock(ctx, accountID, func() error {
+				return s.saveNativeSessionCAS(ctx, expected, row, proxyRevision(account))
+			})
+			s.markAccountSelfHealManualRequired(ctx, accountID, "external_device_manual_login_required")
+			return errors.Join(ErrAuthRequired, ErrLocalCodeUnavailable)
+		}
 		if !local.LocalCodeEligible && len(old.GSACookies) == 0 {
 			if old.GSAAppSession != nil {
 				old.GSAAppSession.Clear()
 			}
 			clear(old.GSTokens)
-			return ErrLocalCodeUnavailable
+			return markExternalManualRequired()
 		}
 		if err == nil {
 			client.RestoreCookies(old.GSACookies)
@@ -743,12 +752,17 @@ func (s *Service) recoverNativeSession(ctx context.Context, accountID int64, exp
 			}
 			clear(old.GSTokens)
 		}
+		// 外部设备（!LocalCodeEligible）严禁在后台恢复路径执行完整密码 SRP 登录，
+		// 避免每轮定时恢复向号主真实设备反复轰炸 2FA 弹窗；直接标记需人工重新登录。
+		if !local.LocalCodeEligible {
+			return markExternalManualRequired()
+		}
 		var endWindow func()
 		if local.LocalCodeEligible {
 			endWindow = s.BeginLocalSignInWindow(accountID, uuid.NewString())
 			defer endWindow()
 		}
-		if err := s.WaitSensitiveOpPace(ctx, accountID); err != nil {
+		if err := s.WaitSensitiveOpPaceForAccount(ctx, account); err != nil {
 			return err
 		}
 		state, err := client.Login(ctx, accountAppleLoginID(account), password)
@@ -833,7 +847,7 @@ func (s *Service) recoverNativeSession(ctx context.Context, accountID int64, exp
 			if err != nil {
 				return err
 			}
-			if err := s.WaitSensitiveOpPace(ctx, accountID); err != nil {
+			if err := s.WaitSensitiveOpPaceForAccount(ctx, account); err != nil {
 				return err
 			}
 			if err := client.VerifyCode(ctx, state, applenative.MethodTrustedDevice, 0, code); err != nil {
@@ -856,7 +870,7 @@ func (s *Service) recoverNativeSession(ctx context.Context, accountID int64, exp
 						}
 					}
 				}
-				if err := s.WaitSensitiveOpPace(ctx, accountID); err != nil {
+				if err := s.WaitSensitiveOpPaceForAccount(ctx, account); err != nil {
 					return err
 				}
 				fresh, reloginErr := client.LoginAfter2FA(ctx, accountAppleLoginID(account), password)
@@ -950,6 +964,19 @@ func (s *Service) recoverNativeSession(ctx context.Context, accountID int64, exp
 		}
 		return casErr
 	})
+}
+
+func (s *Service) markAccountSelfHealManualRequired(ctx context.Context, accountID int64, reason string) {
+	if s == nil || s.repo == nil || accountID <= 0 {
+		return
+	}
+	if marker, ok := s.repo.(interface {
+		MarkAccountManualRequired(context.Context, int64, string, time.Time) error
+	}); ok {
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = marker.MarkAccountManualRequired(saveCtx, accountID, reason, s.now().UTC())
+	}
 }
 
 func (s *Service) resetSelfHealAfterNativeRecovery(ctx context.Context, accountID int64, receiveMode string) {
@@ -1341,26 +1368,20 @@ func (s *Service) bootstrapRecoveredNativeMailboxBestEffort(mailCtx context.Cont
 		return
 	}
 
+	// 后台恢复路径仅做只读对账：严禁静默调用 AcceptTerms 或用随机候选地址 ActivateEmail 抢注不可逆 @icloud.com 邮箱。
 	if status.TermsUpdateNeeded || !status.AccountActivated {
 		if !checkStrictSource() {
 			return
 		}
-		if hasProgressRepo {
-			if curProg, progErr := progressRepo.GetMailSetupProgress(mailCtx, expectedAccount); progErr != nil || creationPending(curProg) {
-				return
-			}
+		if persistErr := persistStrictSetup("", false, false); persistErr != nil && !errors.Is(persistErr, store.ErrNativeAccountChanged) {
+			slog.WarnContext(mailCtx, "apple_native_recovery_first_mailbox_failed",
+				"account_id", accountID, "stage", "persist_terms_pending", "error_category", post2FAFailureSummary(persistErr))
 		}
-		if acceptErr := setupClient.AcceptTerms(mailCtx, ""); acceptErr != nil {
-			if !errors.Is(acceptErr, applenative.ErrNativeSetupBridgeRequired) {
-				slog.WarnContext(mailCtx, "apple_native_recovery_first_mailbox_failed",
-					"account_id", accountID, "stage", "accept_terms", "error_category", post2FAFailureSummary(acceptErr))
-			}
-			return
-		}
-		status, err = setupClient.Inspect(mailCtx)
-		if err != nil || status.TermsUpdateNeeded || !status.AccountActivated {
-			return
-		}
+		slog.InfoContext(mailCtx, "apple_native_recovery_mailbox_pending_confirmation",
+			"account_id", accountID,
+			"terms_update_needed", status.TermsUpdateNeeded,
+			"account_activated", status.AccountActivated)
+		return
 	}
 	termsClean := status.AccountActivated && !status.TermsUpdateNeeded
 	if status.HasICloudMailbox && isAppleICloudMailboxAddress(status.ICloudEmail) {
@@ -1374,125 +1395,10 @@ func (s *Service) bootstrapRecoveredNativeMailboxBestEffort(mailCtx context.Cont
 		}
 		return
 	}
-	if !hasProgressRepo || !termsClean {
-		return
-	}
-	if curProg, progErr := progressRepo.GetMailSetupProgress(mailCtx, expectedAccount); progErr != nil || (curProg.State != "" && curProg.State != "missing") {
-		return
-	}
-
-	if !checkStrictSource() {
-		return
-	}
-
-	suggestions, err := setupClient.EmailSuggestions(mailCtx)
-	if err != nil {
-		if !errors.Is(err, applenative.ErrNativeSetupBridgeRequired) {
-			slog.WarnContext(mailCtx, "apple_native_recovery_first_mailbox_failed",
-				"account_id", accountID, "stage", "suggestions", "error_category", post2FAFailureSummary(err))
-		}
-		return
-	}
-	type mailCandidate struct {
-		email     string
-		patternID string
-	}
-	candidates := make([]mailCandidate, 0, len(suggestions)+5)
-	seen := make(map[string]struct{}, len(suggestions)+5)
-	addCandidate := func(raw, patternID string) {
-		addr := strings.ToLower(strings.TrimSpace(raw))
-		if !isAppleICloudMailboxAddress(addr) {
-			return
-		}
-		if _, ok := seen[addr]; ok {
-			return
-		}
-		seen[addr] = struct{}{}
-		candidates = append(candidates, mailCandidate{email: addr, patternID: strings.TrimSpace(patternID)})
-	}
-	for _, sug := range suggestions {
-		addCandidate(sug.Email, sug.PatternID)
-	}
-	for _, cand := range fallbackICloudMailboxCandidates(accountAppleLoginID(conn.account), accountID) {
-		addCandidate(cand, "")
-	}
-	for _, cand := range candidates {
-		if curProg, progErr := progressRepo.GetMailSetupProgress(mailCtx, expectedAccount); progErr != nil || (curProg.State != "" && curProg.State != "missing") {
-			return
-		}
-		available, checkErr := setupClient.CheckEmailAvailability(mailCtx, cand.email)
-		if checkErr != nil {
-			slog.WarnContext(mailCtx, "apple_native_recovery_first_mailbox_failed",
-				"account_id", accountID, "stage", "availability", "error_category", post2FAFailureSummary(checkErr))
-			return
-		}
-		if !available {
-			continue
-		}
-		if !checkStrictSource() {
-			return
-		}
-		operationID := rand.Text()
-		started, beginErr := progressRepo.BeginMailSetup(mailCtx, expectedAccount, cand.email, operationID)
-		if beginErr != nil || !started {
-			return
-		}
-		finishOp := func(nextState string) (bool, error) {
-			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(mailCtx), 5*time.Second)
-			defer cancel()
-			return progressRepo.FinishMailSetup(saveCtx, expectedAccount, operationID, nextState)
-		}
-
-		activated, activateErr := setupClient.ActivateEmail(mailCtx, cand.email, cand.patternID)
-		if activateErr != nil {
-			beforeWrite := setupClient.ActivationFailedBeforeWrite() ||
-				errors.Is(activateErr, ErrICloudMailInvalidFormat) ||
-				errors.Is(activateErr, ErrICloudMailUnavailable)
-			if beforeWrite {
-				released, finErr := finishOp("missing")
-				if (errors.Is(activateErr, ErrICloudMailUnavailable) || errors.Is(activateErr, ErrICloudMailInvalidFormat)) && finErr == nil && released {
-					continue
-				}
-				slog.WarnContext(mailCtx, "apple_native_recovery_first_mailbox_failed",
-					"account_id", accountID, "stage", "activate_before_write", "error_category", post2FAFailureSummary(activateErr))
-				return
-			}
-			if errors.Is(activateErr, applenative.ErrICloudTermsStillPending) {
-				_ = persistStrictSetup("", false, false)
-			}
-			_, _ = finishOp("unconfirmed")
-			slog.WarnContext(mailCtx, "apple_native_recovery_first_mailbox_failed",
-				"account_id", accountID, "stage", "activate", "error_category", post2FAFailureSummary(activateErr))
-			return
-		}
-
-		claimed := strings.ToLower(strings.TrimSpace(activated))
-		if !isAppleICloudMailboxAddress(claimed) {
-			_, _ = finishOp("unconfirmed")
-			return
-		}
-		if persistErr := persistStrictSetup(claimed, termsClean, false); persistErr != nil {
-			_, _ = finishOp("unconfirmed")
-			if !errors.Is(persistErr, store.ErrNativeAccountChanged) {
-				slog.WarnContext(mailCtx, "apple_native_recovery_first_mailbox_failed",
-					"account_id", accountID, "stage", "persist_strict", "error_category", post2FAFailureSummary(persistErr))
-			}
-			return
-		}
-		changed, finErr := finishOp("ready")
-		if finErr != nil {
-			return
-		}
-		if !changed {
-			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(mailCtx), 5*time.Second)
-			curProg, progErr := progressRepo.GetMailSetupProgress(saveCtx, expectedAccount)
-			cancel()
-			if progErr != nil || curProg.OperationID != operationID || curProg.State != "ready" {
-				return
-			}
-		}
-		refreshAndSwitchNativeMail(claimed, termsClean)
-		return
+	if checkStrictSource() {
+		slog.InfoContext(mailCtx, "apple_native_recovery_mailbox_manual_activation_required",
+			"account_id", accountID,
+			"terms_clean", termsClean)
 	}
 }
 

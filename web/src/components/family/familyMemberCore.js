@@ -10,7 +10,8 @@ export function deriveFamilyPoolGroupKey(row) {
     : null;
   if (orgMember) return `org:${orgMember.dsid || orgMember.memberKey || orgMember.localAccountId || orgMember.appleId}`;
   if (snap.organizer && row?.accountId) return `org-acct:${row.accountId}`;
-  return `shared-default:${snap.storageBytes}:${snap.membersCount || 0}`;
+  const fallbackId = row?.accountId ?? row?.id ?? row?.email ?? "";
+  return fallbackId ? `row:${fallbackId}` : `row:unknown:${snap.storageBytes}:${snap.membersCount || 0}`;
 }
 
 export function formatCapacity(bytes) {

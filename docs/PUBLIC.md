@@ -41,18 +41,20 @@ location / {
     proxy_pass http://127.0.0.1:8788;
     proxy_set_header Host $http_host;
     proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    # 单层反向代理必须使用 $remote_addr 覆写 X-Forwarded-For，防止客户端伪造请求头绕过限流；
+    # 若前置 Cloudflare/CDN，请先用 set_real_ip_from 还原 $remote_addr 后再覆写传递。
+    proxy_set_header X-Forwarded-For $remote_addr;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header Origin $http_origin;
     proxy_connect_timeout 5s;
-    proxy_read_timeout 90s;
-    proxy_send_timeout 90s;
+    proxy_read_timeout 160s;
+    proxy_send_timeout 160s;
     proxy_buffering off;
     access_log off;
 }
 ```
 
-保留 `Host` 和外部协议，控制面板复制的取件链接才会使用自己的 HTTPS 域名。取件及管理 API 设置为不缓存；访问日志省略含 token 的查询字符串。`ICLOUD_API_TRUSTED_PROXIES` 应填写应用实际接收到的代理 IP/CIDR，Docker 桥接地址按目标服务器检查。
+保留 `Host` 和外部协议，控制面板复制的取件链接才会使用自己的 HTTPS 域名。取件及管理 API 设置为不缓存；访问日志省略含 token 的查询字符串。`compose.yaml` 中 `ICLOUD_API_TRUSTED_PROXIES` 默认已收紧为 `127.0.0.1,::1`；通过反向代理转发时，务必在 `.env` 显式配置实际接收到的代理 IP 或精确的 Docker 桥接网关 CIDR（不要放开全部私有网段）。
 
 访问 `https://mail.example.com/admin/`，使用自己安装生成的管理员密码登录。证书续期由所用面板或 ACME 客户端管理。
 

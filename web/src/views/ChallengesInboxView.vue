@@ -45,6 +45,14 @@
     />
 
     <div v-else class="lg-crystal-panel lg-conic-rim pool-table-viewport">
+      <el-alert
+        v-if="totalCount > items.length"
+        type="warning"
+        :closable="false"
+        show-icon
+        style="margin-bottom: 10px"
+        :title="tt(`共 ${formatNumber(totalCount)} 条记录，当前第 ${currentPage} 页展示 ${formatNumber(items.length)} 条，请翻页查看其余项。`, `Showing ${formatNumber(items.length)} of ${formatNumber(totalCount)} challenges (page ${currentPage}). Use pagination to view remaining items.`)"
+      />
       <p v-if="isNarrowViewport && items.length > 0" class="pool-swipe-hint">{{ tt("↔ 左右滑动可查看全部列", "↔ Swipe horizontally for all columns") }}</p>
       <el-table v-loading="loading" :data="items" :row-class-name="challengeRowClassName" stripe border style="width: 100%">
         <el-table-column :label="t('challengesSec.colAccount')" :width="isNarrowViewport ? 172 : undefined" :min-width="isNarrowViewport ? 172 : 196" :fixed="isNarrowViewport ? 'left' : false">
@@ -106,6 +114,16 @@
           </template>
         </el-table-column>
       </el-table>
+      <div v-if="totalCount > pageSize" class="pagination-row" style="margin-top: 12px; display: flex; justify-content: flex-end">
+        <el-pagination
+          v-model:current-page="currentPage"
+          :page-size="pageSize"
+          :total="totalCount"
+          layout="total, prev, pager, next"
+          background
+          @current-change="() => load()"
+        />
+      </div>
     </div>
 
     <el-dialog append-to-body v-model="manualDialogVisible" :title="t('challengesSec.manualDialogTitle')" width="min(500px, calc(100vw - 28px))" destroy-on-close>
@@ -149,7 +167,7 @@
       </el-form>
       <template #footer>
         <el-button @click="manualDialogVisible = false">{{ t("common.cancel") }}</el-button>
-        <el-button type="primary" :loading="busyId === activeChallenge?.challengeId" :disabled="manualCodeReqLoading" @click="submitManual">{{ t("challengesSec.submitCodeBtn") }}</el-button>
+        <el-button type="primary" :loading="manualSubmitting || busyId === activeChallenge?.challengeId" :disabled="manualSubmitting || manualCodeReqLoading" @click="submitManual">{{ t("challengesSec.submitCodeBtn") }}</el-button>
       </template>
     </el-dialog>
 
@@ -200,10 +218,14 @@ const accountIdFilter = ref(String(route.query?.account_id || "").trim());
 const sortBy = ref("");
 const sortOrder = ref("");
 const items = shallowRef([]);
+const totalCount = ref(0);
+const currentPage = ref(1);
+const pageSize = 100;
 watch(items, (list) => challengeShimmer.observe((list || []).map((row) => ({ key: row.challengeId, completed: isCompletedStatus(row?.status) }))), { immediate: true });
 const recentHistoryItems = shallowRef([]);
 const recentHistoryTotal = ref(0);
 const busyId = ref("");
+const manualSubmitting = ref(false);
 const isNarrowViewport = ref(typeof window !== "undefined" ? window.innerWidth <= 900 : false);
 
 function syncViewportMode() { if (typeof window !== "undefined") isNarrowViewport.value = window.innerWidth <= 900; }
@@ -469,17 +491,24 @@ async function load({ silent = false } = {}) {
     order: sortOrder.value,
   };
   if (!silent) { loading.value = true; error.value = null; }
+  const offset = Math.max(0, (currentPage.value - 1) * pageSize);
   try {
     const res = await listAuthChallenges({
       status: querySnap.status,
       purpose: querySnap.purpose,
       accountId: querySnap.accountId || undefined,
-      limit: 100,
-      offset: 0,
+      limit: pageSize,
+      offset,
       ...resolveSortQuery({ sort: querySnap.sort, order: querySnap.order }, CHALLENGES_SORT_KEYS),
     }, { bypassCache: true });
     if (seq !== loadRequestSeq) return;
     items.value = res.items || [];
+    totalCount.value = Math.max(items.value.length, Number(res.total ?? items.value.length) || 0);
+    if (currentPage.value > 1 && items.value.length === 0 && totalCount.value > 0) {
+      currentPage.value = Math.max(1, Math.ceil(totalCount.value / pageSize));
+      void load({ silent });
+      return;
+    }
     if (typeof syncApprovalBadgeFromList === "function") {
       syncApprovalBadgeFromList(res, {
         accountId: querySnap.accountId, purpose: querySnap.purpose, status: querySnap.status,
@@ -567,62 +596,78 @@ function openManualSubmit(row) {
 }
 
 async function fillManualLocalCode() {
-  if (!activeChallenge.value?.accountId || manualLocalCodeLoading.value) return;
+  const targetChallengeId = activeChallenge.value?.challengeId;
+  const targetAccountId = activeChallenge.value?.accountId;
+  if (!targetChallengeId || !targetAccountId || manualLocalCodeLoading.value) return;
   manualLocalCodeLoading.value = true;
   manualError.value = null;
   try {
-    const res = await generateAccountDeviceCode(activeChallenge.value.accountId, auth.state.csrfToken);
+    const res = await generateAccountDeviceCode(targetAccountId, auth.state.csrfToken);
+    if (!manualDialogVisible.value || activeChallenge.value?.challengeId !== targetChallengeId) return;
     if (res?.code) {
       manualMethod.value = "trusted_device";
       manualCode.value = res.code;
       ElMessage.success(t("challengesSec.filledLocalCodeToast"));
     }
   } catch (e) {
-    manualError.value = e;
+    if (manualDialogVisible.value && activeChallenge.value?.challengeId === targetChallengeId) {
+      manualError.value = e;
+    }
   } finally {
     manualLocalCodeLoading.value = false;
   }
 }
 
 async function requestManualChallengeCode() {
-  if (!activeChallenge.value || manualCodeReqLoading.value) return;
+  const targetChallenge = activeChallenge.value;
+  const targetChallengeId = targetChallenge?.challengeId;
+  if (!targetChallengeId || manualCodeReqLoading.value) return;
   if (manualMethod.value === "sms" && !manualPhoneId.value) {
     manualError.value = new Error(t("challengesSec.errPickPhone"));
     return;
   }
+  const requestedMethod = manualMethod.value;
+  const requestedPhoneId = requestedMethod === "sms" ? manualPhoneId.value : 0;
   manualCodeReqLoading.value = true;
   manualError.value = null;
   try {
     const res = await requestAuthChallengeCode(
-      activeChallenge.value.challengeId,
-      { method: manualMethod.value, phone_id: manualMethod.value === "sms" ? manualPhoneId.value : 0 },
+      targetChallengeId,
+      { method: requestedMethod, phone_id: requestedPhoneId },
       auth.state.csrfToken,
     );
-    applyManualVerificationMeta(res, activeChallenge.value);
-    ElMessage.success(manualMethod.value === "sms" ? t("challengesSec.requestedSmsToast") : t("challengesSec.requestedDeviceCodeToast"));
+    if (!manualDialogVisible.value || activeChallenge.value?.challengeId !== targetChallengeId) return;
+    applyManualVerificationMeta(res, targetChallenge);
+    ElMessage.success(requestedMethod === "sms" ? t("challengesSec.requestedSmsToast") : t("challengesSec.requestedDeviceCodeToast"));
   } catch (e) {
-    manualError.value = normalizeNativeAuthError(e, {
-      action: "request_code",
-      method: manualMethod.value,
-      localCodeEligible: manualLocalCodeEligible.value,
-      hasPhones: manualTrustedPhones.value.length > 0,
-    });
+    if (manualDialogVisible.value && activeChallenge.value?.challengeId === targetChallengeId) {
+      manualError.value = normalizeNativeAuthError(e, {
+        action: "request_code",
+        method: requestedMethod,
+        localCodeEligible: manualLocalCodeEligible.value,
+        hasPhones: manualTrustedPhones.value.length > 0,
+      });
+    }
   } finally {
     manualCodeReqLoading.value = false;
   }
 }
 
 async function submitManual() {
-  if (!activeChallenge.value || !/^\d{6}$/.test(manualCode.value.trim())) {
+  if (manualSubmitting.value) return;
+  const targetChallengeId = activeChallenge.value?.challengeId;
+  if (!targetChallengeId || !/^\d{6}$/.test(manualCode.value.trim())) {
     manualError.value = new Error(t("challengesSec.errInvalidSixDigits"));
     return;
   }
-  busyId.value = activeChallenge.value.challengeId;
+  if (busyId.value === targetChallengeId) return;
+  manualSubmitting.value = true;
+  busyId.value = targetChallengeId;
   manualError.value = null;
   error.value = null;
   try {
     await submitAuthChallenge(
-      activeChallenge.value.challengeId,
+      targetChallengeId,
       {
         code: manualCode.value.trim(),
         use_local_device_code: false,
@@ -631,23 +676,28 @@ async function submitManual() {
       },
       auth.state.csrfToken,
     );
-    manualDialogVisible.value = false;
-    manualCode.value = "";
+    if (activeChallenge.value?.challengeId === targetChallengeId) {
+      manualDialogVisible.value = false;
+      manualCode.value = "";
+    }
     ElMessage.success(t("challengesSec.submittedToast"));
     await load();
     emitApprovalChanged({ source: "inbox-action" });
   } catch (e) {
-    manualError.value = normalizeNativeAuthError(e, {
-      action: "verify",
-      method: manualMethod.value,
-      localCodeEligible: manualLocalCodeEligible.value,
-      hasPhones: manualTrustedPhones.value.length > 0,
-    });
+    if (activeChallenge.value?.challengeId === targetChallengeId) {
+      manualError.value = normalizeNativeAuthError(e, {
+        action: "verify",
+        method: manualMethod.value,
+        localCodeEligible: manualLocalCodeEligible.value,
+        hasPhones: manualTrustedPhones.value.length > 0,
+      });
+    }
     if ([404, 409, 410].includes(Number(e?.status))) {
       await load();
     }
   } finally {
-    busyId.value = "";
+    manualSubmitting.value = false;
+    if (busyId.value === targetChallengeId) busyId.value = "";
   }
 }
 

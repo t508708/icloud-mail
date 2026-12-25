@@ -232,10 +232,67 @@ func CountryLocaleDefaults(country string) (normCountry, language, locale, timez
 	return "US", "en-US", "en_US", "UTC", "0"
 }
 
+func normalizeLanguageTag(tag string) string {
+	tag = strings.ReplaceAll(strings.TrimSpace(tag), "_", "-")
+	if tag == "" {
+		return ""
+	}
+	parts := strings.Split(tag, "-")
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		switch {
+		case i == 0:
+			parts[i] = strings.ToLower(part)
+		case len(part) == 4:
+			parts[i] = strings.ToUpper(part[:1]) + strings.ToLower(part[1:])
+		case len(part) == 2 && isASCIIAlpha(part):
+			parts[i] = strings.ToUpper(part)
+		default:
+			parts[i] = part
+		}
+	}
+	return strings.Join(parts, "-")
+}
+
+func isASCIIAlpha(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			return false
+		}
+	}
+	return true
+}
+
 func acceptLanguageHeader(explicitLang, fallbackLang string) string {
 	lang := strings.TrimSpace(explicitLang)
 	if lang != "" && (strings.Contains(lang, ",") || strings.Contains(lang, ";")) {
-		return lang
+		items := strings.Split(lang, ",")
+		out := make([]string, 0, len(items))
+		for _, item := range items {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			tag, rest, hasParams := strings.Cut(item, ";")
+			norm := normalizeLanguageTag(tag)
+			if norm == "" {
+				continue
+			}
+			if hasParams {
+				out = append(out, norm+";"+strings.TrimSpace(rest))
+			} else {
+				out = append(out, norm)
+			}
+		}
+		if len(out) > 0 {
+			return strings.Join(out, ",")
+		}
 	}
 	primary := primaryLanguage(lang)
 	if primary == "" {
@@ -244,7 +301,7 @@ func acceptLanguageHeader(explicitLang, fallbackLang string) string {
 	if primary == "" {
 		primary = "en-US"
 	}
-	primary = strings.ReplaceAll(primary, "_", "-")
+	primary = normalizeLanguageTag(primary)
 	if base, _, found := strings.Cut(primary, "-"); found && base != "" {
 		return primary + "," + strings.ToLower(base) + ";q=0.9"
 	}

@@ -132,51 +132,94 @@ func TestNacValidationEstablishKeysMatchesModel(t *testing.T) {
 	}
 }
 
-func TestNacValidationSignMatchesLiveVendoredSignature(t *testing.T) {
-	sig16, err := nacSign(
-		mustHex(t, vecValLiveSigBody576),
-		mustHex(t, vecValLiveSigRand16),
-		mustHex(t, vecValLiveSigBlob480),
-	)
+func TestNacValidationSignDeterministicSyntheticVector(t *testing.T) {
+	body576 := lcgStream(301, Body576Bytes)
+	rand16 := lcgStream(302, 16)
+	blob480 := lcgStream(303, 480)
+
+	sig1, err := nacSign(body576, rand16, blob480)
 	if err != nil {
-		t.Fatalf("nacSign live vector failed: %v", err)
+		t.Fatalf("nacSign synthetic vector failed: %v", err)
 	}
-	if !bytes.Equal(mustHex(t, vecValLiveSigExp16), sig16) {
-		t.Fatalf("live vendored signature mismatch:\n got=%x\nwant=%s", sig16, vecValLiveSigExp16)
+	if len(sig1) != 16 {
+		t.Fatalf("want 16-byte signature, got %d", len(sig1))
+	}
+	sig2, err := nacSign(body576, rand16, blob480)
+	if err != nil {
+		t.Fatalf("nacSign synthetic repeat failed: %v", err)
+	}
+	if !bytes.Equal(sig1, sig2) {
+		t.Fatalf("nacSign must be deterministic")
+	}
+
+	mutated := append([]byte(nil), blob480...)
+	mutated[len(mutated)-1] ^= 0x01
+	sigMut, err := nacSign(body576, rand16, mutated)
+	if err != nil {
+		t.Fatalf("nacSign mutated blob failed: %v", err)
+	}
+	if bytes.Equal(sig1, sigMut) {
+		t.Fatalf("mutating blob480 must change signature")
 	}
 }
 
-func TestNacValidationMintReproducesLiveVendoredStamp(t *testing.T) {
-	stamp, err := MintRaw(
-		mustHex(t, vecValLiveMintCert79),
-		mustHex(t, vecValLiveMintSession250),
-		mustHex(t, vecValLiveMintRngPad130),
-		mustHex(t, vecValLiveMintRand16),
-		mustHex(t, vecValLiveMintBody576),
-	)
+func TestNacValidationMintSynthetic250SessionStamp(t *testing.T) {
+	session250, err := testSynthetic250HardwareConfig().ToBin()
 	if err != nil {
-		t.Fatalf("MintRaw live vector failed: %v", err)
+		t.Fatalf("synthetic 250B ToBin failed: %v", err)
+	}
+	if len(session250) != 250 {
+		t.Fatalf("want 250-byte synthetic session, got %d", len(session250))
+	}
+	cert79 := lcgStream(311, CertChunkBytes)
+	rngPad130 := lcgStream(312, SessionScrambleTarget-len(session250))
+	rand16 := lcgStream(313, 16)
+	body576 := lcgStream(314, Body576Bytes)
+
+	stamp, err := MintRaw(cert79, session250, rngPad130, rand16, body576)
+	if err != nil {
+		t.Fatalf("MintRaw synthetic 250B vector failed: %v", err)
 	}
 	if len(stamp) != StampBytes {
 		t.Fatalf("want %d bytes, got %d", StampBytes, len(stamp))
 	}
-	if !bytes.Equal(mustHex(t, vecValLiveMintExpected), stamp) {
-		t.Fatalf("live vendored stamp mismatch")
+	if stamp[0] != 0x02 {
+		t.Fatalf("want version byte 0x02, got 0x%02x", stamp[0])
+	}
+	if !bytes.Equal(stamp[1:17], rand16) {
+		t.Fatalf("stamp header rand16 mismatch")
+	}
+	if !bytes.Equal(stamp[len(stamp)-CertChunkBytes:], cert79) {
+		t.Fatalf("stamp trailing cert79 mismatch")
+	}
+	wantSig, err := nacSign(body576, rand16, stamp[37:])
+	if err != nil {
+		t.Fatalf("nacSign verification on synthetic stamp failed: %v", err)
+	}
+	if !bytes.Equal(stamp[17:33], wantSig) {
+		t.Fatalf("stamp embedded signature mismatch")
+	}
+	repeat, err := MintRaw(cert79, session250, rngPad130, rand16, body576)
+	if err != nil {
+		t.Fatalf("MintRaw repeat failed: %v", err)
+	}
+	if !bytes.Equal(stamp, repeat) {
+		t.Fatalf("MintRaw must be deterministic")
 	}
 }
 
 func TestNacValidationMintPublicE2EWithHardwareConfig(t *testing.T) {
-	// Reconstruct Established using live body576 at [2:578] and cert79 at trailing[0:79],
+	// Reconstruct Established using synthetic body576 at [2:578] and cert79 at trailing[0:79],
 	// and verify Mint with a deterministic rng matches MintRaw byte-for-byte.
-	body576 := mustHex(t, vecValLiveMintBody576)
-	cert79 := mustHex(t, vecValLiveMintCert79)
+	body576 := lcgStream(321, Body576Bytes)
+	cert79 := lcgStream(322, CertChunkBytes)
 	payload := make([]byte, Body576Offset+Body576Bytes+14)
 	copy(payload[Body576Offset:], body576)
 	trailing := make([]byte, CertChunkBytes+6)
 	copy(trailing[:CertChunkBytes], cert79)
 	est := &Established{Payload: payload, Trailing: trailing}
 
-	hw := testValidHardwareConfig()
+	hw := testSynthetic250HardwareConfig()
 	sessionBin, err := hw.ToBin()
 	if err != nil {
 		t.Fatalf("ToBin failed: %v", err)

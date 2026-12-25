@@ -1,6 +1,7 @@
 package sap
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -22,7 +23,7 @@ type Config struct {
 }
 
 type ActionSigner interface {
-	Sign(input []byte) ([]byte, error)
+	Sign(ctx context.Context, input []byte) ([]byte, error)
 	Close() error
 }
 

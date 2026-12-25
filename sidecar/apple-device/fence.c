@@ -9,14 +9,41 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <time.h>
 #include <unistd.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <arpa/inet.h>
 
-static int fence_block_non_loopback_enabled(void) {
-    const char *val = getenv("SIDECAR_FENCE_BLOCK_NON_LOOPBACK");
+#define FENCE_MAX_ALLOW_ADDRS 64
+#define FENCE_MAX_TUNNEL_AUTH 384
+
+struct fence_state {
+    int (*real_connect)(int, const struct sockaddr *, socklen_t);
+    int (*real_connect64)(int, const struct sockaddr *, socklen_t);
+    ssize_t (*real_sendto)(int, const void *, size_t, int,
+                           const struct sockaddr *, socklen_t);
+    ssize_t (*real_sendmsg)(int, const struct msghdr *, int);
+    int (*real_sendmmsg)(int, struct mmsghdr *, unsigned int, int);
+    int block_non_loopback;
+    uint16_t tunnel_5223_port;
+    uint16_t tunnel_5223_v6_port;
+    int tunnel_timeout_override;
+    int64_t tunnel_timeout_ms;
+    char tunnel_auth[FENCE_MAX_TUNNEL_AUTH + 1];
+    struct in_addr allow_v4[FENCE_MAX_ALLOW_ADDRS];
+    size_t allow_v4_count;
+    struct in6_addr allow_v6[FENCE_MAX_ALLOW_ADDRS];
+    size_t allow_v6_count;
+};
+
+static struct fence_state g_fence;
+static pthread_once_t g_fence_once = PTHREAD_ONCE_INIT;
+
+static int fence_parse_bool_env(const char *name) {
+    const char *val = getenv(name);
     if (!val || !val[0]) {
         return 0;
     }
@@ -38,27 +65,133 @@ static uint16_t fence_parse_port_env(const char *name) {
     return (uint16_t)parsed;
 }
 
+static int fence_parse_timeout_env(int64_t *out_ms) {
+    const char *val = getenv("SIDECAR_FENCE_TUNNEL_TIMEOUT_MS");
+    char *end = NULL;
+    long parsed;
+    if (!val || val[0] < '1' || val[0] > '9') {
+        return 0;
+    }
+    errno = 0;
+    parsed = strtol(val, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || parsed < 200 || parsed > 60000) {
+        return 0;
+    }
+    *out_ms = (int64_t)parsed;
+    return 1;
+}
+
+static int fence_is_base64_char(unsigned char ch) {
+    return (ch >= 'A' && ch <= 'Z') ||
+           (ch >= 'a' && ch <= 'z') ||
+           (ch >= '0' && ch <= '9') ||
+           ch == '+' || ch == '/' || ch == '=' || ch == '-' || ch == '_';
+}
+
+static void fence_parse_tunnel_auth_env(void) {
+    const char *val = getenv("SIDECAR_FENCE_TUNNEL_5223_AUTH");
+    size_t len;
+    size_t i;
+    g_fence.tunnel_auth[0] = '\0';
+    if (!val || !val[0]) {
+        return;
+    }
+    len = strlen(val);
+    if (len == 0 || len > FENCE_MAX_TUNNEL_AUTH) {
+        return;
+    }
+    for (i = 0; i < len; i++) {
+        if (!fence_is_base64_char((unsigned char)val[i])) {
+            return;
+        }
+    }
+    memcpy(g_fence.tunnel_auth, val, len + 1);
+}
+
+static void fence_parse_allow_addrs_env(void) {
+    const char *raw = getenv("SIDECAR_FENCE_ALLOW_ADDRS");
+    char *copy;
+    char *cursor;
+    char *token;
+    g_fence.allow_v4_count = 0;
+    g_fence.allow_v6_count = 0;
+    if (!raw || !raw[0]) {
+        return;
+    }
+    copy = strdup(raw);
+    if (!copy) {
+        return;
+    }
+    cursor = copy;
+    while ((token = strsep(&cursor, ",")) != NULL) {
+        char *end;
+        struct in_addr v4;
+        struct in6_addr v6;
+        while (*token == ' ' || *token == '\t' || *token == '\r' || *token == '\n') {
+            token++;
+        }
+        end = token + strlen(token);
+        while (end > token && (end[-1] == ' ' || end[-1] == '\t' ||
+                               end[-1] == '\r' || end[-1] == '\n')) {
+            *--end = '\0';
+        }
+        if (!token[0]) {
+            continue;
+        }
+        if (inet_pton(AF_INET, token, &v4) == 1) {
+            if (g_fence.allow_v4_count < FENCE_MAX_ALLOW_ADDRS) {
+                g_fence.allow_v4[g_fence.allow_v4_count++] = v4;
+            }
+        } else if (inet_pton(AF_INET6, token, &v6) == 1) {
+            if (g_fence.allow_v6_count < FENCE_MAX_ALLOW_ADDRS) {
+                g_fence.allow_v6[g_fence.allow_v6_count++] = v6;
+            }
+        }
+    }
+    free(copy);
+}
+
+static void fence_init_once(void) {
+    int64_t parsed_timeout = 0;
+    memset(&g_fence, 0, sizeof(g_fence));
+    g_fence.real_connect = dlsym(RTLD_NEXT, "connect");
+    g_fence.real_connect64 = dlsym(RTLD_NEXT, "connect64");
+    g_fence.real_sendto = dlsym(RTLD_NEXT, "sendto");
+    g_fence.real_sendmsg = dlsym(RTLD_NEXT, "sendmsg");
+    g_fence.real_sendmmsg = dlsym(RTLD_NEXT, "sendmmsg");
+    g_fence.block_non_loopback = fence_parse_bool_env("SIDECAR_FENCE_BLOCK_NON_LOOPBACK");
+    g_fence.tunnel_5223_port = fence_parse_port_env("SIDECAR_FENCE_TUNNEL_5223_PORT");
+    g_fence.tunnel_5223_v6_port = fence_parse_port_env("SIDECAR_FENCE_TUNNEL_5223_V6_PORT");
+    if (fence_parse_timeout_env(&parsed_timeout)) {
+        g_fence.tunnel_timeout_override = 1;
+        g_fence.tunnel_timeout_ms = parsed_timeout;
+    }
+    fence_parse_tunnel_auth_env();
+    fence_parse_allow_addrs_env();
+}
+
+__attribute__((constructor))
+static void fence_ctor(void) {
+    (void)pthread_once(&g_fence_once, fence_init_once);
+}
+
+static void fence_ensure_init(void) {
+    (void)pthread_once(&g_fence_once, fence_init_once);
+}
+
 static int64_t fence_monotonic_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0;
+        return -1;
     }
     return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
 }
 
 static int64_t fence_tunnel_timeout_ms(int caller_nonblock) {
-    const char *val = getenv("SIDECAR_FENCE_TUNNEL_TIMEOUT_MS");
-    char *end = NULL;
-    long parsed;
-    if (!val || val[0] < '1' || val[0] > '9') {
-        return caller_nonblock ? 2000 : 20000;
+    if (g_fence.tunnel_timeout_override) {
+        return g_fence.tunnel_timeout_ms;
     }
-    errno = 0;
-    parsed = strtol(val, &end, 10);
-    if (errno != 0 || !end || *end != '\0' || parsed < 200 || parsed > 60000) {
-        return caller_nonblock ? 2000 : 20000;
-    }
-    return (int64_t)parsed;
+    return caller_nonblock ? 2000 : 20000;
 }
 
 static int fence_is_ipv4_loopback(const struct sockaddr_in *in) {
@@ -76,76 +209,65 @@ static int fence_is_ipv6_loopback(const struct sockaddr_in6 *in6) {
     return 0;
 }
 
+/* Fail-closed: only valid AF_UNIX, AF_INET 127.0.0.0/8, and AF_INET6 ::1 (or
+   v4-mapped 127.0.0.0/8) are treated as loopback; truncated lengths and unknown
+   address families return 0 (blocked when non-loopback fence is active). */
 static int fence_addr_is_loopback(const struct sockaddr *addr, socklen_t addrlen) {
-    if (!addr) {
-        return 1;
-    }
-    if (addr->sa_family == AF_INET && addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
-        return fence_is_ipv4_loopback((const struct sockaddr_in *)addr);
-    }
-    if (addr->sa_family == AF_INET6 && addrlen >= (socklen_t)sizeof(struct sockaddr_in6)) {
-        return fence_is_ipv6_loopback((const struct sockaddr_in6 *)addr);
-    }
-    return 1;
-}
-
-static int fence_addr_matches_token(const struct sockaddr *addr, socklen_t addrlen, const char *token) {
-    struct in_addr v4;
-    struct in6_addr v6;
-    if (!addr || !token || !token[0]) {
+    if (!addr || addrlen < (socklen_t)sizeof(sa_family_t)) {
         return 0;
     }
-    if (addr->sa_family == AF_INET && addrlen >= (socklen_t)sizeof(struct sockaddr_in) &&
-        inet_pton(AF_INET, token, &v4) == 1) {
-        return memcmp(&v4, &((const struct sockaddr_in *)addr)->sin_addr, sizeof(v4)) == 0;
+    if (addr->sa_family == AF_UNIX) {
+        return 1;
     }
-    if (addr->sa_family == AF_INET6 && addrlen >= (socklen_t)sizeof(struct sockaddr_in6)) {
-        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)addr;
-        if (inet_pton(AF_INET6, token, &v6) == 1) {
-            return memcmp(&v6, &in6->sin6_addr, sizeof(v6)) == 0;
+    if (addr->sa_family == AF_INET) {
+        if (addrlen < (socklen_t)sizeof(struct sockaddr_in)) {
+            return 0;
         }
-        if (inet_pton(AF_INET, token, &v4) == 1 && IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr)) {
-            return memcmp(&v4, &in6->sin6_addr.s6_addr[12], sizeof(v4)) == 0;
+        return fence_is_ipv4_loopback((const struct sockaddr_in *)addr);
+    }
+    if (addr->sa_family == AF_INET6) {
+        if (addrlen < (socklen_t)sizeof(struct sockaddr_in6)) {
+            return 0;
         }
+        return fence_is_ipv6_loopback((const struct sockaddr_in6 *)addr);
     }
     return 0;
 }
 
 static int fence_addr_is_explicitly_allowed(const struct sockaddr *addr, socklen_t addrlen) {
-    const char *raw = getenv("SIDECAR_FENCE_ALLOW_ADDRS");
-    char *copy;
-    char *cursor;
-    char *token;
-    int allowed = 0;
-    if (!raw || !raw[0]) {
+    size_t i;
+    if (!addr || addrlen < (socklen_t)sizeof(sa_family_t)) {
         return 0;
     }
-    copy = strdup(raw);
-    if (!copy) {
+    if (addr->sa_family == AF_INET && addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
+        const struct in_addr *target = &((const struct sockaddr_in *)addr)->sin_addr;
+        for (i = 0; i < g_fence.allow_v4_count; i++) {
+            if (memcmp(&g_fence.allow_v4[i], target, sizeof(struct in_addr)) == 0) {
+                return 1;
+            }
+        }
         return 0;
     }
-    cursor = copy;
-    while ((token = strsep(&cursor, ",")) != NULL) {
-        char *end;
-        while (*token == ' ' || *token == '\t' || *token == '\r' || *token == '\n') {
-            token++;
+    if (addr->sa_family == AF_INET6 && addrlen >= (socklen_t)sizeof(struct sockaddr_in6)) {
+        const struct in6_addr *target = &((const struct sockaddr_in6 *)addr)->sin6_addr;
+        for (i = 0; i < g_fence.allow_v6_count; i++) {
+            if (memcmp(&g_fence.allow_v6[i], target, sizeof(struct in6_addr)) == 0) {
+                return 1;
+            }
         }
-        end = token + strlen(token);
-        while (end > token && (end[-1] == ' ' || end[-1] == '\t' ||
-                               end[-1] == '\r' || end[-1] == '\n')) {
-            *--end = '\0';
-        }
-        if (fence_addr_matches_token(addr, addrlen, token)) {
-            allowed = 1;
-            break;
+        if (IN6_IS_ADDR_V4MAPPED(target)) {
+            for (i = 0; i < g_fence.allow_v4_count; i++) {
+                if (memcmp(&g_fence.allow_v4[i], &target->s6_addr[12], sizeof(struct in_addr)) == 0) {
+                    return 1;
+                }
+            }
         }
     }
-    free(copy);
-    return allowed;
+    return 0;
 }
 
 static int fence_addr_is_apple_apns(const struct sockaddr *addr, socklen_t addrlen) {
-    if (!addr) {
+    if (!addr || addrlen < (socklen_t)sizeof(sa_family_t)) {
         return 0;
     }
     if (addr->sa_family == AF_INET && addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
@@ -171,7 +293,7 @@ static int fence_addr_is_apple_apns(const struct sockaddr *addr, socklen_t addrl
 }
 
 static unsigned short fence_addr_port(const struct sockaddr *addr, socklen_t addrlen) {
-    if (!addr) {
+    if (!addr || addrlen < (socklen_t)sizeof(sa_family_t)) {
         return 0;
     }
     if (addr->sa_family == AF_INET && addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
@@ -184,11 +306,20 @@ static unsigned short fence_addr_port(const struct sockaddr *addr, socklen_t add
 }
 
 static int fence_wait_fd(int sockfd, short events, int64_t deadline_ms) {
+    if (deadline_ms < 0) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
     for (;;) {
         int64_t now = fence_monotonic_ms();
-        int64_t rem = deadline_ms - now;
+        int64_t rem;
         struct pollfd pfd;
         int rc;
+        if (now < 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        rem = deadline_ms - now;
         if (rem <= 0) {
             errno = ETIMEDOUT;
             return -1;
@@ -289,17 +420,19 @@ static int fence_tunnel_apple_5223(
     const struct sockaddr *addr,
     socklen_t addrlen
 ) {
-    uint16_t v4_port = fence_parse_port_env("SIDECAR_FENCE_TUNNEL_5223_PORT");
-    uint16_t v6_port = fence_parse_port_env("SIDECAR_FENCE_TUNNEL_5223_V6_PORT");
+    uint16_t v4_port = g_fence.tunnel_5223_port;
+    uint16_t v6_port = g_fence.tunnel_5223_v6_port;
     struct sockaddr_storage bridge_ss;
     socklen_t bridge_len = 0;
     char ip_text[INET6_ADDRSTRLEN];
     char target_hostport[INET6_ADDRSTRLEN + 16];
-    char req_buf[256];
+    char auth_hdr[FENCE_MAX_TUNNEL_AUTH + 40];
+    char req_buf[1024];
     int req_len;
     int orig_flags;
     int caller_nonblock = 0;
     int changed_flags = 0;
+    int64_t start_ms;
     int64_t deadline_ms;
     int rc;
     int saved_errno = 0;
@@ -339,7 +472,11 @@ static int fence_tunnel_apple_5223(
                 v6only = 1;
             }
             dst6->sin6_family = AF_INET6;
-            if (!v6only && v4_port != 0) {
+            /* Prefer native ::1 IPv6 bridge when available; fallback to v4-mapped 127.0.0.1. */
+            if (v6_port != 0) {
+                dst6->sin6_port = htons(v6_port);
+                dst6->sin6_addr = in6addr_loopback;
+            } else if (!v6only && v4_port != 0) {
                 dst6->sin6_port = htons(v4_port);
                 dst6->sin6_addr.s6_addr[10] = 0xff;
                 dst6->sin6_addr.s6_addr[11] = 0xff;
@@ -347,9 +484,6 @@ static int fence_tunnel_apple_5223(
                 dst6->sin6_addr.s6_addr[13] = 0;
                 dst6->sin6_addr.s6_addr[14] = 0;
                 dst6->sin6_addr.s6_addr[15] = 1;
-            } else if (v6_port != 0) {
-                dst6->sin6_port = htons(v6_port);
-                dst6->sin6_addr = in6addr_loopback;
             } else {
                 errno = EACCES;
                 return -1;
@@ -377,12 +511,28 @@ static int fence_tunnel_apple_5223(
     }
     caller_nonblock = (orig_flags & O_NONBLOCK) != 0;
 
+    if (g_fence.tunnel_auth[0] != '\0') {
+        int auth_len = snprintf(
+            auth_hdr,
+            sizeof(auth_hdr),
+            "Proxy-Authorization: Basic %s\r\n",
+            g_fence.tunnel_auth
+        );
+        if (auth_len <= 0 || (size_t)auth_len >= sizeof(auth_hdr)) {
+            errno = EINVAL;
+            return -1;
+        }
+    } else {
+        auth_hdr[0] = '\0';
+    }
+
     req_len = snprintf(
         req_buf,
         sizeof(req_buf),
-        "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Connection: keep-alive\r\n%s\r\n",
+        "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%sProxy-Connection: keep-alive\r\n%s\r\n",
         target_hostport,
         target_hostport,
+        auth_hdr,
         caller_nonblock ? "X-Sidecar-Fence-Nonblock: 1\r\n" : ""
     );
     if (req_len <= 0 || (size_t)req_len >= sizeof(req_buf)) {
@@ -397,7 +547,12 @@ static int fence_tunnel_apple_5223(
         changed_flags = 1;
     }
 
-    deadline_ms = fence_monotonic_ms() + fence_tunnel_timeout_ms(caller_nonblock);
+    start_ms = fence_monotonic_ms();
+    if (start_ms < 0) {
+        saved_errno = ETIMEDOUT;
+        goto fail;
+    }
+    deadline_ms = start_ms + fence_tunnel_timeout_ms(caller_nonblock);
     rc = real_connect_fn(sockfd, (const struct sockaddr *)&bridge_ss, bridge_len);
     if (rc != 0) {
         if (errno == EINPROGRESS || errno == EINTR) {
@@ -445,16 +600,31 @@ fail:
 }
 
 static int fence_should_block(const struct sockaddr *addr, socklen_t addrlen) {
-    unsigned short port = fence_addr_port(addr, addrlen);
-    if (!addr || port == 0) {
+    unsigned short port;
+    if (!addr) {
         return 0;
     }
+    if (addrlen < (socklen_t)sizeof(sa_family_t)) {
+        return 1;
+    }
+    if (addr->sa_family == AF_UNIX) {
+        return 0;
+    }
+    if (addr->sa_family == AF_INET && addrlen < (socklen_t)sizeof(struct sockaddr_in)) {
+        return 1;
+    }
+    if (addr->sa_family == AF_INET6 && addrlen < (socklen_t)sizeof(struct sockaddr_in6)) {
+        return 1;
+    }
+    port = fence_addr_port(addr, addrlen);
     /* Direct port 5223 is always blocked; Apple APNs TCP 5223 is only permitted via
        the loopback HTTP CONNECT proxy tunnel handled in fence_do_connect(). */
     if (port == 5223) {
         return 1;
     }
-    return fence_block_non_loopback_enabled() && !fence_addr_is_loopback(addr, addrlen) &&
+    /* Do not bypass non-loopback enforcement on port==0 or unknown address families. */
+    return g_fence.block_non_loopback &&
+        !fence_addr_is_loopback(addr, addrlen) &&
         !fence_addr_is_explicitly_allowed(addr, addrlen);
 }
 
@@ -487,51 +657,38 @@ static int fence_do_connect(
 }
 
 int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
-    static int (*real_connect)(int, const struct sockaddr *, socklen_t) = NULL;
-    if (!real_connect) {
-        real_connect = dlsym(RTLD_NEXT, "connect");
-    }
-    if (!real_connect) {
+    fence_ensure_init();
+    if (!g_fence.real_connect) {
         errno = ENOSYS;
         return -1;
     }
-    return fence_do_connect(real_connect, sockfd, addr, addrlen);
+    return fence_do_connect(g_fence.real_connect, sockfd, addr, addrlen);
 }
 
 int connect64(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
-    static int (*real_connect64)(int, const struct sockaddr *, socklen_t) = NULL;
-    if (!real_connect64) {
-        real_connect64 = dlsym(RTLD_NEXT, "connect64");
-    }
-    if (real_connect64) {
-        return fence_do_connect(real_connect64, sockfd, addr, addrlen);
+    fence_ensure_init();
+    if (g_fence.real_connect64) {
+        return fence_do_connect(g_fence.real_connect64, sockfd, addr, addrlen);
     }
     return connect(sockfd, addr, addrlen);
 }
 
 ssize_t sendto(int sockfd, const void *buf, size_t len, int flags,
                const struct sockaddr *dest_addr, socklen_t addrlen) {
-    static ssize_t (*real_sendto)(int, const void *, size_t, int,
-                                  const struct sockaddr *, socklen_t) = NULL;
-    if (!real_sendto) {
-        real_sendto = dlsym(RTLD_NEXT, "sendto");
-    }
-    if (!real_sendto) {
+    fence_ensure_init();
+    if (!g_fence.real_sendto) {
         errno = ENOSYS;
         return -1;
     }
     if (fence_check_destination(dest_addr, addrlen) != 0) {
         return -1;
     }
-    return real_sendto(sockfd, buf, len, flags, dest_addr, addrlen);
+    return g_fence.real_sendto(sockfd, buf, len, flags, dest_addr, addrlen);
 }
 
 ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags) {
-    static ssize_t (*real_sendmsg)(int, const struct msghdr *, int) = NULL;
-    if (!real_sendmsg) {
-        real_sendmsg = dlsym(RTLD_NEXT, "sendmsg");
-    }
-    if (!real_sendmsg) {
+    fence_ensure_init();
+    if (!g_fence.real_sendmsg) {
         errno = ENOSYS;
         return -1;
     }
@@ -539,16 +696,13 @@ ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags) {
             (const struct sockaddr *)msg->msg_name, (socklen_t)msg->msg_namelen) != 0) {
         return -1;
     }
-    return real_sendmsg(sockfd, msg, flags);
+    return g_fence.real_sendmsg(sockfd, msg, flags);
 }
 
 int sendmmsg(int sockfd, struct mmsghdr *msgvec, unsigned int vlen, int flags) {
-    static int (*real_sendmmsg)(int, struct mmsghdr *, unsigned int, int) = NULL;
     unsigned int i;
-    if (!real_sendmmsg) {
-        real_sendmmsg = dlsym(RTLD_NEXT, "sendmmsg");
-    }
-    if (!real_sendmmsg) {
+    fence_ensure_init();
+    if (!g_fence.real_sendmmsg) {
         errno = ENOSYS;
         return -1;
     }
@@ -559,5 +713,5 @@ int sendmmsg(int sockfd, struct mmsghdr *msgvec, unsigned int vlen, int flags) {
             return -1;
         }
     }
-    return real_sendmmsg(sockfd, msgvec, vlen, flags);
+    return g_fence.real_sendmmsg(sockfd, msgvec, vlen, flags);
 }

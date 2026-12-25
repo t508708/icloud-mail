@@ -196,7 +196,7 @@ func TestCreateFamily_IdempotentAndConvergesOnWriteResponse(t *testing.T) {
 		}
 	})
 
-	t.Run("write 200 converges when read lags", func(t *testing.T) {
+	t.Run("write 200 without read confirmation returns unconfirmed", func(t *testing.T) {
 		client := newFamilyTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/configurations/init":
@@ -216,12 +216,9 @@ func TestCreateFamily_IdempotentAndConvergesOnWriteResponse(t *testing.T) {
 				t.Fatalf("unexpected path: %s", r.URL.Path)
 			}
 		})
-		snap, err := client.CreateFamily(context.Background(), familyTestCreds("org@example.com", "100001"))
-		if err != nil {
-			t.Fatalf("CreateFamily should converge from 200 write response, got %v", err)
-		}
-		if !snap.Member || !snap.Organizer || snap.MembersCount != 1 {
-			t.Fatalf("unexpected snapshot: %+v", snap)
+		_, err := client.CreateFamily(context.Background(), familyTestCreds("org@example.com", "100001"))
+		if !errors.Is(err, ErrFamilyWriteUnconfirmed) {
+			t.Fatalf("CreateFamily must return ErrFamilyWriteUnconfirmed when read never confirms, got %v", err)
 		}
 	})
 }

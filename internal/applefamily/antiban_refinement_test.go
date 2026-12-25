@@ -297,8 +297,12 @@ func TestProxyEgressStaleProfileInvalidationRefinement(t *testing.T) {
 	if _, err := svc.GetAccountProxyEgressProfile(ctx, 21); !errors.Is(err, ErrAccountUnavailable) {
 		t.Fatalf("GetAccountProxyEgressProfile after disabling proxy: got err=%v, want ErrAccountUnavailable", err)
 	}
-	if err := svc.CheckAntiBanGuard(ctx, accDisabled, true); err != nil {
-		t.Fatalf("CheckAntiBanGuard must ignore stale proxy profile after disabling proxy, got %v", err)
+	// 停用代理后旧画像失效；启用跨区/机房敏感拦截时，无当前 GeoIP 画像的敏感写操作必须 fail-closed（ErrProxyGeoNotReady），只读放行。
+	if err := svc.CheckAntiBanGuard(ctx, accDisabled, true); !errors.Is(err, ErrProxyGeoNotReady) {
+		t.Fatalf("CheckAntiBanGuard write without current GeoIP profile must fail-closed with ErrProxyGeoNotReady, got %v", err)
+	}
+	if err := svc.CheckAntiBanGuard(ctx, accDisabled, false); err != nil {
+		t.Fatalf("CheckAntiBanGuard read must ignore stale proxy profile after disabling proxy, got %v", err)
 	}
 	if tz := svc.resolveAccountProxyTimezone(ctx, 21); tz != "" {
 		t.Fatalf("resolveAccountProxyTimezone must not leak stale timezone after disabling proxy, got %q", tz)
@@ -332,8 +336,12 @@ func TestProxyEgressStaleProfileInvalidationRefinement(t *testing.T) {
 	if _, err := svc.GetAccountProxyEgressProfile(ctx, 21); !errors.Is(err, ErrAccountUnavailable) {
 		t.Fatalf("GetAccountProxyEgressProfile after switching proxy: got err=%v, want ErrAccountUnavailable", err)
 	}
-	if err := svc.CheckAntiBanGuard(ctx, accSwitchedB, true); err != nil {
-		t.Fatalf("CheckAntiBanGuard must ignore stale proxy profile after switching proxy, got %v", err)
+	// 切换至代理 B 后旧代理 A 画像失效，在新代理完成 GeoIP 探测前敏感写操作必须 fail-closed（ErrProxyGeoNotReady），只读放行。
+	if err := svc.CheckAntiBanGuard(ctx, accSwitchedB, true); !errors.Is(err, ErrProxyGeoNotReady) {
+		t.Fatalf("CheckAntiBanGuard write after proxy switch without fresh GeoIP must fail-closed with ErrProxyGeoNotReady, got %v", err)
+	}
+	if err := svc.CheckAntiBanGuard(ctx, accSwitchedB, false); err != nil {
+		t.Fatalf("CheckAntiBanGuard read must ignore stale proxy profile after switching proxy, got %v", err)
 	}
 	if tz := svc.resolveAccountProxyTimezone(ctx, 21); tz != "" {
 		t.Fatalf("resolveAccountProxyTimezone must not leak old proxy timezone after switching proxy, got %q", tz)
@@ -362,12 +370,12 @@ func TestProxyEgressStaleProfileInvalidationRefinement(t *testing.T) {
 // 3. classifyProxyIPType 防误判：含 "colo" 子串的正常运营商不误判为 datacenter，而 "Colocation Data Center" 判为 datacenter。
 func TestClassifyProxyIPTypeRefinement(t *testing.T) {
 	cases := []struct {
-		name      string
-		asOrg     string
-		isp       string
-		rawType   string
-		wantType  string
-		forbidDC  bool
+		name     string
+		asOrg    string
+		isp      string
+		rawType  string
+		wantType string
+		forbidDC bool
 	}{
 		{
 			name:     "colombia_telecom_not_datacenter",

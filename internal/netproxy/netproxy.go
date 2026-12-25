@@ -346,11 +346,34 @@ func (c *bufferedConn) Read(p []byte) (int, error) {
 	return c.Conn.Read(p)
 }
 
-func httpConnect(conn net.Conn, proxy Endpoint, target string) (net.Conn, error) {
-	if _, _, err := net.SplitHostPort(target); err != nil {
-		return nil, errors.New("invalid target address")
+func validateConnectTarget(target string) (string, int, error) {
+	host, portText, err := net.SplitHostPort(target)
+	if err != nil {
+		return "", 0, errors.New("invalid target address")
 	}
-	req := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n"
+	if host == "" {
+		return "", 0, errors.New("invalid target host")
+	}
+	for i := 0; i < len(host); i++ {
+		b := host[i]
+		if b <= 0x20 || b >= 0x7f || b == '/' || b == '?' || b == '#' || b == '@' {
+			return "", 0, errors.New("invalid target host")
+		}
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0, errors.New("invalid target port")
+	}
+	return host, port, nil
+}
+
+func httpConnect(conn net.Conn, proxy Endpoint, target string) (net.Conn, error) {
+	host, port, err := validateConnectTarget(target)
+	if err != nil {
+		return nil, err
+	}
+	normalizedTarget := net.JoinHostPort(host, strconv.Itoa(port))
+	req := "CONNECT " + normalizedTarget + " HTTP/1.1\r\nHost: " + normalizedTarget + "\r\n"
 	if proxy.username != "" {
 		token := base64.StdEncoding.EncodeToString([]byte(proxy.username + ":" + proxy.password))
 		req += "Proxy-Authorization: Basic " + token + "\r\n"
@@ -409,19 +432,15 @@ func socks5Connect(conn net.Conn, proxy Endpoint, target string) error {
 			return errors.New("SOCKS5 authentication failed")
 		}
 		var auth [2]byte
-		if _, err := io.ReadFull(conn, auth[:]); err != nil || auth[1] != 0 {
+		if _, err := io.ReadFull(conn, auth[:]); err != nil || auth[0] != 1 || auth[1] != 0 {
 			return fmt.Errorf("%w: SOCKS5 credentials", ErrAuthentication)
 		}
 	} else if choice[1] != 0 || proxy.username != "" {
 		return fmt.Errorf("%w: SOCKS5 method mismatch", ErrAuthentication)
 	}
-	host, portText, err := net.SplitHostPort(target)
+	host, port, err := validateConnectTarget(target)
 	if err != nil {
-		return errors.New("invalid target address")
-	}
-	port, err := strconv.Atoi(portText)
-	if err != nil || port < 1 || port > 65535 {
-		return errors.New("invalid target port")
+		return err
 	}
 	var req []byte
 	if ip := net.ParseIP(host); ip != nil {

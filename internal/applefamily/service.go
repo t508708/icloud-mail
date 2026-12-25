@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"icloud-api/internal/applenative"
@@ -80,62 +81,77 @@ type Repository interface {
 }
 
 type Service struct {
-	repo                   Repository
-	cipher                 *secure.Cipher
-	cfg                    config.Config
-	headers                HeadersProvider
-	sidecar                *applenative.DeviceSidecarClient
-	sidecarPool            *applenative.DeviceSidecarPool
-	breaker                *EgressBreaker
-	rotationMu             sync.Mutex
-	rotationCancel         context.CancelFunc
-	rotationDone           chan struct{}
-	now                    func() time.Time
-	lockMu                 sync.Mutex
-	autoLoginNotifier      func(int64)
-	locks                  map[int64]*accountLock
-	lifecycle              lifecycleRWMutex
-	closeMu                closeMutex
-	closed                 bool
-	challengeMu            sync.Mutex
-	challenges             map[int64]*nativeChallenge
-	addChallenges          map[int64]*memberAddChallenge
-	storeChallenges        map[int64]*storeChallenge
-	storeAutoMu            sync.Mutex
-	storeAuto              map[int64]*storeAutoAttempt
-	plusRefresh            plusRefreshGroup
-	familyOperations       familyOperationGroup
-	familyBagCache         *applenative.FamilyBagCache
-	directAddChecks        directAddCheckCache
-	nativeAuthOperations   familyOperationGroup
-	nativeRecoveryMu       sync.Mutex
-	nativeRecovery         map[int64]nativeRecoveryAttempt
-	recoveryMailboxMu      sync.Mutex
-	recoveryMailboxClosed  bool
-	recoveryMailboxTasks   map[int64]*recoveryMailboxTask
-	recoveryMailboxWG      sync.WaitGroup
-	apsMu                  sync.Mutex
-	apsWorkers             map[int64]*apsWorker
-	apsStartSeq            map[int64]uint64
-	apsLifecycleGeneration uint64
-	apsListen              apsListener
-	apsRespondMu           sync.Mutex
-	apsResponding          map[int64]chan struct{}
-	circleMu               sync.Mutex
-	circleRequesters       map[string]*circleRequester
-	circleResponders       map[string]*circleResponder
-	circlePending          int
-	coordinator            *challengeCoordinator
-	runtime                *runtimeState
-	forwarding             ForwardingBackend
-	forwardFlows           map[int64]*forwardingFlow
-	antiBan                antiBanGuardState
-	familyTransportMu      sync.Mutex
-	familyTransports       map[string]*list.Element
-	familyTransportOrder   *list.List
-	familyTransportSet     map[*http.Transport]bool
-	familyAppleRTs         map[*http.Transport]http.RoundTripper
-	familyTransportClosed  bool
+	repo                    Repository
+	cipher                  *secure.Cipher
+	cfg                     config.Config
+	headers                 HeadersProvider
+	sidecar                 *applenative.DeviceSidecarClient
+	sidecarPool             *applenative.DeviceSidecarPool
+	breaker                 *EgressBreaker
+	rotationMu              sync.Mutex
+	rotationCancel          context.CancelFunc
+	rotationDone            chan struct{}
+	now                     func() time.Time
+	lockMu                  sync.Mutex
+	autoLoginNotifier       func(int64)
+	locks                   map[int64]*accountLock
+	lifecycle               lifecycleRWMutex
+	closeMu                 closeMutex
+	closed                  bool
+	challengeMu             sync.Mutex
+	challenges              map[int64]*nativeChallenge
+	addChallenges           map[int64]*memberAddChallenge
+	storeChallenges         map[int64]*storeChallenge
+	storeAutoMu             sync.Mutex
+	storeAuto               map[int64]*storeAutoAttempt
+	plusRefresh             plusRefreshGroup
+	familyOperations        familyOperationGroup
+	familyBagCache          *applenative.FamilyBagCache
+	directAddChecks         directAddCheckCache
+	nativeAuthOperations    familyOperationGroup
+	nativeRecoveryMu        sync.Mutex
+	nativeRecovery          map[int64]nativeRecoveryAttempt
+	recoveryMailboxMu       sync.Mutex
+	recoveryMailboxClosed   bool
+	recoveryMailboxTasks    map[int64]*recoveryMailboxTask
+	recoveryMailboxWG       sync.WaitGroup
+	apsMu                   sync.Mutex
+	apsWorkers              map[int64]*apsWorker
+	apsStartSeq             map[int64]uint64
+	apsLifecycleGeneration  uint64
+	apsListen               apsListener
+	apsRespondMu            sync.Mutex
+	apsResponding           map[int64]chan struct{}
+	circleMu                sync.Mutex
+	circleRequesters        map[string]*circleRequester
+	circleResponders        map[string]*circleResponder
+	circlePending           int
+	coordinator             *challengeCoordinator
+	runtime                 *runtimeState
+	forwarding              ForwardingBackend
+	forwardFlows            map[int64]*forwardingFlow
+	antiBan                 antiBanGuardState
+	familyTransportMu       sync.Mutex
+	familyTransports        map[string]*list.Element
+	familyTransportOrder    *list.List
+	familyTransportSet      map[*http.Transport]bool
+	familyAppleRTs          map[*http.Transport]http.RoundTripper
+	familyTransportClosed   bool
+	deviceCodeMu            sync.Mutex
+	deviceCodeReservations  map[int64]deviceCodeReservation
+	deviceCodeRetryInterval time.Duration
+	deviceCodeWindow        time.Duration
+}
+
+type deviceCodeReservation struct {
+	code      string
+	expiresAt time.Time
+}
+
+type lifecycleContextKey struct{}
+type lifecyclePermit struct {
+	service *Service
+	active  *atomic.Bool
 }
 
 type accountLock struct {
@@ -371,10 +387,11 @@ func (s *Service) withAccountLock(ctx context.Context, accountID int64, operatio
 }
 
 func (s *Service) withFamilyAccounts(ctx context.Context, first, second int64, operation func() error) error {
-	if err := s.enterLifecycle(ctx); err != nil {
+	ctx, releaseLifecycle, err := s.enterLifecycleContext(ctx)
+	if err != nil {
 		return err
 	}
-	defer s.lifecycle.RUnlock()
+	defer releaseLifecycle()
 	s.challengeMu.Lock()
 	closed := s.closed
 	s.challengeMu.Unlock()
@@ -390,6 +407,28 @@ func (s *Service) withFamilyAccounts(ctx context.Context, first, second int64, o
 	return s.lockFamilyAccount(ctx, first, func() error {
 		return s.lockFamilyAccount(ctx, second, operation)
 	})
+}
+
+func (s *Service) enterLifecycleContext(ctx context.Context) (context.Context, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if held, ok := ctx.Value(lifecycleContextKey{}).(lifecyclePermit); ok && held.service == s && held.active != nil && held.active.Load() {
+		return ctx, func() {}, nil
+	}
+	if err := s.lifecycle.RLockContext(ctx); err != nil {
+		return ctx, func() {}, err
+	}
+	var active atomic.Bool
+	active.Store(true)
+	nextCtx := context.WithValue(ctx, lifecycleContextKey{}, lifecyclePermit{service: s, active: &active})
+	var once sync.Once
+	return nextCtx, func() {
+		once.Do(func() {
+			active.Store(false)
+			s.lifecycle.RUnlock()
+		})
+	}, nil
 }
 
 func (s *Service) enterLifecycle(ctx context.Context) error {

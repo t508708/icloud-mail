@@ -211,13 +211,24 @@
           <div class="antiban-panic-card__head">
             <div class="antiban-panic-card__status">
               <h3>{{ t("securitySec.antiBan.panicCardTitle") }}</h3>
-              <el-tag :type="antiBanForm.panic_stop ? 'danger' : 'success'" size="small" disable-transitions>
-                {{ antiBanForm.panic_stop ? t("securitySec.antiBan.panicStatusActive") : t("securitySec.antiBan.panicStatusNormal") }}
+              <el-tag
+                :type="!antiBanLoaded ? 'info' : antiBanForm.panic_stop ? 'danger' : 'success'"
+                size="small"
+                disable-transitions
+              >
+                {{
+                  !antiBanLoaded
+                    ? tt("未加载", "Not Loaded")
+                    : antiBanForm.panic_stop
+                      ? t("securitySec.antiBan.panicStatusActive")
+                      : t("securitySec.antiBan.panicStatusNormal")
+                }}
               </el-tag>
             </div>
             <el-button
               v-if="canOpenKeyWizard"
               :type="antiBanForm.panic_stop ? 'success' : 'danger'"
+              :disabled="!antiBanLoaded || antiBanSaving"
               :loading="antiBanSaving"
               @click="togglePanicStop"
             >
@@ -225,7 +236,10 @@
             </el-button>
           </div>
           <p class="field-help">{{ t("securitySec.antiBan.panicDesc") }}</p>
-          <el-form label-position="top" :disabled="!canOpenKeyWizard || antiBanSaving">
+          <p v-if="!antiBanLoaded && !antiBanLoading" class="field-help" role="alert" style="color: var(--danger, #c43e3e)">
+            {{ tt("防封控策略尚未加载成功，已禁用修改与保存，防止默认配置覆盖服务端策略。请点击上方刷新重试。", "Anti-ban policy has not loaded yet; editing and saving are disabled to avoid overwriting server settings with defaults. Click Refresh to retry.") }}
+          </p>
+          <el-form label-position="top" :disabled="!canOpenKeyWizard || !antiBanLoaded || antiBanSaving">
             <el-form-item :label="t('securitySec.antiBan.panicReasonLabel')" style="margin-bottom: 0">
               <el-input
                 v-model="antiBanForm.panic_stop_reason"
@@ -245,7 +259,7 @@
               <h3>{{ t("securitySec.antiBan.policyCardTitle") }}</h3>
               <p class="field-help">{{ t("securitySec.antiBan.policyCardSub") }}</p>
             </div>
-            <el-form label-position="top" :disabled="!canOpenKeyWizard || antiBanSaving" @submit.prevent="saveAntiBanPolicy">
+            <el-form label-position="top" :disabled="!canOpenKeyWizard || !antiBanLoaded || antiBanSaving" @submit.prevent="saveAntiBanPolicy">
               <div class="antiban-switch-row lg-crystal-subrow">
                 <div>
                   <strong>{{ t("securitySec.antiBan.dedicatedProxyTitle") }}</strong>
@@ -360,7 +374,7 @@
               </div>
 
               <div v-if="canOpenKeyWizard" class="form-actions" style="margin-top: 8px">
-                <el-button type="primary" native-type="submit" :loading="antiBanSaving">
+                <el-button type="primary" native-type="submit" :disabled="!antiBanLoaded || antiBanSaving" :loading="antiBanSaving">
                   {{ t("securitySec.antiBan.savePolicyBtn") }}
                 </el-button>
               </div>
@@ -492,11 +506,13 @@ const { thumbStyle } = useLiquidSegmented(tabTrackRef, activeTab);
 
 const antiBanOverview = shallowRef(null);
 const antiBanRiskGraph = shallowRef(null);
+const antiBanLoaded = ref(false);
 const antiBanLoading = ref(false);
 const riskGraphLoading = ref(false);
 const antiBanSaving = ref(false);
 const antiBanError = ref(null);
 const riskGraphError = ref(null);
+let antiBanLoadSeq = 0;
 const antiBanForm = reactive({
   panic_stop: false,
   panic_stop_reason: "",
@@ -623,13 +639,18 @@ async function refreshAntiBanRuntime() {
 
 async function loadAntiBan() {
   if (!securityActive) return;
+  const seq = ++antiBanLoadSeq;
   antiBanLoading.value = true;
   antiBanError.value = null;
   try {
     const data = await getAntiBanOverview({ bypassCache: true });
-    if (!securityActive) return;
-    antiBanOverview.value = data || {};
+    if (!securityActive || seq !== antiBanLoadSeq) return;
+    if (!data || typeof data !== "object") {
+      throw new Error(tt("防封控策略响应格式异常", "Invalid anti-ban policy response"));
+    }
+    antiBanOverview.value = data;
     syncAntiBanForm(data?.policy || data);
+    antiBanLoaded.value = true;
     if (data?.risk_graph && typeof data.risk_graph === "object") {
       antiBanRiskGraph.value = data.risk_graph;
       riskGraphError.value = null;
@@ -637,19 +658,20 @@ async function loadAntiBan() {
       void loadRiskGraph();
     }
   } catch (err) {
-    if (securityActive) antiBanError.value = err;
+    if (securityActive && seq === antiBanLoadSeq) antiBanError.value = err;
   } finally {
-    if (securityActive) antiBanLoading.value = false;
+    if (securityActive && seq === antiBanLoadSeq) antiBanLoading.value = false;
   }
 }
 
 async function saveAntiBanPolicy() {
-  if (!canOpenKeyWizard.value || antiBanSaving.value) return;
+  if (!canOpenKeyWizard.value || !antiBanLoaded.value || antiBanSaving.value) return;
   antiBanSaving.value = true;
   antiBanError.value = null;
   try {
     const updated = await updateAntiBanPolicy({ ...antiBanForm }, auth.state.csrfToken);
     syncAntiBanForm(updated?.policy || updated);
+    antiBanLoaded.value = true;
     ElMessage.success(t("securitySec.antiBan.policySavedToast"));
     await loadAntiBan();
   } catch (err) {
@@ -660,7 +682,7 @@ async function saveAntiBanPolicy() {
 }
 
 async function togglePanicStop() {
-  if (!canOpenKeyWizard.value || antiBanSaving.value) return;
+  if (!canOpenKeyWizard.value || !antiBanLoaded.value || antiBanSaving.value) return;
   const next = !antiBanForm.panic_stop;
   try {
     await ElMessageBox.confirm(

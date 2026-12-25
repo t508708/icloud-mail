@@ -1,7 +1,9 @@
 package mail
 
 import (
+	"bytes"
 	stdmail "net/mail"
+	"net/textproto"
 	"slices"
 	"sort"
 	"strings"
@@ -93,15 +95,165 @@ func recipientAddresses(header stdmail.Header, allowWeak bool) ([]string, bool) 
 	return addressesFromHeaders(header, weakRecipientHeaderFields)
 }
 
-// recipientHeaderFieldsForFetch includes weak fields even when weak matching
-// is disabled. They are needed to validate the recipient role recorded by the
-// Apple HME routing header; they are never trusted on their own unless the
-// existing allowWeak policy permits it.
+// recipientHeaderFieldsForFetch includes weak fields and Received headers even
+// when weak matching is disabled. Received headers establish the trusted top
+// delivery boundary so forged sender-supplied delivery headers below external
+// hops are ignored.
 func recipientHeaderFieldsForFetch() []string {
-	fields := []string{icloudHMEHeaderField}
+	fields := []string{"Received", icloudHMEHeaderField}
 	fields = append(fields, strongRecipientHeaderFields...)
 	fields = append(fields, weakRecipientHeaderFields...)
 	return fields
+}
+
+type orderedHeaderField struct {
+	name  string
+	value string
+}
+
+func parseOrderedHeaderFields(raw []byte) []orderedHeaderField {
+	if len(raw) == 0 {
+		return nil
+	}
+	var fields []orderedHeaderField
+	offset := 0
+	for offset < len(raw) {
+		lineEnd := bytes.IndexByte(raw[offset:], '\n')
+		var line []byte
+		if lineEnd < 0 {
+			line = raw[offset:]
+			offset = len(raw)
+		} else {
+			line = raw[offset : offset+lineEnd]
+			offset += lineEnd + 1
+		}
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if len(line) == 0 {
+			break
+		}
+		if (line[0] == ' ' || line[0] == '\t') && len(fields) > 0 {
+			cont := strings.TrimSpace(string(line))
+			if cont != "" {
+				fields[len(fields)-1].value += " " + cont
+			}
+			continue
+		}
+		colon := bytes.IndexByte(line, ':')
+		if colon <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(string(line[:colon]))
+		value := strings.TrimSpace(string(line[colon+1:]))
+		fields = append(fields, orderedHeaderField{name: name, value: value})
+	}
+	return fields
+}
+
+func isDeliveryRoutingHeader(name string) bool {
+	if strings.EqualFold(name, icloudHMEHeaderField) {
+		return true
+	}
+	for _, field := range strongRecipientHeaderFields {
+		if strings.EqualFold(name, field) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOriginContentHeader(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "from", "subject", "date", "message-id", "mime-version", "content-type":
+		return true
+	default:
+		return false
+	}
+}
+
+func isTrustedRelayReceived(value string) bool {
+	lower := strings.ToLower(value)
+	fromIdx := strings.Index(lower, "from ")
+	if fromIdx < 0 {
+		// Internal LDA hops such as "by mx.local with LMTP" have no external from clause.
+		return true
+	}
+	rest := strings.TrimSpace(lower[fromIdx+5:])
+	if byIdx := strings.Index(rest, " by "); byIdx >= 0 {
+		rest = rest[:byIdx]
+	}
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return true
+	}
+	host := strings.Trim(fields[0], "[]().,;:")
+	if host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" || !strings.Contains(host, ".") {
+		return true
+	}
+	for _, suffix := range []string{".icloud.com", ".icloud.com.cn", ".me.com", ".apple.com"} {
+		if host == strings.TrimPrefix(suffix, ".") || strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// trustedDeliveryHeader strips sender-forged delivery headers (Delivered-To,
+// X-Original-To, X-ICLOUD-HME, etc.) that appear below an untrusted external
+// Received boundary or after sender-authored message headers.
+func trustedDeliveryHeader(rawHeader []byte, parsed stdmail.Header) stdmail.Header {
+	entries := parseOrderedHeaderFields(rawHeader)
+	if len(entries) == 0 {
+		return parsed
+	}
+	hasReceived := false
+	for _, e := range entries {
+		if strings.EqualFold(e.name, "Received") {
+			hasReceived = true
+			break
+		}
+	}
+	filtered := make(stdmail.Header, len(parsed))
+	for k, vals := range parsed {
+		if isDeliveryRoutingHeader(k) {
+			continue
+		}
+		filtered[k] = append([]string(nil), vals...)
+	}
+	crossedUntrusted := false
+	seenOriginHeader := false
+	seenTopDelivery := false
+	for _, e := range entries {
+		if strings.EqualFold(e.name, "Received") {
+			if !isTrustedRelayReceived(e.value) {
+				crossedUntrusted = true
+			}
+			continue
+		}
+		if isOriginContentHeader(e.name) {
+			seenOriginHeader = true
+			if hasReceived {
+				crossedUntrusted = true
+			}
+			continue
+		}
+		if !isDeliveryRoutingHeader(e.name) {
+			continue
+		}
+		if hasReceived {
+			if crossedUntrusted {
+				continue
+			}
+		} else if seenOriginHeader && seenTopDelivery {
+			// Without Received headers, preserve legacy minimal fixtures while
+			// still dropping forged delivery headers appended below From/Subject
+			// when a top-of-message delivery header already exists.
+			continue
+		}
+		seenTopDelivery = true
+		canon := textproto.CanonicalMIMEHeaderKey(e.name)
+		filtered[canon] = append(filtered[canon], e.value)
+	}
+	return filtered
 }
 
 func addressesFromHeaders(header stdmail.Header, fields []string) ([]string, bool) {

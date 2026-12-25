@@ -7,13 +7,18 @@ pgdata_bootstrap_binding_name="pgdata-bootstrap-binding"
 temporary="$(mktemp "${state_file}.tmp.XXXXXX")"
 umask 077
 
+[ -n "${POSTGRES_APP_PASSWORD:-}" ] || { echo "POSTGRES_APP_PASSWORD is required" >&2; exit 1; }
+export POSTGRES_APP_PASSWORD
+
+# Read POSTGRES_APP_PASSWORD inside psql via \getenv (PostgreSQL 17+) so the
+# plaintext password never appears in process command-line arguments.
 psql --set=ON_ERROR_STOP=1 --single-transaction \
 	--username "$POSTGRES_USER" \
 	--dbname "$POSTGRES_DB" \
 	--set=app_user="$POSTGRES_APP_USER" \
-	--set=app_password="$POSTGRES_APP_PASSWORD" \
 	--set=database_name="$POSTGRES_DB" \
 	--set=bootstrap_user="$POSTGRES_USER" <<'SQL'
+\getenv app_password POSTGRES_APP_PASSWORD
 CREATE ROLE :"app_user"
 	WITH LOGIN PASSWORD :'app_password'
 	NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;

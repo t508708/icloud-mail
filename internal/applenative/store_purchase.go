@@ -23,9 +23,9 @@ import (
 )
 
 const (
-	subscriptionBase          = "https://speedysub.itunes.apple.com/subscription/v3/manage/"
-	defaultStoreAppExtVrsID   = "843583569"
-	defaultStoreAppAdamID     = "1581031638"
+	subscriptionBase        = "https://speedysub.itunes.apple.com/subscription/v3/manage/"
+	defaultStoreAppExtVrsID = "843583569"
+	defaultStoreAppAdamID   = "1581031638"
 )
 
 type storePurchaseAppInfo struct {
@@ -45,9 +45,9 @@ func WithStorePurchaseAppInfo(ctx context.Context, appAdamID, appExtVrsID string
 }
 
 var (
-	storeNumericIDPattern   = regexp.MustCompile(`^[0-9]{1,20}$`)
-	storeAppAdamIDRegex     = regexp.MustCompile(`(?:["']appAdamId["']\s*[:=]\s*["']?|appAdamId=)([0-9]{1,20})`)
-	storeAppExtVrsIDRegex   = regexp.MustCompile(`(?:["'](?:appExtVrsId|externalVersionId|softwareVersionExternalIdentifier)["']\s*[:=]\s*["']?|appExtVrsId=)([0-9]{1,20})`)
+	storeNumericIDPattern = regexp.MustCompile(`^[0-9]{1,20}$`)
+	storeAppAdamIDRegex   = regexp.MustCompile(`(?:["']appAdamId["']\s*[:=]\s*["']?|appAdamId=)([0-9]{1,20})`)
+	storeAppExtVrsIDRegex = regexp.MustCompile(`(?:["'](?:appExtVrsId|externalVersionId|softwareVersionExternalIdentifier)["']\s*[:=]\s*["']?|appExtVrsId=)([0-9]{1,20})`)
 )
 
 func validStoreNumericID(v string) bool {
@@ -858,9 +858,10 @@ func exactPurchaseSuccess(doc map[string]any) bool {
 
 func (c *StoreClient) SubmitICloudPurchase(ctx context.Context, identity StoreIdentity, plan StoragePlan, expectedTerms string) error {
 	country := storeFrontCountry(identity.StoreFront)
+	factor := storageCurrencyMillisFactor(plan.Currency)
 	if !plan.Available || !plan.SupportedForPurchase || !SupportedStorageOffer(plan.ID, plan.Currency, plan.Bytes, plan.PriceMinor) ||
 		identity.Currency != plan.Currency || plan.Period != "" && plan.Period != "month" ||
-		country == "" || StoreCountryCurrency(country) != plan.Currency || plan.PriceMinor > math.MaxInt64/10 {
+		country == "" || StoreCountryCurrency(country) != plan.Currency || plan.PriceMinor > math.MaxInt64/factor {
 		return ErrPurchaseRejected
 	}
 	if expectedTerms != "" && !termsIDPattern.MatchString(expectedTerms) {
@@ -868,7 +869,7 @@ func (c *StoreClient) SubmitICloudPurchase(ctx context.Context, identity StoreId
 	}
 	appAdamID, appExtVrsID := c.resolveStorePurchaseAppIDs(ctx)
 	q := url.Values{
-		"cc": {country}, "offerName": {plan.ID}, "price": {strconv.FormatInt(plan.PriceMinor*10, 10)},
+		"cc": {country}, "offerName": {plan.ID}, "price": {strconv.FormatInt(plan.PriceMinor*factor, 10)},
 		"storagePlanInBytes": {strconv.FormatUint(plan.Bytes, 10)}, "salableAdamId": {strconv.Itoa(StoreProductID)},
 		"guid": {identity.GUID}, "pricingParameters": {"STDQ"}, "productType": {"A"},
 		"appExtVrsId": {appExtVrsID}, "appAdamId": {appAdamID},

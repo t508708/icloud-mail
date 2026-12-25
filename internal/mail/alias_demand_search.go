@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	imap "github.com/emersion/go-imap/v2"
@@ -12,7 +13,67 @@ import (
 	"icloud-api/internal/domain"
 )
 
-const demandAliasUIDWindow = 4096
+const (
+	demandAliasUIDWindow  = 4096
+	maxJunkMailboxEntries = 4096
+)
+
+type junkCacheKey struct {
+	accountID     int64
+	host          string
+	username      string
+	targetAliasID int64
+}
+
+type junkCacheEntry struct {
+	mailboxName string
+	uidValidity uint32
+	lastUID     uint32
+	updatedAt   time.Time
+}
+
+type junkMailboxCache struct {
+	mu      sync.Mutex
+	entries map[junkCacheKey]junkCacheEntry
+}
+
+func (c *junkMailboxCache) get(key junkCacheKey) (junkCacheEntry, bool) {
+	if c == nil {
+		return junkCacheEntry{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		return junkCacheEntry{}, false
+	}
+	entry, ok := c.entries[key]
+	return entry, ok
+}
+
+func (c *junkMailboxCache) set(key junkCacheKey, entry junkCacheEntry) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[junkCacheKey]junkCacheEntry)
+	}
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= maxJunkMailboxEntries {
+		var oldestKey junkCacheKey
+		var oldestTime time.Time
+		first := true
+		for k, v := range c.entries {
+			if first || v.updatedAt.Before(oldestTime) {
+				oldestKey, oldestTime, first = k, v.updatedAt, false
+			}
+		}
+		if !first {
+			delete(c.entries, oldestKey)
+		}
+	}
+	c.entries[key] = entry
+}
 
 type junkArchiveKey struct{}
 type junkPublisher func(context.Context, domain.Account, []domain.Alias, domain.MailboxSyncResult, time.Time) error
@@ -58,19 +119,55 @@ func junkArchiveValidity(inbox, junk uint32) (uint32, bool) {
 func archiveRecentJunk(ctx context.Context, client *imapclient.Client, account, observed domain.Account, aliases []domain.Alias,
 	addresses map[string][]int64, host string, inbox domain.IMAPSyncState, settings fetchSettings, publish junkPublisher,
 ) error {
-	name, err := junkMailbox(client)
-	if err != nil {
-		return err
+	cacheKey := junkCacheKey{
+		accountID:     account.ID,
+		host:          strings.ToLower(strings.TrimSpace(host)),
+		username:      strings.ToLower(strings.TrimSpace(account.IMAPUsername)),
+		targetAliasID: settings.targetAliasID,
 	}
-	box, err := client.Select(name, &imap.SelectOptions{ReadOnly: true}).Wait()
-	if err != nil {
-		var status *imap.Error
-		if errors.As(err, &status) && status.Type == imap.StatusResponseTypeNo {
-			return nil
+	cached, hasCached := settings.junkCache.get(cacheKey)
+	var name string
+	var box *imap.SelectData
+	var err error
+	if hasCached && cached.mailboxName != "" {
+		name = cached.mailboxName
+		box, err = client.Select(name, &imap.SelectOptions{ReadOnly: true}).Wait()
+		if err != nil {
+			var status *imap.Error
+			if errors.As(err, &status) && status.Type == imap.StatusResponseTypeNo {
+				// Cached mailbox name disappeared or was renamed; fall back to LIST discovery.
+				box, err, name = nil, nil, ""
+			} else {
+				return err
+			}
 		}
-		return err
+	}
+	if box == nil {
+		name, err = junkMailbox(client)
+		if err != nil {
+			return err
+		}
+		box, err = client.Select(name, &imap.SelectOptions{ReadOnly: true}).Wait()
+		if err != nil {
+			var status *imap.Error
+			if errors.As(err, &status) && status.Type == imap.StatusResponseTypeNo {
+				return nil
+			}
+			return err
+		}
 	}
 	if box == nil || box.NumMessages == 0 || box.UIDNext <= 1 {
+		settings.junkCache.set(cacheKey, junkCacheEntry{
+			mailboxName: name,
+			uidValidity: func() uint32 {
+				if box != nil {
+					return box.UIDValidity
+				}
+				return 0
+			}(),
+			lastUID:   0,
+			updatedAt: inbox.UpdatedAt,
+		})
 		return nil
 	}
 	validity, ok := junkArchiveValidity(inbox.UIDValidity, box.UIDValidity)
@@ -78,6 +175,15 @@ func archiveRecentJunk(ctx context.Context, client *imapclient.Client, account, 
 		return errors.New("ambiguous Junk UID generation")
 	}
 	upper := uint32(box.UIDNext - 1)
+	if hasCached && cached.uidValidity == box.UIDValidity && cached.lastUID >= upper {
+		settings.junkCache.set(cacheKey, junkCacheEntry{
+			mailboxName: name,
+			uidValidity: box.UIDValidity,
+			lastUID:     upper,
+			updatedAt:   inbox.UpdatedAt,
+		})
+		return nil
+	}
 	since := inbox.UpdatedAt.Add(-settings.activeRecentWindow)
 	criteria := imap.SearchCriteria{}
 	if settings.targetAliasAddress != "" {
@@ -85,6 +191,9 @@ func archiveRecentJunk(ctx context.Context, client *imapclient.Client, account, 
 	}
 	var set imap.UIDSet
 	last := upper - min(upper, demandAliasUIDWindow)
+	if hasCached && cached.uidValidity == box.UIDValidity && cached.lastUID > last && cached.lastUID < upper {
+		last = cached.lastUID
+	}
 	set.AddRange(imap.UID(last+1), imap.UID(upper))
 	criteria.UID = []imap.UIDSet{set}
 	criteria.Since = since.AddDate(0, 0, -1)
@@ -93,8 +202,17 @@ func archiveRecentJunk(ctx context.Context, client *imapclient.Client, account, 
 		return err
 	}
 	uids, err := validateArchiveUIDSearch(data.AllUIDs(), last, upper)
-	if err != nil || len(uids) == 0 {
+	if err != nil {
 		return err
+	}
+	if len(uids) == 0 {
+		settings.junkCache.set(cacheKey, junkCacheEntry{
+			mailboxName: name,
+			uidValidity: box.UIDValidity,
+			lastUID:     upper,
+			updatedAt:   inbox.UpdatedAt,
+		})
+		return nil
 	}
 	uids = uids[max(0, len(uids)-settings.maxIncrementalCandidates):]
 	candidates, err := fetchArchiveCandidateHeaders(client, uids, addresses, account, settings)
@@ -126,10 +244,18 @@ func archiveRecentJunk(ctx context.Context, client *imapclient.Client, account, 
 			result.ArchivedMessages = append(result.ArchivedMessages, message)
 		}
 	}
-	if len(result.ArchivedMessages) == 0 {
-		return nil
+	if len(result.ArchivedMessages) > 0 {
+		if err := publish(ctx, observed, aliases, result, inbox.UpdatedAt); err != nil {
+			return err
+		}
 	}
-	return publish(ctx, observed, aliases, result, inbox.UpdatedAt)
+	settings.junkCache.set(cacheKey, junkCacheEntry{
+		mailboxName: name,
+		uidValidity: box.UIDValidity,
+		lastUID:     upper,
+		updatedAt:   inbox.UpdatedAt,
+	})
+	return nil
 }
 
 func aliasRecipientSearch(address, host string) imap.SearchCriteria {

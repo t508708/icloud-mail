@@ -142,11 +142,45 @@ func (s *Service) accountDevicePersona(ctx context.Context, account domain.Accou
 
 func frozenSafariVersion(osVersion string) string {
 	parts := strings.Split(strings.TrimSpace(osVersion), ".")
-	major, _ := strconv.Atoi(parts[0])
-	if major == 15 && len(parts) > 1 {
-		if minor, err := strconv.Atoi(parts[1]); err == nil && minor >= 0 && minor <= 5 {
-			return fmt.Sprintf("18.%d", minor)
+	if len(parts) == 0 || parts[0] == "" {
+		return "18.3.1"
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return "18.3.1"
+	}
+	minor := -1
+	if len(parts) > 1 {
+		if parsed, minorErr := strconv.Atoi(parts[1]); minorErr == nil && parsed >= 0 {
+			minor = parsed
 		}
 	}
-	return "18.3.1"
+	switch major {
+	case 15:
+		// macOS 15 Sequoia ships Safari 18.x.
+		if minor >= 0 && minor <= 5 {
+			return fmt.Sprintf("18.%d", minor)
+		}
+		return "18.3.1"
+	case 14:
+		// macOS 14 Sonoma ships Safari 17.x (capped at 17.6).
+		if minor >= 0 && minor <= 6 {
+			return fmt.Sprintf("17.%d", minor)
+		}
+		return "17.6"
+	case 13:
+		// macOS 13 Ventura ships Safari 16.x (never Safari 18).
+		if minor >= 0 && minor <= 6 {
+			return fmt.Sprintf("16.%d", minor)
+		}
+		return "16.6"
+	case 12:
+		// macOS 12 Monterey ships Safari 15.x.
+		if minor >= 0 && minor <= 6 {
+			return fmt.Sprintf("15.%d", minor)
+		}
+		return "15.6"
+	default:
+		return "18.3.1"
+	}
 }

@@ -22,6 +22,14 @@ export function listFrom(data, ...keys) {
 }
 
 export function integerAtLeast(value, minimum, fallback) {
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === "boolean" ||
+    (typeof value === "string" && value.trim() === "")
+  ) {
+    return fallback;
+  }
   const number = Number(value);
   return Number.isFinite(number) && number >= minimum
     ? Math.trunc(number)
@@ -46,21 +54,24 @@ export function normalizeListPage(data, normalizer, keys = [], options = {}) {
     1,
     integerAtLeast(options.limit, 1, rawItems.length || DEFAULT_PAGE_SIZE),
   );
-  const explicitTotal = Number(
+  const explicitTotal = integerAtLeast(
     firstDefined(pagination, "total", "Total") ??
       firstDefined(data, "total", "Total"),
+    0,
+    null,
   );
   const explicitHasMore =
     firstDefined(pagination, "has_more", "hasMore", "HasMore") ??
     firstDefined(data, "has_more", "hasMore", "HasMore");
-  const total =
-    Number.isFinite(explicitTotal) && explicitTotal >= 0
-      ? Math.trunc(explicitTotal)
-      : offset + rawItems.length + (explicitHasMore ? 1 : 0);
+  const totalKnown = explicitTotal !== null;
+  const total = totalKnown
+    ? explicitTotal
+    : offset + rawItems.length + (explicitHasMore ? 1 : 0);
 
   return {
     items: rawItems.map(normalizer),
     total,
+    totalKnown,
     limit,
     offset,
     hasMore:

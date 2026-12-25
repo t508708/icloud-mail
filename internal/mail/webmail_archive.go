@@ -55,11 +55,13 @@ func (f *Fetcher) archiveWebMail(ctx context.Context, account domain.Account, ta
 		if len(addresses) == 0 {
 			continue
 		}
-		header, err := stdmail.ReadMessage(strings.NewReader(strings.TrimRight(message.LongHeader, "\r\n") + "\r\n\r\n"))
+		rawHeader := strings.TrimRight(message.LongHeader, "\r\n") + "\r\n\r\n"
+		header, err := stdmail.ReadMessage(strings.NewReader(rawHeader))
 		if err != nil {
 			continue
 		}
-		ids, valid := classifyArchiveRecipientAliases(header.Header, addresses, account, f.AllowWeakRecipientHeaders)
+		trustedHeader := trustedDeliveryHeader([]byte(rawHeader), header.Header)
+		ids, valid := classifyArchiveRecipientAliases(trustedHeader, addresses, account, f.AllowWeakRecipientHeaders)
 		matches := targetID == 0 && len(ids) > 0
 		for _, id := range ids {
 			matches = matches || id == targetID
@@ -83,7 +85,9 @@ func (f *Fetcher) archiveWebMail(ctx context.Context, account domain.Account, ta
 			received = *parsed.headerDate
 		}
 		if received.IsZero() {
-			return domain.MailboxSyncResult{}, errors.New("web mail received time missing")
+			// Tolerate a single webmail item missing both ReceivedAt and Date
+			// rather than aborting the entire page.
+			received = result.State.UpdatedAt
 		}
 		archived := domain.ArchivedMessage{AccountID: account.ID, UIDValidity: remote.UIDValidity, UID: message.UID,
 			InternalDate: received.UTC(), RawMIME: raw, RawSize: int64(len(raw)), ContentState: domain.ArchiveContentAvailable,

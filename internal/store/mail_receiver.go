@@ -197,6 +197,9 @@ func (s *Store) createMailReceiverTx(ctx context.Context, tx *sql.Tx, r MailRece
 	if err := s.checkSharedWebmailOwnerTx(ctx, tx, r); err != nil {
 		return r, err
 	}
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, r.PasswordCiphertext); err != nil {
+		return r, err
+	}
 	err = s.txQueryRowContext(ctx, tx, `INSERT INTO mail_receivers(name,email,receiver_type,source_version,owner_account_id,health_status,last_error_message,shared,imap_host,imap_port,imap_username,password_ciphertext,enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`, r.Name, r.Email, r.ReceiverType, r.SourceVersion, r.OwnerAccountID, r.HealthStatus, r.LastErrorMessage, r.Shared, r.IMAPHost, r.IMAPPort, r.IMAPUsername, r.PasswordCiphertext, r.Enabled, timestamp(r.CreatedAt), timestamp(r.UpdatedAt)).Scan(&r.ID)
 	if err != nil {
 		return r, err
@@ -208,6 +211,9 @@ func (s *Store) createMailReceiverTx(ctx context.Context, tx *sql.Tx, r MailRece
 			return r, err
 		}
 		r.PasswordCiphertext = upgradedPwd
+	}
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, r.PasswordCiphertext); err != nil {
+		return r, err
 	}
 	return r, nil
 }

@@ -63,10 +63,11 @@ func (s *Service) StartRuntime(ctx context.Context) error {
 	if s.cfg.DeviceRuntimeMode == "remote" {
 		return ErrRuntimeNotConfigured
 	}
-	if err := s.enterLifecycle(ctx); err != nil {
+	ctx, releaseLifecycle, err := s.enterLifecycleContext(ctx)
+	if err != nil {
 		return err
 	}
-	defer s.lifecycle.RUnlock()
+	defer releaseLifecycle()
 	s.challengeMu.Lock()
 	closed := s.closed
 	s.challengeMu.Unlock()
@@ -184,6 +185,15 @@ func (s *Service) PrepareRuntimeAccount(ctx context.Context, accountID int64) er
 
 // EvictRuntimeAccount 结束旧账号资料对应的连接与认证流程，再允许后台重新领取。
 func (s *Service) EvictRuntimeAccount(ctx context.Context, accountID int64) error {
+	return s.evictRuntimeAccount(ctx, accountID, false)
+}
+
+// evictRuntimeAccountLocked 供已持有 lifecycle 读锁的内部调用方使用，避免嵌套获取 lifecycle 读锁导致写锁饥饿自死锁。
+func (s *Service) evictRuntimeAccountLocked(ctx context.Context, accountID int64) error {
+	return s.evictRuntimeAccount(ctx, accountID, true)
+}
+
+func (s *Service) evictRuntimeAccount(ctx context.Context, accountID int64, lifecycleHeld bool) error {
 	s.apsMu.Lock()
 	r := s.runtime
 	s.apsMu.Unlock()
@@ -222,8 +232,9 @@ func (s *Service) EvictRuntimeAccount(ctx context.Context, accountID int64) erro
 			r.mu.Unlock()
 		}
 	}
-	if err := s.withAccountLock(ctx, accountID, func() error {
-		s.stopAPS(accountID, true)
+	var stoppedWorker *apsWorker
+	clearState := func() error {
+		stoppedWorker = s.detachAPSWorker(accountID, true)
 		s.removeChallenge(accountID)
 		s.cancelMemberAdds(accountID)
 		s.removeStoreChallenge(accountID, "")
@@ -232,7 +243,15 @@ func (s *Service) EvictRuntimeAccount(ctx context.Context, accountID int64) erro
 		s.clearForwardingFlowLocked(accountID)
 		s.challengeMu.Unlock()
 		return nil
-	}); err != nil {
+	}
+	var err error
+	if lifecycleHeld {
+		err = s.withFamilySourceLocks(ctx, accountID, 0, clearState)
+	} else {
+		err = s.withAccountLock(ctx, accountID, clearState)
+	}
+	s.waitAPSWorkerStopped(stoppedWorker)
+	if err != nil {
 		return err
 	}
 	if a != nil && a.done != nil {
@@ -797,10 +816,14 @@ func (r *runtimeState) drain(a *runtimeAccount) {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-		return r.service.withAccountLock(ctx, a.lease.AccountID, func() error {
-			r.service.stopAPS(a.lease.AccountID, true)
+		var stoppedWorker *apsWorker
+		if err := r.service.withAccountLock(ctx, a.lease.AccountID, func() error {
+			stoppedWorker = r.service.detachAPSWorker(a.lease.AccountID, true)
 			return nil
-		})
+		}); err != nil {
+			return err
+		}
+		return r.service.waitAPSWorkerStoppedContext(ctx, stoppedWorker)
 	})
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -827,6 +850,10 @@ func (r *runtimeState) closeThenRelease(ctx context.Context, a *runtimeAccount, 
 	if stopErr == nil {
 		stopErr = ctx.Err()
 	}
+	if stopErr != nil {
+		// APS 或在途账号操作未确认停止时，绝不能提前 Acknowledge/Release 租约导致双活脑裂。
+		return stopErr
+	}
 	leaseCtx, cancel := context.WithTimeout(context.Background(), runtimeStoreTimeout)
 	defer cancel()
 	if err := r.repo.AcknowledgeAccountLease(leaseCtx, a.lease); err != nil {
@@ -834,10 +861,7 @@ func (r *runtimeState) closeThenRelease(ctx context.Context, a *runtimeAccount, 
 	}
 	err := r.repo.ReleaseAccountLease(leaseCtx, a.lease)
 	if errors.Is(err, store.ErrAccountLeaseLost) {
-		return stopErr
+		return nil
 	}
-	if err != nil {
-		return err
-	}
-	return stopErr
+	return err
 }

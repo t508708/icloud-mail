@@ -277,21 +277,32 @@ func (s *Service) runAccountSessionRenewal(ctx context.Context, logger *slog.Log
 		}
 		active[id] = true
 		workers.Add(1)
-		go func() {
+		go func(accountID int64) {
 			defer workers.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					if logger != nil {
+						logger.Error("Apple Account 保活协程异常恢复", "account_id", accountID, "operation", "apple_account_session_keepalive", "panic", r)
+					} else {
+						slog.Error("account_renewal_worker_panic", "account_id", accountID, "channel", "apple_account", "panic", r)
+					}
+				}
+			}()
+			defer func() {
+				select {
+				case completed <- accountID:
+				case <-ctx.Done():
+				}
+			}()
+			defer func() { <-sem }()
+			defer release()
 			callCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-			err := s.keepAliveAccountSession(callCtx, id, true, logger)
-			cancel()
-			release()
-			<-sem
+			defer cancel()
+			err := s.keepAliveAccountSession(callCtx, accountID, true, logger)
 			if err != nil && ctx.Err() == nil {
-				logAccountRenewalError(logger, id, err)
+				logAccountRenewalError(logger, accountID, err)
 			}
-			select {
-			case completed <- id:
-			case <-ctx.Done():
-			}
-		}()
+		}(id)
 		return 0
 	}
 	startWebKeepAlive := func(id int64) bool {
@@ -311,21 +322,32 @@ func (s *Service) runAccountSessionRenewal(ctx context.Context, logger *slog.Log
 		}
 		webActive[id] = true
 		workers.Add(1)
-		go func() {
+		go func(accountID int64) {
 			defer workers.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					if logger != nil {
+						logger.Error("iCloud Web 保活协程异常恢复", "account_id", accountID, "operation", "icloud_web_session_keepalive", "panic", r)
+					} else {
+						slog.Error("account_renewal_worker_panic", "account_id", accountID, "channel", "icloud_web", "panic", r)
+					}
+				}
+			}()
+			defer func() {
+				select {
+				case webCompleted <- accountID:
+				case <-ctx.Done():
+				}
+			}()
+			defer func() { <-sem }()
+			defer release()
 			callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			err := s.keepAliveICloudWebSession(callCtx, id, logger)
-			cancel()
-			release()
-			<-sem
+			defer cancel()
+			err := s.keepAliveICloudWebSession(callCtx, accountID, logger)
 			if err != nil && ctx.Err() == nil && logger != nil {
-				logger.Warn("iCloud Web 会话保活暂未完成", "account_id", id, "operation", "icloud_web_session_keepalive", "error_code", Code(mapAppleError(err, false)))
+				logger.Warn("iCloud Web 会话保活暂未完成", "account_id", accountID, "operation", "icloud_web_session_keepalive", "error_code", Code(mapAppleError(err, false)))
 			}
-			select {
-			case webCompleted <- id:
-			case <-ctx.Done():
-			}
-		}()
+		}(id)
 		return true
 	}
 	runWebKeepAlive := func() {
@@ -628,14 +650,13 @@ func (s *Service) keepAliveICloudWebSession(ctx context.Context, id int64, logge
 		}
 		return nil
 	}
-	if manual {
-		if err := s.checkAntiBanGuard(ctx, account, false); err != nil {
-			return err
-		}
-	} else {
+	if !manual {
 		if eligible, eligErr := s.accountEligibleForBackgroundWebRenewal(ctx, id); eligErr != nil || !eligible {
 			return eligErr
 		}
+	}
+	if err := s.checkAntiBanGuard(ctx, account, false); err != nil {
+		return err
 	}
 	generation := s.automaticAuthGeneration(id)
 	record, session, err := s.loadSession(ctx, id)

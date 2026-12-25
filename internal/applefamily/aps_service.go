@@ -169,6 +169,7 @@ func (s *Service) apsPushToken(ctx context.Context, accountID int64, fallback st
 }
 
 func (s *Service) ImportAPS(ctx context.Context, accountID, adminID int64, value secure.AppleAPSSecrets) (APSStatus, error) {
+	var stoppedWorker *apsWorker
 	err := s.withAccountLock(ctx, accountID, func() error {
 		if len(value.CertificatePEM) > 24<<10 || len(value.PrivateKeyPEM) > 24<<10 {
 			return applenative.ErrAPSCredential
@@ -207,12 +208,13 @@ func (s *Service) ImportAPS(ctx context.Context, accountID, adminID int64, value
 		}, accountAppleLoginID(account), proxyRevision(account)); err != nil {
 			return err
 		}
-		s.stopAPS(accountID, true)
+		stoppedWorker = s.detachAPSWorker(accountID, true)
 		// A parked GSA flow must not retain a replaced APS token.
 		s.removeChallenge(accountID)
 		s.cancelMemberAdds(accountID)
 		return nil
 	})
+	s.waitAPSWorkerStopped(stoppedWorker)
 	if err != nil {
 		return APSStatus{}, err
 	}
@@ -432,14 +434,15 @@ func apsAutoApproveRetryDelay(attempt int, randFloat func() float64) time.Durati
 }
 
 func (s *Service) DisconnectAPS(ctx context.Context, accountID, adminID int64) (APSStatus, error) {
-	var result APSStatus
-	err := s.withAccountLock(ctx, accountID, func() error {
-		s.stopAPS(accountID, false)
-		var err error
-		result, err = s.GetAPSStatus(ctx, accountID, adminID)
-		return err
-	})
-	return result, err
+	var stoppedWorker *apsWorker
+	if err := s.withAccountLock(ctx, accountID, func() error {
+		stoppedWorker = s.detachAPSWorker(accountID, false)
+		return nil
+	}); err != nil {
+		return APSStatus{}, err
+	}
+	s.waitAPSWorkerStopped(stoppedWorker)
+	return s.GetAPSStatus(ctx, accountID, adminID)
 }
 
 func (s *Service) DeleteAPS(ctx context.Context, accountID int64) error {
@@ -447,9 +450,12 @@ func (s *Service) DeleteAPS(ctx context.Context, accountID int64) error {
 		var account domain.Account
 		var rawID []byte
 		var expectedDevice string
+		var stoppedWorker *apsWorker
 		defer func() { clear(rawID) }()
+		// 先在锁外停止在途 APS worker，防止与 worker 内部 RegisterTrustedDevice 抢占 accountLock 死锁。
+		s.stopAPS(accountID, true)
 		err := s.withFamilySourceLocks(ctx, accountID, 0, func() error {
-			s.stopAPS(accountID, true)
+			stoppedWorker = s.detachAPSWorker(accountID, true)
 			s.removeChallenge(accountID)
 			s.cancelMemberAdds(accountID)
 			s.clearAccountCircles(accountID)
@@ -479,6 +485,7 @@ func (s *Service) DeleteAPS(ctx context.Context, accountID int64) error {
 			}
 			return s.repo.DeleteAppleAPSDevice(ctx, accountID)
 		})
+		s.waitAPSWorkerStopped(stoppedWorker)
 		if err != nil || len(rawID) != 16 {
 			return err
 		}
@@ -509,7 +516,9 @@ func (s *Service) DeleteAPS(ctx context.Context, accountID int64) error {
 	})
 }
 
-func (s *Service) stopAPS(id int64, clearEvents bool) {
+// detachAPSWorker 在 apsMu 下递增启动序号、取消 worker，并按需摘除映射，绝不阻塞等待 worker.done。
+// 调用方必须在释放 accountLock 之后再调用 waitAPSWorkerStopped，以根治 AB-BA 死锁。
+func (s *Service) detachAPSWorker(id int64, clearEvents bool) *apsWorker {
 	s.apsMu.Lock()
 	if s.apsStartSeq == nil {
 		s.apsStartSeq = make(map[int64]uint64)
@@ -523,10 +532,41 @@ func (s *Service) stopAPS(id int64, clearEvents bool) {
 		}
 	}
 	s.apsMu.Unlock()
-	if worker != nil {
-		<-worker.done
-		s.expireWorkerApprovals(worker, "worker_stopped")
+	return worker
+}
+
+func (s *Service) waitAPSWorkerStopped(worker *apsWorker) {
+	if worker == nil {
+		return
 	}
+	<-worker.done
+	s.expireWorkerApprovals(worker, "worker_stopped")
+}
+
+func (s *Service) waitAPSWorkerStoppedContext(ctx context.Context, worker *apsWorker) error {
+	if worker == nil {
+		return nil
+	}
+	select {
+	case <-worker.done:
+		s.expireWorkerApprovals(worker, "worker_stopped")
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Service) stopAPS(id int64, clearEvents bool) {
+	s.waitAPSWorkerStopped(s.detachAPSWorker(id, clearEvents))
+}
+
+func (s *Service) cancelAllAPSWorkers() {
+	s.apsMu.Lock()
+	s.apsLifecycleGeneration++
+	for _, worker := range s.apsWorkers {
+		worker.cancel()
+	}
+	s.apsMu.Unlock()
 }
 
 func (s *Service) evictAPS(id int64, account domain.Account, err error) {
@@ -764,7 +804,7 @@ func (s *Service) pushAPSEvent(w *apsWorker, notice applenative.APSNotice) {
 		}
 	}
 	if notice.Command == 100 {
-		id, duplicate := s.claimLocalSignInApproval(w.account.ID, notice.Transaction)
+		id, duplicate := s.claimLocalSignInApprovalForNotice(w.account.ID, notice)
 		if duplicate {
 			return
 		}
@@ -809,10 +849,11 @@ func (s *Service) apsApprovalWithMode(accountID, adminID int64, handle string, a
 }
 
 func (s *Service) withAPSRespondOperation(ctx context.Context, accountID int64, operation func(context.Context) error) error {
-	if err := s.enterLifecycle(ctx); err != nil {
+	ctx, releaseLifecycle, err := s.enterLifecycleContext(ctx)
+	if err != nil {
 		return err
 	}
-	defer s.lifecycle.RUnlock()
+	defer releaseLifecycle()
 	s.challengeMu.Lock()
 	closed := s.closed
 	s.challengeMu.Unlock()

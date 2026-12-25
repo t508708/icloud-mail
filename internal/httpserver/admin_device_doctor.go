@@ -455,7 +455,8 @@ func (s *Server) adminTriggerAccountGoal(c *gin.Context) {
 
 	switch goal {
 	case "prepare_hme", "prepare_family":
-		if !s.adminAPIRequireAccountPermission(c, id, adminPermissionWriteHMEFamily) {
+		if !s.adminAPIRequireAccountPermission(c, id, adminPermissionWriteHMEFamily) ||
+			!s.adminAPIRequireAccountPermission(c, id, adminPermissionManageAccount) {
 			return
 		}
 	case "restore_mail":

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -18,10 +19,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -69,17 +72,18 @@ const (
 )
 
 type nacRequest struct {
-	AccountKey   string            `json:"account_key"`
-	NACMode      string            `json:"nac_mode,omitempty"`
-	BinaryPath   string            `json:"binary_path"`
-	XNULibPath   string            `json:"xnu_lib_path"`
-	ProxyURL     string            `json:"proxy_url"`
-	UserAgent    string            `json:"user_agent,omitempty"`
-	OSVersion    string            `json:"os_version,omitempty"`
-	Hardware     *nacHardwareJSON  `json:"hardware,omitempty"`
-	OABSExport   string            `json:"oabs_export,omitempty"`
-	OABSCode     string            `json:"oabs_code,omitempty"`
-	HardwarePool []nacHardwareJSON `json:"hardware_pool,omitempty"`
+	AccountKey    string            `json:"account_key"`
+	NACMode       string            `json:"nac_mode,omitempty"`
+	BinaryPath    string            `json:"binary_path"`
+	XNULibPath    string            `json:"xnu_lib_path"`
+	ProxyURL      string            `json:"proxy_url"`
+	ProxyCacheKey string            `json:"proxy_cache_key,omitempty"`
+	UserAgent     string            `json:"user_agent,omitempty"`
+	OSVersion     string            `json:"os_version,omitempty"`
+	Hardware      *nacHardwareJSON  `json:"hardware,omitempty"`
+	OABSExport    string            `json:"oabs_export,omitempty"`
+	OABSCode      string            `json:"oabs_code,omitempty"`
+	HardwarePool  []nacHardwareJSON `json:"hardware_pool,omitempty"`
 }
 
 type nacHardwareJSON struct {
@@ -158,6 +162,7 @@ var unavailableReasonCodes = map[string]struct{}{
 	"nac_hardware_enc_unavailable": {},
 	"nac_oabs_code_required":       {},
 	"nac_oabs_invalid":             {},
+	"nac_oabs_shared_disabled":     {},
 }
 
 var safeStderrCodes = map[string]struct{}{
@@ -171,6 +176,7 @@ var safeStderrCodes = map[string]struct{}{
 	"nac_hardware_enc_unavailable": {},
 	"nac_oabs_code_required":       {},
 	"nac_oabs_invalid":             {},
+	"nac_oabs_shared_disabled":     {},
 	"nac_xnu_encrypt_failed":       {},
 	"nac_proxy_config_failed":      {},
 	"nac_cert_fetch_failed":        {},
@@ -380,10 +386,9 @@ func executeRequest(ctx context.Context, req nacRequest, opts *nacRuntimeOptions
 
 	var xnuPath string
 	if engine == "native" {
-		xnuPath = strings.TrimSpace(req.XNULibPath)
-		if xnuPath == "" {
-			xnuPath = strings.TrimSpace(os.Getenv("SIDECAR_NAC_XNU_LIB_PATH"))
-		}
+		// Never trust untrusted stdin xnu_lib_path for dlopen; only use trusted
+		// operator environment or the directory containing the verified native binary.
+		xnuPath = strings.TrimSpace(os.Getenv("SIDECAR_NAC_XNU_LIB_PATH"))
 		if xnuPath == "" && binPath != "" {
 			xnuPath = filepath.Join(filepath.Dir(binPath), "libxnu_io_enc.so")
 		}
@@ -469,6 +474,11 @@ func executeRequest(ctx context.Context, req nacRequest, opts *nacRuntimeOptions
 	if closeClient {
 		defer httpClient.CloseIdleConnections()
 	}
+	if explicitCacheKey := strings.TrimSpace(req.ProxyCacheKey); explicitCacheKey != "" {
+		effectiveProxyKey = normalizeProxyCacheKey(explicitCacheKey)
+	} else {
+		effectiveProxyKey = normalizeProxyCacheKey(effectiveProxyKey)
+	}
 
 	certURL := defaultCertURL
 	bagURL := defaultIDSBagURL
@@ -540,6 +550,10 @@ func executeRequest(ctx context.Context, req nacRequest, opts *nacRuntimeOptions
 	}
 
 	// Native IMDAppleServices + Unicorn engine (never silently falls back to pure).
+	if err := nacpure.ValidateCertChain(certBytes); err != nil {
+		writeSafeStderr(stderrW, "nac_request_blob_failed")
+		return nacResponse{}, 1
+	}
 	vm, err := openNACMachine(ctx, rawBin, hw)
 	if err != nil {
 		writeSafeStderr(stderrW, "nac_native_open_failed")
@@ -592,6 +606,8 @@ func resolveNACUserAgent(userAgent, osVersion, osBuild string) string {
 	if cleanOS != "" {
 		major := strings.SplitN(cleanOS, ".", 2)[0]
 		switch major {
+		case "26", "16":
+			return "com.apple.iCloudHelper/282 CFNetwork/1600.0.1 Darwin/25.0.0"
 		case "15":
 			return "com.apple.iCloudHelper/282 CFNetwork/1568.300.101 Darwin/24.2.0"
 		case "14":
@@ -600,7 +616,10 @@ func resolveNACUserAgent(userAgent, osVersion, osBuild string) string {
 			return "com.apple.iCloudHelper/282 CFNetwork/1410.1 Darwin/22.6.0"
 		}
 		if n, err := strconv.Atoi(major); err == nil {
-			if n >= 15 {
+			if n >= 16 {
+				return "com.apple.iCloudHelper/282 CFNetwork/1600.0.1 Darwin/25.0.0"
+			}
+			if n == 15 {
 				return "com.apple.iCloudHelper/282 CFNetwork/1568.300.101 Darwin/24.2.0"
 			}
 			if n <= 13 {
@@ -610,6 +629,8 @@ func resolveNACUserAgent(userAgent, osVersion, osBuild string) string {
 	}
 	cleanBuild := strings.ToUpper(strings.TrimSpace(osBuild))
 	switch {
+	case strings.HasPrefix(cleanBuild, "25"):
+		return "com.apple.iCloudHelper/282 CFNetwork/1600.0.1 Darwin/25.0.0"
 	case strings.HasPrefix(cleanBuild, "24"):
 		return "com.apple.iCloudHelper/282 CFNetwork/1568.300.101 Darwin/24.2.0"
 	case strings.HasPrefix(cleanBuild, "23"):
@@ -618,6 +639,25 @@ func resolveNACUserAgent(userAgent, osVersion, osBuild string) string {
 		return "com.apple.iCloudHelper/282 CFNetwork/1410.1 Darwin/22.6.0"
 	}
 	return "com.apple.iCloudHelper/282 CFNetwork/1498.700.2 Darwin/23.6.0"
+}
+
+// darwinReleaseForOSBuild maps a macOS build identifier (e.g. "23G93", "24C101", "25A354")
+// to its corresponding Darwin kern.osrelease string without hardcoding legacy "22.5.0".
+func darwinReleaseForOSBuild(osBuild string) string {
+	clean := strings.ToUpper(strings.TrimSpace(osBuild))
+	if len(clean) >= 3 {
+		i := 0
+		for i < len(clean) && clean[i] >= '0' && clean[i] <= '9' {
+			i++
+		}
+		if i >= 2 && i < len(clean) && clean[i] >= 'A' && clean[i] <= 'Z' {
+			if major, err := strconv.Atoi(clean[:i]); err == nil && major >= 18 && major <= 40 {
+				minor := int(clean[i] - 'A')
+				return fmt.Sprintf("%d.%d.0", major, minor)
+			}
+		}
+	}
+	return "23.6.0"
 }
 
 func resolveEffectiveProxy(rawProxy string) string {
@@ -633,12 +673,60 @@ func resolveEffectiveProxy(rawProxy string) string {
 }
 
 func proxyCacheDigest(proxyKey string) string {
+	return proxyCacheDigestWithSalt(nil, proxyKey)
+}
+
+func proxyCacheDigestWithSalt(salt []byte, proxyKey string) string {
 	norm := strings.TrimSpace(proxyKey)
 	if norm == "" {
 		norm = "direct"
 	}
+	if len(salt) > 0 {
+		mac := hmac.New(sha256.New, salt)
+		_, _ = mac.Write([]byte("nac-cert-bag-v2:"))
+		_, _ = mac.Write([]byte(norm))
+		return hex.EncodeToString(mac.Sum(nil))
+	}
 	sum := sha256.Sum256([]byte("nac-cert-bag-v1:" + norm))
 	return hex.EncodeToString(sum[:])
+}
+
+// normalizeProxyCacheKey strips raw proxy credentials from the cache key and
+// avoids ephemeral loopback bridge port collisions/churn when proxy_cache_key
+// is not explicitly provided.
+func normalizeProxyCacheKey(rawProxy string) string {
+	norm := strings.TrimSpace(rawProxy)
+	if norm == "" {
+		return "direct"
+	}
+	u, err := url.Parse(norm)
+	if err != nil || u.Hostname() == "" {
+		sum := sha256.Sum256([]byte("opaque-proxy:" + norm))
+		return "opaque:" + hex.EncodeToString(sum[:16])
+	}
+	host := strings.ToLower(u.Hostname())
+	scheme := strings.ToLower(u.Scheme)
+	port := u.Port()
+	isLoopback := host == "localhost"
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		isLoopback = true
+	}
+	if isLoopback {
+		// Ephemeral loopback bridges use random localhost ports and random per-lease tokens;
+		// collapse only the host/scheme when credentials are absent, or isolate by credential digest.
+		if u.User != nil {
+			pw, _ := u.User.Password()
+			credSum := sha256.Sum256([]byte(u.User.Username() + ":" + pw))
+			return fmt.Sprintf("loopback:%s://%s/%s", scheme, host, hex.EncodeToString(credSum[:12]))
+		}
+		return fmt.Sprintf("loopback:%s://%s", scheme, host)
+	}
+	if u.User != nil {
+		pw, _ := u.User.Password()
+		credSum := sha256.Sum256([]byte(u.User.Username() + ":" + pw))
+		return fmt.Sprintf("%s://%s:%s#%s", scheme, host, port, hex.EncodeToString(credSum[:12]))
+	}
+	return fmt.Sprintf("%s://%s:%s", scheme, host, port)
 }
 
 func buildHTTPClient(rawProxy string) (*http.Client, error) {
@@ -791,18 +879,21 @@ type certBagCache struct {
 	ttl         time.Duration
 	nowFn       func() time.Time
 	mem         map[string]certBagCacheRecord
+	memSalt     []byte
 }
 
 func defaultCertCacheDir() string {
-	base := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME"))
-	if base == "" {
-		base = os.TempDir()
+	if base := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); base != "" {
+		return filepath.Join(base, "nac-cert-cache")
 	}
-	return filepath.Join(base, "nac-cert-cache")
+	if base, err := os.UserCacheDir(); err == nil && strings.TrimSpace(base) != "" {
+		return filepath.Join(base, "nac-cert-cache")
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("nac-cert-cache-%d", os.Getuid()))
 }
 
 func defaultCertCacheFallbackDir() string {
-	return filepath.Join(os.TempDir(), "icloud-mail-nac-cache")
+	return filepath.Join(os.TempDir(), fmt.Sprintf("icloud-mail-nac-cache-%d", os.Getuid()))
 }
 
 func configuredCertCacheTTL() time.Duration {
@@ -829,97 +920,267 @@ func newCertBagCache(cacheDir string, ttl time.Duration) *certBagCache {
 			fallback = fb
 		}
 	}
+	memSalt := make([]byte, 32)
+	_, _ = rand.Read(memSalt)
 	return &certBagCache{
 		cacheDir:    primary,
 		fallbackDir: fallback,
 		ttl:         ttl,
 		nowFn:       time.Now,
 		mem:         make(map[string]certBagCacheRecord),
+		memSalt:     memSalt,
 	}
 }
 
-func (c *certBagCache) readFreshDiskRecord(dir, digest string, now time.Time) (certBagCacheRecord, bool) {
-	if dir == "" {
-		return certBagCacheRecord{}, false
+func verifyPrivateCacheDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
 	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("cache directory must not be a symlink")
+	}
+	if !info.IsDir() {
+		return errors.New("cache path is not a directory")
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("cache directory permissions too broad: %04o", info.Mode().Perm())
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		if st.Uid != uint32(os.Getuid()) {
+			return fmt.Errorf("cache directory owner mismatch: got uid %d", st.Uid)
+		}
+	}
+	return nil
+}
+
+func verifyPrivateCacheFile(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("cache file must not be a symlink")
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("cache file must be regular")
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("cache file permissions too broad: %04o", info.Mode().Perm())
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		if st.Uid != uint32(os.Getuid()) {
+			return fmt.Errorf("cache file owner mismatch: got uid %d", st.Uid)
+		}
+	}
+	return nil
+}
+
+func ensurePrivateCacheDir(dir string) error {
+	if dir == "" {
+		return errors.New("empty cache dir")
+	}
+	if _, err := os.Lstat(dir); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+			return mkErr
+		}
+		_ = os.Chmod(dir, 0o700)
+	}
+	return verifyPrivateCacheDir(dir)
+}
+
+func loadOrCreateDirSalt(dir string, create bool) ([]byte, error) {
+	if err := verifyPrivateCacheDir(dir); err != nil {
+		if !create || !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if err := ensurePrivateCacheDir(dir); err != nil {
+			return nil, err
+		}
+	}
+	saltPath := filepath.Join(dir, ".cache-salt")
+	if err := verifyPrivateCacheFile(saltPath); err == nil {
+		raw, rErr := readCacheRecord(saltPath)
+		if rErr == nil && len(raw) == 32 {
+			return raw, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if !create {
+		return nil, os.ErrNotExist
+	}
+	salt := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(saltPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			if err := verifyPrivateCacheFile(saltPath); err != nil {
+				return nil, err
+			}
+			raw, rErr := readCacheRecord(saltPath)
+			if rErr == nil && len(raw) == 32 {
+				return raw, nil
+			}
+		}
+		return nil, err
+	}
+	_, wErr := f.Write(salt)
+	sErr := f.Sync()
+	cErr := f.Close()
+	if wErr != nil || sErr != nil || cErr != nil {
+		_ = os.Remove(saltPath)
+		return nil, errors.New("failed to persist cache salt")
+	}
+	return salt, nil
+}
+
+func validateCachedCertAndInitURL(cert []byte, initURL string) bool {
+	if len(cert) == 0 || int64(len(cert)) > maxCertBodyBytes {
+		return false
+	}
+	if _, err := validateAppleNACURL(initURL); err != nil {
+		return false
+	}
+	if err := nacpure.ValidateCertChain(cert); err != nil {
+		return false
+	}
+	return true
+}
+
+func (c *certBagCache) readFreshDiskRecord(dir, proxyKey string, now time.Time) (certBagCacheRecord, []byte, bool, bool) {
+	if dir == "" {
+		return certBagCacheRecord{}, nil, false, true
+	}
+	if err := verifyPrivateCacheDir(dir); err != nil {
+		// Directory missing or unwritable/invalid.
+		unusable := !errors.Is(err, os.ErrNotExist)
+		if errors.Is(err, os.ErrNotExist) {
+			// Check whether parent directory is writable/usable; if not, mark unusable so fallback can serve.
+			if mkErr := ensurePrivateCacheDir(dir); mkErr != nil {
+				unusable = true
+			}
+		}
+		return certBagCacheRecord{}, nil, false, unusable
+	}
+	salt, err := loadOrCreateDirSalt(dir, false)
+	if err != nil {
+		return certBagCacheRecord{}, nil, false, false
+	}
+	digest := proxyCacheDigestWithSalt(salt, proxyKey)
 	path := filepath.Join(dir, digest+".json")
+	if err := verifyPrivateCacheFile(path); err != nil {
+		return certBagCacheRecord{}, nil, false, false
+	}
 	raw, err := readCacheRecord(path)
 	if err != nil {
-		return certBagCacheRecord{}, false
+		return certBagCacheRecord{}, nil, false, false
 	}
 	var diskRec certBagCacheRecord
 	if err := json.Unmarshal(raw, &diskRec); err != nil {
-		return certBagCacheRecord{}, false
+		return certBagCacheRecord{}, nil, false, false
 	}
 	if diskRec.CertB64 == "" || diskRec.InitURL == "" || diskRec.FetchedAtUnix <= 0 {
-		return certBagCacheRecord{}, false
+		return certBagCacheRecord{}, nil, false, false
+	}
+	if int64(len(diskRec.CertB64)) > maxCertBodyBytes*4/3+4 {
+		return certBagCacheRecord{}, nil, false, false
 	}
 	age := now.Sub(time.Unix(diskRec.FetchedAtUnix, 0))
 	if age < 0 || age >= c.ttl {
-		return certBagCacheRecord{}, false
+		return certBagCacheRecord{}, nil, false, false
 	}
-	return diskRec, true
+	cert, err := base64.StdEncoding.DecodeString(diskRec.CertB64)
+	if err != nil || !validateCachedCertAndInitURL(cert, diskRec.InitURL) {
+		return certBagCacheRecord{}, nil, false, false
+	}
+	return diskRec, cert, true, false
 }
 
 func (c *certBagCache) get(proxyKey string) ([]byte, string, bool) {
 	if c == nil || c.ttl <= 0 {
 		return nil, "", false
 	}
-	digest := proxyCacheDigest(proxyKey)
+	memDigest := proxyCacheDigestWithSalt(c.memSalt, proxyKey)
 	now := c.nowFn()
 
 	c.mu.Lock()
-	rec, ok := c.mem[digest]
+	rec, ok := c.mem[memDigest]
 	if ok {
 		age := now.Sub(time.Unix(rec.FetchedAtUnix, 0))
 		if rec.CertB64 == "" || rec.InitURL == "" || rec.FetchedAtUnix <= 0 || age < 0 || age >= c.ttl {
-			delete(c.mem, digest)
+			delete(c.mem, memDigest)
 			ok = false
 		}
 	}
 	c.mu.Unlock()
 
-	if !ok {
-		if diskRec, hit := c.readFreshDiskRecord(c.cacheDir, digest, now); hit {
-			rec = diskRec
-			ok = true
-		} else if diskRec, hit := c.readFreshDiskRecord(c.fallbackDir, digest, now); hit {
-			rec = diskRec
-			ok = true
+	var cert []byte
+	if ok {
+		if int64(len(rec.CertB64)) > maxCertBodyBytes*4/3+4 {
+			ok = false
+		} else {
+			decoded, err := base64.StdEncoding.DecodeString(rec.CertB64)
+			if err != nil || !validateCachedCertAndInitURL(decoded, rec.InitURL) {
+				ok = false
+			} else {
+				cert = decoded
+			}
 		}
 	}
-	if !ok || rec.CertB64 == "" || rec.InitURL == "" || rec.FetchedAtUnix <= 0 {
-		return nil, "", false
+
+	if !ok && c.cacheDir != "" {
+		diskRec, diskCert, hit, primaryUnusable := c.readFreshDiskRecord(c.cacheDir, proxyKey, now)
+		if hit {
+			rec = diskRec
+			cert = diskCert
+			ok = true
+		} else if primaryUnusable && c.fallbackDir != "" {
+			// Only trust fallbackDir when primary cacheDir is genuinely unavailable/unwritable.
+			if fbRec, fbCert, fbHit, _ := c.readFreshDiskRecord(c.fallbackDir, proxyKey, now); fbHit {
+				rec = fbRec
+				cert = fbCert
+				ok = true
+			}
+		}
 	}
-	if int64(len(rec.CertB64)) > maxCertBodyBytes*4/3+4 {
-		return nil, "", false
-	}
-	cert, err := base64.StdEncoding.DecodeString(rec.CertB64)
-	if err != nil || len(cert) == 0 {
+	if !ok || len(cert) == 0 {
 		return nil, "", false
 	}
 	c.mu.Lock()
-	c.rememberLocked(digest, rec)
+	c.rememberLocked(memDigest, rec)
 	c.mu.Unlock()
 	return cert, rec.InitURL, true
 }
 
-func (c *certBagCache) writeDiskRecordLocked(dir, digest string, raw []byte) (written bool, dirUnwritable bool) {
+func (c *certBagCache) writeDiskRecordLocked(dir, proxyKey string, raw []byte) (written bool, dirUnwritable bool) {
 	if dir == "" {
 		return false, false
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := ensurePrivateCacheDir(dir); err != nil {
 		return false, true
 	}
+	salt, err := loadOrCreateDirSalt(dir, true)
+	if err != nil {
+		return false, true
+	}
+	digest := proxyCacheDigestWithSalt(salt, proxyKey)
 	tmpFile, err := os.CreateTemp(dir, digest+".*.tmp")
 	if err != nil {
 		return false, true
 	}
 	tmpPath := tmpFile.Name()
 	defer os.Remove(tmpPath)
+	_ = tmpFile.Chmod(0o600)
 	_, wErr := tmpFile.Write(raw)
+	sErr := tmpFile.Sync()
 	cErr := tmpFile.Close()
-	if wErr != nil || cErr != nil {
+	if wErr != nil || sErr != nil || cErr != nil {
 		return false, false
 	}
 	if err := os.Rename(tmpPath, filepath.Join(dir, digest+".json")); err != nil {
@@ -930,10 +1191,10 @@ func (c *certBagCache) writeDiskRecordLocked(dir, digest string, raw []byte) (wr
 }
 
 func (c *certBagCache) put(proxyKey string, cert []byte, initURL string) {
-	if c == nil || c.ttl <= 0 || len(cert) == 0 || int64(len(cert)) > maxCertBodyBytes || strings.TrimSpace(initURL) == "" {
+	if c == nil || c.ttl <= 0 || !validateCachedCertAndInitURL(cert, initURL) {
 		return
 	}
-	digest := proxyCacheDigest(proxyKey)
+	memDigest := proxyCacheDigestWithSalt(c.memSalt, proxyKey)
 	rec := certBagCacheRecord{
 		CertB64:       base64.StdEncoding.EncodeToString(cert),
 		InitURL:       strings.TrimSpace(initURL),
@@ -941,7 +1202,7 @@ func (c *certBagCache) put(proxyKey string, cert []byte, initURL string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.rememberLocked(digest, rec)
+	c.rememberLocked(memDigest, rec)
 
 	if c.cacheDir == "" {
 		return
@@ -950,8 +1211,8 @@ func (c *certBagCache) put(proxyKey string, cert []byte, initURL string) {
 	if err != nil || int64(len(raw)) > maxCacheRecordBytes {
 		return
 	}
-	if _, unwritable := c.writeDiskRecordLocked(c.cacheDir, digest, raw); unwritable && c.fallbackDir != "" {
-		_, _ = c.writeDiskRecordLocked(c.fallbackDir, digest, raw)
+	if _, unwritable := c.writeDiskRecordLocked(c.cacheDir, proxyKey, raw); unwritable && c.fallbackDir != "" {
+		_, _ = c.writeDiskRecordLocked(c.fallbackDir, proxyKey, raw)
 	}
 }
 
@@ -961,6 +1222,9 @@ func readCacheRecord(path string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return nil, errors.New("cache record is not a regular file")
+	}
 	return readBounded(f, maxCacheRecordBytes)
 }
 
@@ -985,6 +1249,9 @@ func (c *certBagCache) rememberLocked(key string, rec certBagCacheRecord) {
 }
 
 func (c *certBagCache) pruneDiskDirLocked(dir string) {
+	if err := verifyPrivateCacheDir(dir); err != nil {
+		return
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -1000,6 +1267,9 @@ func (c *certBagCache) pruneDiskDirLocked(dir string) {
 			continue
 		}
 		if _, err := hex.DecodeString(strings.TrimSuffix(name, ".json")); err != nil {
+			continue
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		if info, err := entry.Info(); err == nil {
@@ -1057,7 +1327,8 @@ func fetchValidationCertWithCache(
 	fallbackInitURL string,
 ) ([]byte, string, error) {
 	ua := resolveNACUserAgent(userAgent, "", "")
-	cacheParts, _ := json.Marshal([]string{strings.TrimSpace(proxyKey), ua, certEndpoint, bagEndpoint, fallbackInitURL})
+	normProxyKey := normalizeProxyCacheKey(proxyKey)
+	cacheParts, _ := json.Marshal([]string{normProxyKey, ua, certEndpoint, bagEndpoint, fallbackInitURL})
 	cacheKey := string(cacheParts)
 	if cache != nil {
 		if cachedCert, cachedInit, ok := cache.get(cacheKey); ok {
@@ -1274,7 +1545,7 @@ func resolveOABSCode(reqCode string) (string, error) {
 	return strings.TrimSpace(os.Getenv("SIDECAR_NAC_OABS_CODE")), nil
 }
 
-func resolveOABSInput(req *nacRequest) (text string, code string, configured bool, err error) {
+func resolveOABSInput(req *nacRequest) (text string, code string, configured bool, fromGlobalEnv bool, err error) {
 	if req != nil {
 		text = strings.TrimSpace(req.OABSExport)
 	}
@@ -1282,15 +1553,19 @@ func resolveOABSInput(req *nacRequest) (text string, code string, configured boo
 		if path := strings.TrimSpace(os.Getenv("SIDECAR_NAC_OABS_FILE")); path != "" {
 			loaded, rErr := readBoundedTrimmedFile(path, 2<<20)
 			if rErr != nil || loaded == "" {
-				return "", "", true, &nacReasonError{Code: "nac_oabs_invalid"}
+				return "", "", true, true, &nacReasonError{Code: "nac_oabs_invalid"}
 			}
 			text = loaded
+			fromGlobalEnv = true
 		} else {
 			text = strings.TrimSpace(os.Getenv("SIDECAR_NAC_OABS_EXPORT"))
+			if text != "" {
+				fromGlobalEnv = true
+			}
 		}
 	}
 	if text == "" {
-		return "", "", false, nil
+		return "", "", false, false, nil
 	}
 	reqCode := ""
 	if req != nil {
@@ -1298,9 +1573,9 @@ func resolveOABSInput(req *nacRequest) (text string, code string, configured boo
 	}
 	code, err = resolveOABSCode(reqCode)
 	if err != nil {
-		return "", "", true, err
+		return "", "", true, fromGlobalEnv, err
 	}
-	return text, code, true, nil
+	return text, code, true, fromGlobalEnv, nil
 }
 
 func classifyOABSError(err error, codeProvided bool) error {
@@ -1325,19 +1600,19 @@ func classifyOABSError(err error, codeProvided bool) error {
 	return &nacReasonError{Code: "nac_oabs_invalid"}
 }
 
-func parseOABSHardware(oabsText, oabsCode string) (resolvedHardware, string, string, error) {
+func parseOABSHardware(oabsText, oabsCode string) (resolvedHardware, string, string, bool, error) {
 	exp, err := nacpure.ParseOABS(oabsText, oabsCode)
 	if err != nil {
-		return resolvedHardware{}, "", "", classifyOABSError(err, strings.TrimSpace(oabsCode) != "")
+		return resolvedHardware{}, "", "", false, classifyOABSError(err, strings.TrimSpace(oabsCode) != "")
 	}
 	if exp == nil {
-		return resolvedHardware{}, "", "", &nacReasonError{Code: "nac_oabs_invalid"}
+		return resolvedHardware{}, "", "", false, &nacReasonError{Code: "nac_oabs_invalid"}
 	}
 	hw, err := resolvedHardwareFromPure(&exp.Hardware)
 	if err != nil {
-		return resolvedHardware{}, "", "", err
+		return resolvedHardware{}, "", "", false, err
 	}
-	return hw, strings.TrimSpace(exp.ICloudHelperUA), strings.TrimSpace(exp.MacOSProductVersion), nil
+	return hw, strings.TrimSpace(exp.ICloudHelperUA), strings.TrimSpace(exp.MacOSProductVersion), exp.PreventSharing, nil
 }
 
 func resolveHardwarePool(req *nacRequest) []nacHardwareJSON {
@@ -1368,15 +1643,64 @@ func resolveHardwarePool(req *nacRequest) []nacHardwareJSON {
 	return list
 }
 
+const maxXNULibBytes = int64(32 << 20)
+
+func validateSharedLibraryFile(libPath, expectedSHA256 string) (string, error) {
+	clean := filepath.Clean(strings.TrimSpace(libPath))
+	if clean == "" || clean == "." {
+		return "", errors.New("empty shared library path")
+	}
+	st, err := os.Lstat(clean)
+	if err != nil {
+		return "", err
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("shared library must not be a symlink")
+	}
+	if !st.Mode().IsRegular() {
+		return "", errors.New("shared library must be a regular file")
+	}
+	if st.Mode().Perm()&0o022 != 0 {
+		return "", errors.New("shared library must not be group/world writable")
+	}
+	if st.Size() <= 0 || st.Size() > maxXNULibBytes {
+		return "", errors.New("shared library size out of range")
+	}
+	expected := strings.ToLower(strings.TrimSpace(expectedSHA256))
+	if expected != "" {
+		if len(expected) != 64 {
+			return "", errors.New("invalid expected sha256 length")
+		}
+		if _, err := hex.DecodeString(expected); err != nil {
+			return "", errors.New("invalid expected sha256 hex")
+		}
+		f, err := os.Open(clean)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		finfo, err := f.Stat()
+		if err != nil || !finfo.Mode().IsRegular() || finfo.Size() > maxXNULibBytes {
+			return "", errors.New("shared library changed during hash check")
+		}
+		h := sha256.New()
+		n, err := io.Copy(h, io.LimitReader(f, maxXNULibBytes+1))
+		if err != nil || n > maxXNULibBytes {
+			return "", errors.New("failed hashing shared library")
+		}
+		if hex.EncodeToString(h.Sum(nil)) != expected {
+			return "", errors.New("shared library sha256 mismatch")
+		}
+	}
+	return clean, nil
+}
+
 func loadXNUEncryptor(libPath string) (func([]byte) ([17]byte, error), func(), bool) {
-	if libPath == "" {
+	cleanPath, err := validateSharedLibraryFile(libPath, os.Getenv("SIDECAR_NAC_XNU_LIB_SHA256"))
+	if err != nil {
 		return nil, nil, false
 	}
-	st, err := os.Stat(libPath)
-	if err != nil || st.IsDir() {
-		return nil, nil, false
-	}
-	handle, err := purego.Dlopen(libPath, purego.RTLD_NOW|purego.RTLD_LOCAL)
+	handle, err := purego.Dlopen(cleanPath, purego.RTLD_NOW|purego.RTLD_LOCAL)
 	if err != nil || handle == 0 {
 		return nil, nil, false
 	}
@@ -1394,6 +1718,10 @@ func loadXNUEncryptor(libPath string) (func([]byte) ([17]byte, error), func(), b
 		if len(in) == 0 {
 			return out, errors.New("empty xnu input")
 		}
+		var pinner runtime.Pinner
+		pinner.Pin(&in[0])
+		pinner.Pin(&out[0])
+		defer pinner.Unpin()
 		rc := cEncrypt(uintptr(unsafe.Pointer(&in[0])), uintptr(len(in)), uintptr(unsafe.Pointer(&out[0])))
 		if rc != 0 {
 			return out, fmt.Errorf("xnu_io_encrypt rc=%d", rc)
@@ -1807,14 +2135,30 @@ func resolveHardwareForRequest(req *nacRequest, loadEnc func() (func([]byte) ([1
 	}
 
 	// Priority 3: Explicit real-Mac OABS export (stdin > file > env).
-	oabsText, oabsCode, hasOABS, oabsErr := resolveOABSInput(req)
+	oabsText, oabsCode, hasOABS, fromGlobalEnv, oabsErr := resolveOABSInput(req)
 	if oabsErr != nil {
 		return resolvedHardwareResult{}, oabsErr
 	}
 	if hasOABS {
-		hw, ua, osVer, err := parseOABSHardware(oabsText, oabsCode)
+		hw, ua, osVer, preventSharing, err := parseOABSHardware(oabsText, oabsCode)
 		if err != nil {
 			return resolvedHardwareResult{}, err
+		}
+		if preventSharing {
+			reqAccount := ""
+			if req != nil {
+				reqAccount = strings.TrimSpace(req.AccountKey)
+			}
+			if owner := strings.TrimSpace(os.Getenv("SIDECAR_NAC_OABS_OWNER_ACCOUNT_KEY")); owner != "" && reqAccount != owner {
+				return resolvedHardwareResult{}, &nacReasonError{Code: "nac_oabs_shared_disabled"}
+			}
+			if fromGlobalEnv && (reqAccount == "" || allowSharedHardwareFallback()) {
+				return resolvedHardwareResult{}, &nacReasonError{Code: "nac_oabs_shared_disabled"}
+			}
+			// Reject plain (unencrypted) OABS with PreventSharing=true when no explicit account owner is specified.
+			if strings.TrimSpace(oabsCode) == "" && reqAccount == "" {
+				return resolvedHardwareResult{}, &nacReasonError{Code: "nac_oabs_shared_disabled"}
+			}
 		}
 		return resolvedHardwareResult{
 			Hardware:      hw,
@@ -1846,6 +2190,7 @@ func resolveHardwareForRequest(req *nacRequest, loadEnc func() (func([]byte) ([1
 				fallbackCode, _ = resolveOABSCode("")
 			}
 			var candidates []poolCandidate
+			blockedByPreventSharing := false
 			for _, rawItem := range pool {
 				item := rawItem
 				if strings.TrimSpace(item.OABSExport) != "" {
@@ -1853,7 +2198,12 @@ func resolveHardwareForRequest(req *nacRequest, loadEnc func() (func([]byte) ([1
 					if code == "" {
 						code = fallbackCode
 					}
-					if hw, ua, osVer, err := parseOABSHardware(item.OABSExport, code); err == nil {
+					if hw, ua, osVer, preventSharing, err := parseOABSHardware(item.OABSExport, code); err == nil {
+						if preventSharing {
+							// Enforce PreventSharing strictly: never allow flag=1 OABS into shared pools.
+							blockedByPreventSharing = true
+							continue
+						}
 						candidates = append(candidates, poolCandidate{
 							fromOABS: true,
 							oabsRes: resolvedHardwareResult{
@@ -1915,6 +2265,9 @@ func resolveHardwareForRequest(req *nacRequest, loadEnc func() (func([]byte) ([1
 					Hardware: hw,
 					Source:   "shared_pool",
 				}, nil
+			}
+			if blockedByPreventSharing {
+				return resolvedHardwareResult{}, &nacReasonError{Code: "nac_oabs_shared_disabled"}
 			}
 		}
 	}
@@ -2347,7 +2700,7 @@ func (m *nacMachine) registerShims() error {
 			}
 			val = append([]byte(model), 0)
 		case "kern.osrelease":
-			val = append([]byte("22.5.0"), 0)
+			val = append([]byte(darwinReleaseForOSBuild(m.hw.OSBuild)), 0)
 		case "kern.ostype":
 			val = append([]byte("Darwin"), 0)
 		case "hw.machine":

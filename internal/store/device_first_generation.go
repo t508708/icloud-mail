@@ -35,6 +35,9 @@ func (s *Store) CreateDeviceGeneration(ctx context.Context, generation DeviceGen
 		return DeviceGeneration{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, generation.EncryptedBundle); err != nil {
+		return DeviceGeneration{}, err
+	}
 	generation, err = s.insertDeviceCandidateTx(ctx, tx, generation)
 	if err != nil {
 		return DeviceGeneration{}, err
@@ -173,6 +176,9 @@ func (s *Store) MigrateLegacyDeviceGeneration(
 		if err == nil {
 			err = ErrDeviceFirstInput
 		}
+		return DeviceGeneration{}, false, err
+	}
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, encrypted); err != nil {
 		return DeviceGeneration{}, false, err
 	}
 	now := deviceFirstMillis(s.now())

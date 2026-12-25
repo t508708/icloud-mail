@@ -179,8 +179,8 @@
 
             <template v-else-if="column.key === 'actions'">
               <div class="family-row-actions list-row-actions">
-                <el-button v-if="canJoinSharedStorageRow(row)" link type="success" :loading="Boolean(mutatingRows[row.accountId])" :disabled="isRowBusy(row.accountId)" @click="joinSharedStorageForRow(row)">{{ t("accountsSec.familyOverview.switchSharedBtn", {}, "切换共享订阅") }}</el-button>
-                <el-button v-else-if="canEnableStorageSharingRow(row)" link type="success" :loading="Boolean(mutatingRows[row.accountId])" :disabled="isRowBusy(row.accountId)" @click="enableStorageSharingForRow(row)">{{ t("accountsSec.familyOverview.enableShareBtn", {}, "开启共享") }}</el-button>
+                <el-button v-if="canJoinSharedStorageRow(row) && canManageFamilyStorageRow(row)" link type="success" :loading="Boolean(mutatingRows[row.accountId])" :disabled="isRowBusy(row.accountId)" @click="joinSharedStorageForRow(row)">{{ t("accountsSec.familyOverview.switchSharedBtn", {}, "切换共享订阅") }}</el-button>
+                <el-button v-else-if="canEnableStorageSharingRow(row) && canManageFamilyStorageRow(row)" link type="success" :loading="Boolean(mutatingRows[row.accountId])" :disabled="isRowBusy(row.accountId)" @click="enableStorageSharingForRow(row)">{{ t("accountsSec.familyOverview.enableShareBtn", {}, "开启共享") }}</el-button>
                 <el-button link type="primary" :loading="Boolean(refreshingRows[row.accountId])" :disabled="!canRefreshRow(row) || isRowBusy(row.accountId)" @click="refreshSingleAccount(row)">{{ t("common.refresh", {}, "刷新") }}</el-button>
                 <el-button link type="primary" :icon="Setting" @click="openAccountDetail(row.accountId)">{{ t("accountsSec.familyOverview.detailBtn", {}, "账号详情") }}</el-button>
               </div>
@@ -249,8 +249,8 @@
             </div>
           </dl>
           <footer class="mobile-record__actions">
-            <el-button v-if="canJoinSharedStorageRow(item)" type="success" plain :loading="Boolean(mutatingRows[item.accountId])" :disabled="isRowBusy(item.accountId)" @click="joinSharedStorageForRow(item)">{{ t("accountsSec.familyOverview.switchSharedBtn", {}, "切换共享订阅") }}</el-button>
-            <el-button v-else-if="canEnableStorageSharingRow(item)" type="success" plain :loading="Boolean(mutatingRows[item.accountId])" :disabled="isRowBusy(item.accountId)" @click="enableStorageSharingForRow(item)">{{ t("accountsSec.familyOverview.enableShareBtn", {}, "开启共享") }}</el-button>
+            <el-button v-if="canJoinSharedStorageRow(item) && canManageFamilyStorageRow(item)" type="success" plain :loading="Boolean(mutatingRows[item.accountId])" :disabled="isRowBusy(item.accountId)" @click="joinSharedStorageForRow(item)">{{ t("accountsSec.familyOverview.switchSharedBtn", {}, "切换共享订阅") }}</el-button>
+            <el-button v-else-if="canEnableStorageSharingRow(item) && canManageFamilyStorageRow(item)" type="success" plain :loading="Boolean(mutatingRows[item.accountId])" :disabled="isRowBusy(item.accountId)" @click="enableStorageSharingForRow(item)">{{ t("accountsSec.familyOverview.enableShareBtn", {}, "开启共享") }}</el-button>
             <el-button plain :icon="Refresh" :loading="Boolean(refreshingRows[item.accountId])" :disabled="!canRefreshRow(item) || isRowBusy(item.accountId)" @click="refreshSingleAccount(item)">{{ t("accountsSec.familyOverview.refreshStatusBtn", {}, "刷新状态") }}</el-button>
             <el-button :icon="Setting" @click="openAccountDetail(item.accountId)">{{ t("accountsSec.familyOverview.detailBtn", {}, "账号详情") }}</el-button>
           </footer>
@@ -264,7 +264,7 @@
 
 <script setup>
 import { Refresh, Search, Setting } from "@element-plus/icons-vue";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref } from "vue";
 import { useRouter } from "vue-router";
 import {
@@ -722,9 +722,34 @@ async function refreshSingleAccount(row) {
     if (viewActive) void loadOverview({ silent: true });
   }
 }
+function canManageFamilyStorageRow(row) {
+  const accountId = row?.accountId;
+  if (!accountId) return false;
+  return Boolean(
+    auth.canAccount(accountId, "write_hme_family") ||
+      auth.canAccount(accountId, "manage_account"),
+  );
+}
 async function joinSharedStorageForRow(row) {
   const accountId = row?.accountId;
-  if (!accountId || !canJoinSharedStorageRow(row) || isRowBusy(accountId)) return;
+  if (!accountId || !canJoinSharedStorageRow(row) || !canManageFamilyStorageRow(row) || isRowBusy(accountId)) return;
+  try {
+    await ElMessageBox.confirm(
+      tt(
+        `确认将 ${row.email || `#${accountId}`} 切换为使用家庭共享 iCloud+ 存储空间吗？该操作会变更 Apple 账户的存储订阅来源。`,
+        `Switch ${row.email || `#${accountId}`} to shared Family iCloud+ storage? This changes the Apple account storage source.`,
+      ),
+      tt("确认切换共享订阅", "Confirm Switch to Shared Storage"),
+      {
+        type: "warning",
+        confirmButtonText: tt("确认切换", "Switch"),
+        cancelButtonText: tt("取消", "Cancel"),
+      },
+    );
+  } catch {
+    return;
+  }
+  if (!viewActive || !canManageFamilyStorageRow(row) || isRowBusy(accountId)) return;
   mutatingRows[accountId] = true;
   actionError.value = null;
   try {
@@ -742,7 +767,24 @@ async function joinSharedStorageForRow(row) {
 }
 async function enableStorageSharingForRow(row) {
   const accountId = row?.accountId;
-  if (!accountId || !canEnableStorageSharingRow(row) || isRowBusy(accountId)) return;
+  if (!accountId || !canEnableStorageSharingRow(row) || !canManageFamilyStorageRow(row) || isRowBusy(accountId)) return;
+  try {
+    await ElMessageBox.confirm(
+      tt(
+        `确认为组织者 ${row.email || `#${accountId}`} 开启家庭 iCloud+ 存储共享吗？开启后家庭成员将共享该主号的 iCloud+ 存储配额。`,
+        `Enable family iCloud+ storage sharing for organizer ${row.email || `#${accountId}`}? Family members will share this account's iCloud+ storage quota.`,
+      ),
+      tt("确认开启存储共享", "Confirm Enable Storage Sharing"),
+      {
+        type: "warning",
+        confirmButtonText: tt("确认开启", "Enable"),
+        cancelButtonText: tt("取消", "Cancel"),
+      },
+    );
+  } catch {
+    return;
+  }
+  if (!viewActive || !canManageFamilyStorageRow(row) || isRowBusy(accountId)) return;
   mutatingRows[accountId] = true;
   actionError.value = null;
   try {

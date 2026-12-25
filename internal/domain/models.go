@@ -107,18 +107,18 @@ type Account struct {
 	// recipient classification.
 	DirectDeliveryEmails []string `json:"-"`
 	ReceiveMode          string
-	IMAPHost           string
-	IMAPPort           int
-	IMAPUsername       string
-	PasswordCiphertext string
-	Enabled            bool
-	LastSyncStatus     string
-	LastSyncError      string
-	LastSyncedAt       *time.Time
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
-	AliasCount         int `json:"alias_count"`
-	DisabledAliasCount int `json:"disabled_alias_count,omitempty"`
+	IMAPHost             string
+	IMAPPort             int
+	IMAPUsername         string
+	PasswordCiphertext   string
+	Enabled              bool
+	LastSyncStatus       string
+	LastSyncError        string
+	LastSyncedAt         *time.Time
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+	AliasCount           int `json:"alias_count"`
+	DisabledAliasCount   int `json:"disabled_alias_count,omitempty"`
 	// MailboxType is the account's mailbox integration mode. Empty values on
 	// in-memory legacy records are treated as MailboxTypeICloud by stores and
 	// API boundaries.

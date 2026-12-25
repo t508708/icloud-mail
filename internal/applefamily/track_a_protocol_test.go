@@ -318,9 +318,9 @@ func TestMergeCapturedTermsCookiesRespectsRevokedTermsCookie(t *testing.T) {
 
 	t.Run("same_host_bidirectional_domain_and_hostonly_revocation", func(t *testing.T) {
 		for _, tc := range []struct {
-			name        string
-			setHeader   string
-			revokeHdr   string
+			name      string
+			setHeader string
+			revokeHdr string
 		}{
 			{
 				name:      "hostonly_set_then_explicit_host_domain_revoke",

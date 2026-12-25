@@ -181,18 +181,34 @@ export function usePoolClientActions({
   async function showCredentials(id) {
     if (!isAlive()) return;
     await attempt(async () => {
-      const result = await request("/aliases/" + id);
+      const encodedId = encodeURIComponent(id);
+      const result = await request(`/aliases/${encodedId}/reveal`, "POST", {});
       if (!isAlive()) return;
-      const a = result.alias || result;
-      const otpPath = a.otp_url_path || a.direct_link_path || "";
-      reveal(tt("邮箱密钥信息", "Mailbox Credentials"), {
-        email: a.address,
-        api_key: a.api_key,
-        imap_password: a.imap_password,
-        client_id: a.client_id,
-        refresh_token: a.refresh_token,
+      const a = result?.alias || result || {};
+      const otpPath = a.otp_url_path || a.otpUrlPath || a.direct_link_path || a.directLinkPath || "";
+      const payload = {
+        email: a.address || "",
+        api_key: a.api_key || a.apiKey || "",
+        imap_password: a.imap_password || a.imapPassword || "",
+        client_id: a.client_id || a.clientId || "",
+        refresh_token: a.refresh_token || a.refreshToken || "",
         otp_url: otpPath ? new URL(otpPath, location.origin).href : "",
-      });
+      };
+      if (
+        !payload.api_key &&
+        !payload.imap_password &&
+        !payload.refresh_token &&
+        !payload.otp_url
+      ) {
+        ElMessage.warning(
+          tt(
+            "服务端未返回可显示的明文凭据，请检查权限或重试。",
+            "Server returned no plaintext credentials. Check permissions or try again.",
+          ),
+        );
+        return;
+      }
+      reveal(tt("邮箱密钥信息", "Mailbox Credentials"), payload);
     });
   }
 

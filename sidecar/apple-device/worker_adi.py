@@ -16,10 +16,12 @@ os.dup2(null_fd, sys.stderr.fileno())
 
 from bridge import (
     Bridge,
+    atomic_write_bytes,
     build_joined_os_config_bytes,
     encode_string,
     merge_hardware_profile_overrides,
     normalize_hardware_profile,
+    validate_hw_info_plist,
 )
 from store_http import _release_subprocess_proxy_lease, activate_native_proxy_bridge
 
@@ -88,58 +90,74 @@ class Provider:
         self.bridge = b = Bridge(req["library"])
 
         hw_path = self.profile / "hw_info.plist"
+        identity_version = req.get("identity_version", 0)
+        rom_hex = req.get("rom_hex")
         if not hw_path.exists():
             encoded = build_joined_os_config_bytes(
                 self.mac_address,
                 self.serial,
                 self.device_id,
                 self.hardware_profile,
-                req.get("identity_version", 0),
-                rom_hex=req.get("rom_hex"),
+                identity_version,
+                rom_hex=rom_hex,
             )
-            cfg = b.handle(b.call(51, struct.pack("<i", len(encoded)) + encoded), "JoinedOSConfig")
-            ident = b.handle(b.sync(150), "IDSNGMIdentity")
-            b.call(198, encode_string(str(self.profile)) + cfg.pack() + ident.pack())
+            with b.handle(b.call(51, struct.pack("<i", len(encoded)) + encoded), "JoinedOSConfig") as cfg:
+                with b.handle(b.sync(150), "IDSNGMIdentity") as ident:
+                    b.call(198, encode_string(str(self.profile)) + cfg.pack() + ident.pack())
 
         hw = plistlib.loads(hw_path.read_bytes())
-        cfg_map = hw.get("os_config", {})
-        inner_map = cfg_map.get("inner", {})
-        if (
-            str(uuid.UUID(cfg_map.get("device_id", ""))) != self.device_id
-            or str(inner_map.get("platform_serial_number") or "").upper() != self.serial.upper()
-        ):
-            raise RuntimeError("native hardware binding mismatch")
-        if self.explicit_profile and inner_map.get("product_name") != self.hardware_profile["model_identifier"]:
-            raise RuntimeError("native hardware preset mismatch")
+        validate_hw_info_plist(
+            hw,
+            device_id=self.device_id,
+            serial=self.serial,
+            mac_address=self.mac_address,
+            hardware_profile=self.hardware_profile,
+            explicit_profile=self.explicit_profile,
+            identity_version=identity_version,
+            rom_hex=rom_hex,
+            check_serial=True,
+        )
         hw.setdefault("push", {})["token"] = self.push_token
-        hw_path.write_bytes(plistlib.dumps(hw))
+        atomic_write_bytes(hw_path, plistlib.dumps(hw))
 
         raw_hw = b.sync(166, encode_string(str(self.profile)))
         if not raw_hw or raw_hw[0] != 1:
             raise RuntimeError("saved native profile invalid")
-        hw_handle = b.handle(raw_hw[1:], "SavedHardwareState")
-        self.config = b.handle(b.sync(18, hw_handle.pack()), "JoinedOSConfig")
-        identity = b.handle(b.sync(17, hw_handle.pack()), "IDSNGMIdentity")
-        push = b.handle(b.sync(19, hw_handle.pack()), "APSState")
-        conn_res = b.call(
-            201,
-            self.config.pack() + identity.pack() + b"\x01" + push.pack(owned=True) + encode_string(str(self.profile)),
-        )
-        if len(conn_res) < 13 or conn_res[12] != 1:
-            raise RuntimeError("LD_PRELOAD transport fence did not block port 5223")
-        connection = b.handle(conn_res[:12], "APSConnection")
-        self.anisette = b.handle(
-            b.call(130, encode_string(str(self.profile)) + self.config.pack() + connection.pack()),
-            "ArcAnisetteClientDefaultAnisetteProvider",
-        )
+        self.config = None
+        self.anisette = None
+        with b.handle(raw_hw[1:], "SavedHardwareState") as hw_handle:
+            self.config = b.handle(b.sync(18, hw_handle.pack()), "JoinedOSConfig")
+            with b.handle(b.sync(17, hw_handle.pack()), "IDSNGMIdentity") as identity:
+                with b.handle(b.sync(19, hw_handle.pack()), "APSState") as push:
+                    conn_res = b.call(
+                        201,
+                        self.config.pack()
+                        + identity.pack()
+                        + b"\x01"
+                        + push.pack(owned=True)
+                        + encode_string(str(self.profile)),
+                    )
+                    if len(conn_res) < 13 or conn_res[12] != 1:
+                        raise RuntimeError("LD_PRELOAD transport fence did not block port 5223")
+                    with b.handle(conn_res[:12], "APSConnection") as connection:
+                        self.anisette = b.handle(
+                            b.call(130, encode_string(str(self.profile)) + self.config.pack() + connection.pack()),
+                            "ArcAnisetteClientDefaultAnisetteProvider",
+                        )
         ani_dir = self.profile / "anisette_test"
         ani_dir.mkdir(mode=0o700, exist_ok=True)
         state_path = ani_dir / "state.plist"
         if not state_path.exists():
-            state_path.write_bytes(plistlib.dumps({"keychain_identifier": self.identifier}))
+            atomic_write_bytes(state_path, plistlib.dumps({"keychain_identifier": self.identifier}))
         state = plistlib.loads(state_path.read_bytes())
         if state.get("keychain_identifier") != self.identifier:
             raise RuntimeError("native provisioning identity mismatch")
+
+    def close(self) -> None:
+        if getattr(self, "anisette", None) is not None:
+            self.anisette.close()
+        if getattr(self, "config", None) is not None:
+            self.config.close()
 
     def code(self) -> str:
         res = self.bridge.call(103, self.anisette.pack())
@@ -181,26 +199,29 @@ def main():
     if not init_line:
         raise RuntimeError("missing init request")
     provider = Provider(json.loads(init_line))
-    send({"id": 0, "ready": True, "device_id": provider.device_id})
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        req = json.loads(line)
-        op = req.get("op")
-        req_id = req.get("id", 0)
-        try:
-            if op == "headers":
-                send({"id": req_id, "ok": True, "device_id": provider.device_id, "headers": provider.headers()})
-            elif op == "code":
-                send({"id": req_id, "ok": True, "device_id": provider.device_id, "code": provider.code()})
-            elif op == "shutdown":
-                send({"id": req_id, "ok": True, "device_id": provider.device_id, "shutdown": True})
-                break
-            else:
-                send({"id": req_id, "ok": False, "error": "unknown op"})
-        except Exception as exc:
-            send({"id": req_id, "ok": False, "error": type(exc).__name__ + ": " + str(exc)})
+    try:
+        send({"id": 0, "ready": True, "device_id": provider.device_id})
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            req = json.loads(line)
+            op = req.get("op")
+            req_id = req.get("id", 0)
+            try:
+                if op == "headers":
+                    send({"id": req_id, "ok": True, "device_id": provider.device_id, "headers": provider.headers()})
+                elif op == "code":
+                    send({"id": req_id, "ok": True, "device_id": provider.device_id, "code": provider.code()})
+                elif op == "shutdown":
+                    send({"id": req_id, "ok": True, "device_id": provider.device_id, "shutdown": True})
+                    break
+                else:
+                    send({"id": req_id, "ok": False, "error": "unknown op"})
+            except Exception as exc:
+                send({"id": req_id, "ok": False, "error": type(exc).__name__ + ": " + str(exc)})
+    finally:
+        provider.close()
 
 
 if __name__ == "__main__":

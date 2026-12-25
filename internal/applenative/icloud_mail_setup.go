@@ -22,13 +22,11 @@ import (
 )
 
 const (
-	nativeSetupGlobalOrigin       = "https://setup.icloud.com"
-	nativeSetupChinaOrigin        = "https://setup.icloud.com.cn"
-	nativeGetTermsPath            = "/setup/ws/1/getTerms"
-	nativeRepairDonePath          = "/setup/ws/1/repairDone"
-	maxNativeSetupRedirects       = 5
-	nativeSetupClientBuildNumber  = "2534Project66"
-	nativeSetupClientMasteringNum = "2534B22"
+	nativeSetupGlobalOrigin = "https://setup.icloud.com"
+	nativeSetupChinaOrigin  = "https://setup.icloud.com.cn"
+	nativeGetTermsPath      = "/setup/ws/1/getTerms"
+	nativeRepairDonePath    = "/setup/ws/1/repairDone"
+	maxNativeSetupRedirects = 5
 )
 
 var (
@@ -543,8 +541,6 @@ func (c *ICloudMailSetupClient) doRequestSpec(ctx context.Context, method, endpo
 	currentMethod := method
 	currentURL := u
 	currentPayload := payload
-	retriedGlobal := false
-	visitedGlobal := false
 	postWriteRedirect := false
 	visited := make(map[string]bool, maxNativeSetupRedirects+1)
 	accept := spec.accept
@@ -587,7 +583,6 @@ func (c *ICloudMailSetupClient) doRequestSpec(ctx context.Context, method, endpo
 		}
 		visited[currentMethod+" "+currentURL.String()] = true
 		if strings.EqualFold(currentOrigin, nativeSetupGlobalOrigin) {
-			visitedGlobal = true
 			if spec.attemptedGlobal != nil {
 				*spec.attemptedGlobal = true
 			}
@@ -771,25 +766,6 @@ func (c *ICloudMailSetupClient) doRequestSpec(ctx context.Context, method, endpo
 					currentURL = &nextURL
 					continue
 				}
-			}
-		}
-
-		if !postWriteRedirect && strings.HasSuffix(currentOrigin, ".icloud.com.cn") &&
-			(status == http.StatusUnauthorized || status == http.StatusNotFound || (status == http.StatusNotImplemented && !(spec.termsJSON && spec.isWrite))) {
-			c.setupOrigin = ""
-			for _, key := range []string{"accountSettingsURL", "nativeSetupOrigin", "setupOrigin"} {
-				if strings.HasSuffix(nativeOriginFromEndpoint(c.cache[key]), ".icloud.com.cn") {
-					delete(c.cache, key)
-				}
-			}
-			fallback := *currentURL
-			fallback.Host = strings.TrimPrefix(nativeSetupGlobalOrigin, "https://")
-			if !visitedGlobal && !retriedGlobal && hop < maxNativeSetupRedirects && !visited[currentMethod+" "+fallback.String()] {
-				retriedGlobal = true
-				clear(body)
-				writeAcceptedTermsHeader = ""
-				currentURL = &fallback
-				continue
 			}
 		}
 
@@ -1321,22 +1297,13 @@ func parseNativeTermsVersion(value any) (int, bool) {
 
 func (c *ICloudMailSetupClient) setupActionURL(origin, path string) string {
 	q := url.Values{}
-	q.Set("clientBuildNumber", nativeSetupClientBuildNumber)
-	q.Set("clientMasteringNumber", nativeSetupClientMasteringNum)
-	clientID := strings.TrimSpace(c.cache["nativeClientID"])
-	if clientID == "" {
-		clientID = strings.TrimSpace(lookupFamilyHeader(c.headers, "X-Mme-Device-Id"))
-	}
-	if clientID == "" {
-		clientID = strings.TrimSpace(c.session.ADSID)
-	}
-	if clientID != "" {
-		q.Set("clientId", clientID)
-	}
 	if dsid := numericDSID(c.session.DSID); dsid != "" {
 		q.Set("dsid", dsid)
 	}
-	return origin + path + "?" + q.Encode()
+	if encoded := q.Encode(); encoded != "" {
+		return origin + path + "?" + encoded
+	}
+	return origin + path
 }
 
 func (c *ICloudMailSetupClient) AcceptTerms(ctx context.Context, locale string) (retErr error) {
@@ -1901,7 +1868,7 @@ func (c *ICloudMailSetupClient) acceptTermsViaIOSBuddy(ctx context.Context) (ret
 		clear(body)
 		return reqErr
 	}
-	if (reqErr != nil || status < 200 || status >= 300) && !triedGlobal && startOrigin != nativeSetupGlobalOrigin && isDefinitePreWriteStatus(status) {
+	if (reqErr != nil || status < 200 || status >= 300) && !triedGlobal && startOrigin != nativeSetupGlobalOrigin && !strings.HasSuffix(startOrigin, ".icloud.com.cn") && isDefinitePreWriteStatus(status) {
 		clear(body)
 		c.setupOrigin = ""
 		startURL = nativeSetupGlobalOrigin + "/setup/iosbuddy/ui/genericTermsUI"
@@ -2215,7 +2182,7 @@ func (c *ICloudMailSetupClient) doSetupWebFormPOSTWithRedirect(ctx context.Conte
 	}
 	origin := c.activeSetupOrigin()
 	body, _, status, _, err := c.doRequestSpec(ctx, http.MethodPost, origin+path, payload, spec)
-	if origin != nativeSetupGlobalOrigin && !triedGlobal {
+	if origin != nativeSetupGlobalOrigin && !strings.HasSuffix(origin, ".icloud.com.cn") && !triedGlobal {
 		canRetryGlobal := false
 		if isWrite {
 			// For mailbox write calls, NEVER re-submit on 500/408/409/network errors or after a 303 write redirect.

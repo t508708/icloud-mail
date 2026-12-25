@@ -93,6 +93,31 @@ func (s *Server) adminAPICreateBatchJob(c *gin.Context) {
 		writeAdminAPIError(c, 400, "VALIDATION_FAILED", "批量任务目标无效")
 		return
 	}
+	grants, grantErr := s.adminAPIGrantSnapshot(c)
+	if grantErr != nil {
+		s.writeAdminAPIInternalError(c, grantErr)
+		return
+	}
+	aggregateAllowed := false
+	for _, permission := range []string{batchPermission(input.Kind, input.AutoHeal), adminPermissionView} {
+		if grants.allows(0, permission) {
+			aggregateAllowed = true
+			break
+		}
+		for accountID := range grants.permissions {
+			if accountID > 0 && grants.allows(accountID, permission) {
+				aggregateAllowed = true
+				break
+			}
+		}
+		if aggregateAllowed {
+			break
+		}
+	}
+	if !aggregateAllowed {
+		s.adminAPIDenyResourcePermission(c, 0, batchPermission(input.Kind, input.AutoHeal))
+		return
+	}
 	items := []store.BatchJobItem{}
 	options, _ := json.Marshal(input)
 	digest := sha256.Sum256(options)
@@ -240,7 +265,7 @@ func (s *Server) adminAPIListBatchJobs(c *gin.Context) {
 	if ok {
 		checkedAt := s.now().UTC()
 		var lastTaskAt *time.Time
-		for _, job := range jobs {
+		for _, job := range visible {
 			candidate := job.UpdatedAt
 			if job.FinishedAt != nil {
 				candidate = *job.FinishedAt

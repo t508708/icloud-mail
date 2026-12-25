@@ -184,6 +184,6 @@ defineExpose({
   validateLogin: () => loginFormRef.value?.validate?.(),
   validateVerification: () => verificationFormRef.value?.validate?.(),
   clearValidateLogin: () => loginFormRef.value?.clearValidate?.(),
-  clearValidateVerification: () => verificationFormRef.value?.clearValidateVerification?.(),
+  clearValidateVerification: () => verificationFormRef.value?.clearValidate?.(),
 });
 </script>

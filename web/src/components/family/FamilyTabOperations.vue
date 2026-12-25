@@ -455,6 +455,8 @@ function isShareStorageNeedsPlan(item) {
 
 async function switchStorageSource(targetSource) {
   if (storageSourceSavingTarget.value || props.actionsBlocked || !props.accountEnabled || !props.nativeAuthenticated) return;
+  const targetAccountId = Number(props.accountId);
+  if (!Number.isFinite(targetAccountId) || targetAccountId <= 0) return;
   const toFree = targetSource === "personal_free";
   try {
     await ElMessageBox.confirm(
@@ -474,13 +476,17 @@ async function switchStorageSource(targetSource) {
     if (confirmationCancelled(err)) return;
     throw err;
   }
+  if (Number(props.accountId) !== targetAccountId || props.actionsBlocked || !props.accountEnabled || !props.nativeAuthenticated) {
+    return;
+  }
   storageSourceSavingTarget.value = targetSource;
   try {
     const result = await updateAccountFamilyStorageSource(
-      props.accountId,
+      targetAccountId,
       { storage_source: targetSource },
       props.csrfToken,
     );
+    if (Number(props.accountId) !== targetAccountId) return;
     if (result?.snapshot) emit("family-updated", result);
     else emit("reload");
     ElMessage.success(
@@ -489,7 +495,7 @@ async function switchStorageSource(targetSource) {
         : t("accountsSec.family.storageSourceSaved"),
     );
   } catch (err) {
-    emit("error", err);
+    if (Number(props.accountId) === targetAccountId) emit("error", err);
   } finally {
     storageSourceSavingTarget.value = "";
   }
@@ -505,18 +511,21 @@ async function handleUsePersonalFree() {
 
 async function acceptStoredInvitation(inv) {
   if (acceptingId.value) return;
+  const targetAccountId = Number(props.accountId);
+  if (!Number.isFinite(targetAccountId) || targetAccountId <= 0) return;
   acceptingId.value = inv.invitationId;
   try {
     const result = await acceptAccountFamilyInvitation(
-      props.accountId,
+      targetAccountId,
       { invitation_id: inv.invitationId },
       props.csrfToken,
     );
+    if (Number(props.accountId) !== targetAccountId) return;
     emit("family-updated", result);
     emit("reload");
     ElMessage.success(tt("已接受家庭邀请", "Family invitation accepted"));
   } catch (err) {
-    emit("error", err);
+    if (Number(props.accountId) === targetAccountId) emit("error", err);
   } finally {
     acceptingId.value = "";
   }

@@ -621,7 +621,7 @@ function jumpToPrioritySection() {
     goTo({
       name: "account-detail",
       params: { id: only.id },
-      query: { action: "connect_all", ...resolveAttentionFocusQuery(only.reason) },
+      query: { ...resolveAttentionFocusQuery(only.reason) },
     });
     return;
   }
@@ -679,6 +679,22 @@ async function loadCockpit({ silent = false } = {}) {
     const nextAttentionList = Array.isArray(nextSummary.attention_accounts) ? nextSummary.attention_accounts : [];
     const metricsOk = metricsRes.status === "fulfilled";
     const selfCheckOk = selfCheckRes.status === "fulfilled";
+    const isDegradingReject = (res) =>
+      res.status === "rejected" &&
+      res.reason?.name !== "AbortError" &&
+      Number(res.reason?.status) !== 403;
+    const metricsFailed = isDegradingReject(metricsRes);
+    const selfCheckFailed = isDegradingReject(selfCheckRes);
+    const challengesFailed = isDegradingReject(challengesRes);
+    const unattributedFailed = isDegradingReject(unattributedRes);
+    const antiBanFailed = isDegradingReject(antiBanRes);
+    const failedSubsystems = [
+      metricsFailed ? tt("运行指标", "metrics") : "",
+      selfCheckFailed ? tt("系统自检", "self-check") : "",
+      challengesFailed ? tt("待办验证", "approvals") : "",
+      unattributedFailed ? tt("待归属邮件", "unattributed mail") : "",
+      antiBanFailed ? tt("防封控态势", "anti-ban") : "",
+    ].filter(Boolean);
 
     // Pair metrics & selfCheck atomically so standby/channel counts never flip between mismatched snapshots (#9)
     let nextMetrics = metrics.value;
@@ -705,6 +721,14 @@ async function loadCockpit({ silent = false } = {}) {
           ? tt("指标刷新受限，当前展示最近快照。", "Metrics refresh limited; showing latest snapshot.")
           : tt("暂未开放底层指标采集。", "Underlying metrics unavailable for current role.");
       }
+    }
+
+    if (failedSubsystems.length > 0) {
+      nextSelfCheckState = nextSelfCheck ? "stale" : "unavailable";
+      nextMatrixNotice = tt(
+        `部分数据刷新失败（${failedSubsystems.join("、")}），当前为降级快照，请稍后刷新确认。`,
+        `Partial refresh failed (${failedSubsystems.join(", ")}); showing degraded snapshot.`,
+      );
     }
 
     const challengesValue = challengesRes.status === "fulfilled" ? challengesRes.value : null;
@@ -742,6 +766,8 @@ async function loadCockpit({ silent = false } = {}) {
       antiBanOverview.value = antiBanRes.value;
     } else if (antiBanRes.status === "rejected" && antiBanRes.reason?.status === 403) {
       antiBanOverview.value = null;
+    } else if (antiBanFailed && antiBanOverview.value) {
+      antiBanOverview.value = { ...antiBanOverview.value, _stale: true };
     }
     countsState.value = nextCounts;
     setPendingApprovalNotificationCount(nextCounts.challengesCount);

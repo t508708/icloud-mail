@@ -33,9 +33,13 @@ type challengeRepository interface {
 }
 
 type localSignInWindow struct {
-	expiresAt     time.Time
-	ended         bool
-	claimedAPSTxn string
+	seq             uint64
+	createdAt       time.Time
+	expiresAt       time.Time
+	ended           bool
+	claimedAPSTxn   string
+	expectedADSID   string
+	expectedContext string
 }
 
 type challengeCoordinator struct {
@@ -50,6 +54,7 @@ type challengeCoordinator struct {
 	webCode               func(context.Context, int64, int64, string, string, string, int) (any, error)
 	handlers              map[string]challengeHandler
 	signInWindows         map[int64]map[string]*localSignInWindow
+	nextWindowSeq         uint64
 	compensatedLocalAuths map[string]string
 }
 
@@ -177,13 +182,20 @@ func pruneSignInWindowsLocked(windows map[string]*localSignInWindow, now time.Ti
 // for automatic local approval while the sign-in request is still executing.
 // Each challenge ID may claim one transaction while its window is open.
 func (s *Service) BeginLocalSignInWindow(accountID int64, challengeID ...string) func() {
-	if s == nil || s.coordinator == nil || accountID < 1 {
-		return func() {}
-	}
 	var windowID string
 	if len(challengeID) > 0 {
 		windowID = strings.TrimSpace(challengeID[0])
 	}
+	return s.BeginLocalSignInWindowWithContext(accountID, windowID, "", "")
+}
+
+// BeginLocalSignInWindowWithContext registers a local sign-in window optionally
+// bound to an expected ADSID and/or transaction context for deterministic matching.
+func (s *Service) BeginLocalSignInWindowWithContext(accountID int64, windowID, expectedADSID, expectedContext string) func() {
+	if s == nil || s.coordinator == nil || accountID < 1 {
+		return func() {}
+	}
+	windowID = strings.TrimSpace(windowID)
 	if windowID == "" {
 		var raw [12]byte
 		_, _ = rand.Read(raw[:])
@@ -191,7 +203,12 @@ func (s *Service) BeginLocalSignInWindow(accountID int64, challengeID ...string)
 	}
 	now := s.now()
 	expires := now.Add(90 * time.Second)
-	window := &localSignInWindow{expiresAt: expires}
+	window := &localSignInWindow{
+		createdAt:       now,
+		expiresAt:       expires,
+		expectedADSID:   strings.TrimSpace(expectedADSID),
+		expectedContext: strings.TrimSpace(expectedContext),
+	}
 	c := s.coordinator
 	c.mu.Lock()
 	if !c.closed {
@@ -208,6 +225,8 @@ func (s *Service) BeginLocalSignInWindow(accountID int64, challengeID ...string)
 			c.mu.Unlock()
 			return func() {}
 		}
+		c.nextWindowSeq++
+		window.seq = c.nextWindowSeq
 		// Replacing an unused window makes its previous end callback harmless.
 		windows[windowID] = window
 	}
@@ -239,13 +258,22 @@ func (s *Service) BeginLocalSignInWindow(accountID int64, challengeID ...string)
 
 // Called under apsMu after worker, queue and transaction checks.
 func (s *Service) claimLocalSignInApproval(accountID int64, upstreamTxn string) (challengeID string, duplicate bool) {
+	return s.claimLocalSignInApprovalForNotice(accountID, applenative.APSNotice{
+		Command:     100,
+		Transaction: upstreamTxn,
+	})
+}
+
+func (s *Service) claimLocalSignInApprovalForNotice(accountID int64, notice applenative.APSNotice) (challengeID string, duplicate bool) {
 	if s == nil || s.coordinator == nil || accountID < 1 {
 		return "", false
 	}
-	upstreamTxn = strings.TrimSpace(upstreamTxn)
+	upstreamTxn := strings.TrimSpace(notice.Transaction)
 	if upstreamTxn == "" {
 		return "", false
 	}
+	noticeADSID := strings.TrimSpace(notice.ADSID)
+	noticePrev := strings.TrimSpace(notice.Previous)
 	c := s.coordinator
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -261,13 +289,51 @@ func (s *Service) claimLocalSignInApproval(accountID int64, upstreamTxn string) 
 			return "", true
 		}
 	}
+	type windowCandidate struct {
+		id         string
+		win        *localSignInWindow
+		exactMatch bool
+	}
+	activeCount := 0
+	var compatible []windowCandidate
+	var exactMatches []windowCandidate
 	for id, win := range windows {
-		if !win.ended && win.claimedAPSTxn == "" && now.Before(win.expiresAt) {
-			win.claimedAPSTxn = upstreamTxn
-			return id, false
+		if win.ended || win.claimedAPSTxn != "" || !now.Before(win.expiresAt) {
+			continue
+		}
+		activeCount++
+		if win.expectedADSID != "" {
+			if noticeADSID == "" || !strings.EqualFold(win.expectedADSID, noticeADSID) {
+				continue
+			}
+		}
+		exact := false
+		if win.expectedContext != "" {
+			if win.expectedContext != upstreamTxn && (noticePrev == "" || win.expectedContext != noticePrev) {
+				continue
+			}
+			exact = true
+		}
+		cand := windowCandidate{id: id, win: win, exactMatch: exact}
+		compatible = append(compatible, cand)
+		if exact {
+			exactMatches = append(exactMatches, cand)
 		}
 	}
-	return "", false
+	// 按最新创建序确定性收敛；并发多窗口无法通过事务上下文唯一归属时拒绝盲目自动批准，退回人工确认。
+	if len(exactMatches) == 1 {
+		exactMatches[0].win.claimedAPSTxn = upstreamTxn
+		return exactMatches[0].id, false
+	}
+	if len(exactMatches) > 1 {
+		return "", false
+	}
+	if activeCount != 1 || len(compatible) != 1 {
+		return "", false
+	}
+	chosen := compatible[0]
+	chosen.win.claimedAPSTxn = upstreamTxn
+	return chosen.id, false
 }
 
 func (s *Service) claimLocalAuthCompensation(localChallengeID, apsHandle string) bool {

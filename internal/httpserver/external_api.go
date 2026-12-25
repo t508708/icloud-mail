@@ -86,6 +86,10 @@ func (s *Server) createExternalAlias(c *gin.Context) {
 		s.writeExternalAccountLookupError(c, err)
 		return
 	}
+	if !account.Enabled {
+		s.writeAPIError(c, http.StatusConflict, "ACCOUNT_DISABLED", "目标主号已停用")
+		return
+	}
 	if conflict, err := s.externalAliasIdentityConflict(c.Request.Context(), address, account); err != nil {
 		s.writeExternalStoreError(c, err)
 		return

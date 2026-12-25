@@ -55,42 +55,141 @@ export function normalizeSyncProgress(raw) {
   };
 }
 
+function dedupePageItemKey(item) {
+  if (!item || typeof item !== "object") return "";
+  const id = firstDefined(item, "id", "ID", "alias_id", "aliasId", "AliasID");
+  if (id !== undefined && id !== null && String(id).trim() !== "") {
+    return `id:${String(id).trim()}`;
+  }
+  const address = firstDefined(item, "address", "Address", "email", "Email");
+  if (address !== undefined && address !== null && String(address).trim() !== "") {
+    return `addr:${String(address).trim().toLowerCase()}`;
+  }
+  return "";
+}
+
 export async function collectOffsetPages(fetchPage, options = {}) {
+  const {
+    throwOnTruncated = false,
+    maxPages: rawMaxPages,
+    ...fetchOptions
+  } = options || {};
   const items = [];
+  const seenKeys = new Set();
   let offset = 0;
   let total = 0;
-  const maximumPages = 10000;
+  let totalKnown = false;
+  let deduplicatedCount = 0;
+  let truncated = false;
+  let truncationReason = "";
+  const maximumPages = integerAtLeast(rawMaxPages, 1, 10000);
 
   for (let pageNumber = 0; pageNumber < maximumPages; pageNumber += 1) {
     const page = await fetchPage({
-      ...options,
+      ...fetchOptions,
       limit: MAX_PAGE_SIZE,
       offset,
     });
     const pageItems = Array.isArray(page?.items) ? page.items : [];
-    items.push(...pageItems);
-    const reportedTotal = Number(page?.total);
-    if (Number.isFinite(reportedTotal) && reportedTotal >= 0) {
-      total = Math.trunc(reportedTotal);
+    for (const item of pageItems) {
+      const key = dedupePageItemKey(item);
+      if (key) {
+        if (seenKeys.has(key)) {
+          deduplicatedCount += 1;
+          continue;
+        }
+        seenKeys.add(key);
+      }
+      items.push(item);
     }
 
-    const pageOffset = Number(page?.offset);
-    const nextOffset =
-      Number.isFinite(pageOffset) && pageOffset >= 0
-        ? Math.trunc(pageOffset) + pageItems.length
-        : offset + pageItems.length;
-    if (
-      !page?.hasMore ||
-      pageItems.length === 0 ||
-      nextOffset <= offset ||
-      (total > 0 && nextOffset >= total)
-    ) {
+    const reportedTotal = integerAtLeast(page?.total, 0, null);
+    if (reportedTotal !== null && page?.totalKnown !== false) {
+      total = reportedTotal;
+      totalKnown = true;
+    }
+
+    const pageOffset = integerAtLeast(page?.offset, 0, offset);
+    const nextOffset = pageOffset + pageItems.length;
+    const reachedReportedTotal = totalKnown && total > 0 && nextOffset >= total;
+    if (!page?.hasMore || reachedReportedTotal) {
+      if (totalKnown && total > 0 && items.length < total && !page?.hasMore && pageItems.length === 0) {
+        truncated = true;
+        truncationReason = "short_read";
+      }
+      break;
+    }
+    if (pageItems.length === 0 || nextOffset <= offset) {
+      truncated = true;
+      truncationReason = pageItems.length === 0 ? "empty_page_with_has_more" : "non_advancing_offset";
+      break;
+    }
+    if (pageNumber + 1 >= maximumPages) {
+      truncated = true;
+      truncationReason = "max_pages_reached";
       break;
     }
     offset = nextOffset;
   }
 
+  const completeness = {
+    complete: !truncated,
+    truncated,
+    truncationReason,
+    reportedTotal: totalKnown ? total : null,
+    fetchedCount: items.length,
+    deduplicatedCount,
+  };
+  Object.defineProperty(items, "truncated", {
+    value: truncated,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(items, "completeness", {
+    value: completeness,
+    enumerable: false,
+    configurable: true,
+  });
+
+  if (truncated && throwOnTruncated) {
+    const err = new Error(
+      tt(
+        `分页拉取未完整（已获取 ${items.length} 条，原因：${truncationReason}）`,
+        `Paginated fetch truncated (${items.length} fetched, reason: ${truncationReason})`,
+      ),
+    );
+    err.code = "PAGINATION_TRUNCATED";
+    err.completeness = completeness;
+    throw err;
+  }
+
   return items;
+}
+
+function isSyncDeltaSummary(candidate) {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return false;
+  return (
+    firstDefined(
+      candidate,
+      "created_count",
+      "createdCount",
+      "updated_count",
+      "updatedCount",
+      "synced_count",
+      "syncedCount",
+      "fetched_count",
+      "fetchedCount",
+    ) !== undefined &&
+    firstDefined(
+      candidate,
+      "active_total",
+      "activeTotal",
+      "ActiveTotal",
+      "disabled_total",
+      "disabledTotal",
+      "DisabledTotal",
+    ) === undefined
+  );
 }
 
 export function normalizeAccountDetail(data = {}, options = {}) {
@@ -112,21 +211,33 @@ export function normalizeAccountDetail(data = {}, options = {}) {
     data && !Array.isArray(data) && typeof data.pagination === "object"
       ? data.pagination || {}
       : {};
-  const explicitTotal = Number(
+  const explicitTotal = integerAtLeast(
     firstDefined(paginationRaw, "total", "Total") ??
       firstDefined(data, "total", "Total"),
+    0,
+    null,
   );
   const explicitHasMore =
     firstDefined(paginationRaw, "has_more", "hasMore", "HasMore") ??
     firstDefined(data, "has_more", "hasMore", "HasMore");
   const total =
-    Number.isFinite(explicitTotal) && explicitTotal >= 0
-      ? Math.trunc(explicitTotal)
+    explicitTotal !== null
+      ? explicitTotal
       : Math.max(account.aliasCount, aliasPage.total);
-  const aliasSummary = normalizeAliasCountSummary(
-    firstDefined(data, "summary", "Summary"),
-    total,
+  const preferredAliasSummaryRaw = firstDefined(
+    data,
+    "alias_summary",
+    "aliasSummary",
+    "AliasSummary",
   );
+  const fallbackSummaryRaw = firstDefined(data, "summary", "Summary");
+  const aliasSummaryRaw =
+    preferredAliasSummaryRaw !== undefined
+      ? preferredAliasSummaryRaw
+      : isSyncDeltaSummary(fallbackSummaryRaw)
+        ? undefined
+        : fallbackSummaryRaw;
+  const aliasSummary = normalizeAliasCountSummary(aliasSummaryRaw, total);
   if (firstDefined(accountRaw, "alias_count", "aliasCount", "AliasCount") == null) {
     account.aliasCount = aliasSummary ? aliasSummary.activeTotal : total;
   }

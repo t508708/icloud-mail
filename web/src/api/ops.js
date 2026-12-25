@@ -2,8 +2,23 @@ import { tt } from "../i18n/index.js";
 import { apiRequest } from "./client.js";
 import { useAuth } from "../stores/auth.js";
 
-const safeNonNegInt = (v, fb = 0) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.trunc(Number(v)) : fb);
-const safeBool = (v, fb = false) => (typeof v === "boolean" ? v : v == null ? fb : Boolean(v));
+const safeNonNegInt = (v, fb = 0) => {
+  if (v === null || v === undefined || typeof v === "boolean") return fb;
+  if (typeof v === "string" && v.trim() === "") return fb;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : fb;
+};
+const safeBool = (v, fb = false) => {
+  if (typeof v === "boolean") return v;
+  if (v === null || v === undefined) return fb;
+  if (typeof v === "string") {
+    const lower = v.trim().toLowerCase();
+    if (lower === "true" || lower === "1") return true;
+    if (lower === "false" || lower === "0") return false;
+    return fb;
+  }
+  return Boolean(v);
+};
 const clampPercent = (v) => (!Number.isFinite(Number(v)) || Number(v) <= 0 ? 0 : Number(v) >= 100 ? 100 : Math.round(Number(v) * 10) / 10);
 const cleanTimestamp = (v) => (typeof v === "string" && v.trim() && !v.trim().startsWith("0001-01-01") ? v.trim() : null);
 
@@ -67,8 +82,41 @@ export function normalizeResourceGovernancePolicy(raw = {}) {
   };
 }
 
-export function buildResourceGovernancePolicyPayload(input = {}) {
+export function buildResourceGovernancePolicyPayload(input = {}, { partial = false } = {}) {
   const src = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+  const pick = (snake, camel) => {
+    if (Object.prototype.hasOwnProperty.call(src, snake) && src[snake] !== undefined) return src[snake];
+    if (camel && Object.prototype.hasOwnProperty.call(src, camel) && src[camel] !== undefined) return src[camel];
+    return undefined;
+  };
+  if (partial) {
+    const body = {};
+    const autoCleanup = pick("auto_cleanup_enabled", "autoCleanupEnabled");
+    if (autoCleanup !== undefined) body.auto_cleanup_enabled = safeBool(autoCleanup, DEFAULT_RESOURCE_GOVERNANCE_POLICY.auto_cleanup_enabled);
+    const rawBytes = pick("disk_limit_bytes", "diskLimitBytes");
+    const rawGB = pick("disk_limit_gb", "diskLimitGB");
+    if (rawBytes !== undefined && rawBytes !== null) {
+      body.disk_limit_bytes = safeNonNegInt(rawBytes, DEFAULT_RESOURCE_GOVERNANCE_POLICY.disk_limit_bytes);
+    } else if (rawGB !== undefined && rawGB !== null) {
+      body.disk_limit_bytes = governanceGBToBytes(rawGB);
+    }
+    const diskRet = pick("disk_retention_days", "diskRetentionDays");
+    if (diskRet !== undefined) body.disk_retention_days = safeNonNegInt(diskRet, 0);
+    const metaRet = pick("metadata_retention_days", "metadataRetentionDays");
+    if (metaRet !== undefined) body.metadata_retention_days = safeNonNegInt(metaRet, 0);
+    const keepLatest = pick("keep_latest_per_alias", "keepLatestPerAlias");
+    if (keepLatest !== undefined) body.keep_latest_per_alias = safeNonNegInt(keepLatest, DEFAULT_RESOURCE_GOVERNANCE_POLICY.keep_latest_per_alias);
+    const clearEvicted = pick("clear_evicted_search_body", "clearEvictedSearchBody");
+    if (clearEvicted !== undefined) body.clear_evicted_search_body = safeBool(clearEvicted, DEFAULT_RESOURCE_GOVERNANCE_POLICY.clear_evicted_search_body);
+    const batchRet = pick("batch_job_retention_days", "batchJobRetentionDays");
+    if (batchRet !== undefined) body.batch_job_retention_days = safeNonNegInt(batchRet, DEFAULT_RESOURCE_GOVERNANCE_POLICY.batch_job_retention_days);
+    const unattrRet = pick("unattributed_retention_days", "unattributedRetentionDays");
+    if (unattrRet !== undefined) body.unattributed_retention_days = safeNonNegInt(unattrRet, DEFAULT_RESOURCE_GOVERNANCE_POLICY.unattributed_retention_days);
+    const orphanGc = pick("orphan_file_gc_enabled", "orphanFileGcEnabled");
+    if (orphanGc !== undefined) body.orphan_file_gc_enabled = safeBool(orphanGc, DEFAULT_RESOURCE_GOVERNANCE_POLICY.orphan_file_gc_enabled);
+    return body;
+  }
+
   const rawBytes = src.disk_limit_bytes ?? src.diskLimitBytes;
   const diskLimitBytes = rawBytes !== undefined && rawBytes !== null
     ? safeNonNegInt(rawBytes, 0)
@@ -209,7 +257,8 @@ export function normalizeResourceGovernance(raw = {}) {
 }
 
 export async function updateResourceGovernancePolicy(payload = {}, optionsOrCsrf = {}) {
-  const body = buildResourceGovernancePolicyPayload(payload);
+  const partial = typeof optionsOrCsrf === "object" && Boolean(optionsOrCsrf?.partial);
+  const body = buildResourceGovernancePolicyPayload(payload, { partial });
   const csrfToken = typeof optionsOrCsrf === "string" ? optionsOrCsrf : optionsOrCsrf?.csrfToken || useAuth().state.csrfToken;
   const signal = typeof optionsOrCsrf === "object" ? optionsOrCsrf?.signal : undefined;
   const data = await apiRequest("/system/resource-governance/policy", { method: "PUT", body, csrfToken, signal });

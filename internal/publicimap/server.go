@@ -24,16 +24,17 @@ type Service struct {
 	server  *imapserver.Server
 	tls     *tls.Config
 
-	mu             sync.Mutex
-	listener       net.Listener
-	started        bool
-	closeErr       error
-	close          sync.Once
-	cancel         context.CancelFunc
-	ready          atomic.Bool
-	mailboxChanges func(int64) (<-chan struct{}, time.Duration)
-	connections    *connectionBudget
-	demand         demandLimiter
+	mu                  sync.Mutex
+	listener            net.Listener
+	started             bool
+	closeErr            error
+	close               sync.Once
+	cancel              context.CancelFunc
+	ready               atomic.Bool
+	mailboxChanges      func(int64) (<-chan struct{}, time.Duration)
+	aliasMailboxChanges func(int64) (<-chan struct{}, time.Duration)
+	connections         *connectionBudget
+	demand              demandLimiter
 }
 
 func NewService(repo Repository, cipher *secure.Cipher, tlsConfig *tls.Config, logger imapserver.Logger) (*Service, error) {
@@ -73,6 +74,15 @@ func NewService(repo Repository, cipher *secure.Cipher, tlsConfig *tls.Config, l
 				}
 				return changes(accountID)
 			}
+			session.aliasMailboxChanges = func(aliasID int64) (<-chan struct{}, time.Duration) {
+				service.mu.Lock()
+				changes := service.aliasMailboxChanges
+				service.mu.Unlock()
+				if changes == nil {
+					return nil, 0
+				}
+				return changes(aliasID)
+			}
 			host := session.transport.host
 			if host != "" {
 				session.authCheck = func(address string) bool {
@@ -80,6 +90,9 @@ func NewService(repo Repository, cipher *secure.Cipher, tlsConfig *tls.Config, l
 				}
 				session.authFailure = func(address string) {
 					authFailures.record(host, address, time.Now())
+				}
+				session.authSuccess = func(address string) {
+					authFailures.reset(host, address)
 				}
 			}
 			return session, nil, nil
@@ -110,6 +123,12 @@ func (s *Service) SetMailboxChanges(changes func(int64) (<-chan struct{}, time.D
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.mailboxChanges = changes
+}
+
+func (s *Service) SetAliasMailboxChanges(changes func(int64) (<-chan struct{}, time.Duration)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.aliasMailboxChanges = changes
 }
 
 func (s *Service) SetAliasDemandSync(syncAlias func(context.Context, int64) error) {

@@ -33,7 +33,9 @@ func NewParams() Params {
 
 func widthPad(b []byte, width int) []byte {
 	if len(b) >= width {
-		return b
+		out := make([]byte, len(b))
+		copy(out, b)
+		return out
 	}
 	out := make([]byte, width)
 	copy(out[width-len(b):], b)
@@ -93,14 +95,14 @@ func calcM1(p Params, identity string, salt []byte, A, B *big.Int, sessionKey []
 	buf := append([]byte{}, hnxorg...)
 	buf = append(buf, hi...)
 	buf = append(buf, salt...)
-	buf = append(buf, A.Bytes()...)
-	buf = append(buf, B.Bytes()...)
+	buf = append(buf, widthPad(A.Bytes(), width)...)
+	buf = append(buf, widthPad(B.Bytes(), width)...)
 	buf = append(buf, sessionKey...)
 	return sha256Sum(buf)
 }
 
-func calcM2(A *big.Int, m1, sessionKey []byte) []byte {
-	buf := append([]byte{}, A.Bytes()...)
+func calcM2(p Params, A *big.Int, m1, sessionKey []byte) []byte {
+	buf := append([]byte{}, widthPad(A.Bytes(), p.byteWidth())...)
 	buf = append(buf, m1...)
 	buf = append(buf, sessionKey...)
 	return sha256Sum(buf)
@@ -113,24 +115,67 @@ type Client struct {
 	A        *big.Int
 	m1       []byte
 	key      []byte
+	used     bool
+}
+
+func isValidPublicKey(v, n *big.Int) bool {
+	if v == nil || n == nil || n.Cmp(big.NewInt(3)) <= 0 {
+		return false
+	}
+	one := big.NewInt(1)
+	nMinusOne := new(big.Int).Sub(n, one)
+	return v.Cmp(one) > 0 && v.Cmp(nMinusOne) < 0 && new(big.Int).Mod(v, n).Sign() != 0
 }
 
 func NewClient(params Params, username string) (*Client, error) {
-	a, err := randBigInt(32)
-	if err != nil {
-		return nil, err
+	if params.N == nil || params.G == nil || params.N.Cmp(big.NewInt(3)) <= 0 {
+		return nil, errors.New("srp: invalid parameters")
 	}
-	A := new(big.Int).Exp(params.G, a, params.N)
-	return &Client{params: params, username: username, a: a, A: A}, nil
+	for range 16 {
+		a, err := randBigInt(32)
+		if err != nil {
+			return nil, err
+		}
+		if a.Sign() <= 0 {
+			continue
+		}
+		A := new(big.Int).Exp(params.G, a, params.N)
+		if !isValidPublicKey(A, params.N) {
+			continue
+		}
+		return &Client{params: params, username: username, a: a, A: A}, nil
+	}
+	return nil, errors.New("srp: failed to generate valid ephemeral key")
 }
 
 func (c *Client) PublicA() *big.Int {
-	return c.A
+	if c == nil || c.A == nil {
+		return nil
+	}
+	return new(big.Int).Set(c.A)
+}
+
+// PublicABytes returns the fixed-width big-endian representation of A (left zero-padded to N's byte width).
+func (c *Client) PublicABytes() []byte {
+	if c == nil || c.A == nil || c.params.N == nil {
+		return nil
+	}
+	return widthPad(c.A.Bytes(), c.params.byteWidth())
 }
 
 func (c *Client) ProcessChallenge(x *big.Int, salt []byte, B *big.Int) (m1 []byte, sessionKey []byte, err error) {
-	if new(big.Int).Mod(B, c.params.N).Sign() == 0 {
-		return nil, nil, errors.New("srp: server sent B == 0 mod N")
+	if c == nil || c.a == nil || c.A == nil || c.params.N == nil || c.params.G == nil {
+		return nil, nil, errors.New("srp: uninitialized client")
+	}
+	if c.used {
+		return nil, nil, errors.New("srp: ephemeral client already used")
+	}
+	c.used = true
+	if x == nil || B == nil || len(salt) == 0 {
+		return nil, nil, errors.New("srp: invalid challenge parameters")
+	}
+	if !isValidPublicKey(B, c.params.N) {
+		return nil, nil, errors.New("srp: weak or out-of-range server public key B")
 	}
 	k := computeK(c.params)
 	u := computeU(c.params, c.A, B)
@@ -144,22 +189,30 @@ func (c *Client) ProcessChallenge(x *big.Int, salt []byte, B *big.Int) (m1 []byt
 	if base.Sign() < 0 {
 		base.Add(base, c.params.N)
 	}
+	if base.Sign() == 0 {
+		return nil, nil, errors.New("srp: degenerate shared secret base")
+	}
 	exp := new(big.Int).Add(c.a, new(big.Int).Mul(u, x))
 	S := new(big.Int).Exp(base, exp, c.params.N)
+	if S.Sign() == 0 {
+		return nil, nil, errors.New("srp: degenerate shared secret")
+	}
 
-	sessionKey = sha256Sum(S.Bytes())
+	paddedS := widthPad(S.Bytes(), c.params.byteWidth())
+	defer clear(paddedS)
+	sessionKey = sha256Sum(paddedS)
 	m1 = calcM1(c.params, c.username, salt, c.A, B, sessionKey)
 
-	c.m1 = m1
-	c.key = sessionKey
+	c.m1 = append([]byte(nil), m1...)
+	c.key = append([]byte(nil), sessionKey...)
 	return m1, sessionKey, nil
 }
 
 func (c *Client) VerifyServer(m2 []byte) error {
-	if c.m1 == nil {
+	if c == nil || c.m1 == nil || len(c.key) == 0 {
 		return errors.New("srp: ProcessChallenge must be called before VerifyServer")
 	}
-	expected := calcM2(c.A, c.m1, c.key)
+	expected := calcM2(c.params, c.A, c.m1, c.key)
 	defer clear(expected)
 	if !hmac.Equal(m2, expected) {
 		return errors.New("srp: invalid server proof")

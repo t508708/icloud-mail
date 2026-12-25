@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -23,8 +25,11 @@ import (
 )
 
 const (
-	storeLoginURL               = "https://auth.itunes.apple.com/auth/v1/native/fast/"
-	storeMaxRetryAttempts       = 4
+	storeLoginURL = "https://auth.itunes.apple.com/auth/v1/native/fast/"
+	// Default to a single attempt (no automatic password/2FA retries) to avoid
+	// burning one-time 6-digit codes or triggering Apple account lockout.
+	storeMaxRetryAttempts    = 1
+	storeMaxRetryAttemptsCap = 2
 	// Configurator/2.21 causes Apple bag.xml?ix=6 to return auth.itunes.apple.com/auth/v1/native,
 	// which rejects legacy password+6-digit auto-2FA submissions with AMD-Action:authenticate:SP.
 	// Configurator/2.18 aligns with device_persona.go and routes through buy.itunes.apple.com.
@@ -122,6 +127,41 @@ func (t storeRetryTransport) RoundTrip(req *http.Request) (*http.Response, error
 	return resp, err
 }
 
+func isStorePreSendDialError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var netErr *net.OpError
+	if errors.As(err, &netErr) {
+		return strings.EqualFold(netErr.Op, "dial")
+	}
+	return false
+}
+
+// storeReadAuth executes a single Store authentication request without hidden
+// transport-level replay and reports whether failure occurred before send (dial).
+func storeReadAuth(client *http.Client, req *http.Request) ([]byte, http.Header, int, bool, error) {
+	local := *client
+	if local.Transport == nil {
+		local.Transport = http.DefaultTransport
+	}
+	local.Transport = storeRetryTransport{local.Transport}
+	resp, err := local.Do(req)
+	if err != nil {
+		if ctxErr := req.Context().Err(); ctxErr != nil {
+			return nil, nil, 0, false, ctxErr
+		}
+		return nil, nil, 0, isStorePreSendDialError(err), ErrUpstreamService
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPlusBody+1))
+	if err != nil || len(body) > maxPlusBody {
+		clear(body)
+		return nil, resp.Header, resp.StatusCode, false, ErrUpstreamService
+	}
+	return body, resp.Header, resp.StatusCode, false, nil
+}
+
 func storeRead(client *http.Client, req *http.Request) ([]byte, http.Header, int, error) {
 	local := *client
 	if local.Transport == nil {
@@ -161,7 +201,7 @@ type StoreClient struct {
 	BeforeWrite          func(context.Context) error
 	AnisetteHeaders      func(context.Context) (map[string]string, error)
 	SAPSigner            func(context.Context, string, StoreSAPBag, []byte) (string, error)
-	MaxRetryAttempts     int // Nonpositive values use four routing attempts; capped at thirty-two.
+	MaxRetryAttempts     int // Nonpositive defaults to 1 (no auto-retry). Capped at 2 for pre-send dial errors on password auth only; 6-digit 2FA submissions never retry to avoid account lockout.
 	Configurator221      bool
 	sapBag               *StoreSAPBag
 	sapBagGUID           string
@@ -491,7 +531,7 @@ func storeResponseCookies(header http.Header) []domain.AppleStoreCookie {
 		}
 		domainName := strings.ToLower(strings.TrimPrefix(c.Domain, "."))
 		switch domainName {
-		case "", "apple.com", "itunes.apple.com", "auth.itunes.apple.com", "speedysub.itunes.apple.com":
+		case "", "apple.com", "itunes.apple.com", "auth.itunes.apple.com", "finance-app.itunes.apple.com", "speedysub.itunes.apple.com":
 		default:
 			if !validStoreHTTPURL(&url.URL{Scheme: "https", Host: domainName, Path: "/WebObjects/MZFinance.woa/wa/authenticate"}) {
 				continue
@@ -545,10 +585,13 @@ func (c *StoreClient) Authenticate(ctx context.Context, email, guid string, pass
 	if attempts <= 0 {
 		attempts = storeMaxRetryAttempts
 	}
-	attempts = min(attempts, 32)
+	attempts = min(attempts, storeMaxRetryAttemptsCap)
+	if len(code) != 0 {
+		// Never automatically retry a 6-digit 2FA verification code.
+		attempts = 1
+	}
 	sends := 0
 	var trace storeRouteTrace
-	edgeReplies, compatibilityAttempts := 0, 0
 	compatibility := len(code) != 0 && c.compatibilityGUID == guid
 	if len(code) == 0 {
 		c.compatibilityGUID = ""
@@ -605,9 +648,6 @@ func (c *StoreClient) Authenticate(ctx context.Context, email, guid string, pass
 			}
 			requestHeaders = updated
 		}
-		if compatibility {
-			compatibilityAttempts++
-		}
 		trace.sawValidRedirect = false
 		identity, retry, sent, err := c.authenticateOnceMode(ctx, guid, attemptBody, requestHeaders, len(code) != 0, &trace, compatibility)
 		clear(attemptBody)
@@ -615,17 +655,7 @@ func (c *StoreClient) Authenticate(ctx context.Context, email, guid string, pass
 		if compatibility && errors.Is(err, ErrStoreTwoFactor) {
 			c.compatibilityGUID = guid
 		}
-		if retry && !compatibility && c.SAPSigner != nil && c.sapBag != nil && c.sapBag.AuthEndpoint != "" && c.sapBag.AuthEndpoint != storeLoginURL {
-			if trace.sawValidRedirect {
-				edgeReplies = 0
-			} else {
-				edgeReplies++
-				if edgeReplies >= 3 {
-					compatibility = true
-				}
-			}
-		}
-		if !retry || attempt+1 == attempts || compatibilityAttempts >= 4 {
+		if !retry || attempt+1 == attempts {
 			if err != nil {
 				var upstream *StoreUpstreamError
 				if errors.As(err, &upstream) && upstream.RouteSummary == "" {
@@ -723,19 +753,20 @@ func (c *StoreClient) authenticateOnceMode(ctx context.Context, guid string, bod
 			req.Header.Set("Accept", "application/x-apple-plist, application/xml, */*")
 		}
 		sends++
-		raw, header, status, err = storeRead(c.http, req)
+		var dialFailed bool
+		raw, header, status, dialFailed, err = storeReadAuth(c.http, req)
 		if status == http.StatusTooManyRequests || header.Get("Retry-After") != "" {
 			trace.record(req.URL.Hostname(), status, storeOriginatingSystem(header), "")
 			return StoreIdentity{}, false, sends, retryError(ErrRateLimited, header)
 		}
 		if err != nil {
 			trace.record(req.URL.Hostname(), status, storeOriginatingSystem(header), "")
-			return StoreIdentity{}, false, sends, err
+			// Only retry when the connection failed before send (dial) and no 2FA code was sent.
+			return StoreIdentity{}, !verifying && dialFailed, sends, err
 		}
 		doc, ok := plusDocument(raw)
 		failureType, messageKind = storeFailureType(doc["failureType"]), storeMessageKind(doc)
 		c.captureStoreCookies(req.URL, header)
-		application := header.Get("Apple-Originating-System") != "" || ok
 		if (status == 301 || status == 302 || status == 307 || status == 308) && header.Get("Location") != "" {
 			next, err := req.URL.Parse(header.Get("Location"))
 			redirectHost := ""
@@ -797,11 +828,8 @@ func (c *StoreClient) authenticateOnceMode(ctx context.Context, guid string, bod
 		}
 		trace.record(req.URL.Hostname(), status, storeOriginatingSystem(header), "")
 		if status != http.StatusOK {
-			retry := isStoreTransientReply(status, application)
-			if len(bytes.TrimSpace(raw)) == 0 || isStoreWAFOrHTMLResponse(status, header, raw) {
-				retry = false
-			}
-			return StoreIdentity{}, retry, sends, ErrStoreRejected
+			// Once the server replied with any HTTP status, do not blindly replay credentials or 2FA codes.
+			return StoreIdentity{}, false, sends, ErrStoreRejected
 		}
 		if !ok {
 			return StoreIdentity{}, false, sends, ErrStoreRejected
@@ -846,17 +874,5 @@ func (c *StoreClient) captureStoreCookies(origin *url.URL, header http.Header) {
 			c.cookies = append(c.cookies, cookie)
 		}
 		c.http.Jar.SetCookies(origin, []*http.Cookie{{Name: cookie.Name, Value: cookie.Value, Domain: cookie.Domain, Path: cookie.Path, Secure: true, Expires: cookie.Expires}})
-	}
-}
-
-func isStoreTransientReply(status int, applicationReply bool) bool {
-	if applicationReply {
-		return false
-	}
-	switch status {
-	case 204, 301, 302, 404, 500, 502, 503, 504:
-		return true
-	default:
-		return false
 	}
 }

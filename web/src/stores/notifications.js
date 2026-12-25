@@ -69,6 +69,23 @@ export function clearNotificationAlerts() {
   state.alertCount = 0;
 }
 
+export function resetNotificationStore() {
+  if (ringTimer) {
+    clearTimeout(ringTimer);
+    ringTimer = null;
+  }
+  if (popTimer) {
+    clearTimeout(popTimer);
+    popTimer = null;
+  }
+  state.pendingApprovalCount = 0;
+  state.alertCount = 0;
+  state.initialized = false;
+  state.ringing = false;
+  state.badgePopping = false;
+  state.lastHeadline = "";
+}
+
 export function useNotificationStore() {
   const totalCount = computed(() => state.pendingApprovalCount + state.alertCount);
   return {
@@ -77,5 +94,6 @@ export function useNotificationStore() {
     setPendingApprovalNotificationCount,
     pushNotificationAlert,
     clearNotificationAlerts,
+    resetNotificationStore,
   };
 }

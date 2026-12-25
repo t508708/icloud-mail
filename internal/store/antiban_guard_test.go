@@ -265,7 +265,7 @@ func TestAccountRiskStateStoreCRUD(t *testing.T) {
 	if !upserted || !strings.Contains(capturedQuery, "$1") {
 		t.Fatalf("expected rebound postgres upsert, got %q", capturedQuery)
 	}
-	for _, clause := range []string{"account_risk_states.frozen_until > excluded.updated_at", "THEN account_risk_states.frozen_until", "excluded.risk_score >= account_risk_states.risk_score", "excluded.risk_score > account_risk_states.risk_score"} {
+	for _, clause := range []string{"account_risk_states.frozen_until > excluded.frozen_until", "THEN account_risk_states.frozen_until", "excluded.risk_score >= account_risk_states.risk_score", "excluded.risk_score > account_risk_states.risk_score"} {
 		if !strings.Contains(capturedQuery, clause) {
 			t.Fatalf("missing risk update condition %q", clause)
 		}

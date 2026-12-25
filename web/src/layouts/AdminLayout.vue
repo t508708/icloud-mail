@@ -552,10 +552,20 @@ onMounted(() => {
     topbarResizeObserver = new ResizeObserver(() => syncTopbarStickyOffset());
     topbarResizeObserver.observe(topbarEl.value);
   }
+  let primaryGuardBroken = false;
+  let desktopGuardBroken = false;
+  const syncCommunityIntegrity = () => {
+    communityIntegrityBroken.value = primaryGuardBroken || desktopGuardBroken;
+  };
   stopCommunityGuard = installCommunityDomGuard({
     selectors: ['[data-community-anchor="topbar"]', '[data-community-anchor="sidebar"]'],
     onViolation: () => {
-      communityIntegrityBroken.value = true;
+      primaryGuardBroken = true;
+      syncCommunityIntegrity();
+    },
+    onRestore: () => {
+      primaryGuardBroken = false;
+      syncCommunityIntegrity();
     },
   });
   stopDesktopSidebarGuard = installCommunityDomGuard({
@@ -563,11 +573,14 @@ onMounted(() => {
     expectedHrefs: [community.qq.url, community.telegram.url],
     initialDelayMs: 1200,
     intervalMs: 15_000,
+    shouldEnforce: () => typeof window !== "undefined" && window.innerWidth >= 1025,
     onViolation: () => {
-      // 仅桌面端（侧边栏常驻宽度 >= 1025px）要求侧边栏双群链接完整可见
-      if (typeof window !== "undefined" && window.innerWidth >= 1025) {
-        communityIntegrityBroken.value = true;
-      }
+      desktopGuardBroken = true;
+      syncCommunityIntegrity();
+    },
+    onRestore: () => {
+      desktopGuardBroken = false;
+      syncCommunityIntegrity();
     },
   });
 });

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"icloud-api/internal/apple"
 )
@@ -55,6 +56,7 @@ func verificationInfo(v *apple.WebVerification) *WebVerificationInfo {
 // RequestAuthCode uses the same owner and account identity checks as VerifyAuth.
 // It updates the existing challenge even on delivery failure to preserve cooldown.
 func (s *Service) RequestAuthCode(ctx context.Context, owner, accountID int64, challengeID, method string, phoneID int64) (AuthResult, error) {
+	defer s.beginForegroundAuth()()
 	var result AuthResult
 	err := s.withCodePermit(ctx, accountID, func(ctx context.Context) error {
 		var err error
@@ -74,6 +76,24 @@ func (s *Service) requestAuthCode(ctx context.Context, owner, accountID int64, c
 	flow, ok := s.readChallenge(challengeID, owner, accountID)
 	if !ok {
 		return AuthResult{}, wrapError(CodeFlowExpired, ErrFlowExpired, nil)
+	}
+	now := s.now()
+	if flow.codeRequestCount >= maxVerificationResendCount {
+		return AuthResult{}, wrapError(CodeRateLimited, ErrRateLimited, &apple.Error{
+			Op: "request Web two-factor code", Kind: apple.ErrService, StatusCode: 429, RetryAfter: minVerificationResendInterval,
+		})
+	}
+	var waitUntil time.Time
+	if !flow.lastCodeRequestedAt.IsZero() {
+		waitUntil = flow.lastCodeRequestedAt.Add(minVerificationResendInterval)
+	}
+	if flow.session.WebVerification != nil && flow.session.WebVerification.RequestAfter.After(waitUntil) {
+		waitUntil = flow.session.WebVerification.RequestAfter
+	}
+	if waitUntil.After(now) {
+		return AuthResult{}, wrapError(CodeRateLimited, ErrRateLimited, &apple.Error{
+			Op: "request Web two-factor code", Kind: apple.ErrService, StatusCode: 429, RetryAfter: waitUntil.Sub(now),
+		})
 	}
 	if method != "device" && method != "sms" {
 		return AuthResult{}, wrapError(CodeVerificationMethodUnavailable, ErrUpstream, nil)
@@ -118,7 +138,14 @@ func (s *Service) requestAuthCode(ctx context.Context, owner, accountID int64, c
 		return AuthResult{}, wrapError(CodeUpstreamError, ErrUpstream, nil)
 	}
 	updated, sendErr := client.RequestWebVerification(appleCtx, flow.session, method, phoneID)
-	flow.session = updated
+	requestedAt := s.now()
+	if hasAppleSessionState(updated) || updated.WebVerification != nil {
+		flow.session = updated
+	} else {
+		updated = flow.session
+	}
+	flow.lastCodeRequestedAt = requestedAt
+	flow.codeRequestCount++
 	s.challengeMu.Lock()
 	if current, exists := s.challenges[challengeID]; exists && current.ownerAdminID == owner && current.accountID == accountID {
 		s.challenges[challengeID] = flow

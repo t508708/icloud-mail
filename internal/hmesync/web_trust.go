@@ -241,13 +241,13 @@ func (s *Service) expireWebSessionPreservingTrustIfCurrent(ctx context.Context, 
 			return delErr
 		}
 		trusted := apple.Session{
-		AppleID:         previous.AppleID,
-		Region:          previous.Region,
-		CountryCode:     previous.CountryCode,
-		ClientID:        previous.ClientID,
-		TrustToken:      previous.TrustToken,
-		SetupServiceURL: preservedSetupServiceURL(previous.SetupServiceURL, previous.Region),
-	}
+			AppleID:         previous.AppleID,
+			Region:          previous.Region,
+			CountryCode:     previous.CountryCode,
+			ClientID:        previous.ClientID,
+			TrustToken:      previous.TrustToken,
+			SetupServiceURL: preservedSetupServiceURL(previous.SetupServiceURL, previous.Region),
+		}
 		if _, supported := s.repo.(accountSessionRepository); !supported {
 			trusted.Account = previous.Account
 		}

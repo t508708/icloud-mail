@@ -104,26 +104,42 @@ func (s *Service) EvictRuntimeAccount(ctx context.Context, accountID int64) erro
 	}
 	s.runtimeFlowMu.Unlock()
 	var result error
-	defer func() {
+	handedOff := false
+	finalizeEviction := func(finalErr error) {
 		s.runtimeFlowMu.Lock()
-		eviction.err = result
+		eviction.err = finalErr
 		state.evicting = false
 		close(eviction.done)
 		if len(state.flows) == 0 {
 			delete(s.runtimeFlows, accountID)
 		}
 		s.runtimeFlowMu.Unlock()
+	}
+	defer func() {
+		if handedOff {
+			return
+		}
+		finalizeEviction(result)
 	}()
 	s.invalidateAutomaticLogin(accountID)
 	s.EvictAccountTransport(accountID)
 	for _, flow := range flows {
 		flow.cancel()
 	}
-	for _, flow := range flows {
+	for i, flow := range flows {
 		select {
 		case <-flow.done:
 		case <-ctx.Done():
 			result = ctx.Err()
+			remaining := append([]*runtimeFlow(nil), flows[i:]...)
+			handedOff = true
+			// 未确认所有旧 flow 收敛前绝不提前解除 evicting，交由后台收尾等待全部退出后再放行。
+			go func(finalErr error) {
+				for _, pending := range remaining {
+					<-pending.done
+				}
+				finalizeEviction(finalErr)
+			}(result)
 			return result
 		}
 	}

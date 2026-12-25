@@ -30,23 +30,23 @@ import (
 var publicDocsAssets embed.FS
 
 type Server struct {
-	shutdown            chan struct{}
-	shutdownOnce        sync.Once
-	store               *store.Store
-	resourceGovernance  resourceGovernanceStore
-	systemDefaultProxy  systemDefaultProxyStore
-	cipher              *secure.Cipher
-	cfg                 config.Config
-	logger              *slog.Logger
-	applicationLogs     ApplicationLogSource
-	operationalEvents   *events.Bus
-	now                 func() time.Time
-	startedAt           time.Time
-	publicStatusMu      sync.Mutex
-	publicStatusCache   publicServiceStatus
-	publicStatusUntil   time.Time
-	systemMaintenance   systemMaintenanceState
-	challengeCounts     challengeCountCache
+	shutdown             chan struct{}
+	shutdownOnce         sync.Once
+	store                *store.Store
+	resourceGovernance   resourceGovernanceStore
+	systemDefaultProxy   systemDefaultProxyStore
+	cipher               *secure.Cipher
+	cfg                  config.Config
+	logger               *slog.Logger
+	applicationLogs      ApplicationLogSource
+	operationalEvents    *events.Bus
+	now                  func() time.Time
+	startedAt            time.Time
+	publicStatusMu       sync.Mutex
+	publicStatusCache    publicServiceStatus
+	publicStatusUntil    time.Time
+	systemMaintenance    systemMaintenanceState
+	challengeCounts      challengeCountCache
 	statusPageHandler    http.Handler
 	sync                 func(int64) error
 	manualSync           func(int64) error
@@ -54,19 +54,19 @@ type Server struct {
 	accountSyncDetail    func(context.Context, int64, *gin.Context) (adminAPIAccountDetailDTO, error)
 	selfHealProbe        func(context.Context, int64) error
 	selfHealProbeAccount func(context.Context, int64, bool) (store.AccountSelfHeal, error)
-	syncProgress        func(int64) (domain.MailboxSyncProgress, bool)
-	mailSyncObserver    MailSyncObserver
-	mailboxWatchHealthy func(int64) bool
-	hmeSync             HMESyncService
-	hmeSyncMu           sync.RWMutex
-	familyService       *applefamily.Service
-	autoCreate          AliasAutoCreationService
-	lockAccount         func(context.Context, int64, func() error) error
-	accountRuntimeEvict func(context.Context, int64) error
-	defaultEgressEvict  func(context.Context)
-	seenNotify          func()
-	ready               func() bool
-	adminSPA            *adminSPA
+	syncProgress         func(int64) (domain.MailboxSyncProgress, bool)
+	mailSyncObserver     MailSyncObserver
+	mailboxWatchHealthy  func(int64) bool
+	hmeSync              HMESyncService
+	hmeSyncMu            sync.RWMutex
+	familyService        *applefamily.Service
+	autoCreate           AliasAutoCreationService
+	lockAccount          func(context.Context, int64, func() error) error
+	accountRuntimeEvict  func(context.Context, int64) error
+	defaultEgressEvict   func(context.Context)
+	seenNotify           func()
+	ready                func() bool
+	adminSPA             *adminSPA
 
 	mailSyncWakeMu       sync.Mutex
 	mailSyncWake         map[int64]time.Time
@@ -103,18 +103,18 @@ type Server struct {
 	credentialExportLimiter     *windowLimiter
 	credentialExportPageLimiter *windowLimiter
 	externalAPILimiter          *windowLimiter
-	publicRates               publicRateLimiter
-	poolClientRateMu          sync.Mutex
-	poolClientRates           map[string]poolClientRateWindow
-	capReconcileWatermarks    sync.Map
-	capReconcileMu            sync.Mutex
-	capReconcileNext          time.Time
-	webhookDispatcher         *webhook.Dispatcher
-	allowInsecureWebhookTest  bool
-	oauthTokenHash            []byte
-	oauthTokenConfigured      bool
-	communityInfo             verifiedCommunityInfo
-	communityOK               atomic.Bool
+	publicRates                 publicRateLimiter
+	poolClientRateMu            sync.Mutex
+	poolClientRates             map[string]poolClientRateWindow
+	capReconcileWatermarks      sync.Map
+	capReconcileMu              sync.Mutex
+	capReconcileNext            time.Time
+	webhookDispatcher           *webhook.Dispatcher
+	allowInsecureWebhookTest    bool
+	oauthTokenHash              []byte
+	oauthTokenConfigured        bool
+	communityInfo               verifiedCommunityInfo
+	communityOK                 atomic.Bool
 }
 
 // SetHMESyncService configures Apple Hide My Email authentication and
@@ -349,16 +349,16 @@ func New(st *store.Store, cipher *secure.Cipher, cfg config.Config, logger *slog
 	eventBus := events.New()
 	st.SetEventBus(eventBus)
 	return &Server{
-		shutdown:                  make(chan struct{}),
-		store:                     st,
-		cipher:                    cipher,
-		cfg:                       cfg,
-		logger:                    logger,
-		operationalEvents:         eventBus,
-		now:                       time.Now,
-		startedAt:                 time.Now(),
-		sync:                      syncFn,
-		adminSPA:                  spa,
+		shutdown:                    make(chan struct{}),
+		store:                       st,
+		cipher:                      cipher,
+		cfg:                         cfg,
+		logger:                      logger,
+		operationalEvents:           eventBus,
+		now:                         time.Now,
+		startedAt:                   time.Now(),
+		sync:                        syncFn,
+		adminSPA:                    spa,
 		loginLimiter:                newWindowLimiter(8, 10*time.Minute),
 		loginUserLimiter:            newWindowLimiter(20, 10*time.Minute),
 		loginRequestLimiter:         newWindowLimiter(60, time.Minute),
@@ -366,8 +366,8 @@ func New(st *store.Store, cipher *secure.Cipher, cfg config.Config, logger *slog
 		credentialExportLimiter:     newWindowLimiter(10, 10*time.Minute),
 		credentialExportPageLimiter: newWindowLimiter(300, time.Minute),
 		externalAPILimiter:          newWindowLimiter(300, time.Minute),
-		oauthTokenHash:            oauthTokenHash,
-		oauthTokenConfigured:      oauthTokenConfigured,
+		oauthTokenHash:              oauthTokenHash,
+		oauthTokenConfigured:        oauthTokenConfigured,
 	}, nil
 }
 
@@ -413,9 +413,11 @@ func (s *Server) Router() (*gin.Engine, error) {
 	if err := router.SetTrustedProxies(s.cfg.TrustedProxies); err != nil {
 		return nil, fmt.Errorf("配置受信代理: %w", err)
 	}
+	// Health probes must remain available while the community asset guard is
+	// being repaired; register before the guarded middleware chain.
+	router.GET("/healthz", s.health)
 	router.Use(s.requestContext(), s.securityHeaders(), s.communityMiddleware(), s.recovery(), s.pickupAdmission())
 
-	router.GET("/healthz", s.health)
 	router.GET("/metrics", s.publicRateLimit("metrics"), s.metrics)
 	router.GET("/api/v1/status", s.publicRateLimit("status"), s.publicServiceStatus)
 	for _, path := range []string{"/status", "/status/status.js", "/status/changelog.xml"} {

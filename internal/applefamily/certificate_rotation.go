@@ -207,25 +207,33 @@ func (s *Service) rotateAPSCertificateWithCodePermit(ctx context.Context, accoun
 		return sameSession(readCtx)
 	}
 	// Wait for the old listener's final database write without holding the account lock.
+	s.apsMu.Lock()
+	existingWorker := s.apsWorkers[accountID]
+	wasRunning := existingWorker != nil && existingWorker.ctx.Err() == nil
+	s.apsMu.Unlock()
 	s.stopAPS(accountID, true)
-	if err := s.withAccountLock(ctx, accountID, func() error { return checkSources(ctx) }); err != nil {
-		return err
-	}
 	change := store.APSCertificateRotation{
 		Lease: lease, LoginID: accountAppleLoginID(account), ProxyRevision: proxyRevision(account),
 		PreviousGeneration: previous, PreviousAPSCiphertext: aps.Ciphertext, PreviousNativeCiphertext: native.DeviceCiphertext,
 	}
-	if _, err := s.certificateRotationLease(ctx, accountID, ownerEpoch); err != nil {
-		return err
-	}
-	// A failed response can still follow a successful sidecar mutation.
+	// 仅在真正准备调用 ProvisionAPS 变更远端/Sidecar 凭据后失败且未提交时才标记需恢复；
+	// 凭据尚未发生任何变更前的失败不应误标 recovery_required，并应尽量恢复原有 APS 监听。
 	committed := false
+	credentialsMutated := false
 	defer func() {
 		if rotationErr == nil || committed {
 			return
 		}
 		repairCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
+		if !credentialsMutated {
+			if wasRunning {
+				if _, leaseErr := s.certificateRotationLease(repairCtx, accountID, ownerEpoch); leaseErr == nil {
+					_, _ = s.ConnectAPS(repairCtx, accountID, 0)
+				}
+			}
+			return
+		}
 		markErr := s.withAccountLock(repairCtx, accountID, func() error {
 			if err := sameSession(repairCtx); err != nil {
 				return err
@@ -234,6 +242,13 @@ func (s *Service) rotateAPSCertificateWithCodePermit(ctx context.Context, accoun
 		})
 		rotationErr = errors.Join(ErrAPSCertificateRecoveryRequired, rotationErr, markErr)
 	}()
+	if err := s.withAccountLock(ctx, accountID, func() error { return checkSources(ctx) }); err != nil {
+		return err
+	}
+	if _, err := s.certificateRotationLease(ctx, accountID, ownerEpoch); err != nil {
+		return err
+	}
+	credentialsMutated = true
 	minted, err := selected.ProvisionAPS(ctx, rawID, identity.SerialNumber, applenative.ResolveDeviceHardwareProfile(identity))
 	if err != nil {
 		return err

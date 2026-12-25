@@ -539,11 +539,12 @@ func TestLeaveAndRemove_CNRoutesToICloudCN(t *testing.T) {
 
 func TestLeaveFamily_SucceedsWhenDetailsUnreadableOrStaleAfterConfirmedWrite(t *testing.T) {
 	cases := []struct {
-		name      string
-		afterMode string
+		name          string
+		afterMode     string
+		wantUnconfirm bool
 	}{
-		{name: "unreadable empty body after leave", afterMode: "empty"},
-		{name: "stale cached roster after leave", afterMode: "stale"},
+		{name: "unreadable empty body after leave", afterMode: "empty", wantUnconfirm: false},
+		{name: "stale cached roster after leave returns unconfirmed", afterMode: "stale", wantUnconfirm: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -576,8 +577,14 @@ func TestLeaveFamily_SucceedsWhenDetailsUnreadableOrStaleAfterConfirmedWrite(t *
 				}
 			})
 			snap, err := client.LeaveFamily(context.Background(), memCreds)
+			if tc.wantUnconfirm {
+				if !errors.Is(err, ErrFamilyWriteUnconfirmed) {
+					t.Fatalf("LeaveFamily must return ErrFamilyWriteUnconfirmed when read still reports member, got snap=%+v err=%v", snap, err)
+				}
+				return
+			}
 			if err != nil {
-				t.Fatalf("LeaveFamily should succeed when write returned isMemberOfFamily=false, got err: %v", err)
+				t.Fatalf("LeaveFamily should succeed when post-write getFamilyDetails confirms non-member via empty body, got err: %v", err)
 			}
 			if snap.Member || !snap.EligibilityKnown || !snap.Eligible {
 				t.Fatalf("expected non-member eligible snapshot, got %+v", snap)
@@ -692,26 +699,22 @@ func TestFetchFamily_FetchesStorageAndSubscriptionsConcurrently(t *testing.T) {
 	}
 }
 
-func TestLeaveFamily_ConfirmedWriteSkipsPolling(t *testing.T) {
+func TestLeaveFamily_ConfirmedWriteRequiresReadConfirmation(t *testing.T) {
 	cases := []struct {
-		name           string
-		writeRes       map[string]any
-		wantDetailHits int32
+		name     string
+		writeRes map[string]any
 	}{
 		{
-			name:           "explicit isMemberOfFamily=false skips post-write polling",
-			writeRes:       map[string]any{"isMemberOfFamily": false},
-			wantDetailHits: 1,
+			name:     "explicit isMemberOfFamily=false still requires read confirmation",
+			writeRes: map[string]any{"isMemberOfFamily": false},
 		},
 		{
-			name:           "explicit status=0 skips post-write polling",
-			writeRes:       map[string]any{"status": 0},
-			wantDetailHits: 1,
+			name:     "explicit status=0 still requires read confirmation",
+			writeRes: map[string]any{"status": 0},
 		},
 		{
-			name:           "empty object probes at most once after write",
-			writeRes:       map[string]any{},
-			wantDetailHits: 2,
+			name:     "empty object still requires read confirmation",
+			writeRes: map[string]any{},
 		},
 	}
 	for _, tc := range cases {
@@ -740,15 +743,13 @@ func TestLeaveFamily_ConfirmedWriteSkipsPolling(t *testing.T) {
 					t.Fatalf("unexpected path: %s", r.URL.Path)
 				}
 			})
-			snap, err := client.LeaveFamily(context.Background(), memCreds)
-			if err != nil {
-				t.Fatalf("LeaveFamily failed: %v", err)
+			_, err := client.LeaveFamily(context.Background(), memCreds)
+			if !errors.Is(err, ErrFamilyWriteUnconfirmed) {
+				t.Fatalf("expected ErrFamilyWriteUnconfirmed when read-only roster remains bound, got %v", err)
 			}
-			if snap.Member {
-				t.Fatalf("expected non-member snapshot, got %+v", snap)
-			}
-			if got := detailHits.Load(); got != tc.wantDetailHits {
-				t.Fatalf("expected %d getFamilyDetails calls, got %d", tc.wantDetailHits, got)
+			// Initial readRosterWithDetails (1) + post-write confirmLeftFamily probes (4) = 5.
+			if got := detailHits.Load(); got != 5 {
+				t.Fatalf("expected 5 getFamilyDetails calls (1 pre-check + 4 post-write confirms), got %d", got)
 			}
 		})
 	}

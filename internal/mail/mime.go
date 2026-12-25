@@ -30,6 +30,8 @@ const (
 	defaultMetadataResultBytes    = 128 << 10
 	maxEncodedSubjectBytes        = 16 << 10
 	maxTopLevelHeaderBytes        = 256 << 10
+	maxInnerPartHeaderBytes       = 256 << 10
+	maxTotalInnerPartHeaderBytes  = 1 << 20
 	maxAddressHeaderSourceBytes   = 64 << 10
 	maxFromAddresses              = 8
 	maxToAddresses                = 32
@@ -79,10 +81,45 @@ type mimeBudget struct {
 	body                 bodyBudget
 	partsRemaining       int
 	attachmentsRemaining int
+	partHeaderRemaining  int64
 	textBody             strings.Builder
 	htmlBody             strings.Builder
 	limits               mimeLimits
 	strictDecoding       bool
+}
+
+// multipartHeaderLimitedReader caps bytes read while multipart.Reader.NextPart
+// parses inner MIME headers so a malformed or hostile multi-megabyte header
+// block without a terminating blank line cannot exhaust memory.
+type multipartHeaderLimitedReader struct {
+	r           io.Reader
+	headerMode  bool
+	partRemain  int64
+	totalRemain *int64
+	exceeded    bool
+}
+
+func (l *multipartHeaderLimitedReader) Read(p []byte) (int, error) {
+	if !l.headerMode {
+		return l.r.Read(p)
+	}
+	avail := l.partRemain
+	if l.totalRemain != nil && *l.totalRemain < avail {
+		avail = *l.totalRemain
+	}
+	if avail <= 0 {
+		l.exceeded = true
+		return 0, errMIMEBudgetExhausted
+	}
+	if int64(len(p)) > avail {
+		p = p[:avail]
+	}
+	n, err := l.r.Read(p)
+	l.partRemain -= int64(n)
+	if l.totalRemain != nil {
+		*l.totalRemain -= int64(n)
+	}
+	return n, err
 }
 
 var headerWordDecoder = &mime.WordDecoder{CharsetReader: charset.NewReaderLabel}
@@ -194,6 +231,7 @@ func parseMIMEMessageWithOptions(raw []byte, limits mimeLimits, allowPartial boo
 		body:                 bodyBudget{remaining: limits.maxBodyBytes},
 		partsRemaining:       maxMIMEParts,
 		attachmentsRemaining: max(limits.maxAttachments, 0),
+		partHeaderRemaining:  maxTotalInnerPartHeaderBytes,
 		limits:               limits,
 	}
 	if budget.body.remaining < 0 {
@@ -254,6 +292,7 @@ func parseMIMEMessageReader(reader io.Reader, rawSize int64, limits mimeLimits) 
 		body:                 bodyBudget{remaining: limits.maxBodyBytes},
 		partsRemaining:       maxMIMEParts,
 		attachmentsRemaining: max(limits.maxAttachments, 0),
+		partHeaderRemaining:  maxTotalInnerPartHeaderBytes,
 		limits:               limits,
 		strictDecoding:       true,
 	}
@@ -352,9 +391,20 @@ func walkMIME(header textproto.MIMEHeader, body io.Reader, parsed *parsedMessage
 		if boundary == "" {
 			return fmt.Errorf("multipart content type has no boundary")
 		}
-		reader := multipart.NewReader(decoded, boundary)
+		limited := &multipartHeaderLimitedReader{
+			r:           decoded,
+			totalRemain: &budget.partHeaderRemaining,
+		}
+		reader := multipart.NewReader(limited, boundary)
 		for {
+			limited.headerMode = true
+			limited.partRemain = maxInnerPartHeaderBytes
 			part, err := reader.NextPart()
+			limited.headerMode = false
+			if limited.exceeded {
+				parsed.bodyTruncated = true
+				return errMIMEBudgetExhausted
+			}
 			if err == io.EOF {
 				return nil
 			}

@@ -50,6 +50,9 @@ func (s *Store) upsertAppleSession(ctx context.Context, v domain.AppleWebSession
 	if domain.NormalizeEmail(appleID) != identity.LoginID() {
 		return domain.AppleWebSession{}, ErrNativeAccountChanged
 	}
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, v.Ciphertext); err != nil {
+		return domain.AppleWebSession{}, err
+	}
 	now := s.now()
 	q := fmt.Sprintf(`INSERT INTO %s(
 		account_id, session_ciphertext, apple_id, region, authenticated,

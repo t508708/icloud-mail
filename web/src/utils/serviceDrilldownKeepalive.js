@@ -162,9 +162,18 @@ function derivePendingFromAccounts(accounts, pendingCount, nowMs) {
     return explicitIssues;
   }
   const combined = [...explicitIssues];
-  for (const candidate of unverifiedCandidates) {
+  const remainingNeeded = Math.max(0, pendingCount - explicitIssues.length);
+  const sampledCandidates = unverifiedCandidates.slice(0, remainingNeeded);
+  const isSampled = unverifiedCandidates.length > remainingNeeded;
+  for (const candidate of sampledCandidates) {
     const normalized = normalizePendingEntry({ ...candidate, reason: "unverified_legacy_backend" }, nowMs);
-    if (normalized) combined.push(normalized);
+    if (normalized) {
+      if (isSampled) {
+        normalized.sampled = true;
+        normalized.statusLabel = tt("待确认（抽样）", "Unverified (Sampled)");
+      }
+      combined.push(normalized);
+    }
   }
   return combined;
 }
@@ -177,14 +186,19 @@ export function extractPendingKeepaliveAccounts({ selfCheck = null, accounts = [
   );
   const hasAuthoritativeList = Array.isArray(selfCheck?.web_keepalive_pending_accounts);
   if (hasAuthoritativeList) {
-    return selfCheck.web_keepalive_pending_accounts
-      .filter((item) => {
-        if (!item || item.enabled === false || item.enabled === 0) return false;
-        const id = item?.account_id ?? item?.accountId ?? item?.id;
-        return id != null && !disabledIds.has(String(id));
-      })
-      .map((item) => normalizePendingEntry(item, nowMs))
-      .filter(Boolean);
+    const seenIds = new Set();
+    const result = [];
+    for (const item of selfCheck.web_keepalive_pending_accounts) {
+      if (!item || item.enabled === false || item.enabled === 0) continue;
+      const id = item?.account_id ?? item?.accountId ?? item?.id;
+      if (id == null) continue;
+      const key = String(id);
+      if (disabledIds.has(key) || seenIds.has(key)) continue;
+      seenIds.add(key);
+      const normalized = normalizePendingEntry(item, nowMs);
+      if (normalized) result.push(normalized);
+    }
+    return result;
   }
   const total = toNonNegInt(selfCheck?.web_keepalive_total_count);
   const active = toNonNegInt(selfCheck?.web_keepalive_active_count);
@@ -195,6 +209,17 @@ export function extractPendingKeepaliveAccounts({ selfCheck = null, accounts = [
   return [];
 }
 
+const KNOWN_ACTIVE_KEEPALIVE_STATUSES = new Set([
+  "active",
+  "enabled",
+  "healthy",
+  "ok",
+  "running",
+  "ready",
+  "renewed",
+  "succeeded",
+]);
+
 export function buildWebKeepaliveDrilldown({
   selfCheck = null,
   selfCheckState = "ok",
@@ -203,6 +228,7 @@ export function buildWebKeepaliveDrilldown({
 } = {}) {
   const total = toNonNegInt(selfCheck?.web_keepalive_total_count);
   const active = toNonNegInt(selfCheck?.web_keepalive_active_count);
+  const countMismatch = active > total;
   const pendingCount = Math.max(0, total - active);
   const pendingList = extractPendingKeepaliveAccounts({ selfCheck, accounts, nowMs });
   const pendingById = new Map(pendingList.map((item) => [String(item.id), item]));
@@ -210,7 +236,9 @@ export function buildWebKeepaliveDrilldown({
   const allRows = [];
   const seen = new Set();
   for (const item of pendingList) {
-    seen.add(String(item.id));
+    const key = String(item.id);
+    if (seen.has(key)) continue;
+    seen.add(key);
     allRows.push(item);
   }
   for (const acc of Array.isArray(accounts) ? accounts : []) {
@@ -219,17 +247,24 @@ export function buildWebKeepaliveDrilldown({
     if (seen.has(key)) continue;
     seen.add(key);
     const wk = acc.web_keepalive || acc.webKeepalive || null;
+    const wkStatus = String(wk?.web_keepalive_status ?? wk?.status ?? "").trim().toLowerCase();
+    const webConnected = acc.apple_web_connected ?? acc.appleWebConnected;
     const lastTs = wk?.last_keepalive_at ?? wk?.last_validated_at ?? null;
+    const hasConfirmedActive =
+      webConnected !== false &&
+      (KNOWN_ACTIVE_KEEPALIVE_STATUSES.has(wkStatus) || (Boolean(lastTs) && (!wkStatus || wkStatus === "active")));
     allRows.push({
       id: acc.id,
       name: humanizeCockpitText(acc.name, tt("未命名主号", "Unnamed Account")),
       email: String(acc.email || `#${acc.id}`).trim(),
       roleLabel: tt("网页保活", "Web Keepalive"),
-      severity: "ok",
-      statusLabel: tt("保活活跃", "Active"),
+      severity: hasConfirmedActive ? "ok" : "info",
+      statusLabel: hasConfirmedActive ? tt("保活活跃", "Active") : tt("状态未知", "Status Unknown"),
       isProblem: false,
       requiresManualAction: false,
-      reasonSummary: tt("网页自动保活在活跃窗口内正常运行。", "Web keepalive is active and within its validation window."),
+      reasonSummary: hasConfirmedActive
+        ? tt("网页自动保活在活跃窗口内正常运行。", "Web keepalive is active and within its validation window.")
+        : tt("缺少该账号的网页会话保活证据，请进入账号「网页连接」核验。", "No web keepalive evidence for this account; verify in Web Connection."),
       timestampRaw: lastTs,
       timestampKind: tt("上次保活验证", "Last validated"),
       durationText: lastTs ? formatElapsedDuration(lastTs, nowMs) : "",
@@ -241,40 +276,59 @@ export function buildWebKeepaliveDrilldown({
   }
 
   const hasUnverifiedLegacy = pendingList.some((item) => item.reasonCode === "unverified_legacy_backend");
+  const hasSampledRows = pendingList.some((item) => item.sampled);
   const effectivePendingCount = hasUnverifiedLegacy ? pendingCount : Math.max(pendingCount, pendingById.size);
-  const severity = selfCheckState === "unavailable" ? "warn" : effectivePendingCount > 0 ? "warn" : "ok";
+  const severity =
+    selfCheckState === "unavailable" || countMismatch || effectivePendingCount > 0 ? "warn" : "ok";
 
   return {
     mode: "web_keepalive",
     capabilityKey: "icloud_web",
+    countMismatch,
     title: tt("网页自动保活状态明细", "Web Auto-Keepalive Details"),
     subtitle: tt("查看每个启用账号的网页会话保活状态与待刷新原因", "Inspect per-account web keepalive freshness and pending reasons"),
     severity,
     statusLabel:
-      total === 0
-        ? tt("未启用网页保活", "Keepalive Off")
-        : effectivePendingCount > 0
-          ? tt(`${active}/${total} 活跃 · ${effectivePendingCount} 待刷新`, `${active}/${total} active · ${effectivePendingCount} pending`)
-          : tt(`${active}/${total} 全部活跃`, `${active}/${total} Active`),
+      countMismatch
+        ? tt(`计数异常（${active}/${total}）`, `Count Mismatch (${active}/${total})`)
+        : total === 0
+          ? tt("未启用网页保活", "Keepalive Off")
+          : effectivePendingCount > 0
+            ? tt(`${active}/${total} 活跃 · ${effectivePendingCount} 待刷新`, `${active}/${total} active · ${effectivePendingCount} pending`)
+            : tt(`${active}/${total} 全部活跃`, `${active}/${total} Active`),
     diagnosisTone: severity,
     diagnosisTitle:
-      hasUnverifiedLegacy
-        ? tt(`发现 ${effectivePendingCount} 个账号的网页自动保活待刷新（当前接口缺逐账号明细，请核对下方账号）`, `${effectivePendingCount} Account(s) Pending Keepalive (Per-Account Details Unavailable; Verify Below)`)
-        : effectivePendingCount > 0
-          ? tt(`发现 ${effectivePendingCount} 个账号的网页自动保活待刷新`, `${effectivePendingCount} Account(s) Pending Web Keepalive Refresh`)
-          : tt("所有启用账号的网页自动保活均处于活跃状态", "All Enabled Accounts Have Active Web Keepalive"),
-    diagnosisBody:
-      hasUnverifiedLegacy
-        ? tt(
-            "汇总指标显示存在待刷新账号，但当前后端未返回逐账号保活明细；为避免误报正常，下方未确认账号均标为「待确认」并保留直达入口。",
-            "Summary indicates pending refreshes, but per-account details were not provided; unverified accounts are marked pending verification with direct links below.",
-          )
-        : effectivePendingCount > 0
+      countMismatch
+        ? tt(`网页保活统计计数矛盾（活跃 ${active} 大于纳入总数 ${total}），请核验自检快照`, `Web keepalive counts inconsistent (active ${active} > total ${total})`)
+        : hasUnverifiedLegacy
           ? tt(
-              "网页自动保活仅维护后台网页会话活跃度，不阻塞核心收信。下方列出待刷新的具体账号及原因，可等待系统定时续期或直接进入对应账号分区处理。",
-              "Web keepalive maintains background web sessions without blocking mail sync. Inspect pending accounts below or open their Web Connection section.",
+              hasSampledRows
+                ? `发现 ${effectivePendingCount} 个账号的网页自动保活待刷新（已按待刷新数抽样列出，请核对）`
+                : `发现 ${effectivePendingCount} 个账号的网页自动保活待刷新（当前接口缺逐账号明细，请核对下方账号）`,
+              hasSampledRows
+                ? `${effectivePendingCount} Account(s) Pending Keepalive (Sampled Preview; Verify Below)`
+                : `${effectivePendingCount} Account(s) Pending Keepalive (Per-Account Details Unavailable; Verify Below)`,
             )
-          : tt("所有启用账号均已在近期通过网页会话保活验证。", "All enabled accounts passed recent web keepalive validation."),
+          : effectivePendingCount > 0
+            ? tt(`发现 ${effectivePendingCount} 个账号的网页自动保活待刷新`, `${effectivePendingCount} Account(s) Pending Web Keepalive Refresh`)
+            : tt("所有启用账号的网页自动保活均处于活跃状态", "All Enabled Accounts Have Active Web Keepalive"),
+    diagnosisBody:
+      countMismatch
+        ? tt(
+            "后端返回的活跃保活数大于纳入保活总数，可能由并发刷新或缓存快照不一致导致，请手动刷新自检确认真实状态。",
+            "Reported active keepalive count exceeds total monitored accounts. Refresh self-check to reconcile.",
+          )
+        : hasUnverifiedLegacy
+          ? tt(
+              "汇总指标显示存在待刷新账号，但当前后端未返回逐账号保活明细；下方已按待刷新数对齐展示抽样待核对账号并提供直达入口。",
+              "Summary indicates pending refreshes without per-account details; sampled unverified rows aligned to pendingCount are listed below.",
+            )
+          : effectivePendingCount > 0
+            ? tt(
+                "网页自动保活仅维护后台网页会话活跃度，不阻塞核心收信。下方列出待刷新的具体账号及原因，可等待系统定时续期或直接进入对应账号分区处理。",
+                "Web keepalive maintains background web sessions without blocking mail sync. Inspect pending accounts below or open their Web Connection section.",
+              )
+            : tt("所有启用账号均已在近期通过网页会话保活验证。", "All enabled accounts passed recent web keepalive validation."),
     summaryStats: [
       { label: tt("纳入保活", "Monitored"), value: total, tone: "info" },
       { label: tt("当前活跃", "Active"), value: active, tone: "ok" },

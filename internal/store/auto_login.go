@@ -116,6 +116,9 @@ func (s *Store) saveAccountAutoLoginConfigTx(ctx context.Context, tx *sql.Tx, ac
 		}
 		config.CredentialsCiphertext = upgradedCT
 	}
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, config.CredentialsCiphertext); err != nil {
+		return err
+	}
 	now := timestamp(s.now())
 	if currentRevision == 0 {
 		_, err = s.txExecContext(ctx, tx, `INSERT INTO account_auto_login_configs

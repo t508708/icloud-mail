@@ -434,7 +434,7 @@ func (s *Service) startNativeLoginWithID(ctx context.Context, accountID, adminID
 			if err := s.withNativeAuthSource(callCtx, ch, func() error { return nil }); err != nil {
 				return nil, err
 			}
-			preserveRemotePersona := ch.deviceProvider == "remote_v3" || identity.AdiPBB64 != ""
+			preserveRemotePersona := ch.deviceProvider != "sidecar_adi" && (ch.deviceProvider == "remote_v3" || identity.AdiPBB64 != "")
 			// 仅消费一次 ensureDevice 铸造的初始新鲜头并立即销毁，绝不跨请求缓存或复用任何 X-Apple-I-MD OTP。
 			headerMu.Lock()
 			var initial map[string]string

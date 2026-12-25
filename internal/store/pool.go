@@ -239,12 +239,23 @@ func (s *Store) CreatePoolClientWithRules(ctx context.Context, project, senderFi
 		SubjectFilter: subjectFilter,
 		CreatedAt:     s.now().UTC(),
 	}
-	_, err = s.execContext(ctx, `INSERT INTO pool_clients(id,project,token_hash,token_ciphertext,enabled,sender_filter,subject_filter,created_at) VALUES(?,?,?, ?,TRUE,?,?,?)`,
+	tx, err := s.poolTx(ctx)
+	if err != nil {
+		return PoolClient{}, "", err
+	}
+	defer tx.Rollback()
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, tokenCiphertext); err != nil {
+		return PoolClient{}, "", err
+	}
+	_, err = s.txExecContext(ctx, tx, `INSERT INTO pool_clients(id,project,token_hash,token_ciphertext,enabled,sender_filter,subject_filter,created_at) VALUES(?,?,?, ?,TRUE,?,?,?)`,
 		id, project, poolTokenHash(token), tokenCiphertext, senderFilter, subjectFilter, timestamp(client.CreatedAt))
 	if isUniqueConstraintError(err) {
 		return PoolClient{}, "", ErrPoolConflict
 	}
-	return client, token, err
+	if err != nil {
+		return client, token, err
+	}
+	return client, token, tx.Commit()
 }
 
 func (s *Store) ListPoolClients(ctx context.Context) ([]PoolClient, error) {
@@ -304,6 +315,9 @@ func (s *Store) UpdatePoolClientWithRules(ctx context.Context, id string, enable
 		return "", err
 	}
 	defer tx.Rollback()
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, tokenCiphertext); err != nil {
+		return "", err
+	}
 	var curSender, curSubject string
 	if err := s.txQueryRowContext(ctx, tx, `SELECT sender_filter, subject_filter FROM pool_clients WHERE id = ? AND deleted_at=0 FOR UPDATE`, id).Scan(&curSender, &curSubject); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -779,8 +793,8 @@ func (s *Store) ListPoolMembers(ctx context.Context, state, search string, limit
 	where := ` FROM pool_members m JOIN aliases al ON al.id=m.alias_id JOIN accounts a ON a.id=al.account_id
 	 LEFT JOIN mail_groups g ON g.id=al.group_id
 	 WHERE (m.state<>'available' OR (` + poolClaimableAliasSQL + `))
-	 AND (?='' OR m.state=?) AND LOWER(al.address) LIKE ?`
-	args := []any{state, state, "%" + strings.ToLower(search) + "%"}
+	 AND (?='' OR m.state=?) AND LOWER(al.address) LIKE ? ESCAPE '!'`
+	args := []any{state, state, "%" + escapeLikePattern(strings.ToLower(sanitizePostgresText(search))) + "%"}
 	if err := s.queryRowContext(ctx, `SELECT COUNT(*)`+where, args...).Scan(&page.Total); err != nil {
 		return page, err
 	}

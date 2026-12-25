@@ -339,6 +339,17 @@ func (s *Service) prepareLogin(ctx context.Context, config domain.AccountAutoLog
 	}
 	appleCtx, err := s.strictAutoLoginProxy(ctx, account)
 	if err != nil {
+		if !manual {
+			failedAttempt := &automaticLoginAttempt{
+				config:        current,
+				account:       account,
+				channel:       channel,
+				started:       now,
+				state:         state,
+				previousState: previousState,
+			}
+			s.finishAutomaticLogin(ctx, failedAttempt, err, nil)
+		}
 		return nil, err
 	}
 	account.Proxy = cloneAccountProxy(account.Proxy)
@@ -581,6 +592,54 @@ func (s *Service) startAutomaticLogin(ctx context.Context, attempt *automaticLog
 		if !ok {
 			return wrapError(CodeUpstreamError, ErrUpstream, nil)
 		}
+		// 优先尝试免密刷新本地根会话，避免短生命周期 caw-at 到期或瞬时网络中断触发全量 SRP+2FA 风暴。
+		if refresher, ok := s.client.(interface {
+			RefreshAccountSession(context.Context, apple.AccountSession) (apple.AccountSession, error)
+		}); ok {
+			if existing, readErr := s.readAccountManagementSession(ctx, attempt.account.ID); readErr == nil && existing != nil &&
+				!existing.RefreshRejected && strings.TrimSpace(existing.SCNT) != "" && strings.TrimSpace(existing.APIKey) != "" &&
+				sameEmail(existing.AppleID, attempt.appleID) {
+				actual, regionErr := normalizeRegion(existing.Region)
+				if regionErr == nil && (region == "" || actual == region) {
+					attempt.remoteStarted = true
+					refreshed, refreshErr := refresher.RefreshAccountSession(attempt.appleCtx, *existing)
+					if refreshErr == nil && sameEmail(refreshed.AppleID, attempt.appleID) &&
+						strings.TrimSpace(refreshed.APIKey) != "" && !refreshed.AuthenticatedAt.IsZero() {
+						attempt.managed = refreshed
+						attempt.verify = false
+						return s.publishAutomaticLogin(ctx, attempt)
+					}
+					if refreshErr != nil {
+						if errors.Is(ctx.Err(), context.Canceled) || errors.Is(refreshErr, context.Canceled) {
+							return refreshErr
+						}
+						rejected := explicitWebFailure(refreshErr, apple.ErrInvalidSession) || errors.Is(refreshErr, ErrLoginRequired)
+						failed := *existing
+						if refreshed.UpdatedAt.After(existing.UpdatedAt) {
+							failed = refreshed
+						}
+						failed.RefreshFailures = min(failed.RefreshFailures+1, 6)
+						delay := min(time.Minute*time.Duration(1<<failed.RefreshFailures), 30*time.Minute)
+						failed.RefreshAfter = s.now().Add(max(delay, apple.RetryDelay(refreshErr)))
+						failed.RefreshRejected = rejected
+						failed.UpdatedAt = s.now()
+						persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+						persistErr := s.persistAccountManagementSession(persistCtx, attempt.account.ID, identityOf(attempt.account), failed)
+						cancelPersist()
+						if !rejected {
+							return mapAppleError(refreshErr, false)
+						}
+						// 即将降级走完整 SRP+2FA；上面刚由本 attempt 落盘了 RefreshRejected 检查点，
+						// 同步刷新 attempt.stamp，避免稍后 publishAutomaticLogin 误判为 AUTO_LOGIN_SUPERSEDED。
+						if persistErr == nil {
+							if refreshedStamp, stampErr := s.automaticSessionStamp(ctx, attempt.account.ID, attempt.channel); stampErr == nil {
+								attempt.stamp = refreshedStamp
+							}
+						}
+					}
+				}
+			}
+		}
 		previous, _ := s.readAccountManagementSessionForSignIn(ctx, attempt.account.ID, attempt.appleID)
 		if previous != nil {
 			actual, regionErr := normalizeRegion(previous.Region)
@@ -661,16 +720,7 @@ func (s *Service) startAutomaticLogin(ctx context.Context, attempt *automaticLog
 		}
 		attempt.remoteStarted = true
 		attempt.web, attempt.verify, err = s.client.SignIn(attempt.appleCtx, attempt.appleID, attempt.credentials.Password, region, previous)
-		if errors.Is(err, apple.ErrTermsRequired) && attempt.web.SessionToken != "" {
-			if setupClient, ok := s.client.(ICloudMailSetupClient); ok && setupClient != nil {
-				if accepted, acceptErr := setupClient.AcceptICloudTerms(attempt.appleCtx, attempt.web, ""); acceptErr == nil && accepted.SessionToken != "" {
-					attempt.web = accepted
-					err = nil
-				} else if acceptErr != nil {
-					err = acceptErr
-				}
-			}
-		}
+		// 后台自动登录严禁静默代签 Apple 新条款，遇到条款变更原样透传给人工处理（needs_action）。
 		if err != nil {
 			_ = s.preserveFailedWebTrust(ctx, attempt.account.ID, identityOf(attempt.account), attempt.appleID, region, attempt.web)
 		}
@@ -717,16 +767,7 @@ func (s *Service) verifyAutomaticLogin(ctx context.Context, attempt *automaticLo
 			attempt.web.WebVerification = deviceVerification(attempt.web.WebVerification)
 		}
 		attempt.web, err = s.client.VerifyCode(attempt.appleCtx, attempt.web, code)
-		if errors.Is(err, apple.ErrTermsRequired) && attempt.web.SessionToken != "" {
-			if setupClient, ok := s.client.(ICloudMailSetupClient); ok && setupClient != nil {
-				if accepted, acceptErr := setupClient.AcceptICloudTerms(attempt.appleCtx, attempt.web, ""); acceptErr == nil && accepted.SessionToken != "" {
-					attempt.web = accepted
-					err = nil
-				} else if acceptErr != nil {
-					err = acceptErr
-				}
-			}
-		}
+		// 后台自动登录严禁静默代签 Apple 新条款，遇到条款变更原样透传给人工处理（needs_action）。
 		if err != nil {
 			_ = s.preserveFailedWebTrust(ctx, attempt.account.ID, identityOf(attempt.account), attempt.appleID, apple.Region(attempt.config.Region), attempt.web)
 		}
@@ -820,12 +861,93 @@ func (s *Service) finishAutomaticLogin(ctx context.Context, attempt *automaticLo
 	if ctx.Err() != nil {
 		return // The reserved retry deadline remains durable after interruption.
 	}
+	repo := s.repo.(automaticLoginRepository)
 	state := attempt.state
+	saveGuarded := func(nextState domain.AccountAutoLoginState, updateSibling bool) error {
+		return s.WithAutoLoginSettingsLock(ctx, attempt.account.ID, func() error {
+			currentCfg, cfgErr := repo.GetAccountAutoLoginConfig(ctx, attempt.account.ID)
+			if cfgErr != nil {
+				return cfgErr
+			}
+			if !currentCfg.Enabled || currentCfg.Revision != attempt.config.Revision {
+				return nil
+			}
+			currentState, curErr := repo.GetAccountAutoLoginState(ctx, attempt.account.ID, attempt.channel)
+			if curErr != nil && !errors.Is(curErr, store.ErrNotFound) {
+				return curErr
+			}
+			if curErr == nil {
+				if currentState.ConfigRevision > nextState.ConfigRevision {
+					return nil
+				}
+				if currentState.ConfigRevision == nextState.ConfigRevision {
+					// 已有更新一轮 attempt 启动，禁止陈旧回调覆盖。
+					if !attempt.started.IsZero() && currentState.LastAttemptAt != nil && currentState.LastAttemptAt.After(attempt.started) {
+						return nil
+					}
+					// 当前通道已由更新的成功登录建立会话，禁止陈旧失败回写破坏。
+					if result != nil && currentState.Status == "authenticated" && currentState.LastSuccessAt != nil &&
+						(attempt.started.IsZero() || !currentState.LastSuccessAt.Before(attempt.started)) {
+						return nil
+					}
+					if result == nil && currentState.Status == "authenticated" && currentState.LastSuccessAt != nil &&
+						nextState.LastSuccessAt != nil && currentState.LastSuccessAt.After(*nextState.LastSuccessAt) {
+						return nil
+					}
+					// 保留锁期间到达的更新 demand，避免吞掉新触发的重连请求。
+					if currentState.DemandedAt != nil {
+						if result != nil {
+							if nextState.DemandedAt == nil || currentState.DemandedAt.After(*nextState.DemandedAt) {
+								ts := *currentState.DemandedAt
+								nextState.DemandedAt = &ts
+							}
+						} else if nextState.LastSuccessAt != nil && currentState.DemandedAt.After(*nextState.LastSuccessAt) {
+							ts := *currentState.DemandedAt
+							nextState.DemandedAt = &ts
+						}
+					}
+				}
+			}
+			if err := repo.SaveAccountAutoLoginState(ctx, nextState); err != nil {
+				return err
+			}
+			if !updateSibling {
+				return nil
+			}
+			if nextState.LastErrorCode == apple.ErrSecurityQuestionsPaused.Error() ||
+				nextState.LastErrorCode == applenative.ErrGSALoginReview.Error() {
+				sibling := domain.AutoLoginChannelICloudWeb
+				if attempt.channel == domain.AutoLoginChannelICloudWeb {
+					sibling = domain.AutoLoginChannelAppleAccount
+				}
+				siblingState, sibErr := repo.GetAccountAutoLoginState(ctx, attempt.account.ID, sibling)
+				if errors.Is(sibErr, store.ErrNotFound) {
+					siblingState = domain.AccountAutoLoginState{
+						AccountID:      attempt.account.ID,
+						Channel:        sibling,
+						ConfigRevision: attempt.config.Revision,
+						Status:         "needs_action",
+						Failures:       1,
+						LastErrorCode:  nextState.LastErrorCode,
+					}
+					_ = repo.SaveAccountAutoLoginState(ctx, siblingState)
+				} else if sibErr == nil && siblingState.ConfigRevision == attempt.config.Revision &&
+					siblingState.Status != "logging_in" && siblingState.Status != "waiting_code" &&
+					!(siblingState.Status == "needs_action" && siblingState.LastErrorCode == CodeAccountLocked) {
+					siblingState.Status = "needs_action"
+					siblingState.LastErrorCode = nextState.LastErrorCode
+					siblingState.NextAttemptAt = nil
+					_ = repo.SaveAccountAutoLoginState(ctx, siblingState)
+				}
+			}
+			return nil
+		})
+	}
 	if !attempt.remoteStarted && Code(result) == codeAutoLoginNoProvider {
 		state = attempt.previousState
 		state.AccountID, state.Channel, state.ConfigRevision = attempt.account.ID, attempt.channel, attempt.config.Revision
 		state.Status, state.LastErrorCode, state.NextAttemptAt = "needs_action", codeAutoLoginNoProvider, nil
-		_ = s.repo.(automaticLoginRepository).SaveAccountAutoLoginState(ctx, state)
+		_ = saveGuarded(state, false)
 		return
 	}
 	if result == nil {
@@ -847,6 +969,9 @@ func (s *Service) finishAutomaticLogin(ctx context.Context, attempt *automaticLo
 			case "account_repair":
 				state.LastErrorCode = "APPLE_ACCOUNT_REPAIR_REQUIRED"
 			}
+		}
+		if errors.Is(result, apple.ErrTermsRequired) {
+			state.LastErrorCode = "APPLE_ACCOUNT_TERMS_UPDATE_REQUIRED"
 		}
 		if state.LastErrorCode == "" {
 			state.LastErrorCode = CodeUpstreamError
@@ -880,6 +1005,7 @@ func (s *Service) finishAutomaticLogin(ctx context.Context, attempt *automaticLo
 			state.NextAttemptAt = nil
 		}
 		if errors.Is(result, ErrCredentialsInvalid) || errors.Is(result, ErrAccountActionRequired) || errors.Is(result, ErrAccountMismatch) ||
+			errors.Is(result, apple.ErrTermsRequired) ||
 			(state.Failures >= 8 && errors.Is(result, ErrVerificationInvalid)) {
 			state.Status, state.NextAttemptAt = "needs_action", nil
 		}
@@ -902,35 +1028,8 @@ func (s *Service) finishAutomaticLogin(ctx context.Context, attempt *automaticLo
 			}
 		}
 	}
-	if err := s.repo.(automaticLoginRepository).SaveAccountAutoLoginState(ctx, state); err != nil {
+	if err := saveGuarded(state, true); err != nil {
 		return
-	}
-	if state.LastErrorCode == apple.ErrSecurityQuestionsPaused.Error() ||
-		state.LastErrorCode == applenative.ErrGSALoginReview.Error() {
-		sibling := domain.AutoLoginChannelICloudWeb
-		if attempt.channel == domain.AutoLoginChannelICloudWeb {
-			sibling = domain.AutoLoginChannelAppleAccount
-		}
-		repo := s.repo.(automaticLoginRepository)
-		siblingState, sibErr := repo.GetAccountAutoLoginState(ctx, attempt.account.ID, sibling)
-		if errors.Is(sibErr, store.ErrNotFound) {
-			siblingState = domain.AccountAutoLoginState{
-				AccountID:      attempt.account.ID,
-				Channel:        sibling,
-				ConfigRevision: attempt.config.Revision,
-				Status:         "needs_action",
-				Failures:       1,
-				LastErrorCode:  state.LastErrorCode,
-			}
-			_ = repo.SaveAccountAutoLoginState(ctx, siblingState)
-		} else if sibErr == nil && siblingState.ConfigRevision == attempt.config.Revision &&
-			siblingState.Status != "logging_in" && siblingState.Status != "waiting_code" &&
-			!(siblingState.Status == "needs_action" && siblingState.LastErrorCode == CodeAccountLocked) {
-			siblingState.Status = "needs_action"
-			siblingState.LastErrorCode = state.LastErrorCode
-			siblingState.NextAttemptAt = nil
-			_ = repo.SaveAccountAutoLoginState(ctx, siblingState)
-		}
 	}
 	if logger != nil {
 		message := "Apple 通道自动重新登录暂未完成"

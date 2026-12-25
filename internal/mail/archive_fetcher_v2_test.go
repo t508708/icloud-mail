@@ -11,6 +11,7 @@ import (
 	"errors"
 	"math/big"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -64,7 +65,19 @@ func TestArchiveSequenceLowerBoundAfterAppend(t *testing.T) {
 	}
 }
 
+func allowLoopbackForTest(t *testing.T) {
+	t.Helper()
+	prev := netproxy.DefaultPolicy()
+	allowed := prev
+	allowed.Allow = append(append([]netip.Prefix(nil), prev.Allow...), netip.MustParsePrefix("127.0.0.1/32"))
+	netproxy.SetDefaultPolicy(allowed)
+	t.Cleanup(func() {
+		netproxy.SetDefaultPolicy(prev)
+	})
+}
+
 func TestArchiveTLSHandshakeTimeout(t *testing.T) {
+	allowLoopbackForTest(t)
 	t.Setenv(netproxy.EnvAppleTLSProfile, string(netproxy.AppleTLSProfileSafari))
 	for _, tc := range []struct {
 		host   string
@@ -95,6 +108,7 @@ func TestArchiveTLSHandshakeTimeout(t *testing.T) {
 }
 
 func TestDialArchiveIMAP_UsesUTLSForAppleHostsOnly(t *testing.T) {
+	allowLoopbackForTest(t)
 	t.Setenv(netproxy.EnvAppleTLSProfile, string(netproxy.AppleTLSProfileSafari))
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

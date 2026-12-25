@@ -42,20 +42,45 @@ const RAW_ENTRY_TEXT = new WeakMap();
 const SENSITIVE_QUERY_KEYS = new Set([
   "token",
   "share_token",
+  "access_token",
+  "refresh_token",
+  "id_token",
   "api_key",
   "apikey",
+  "x-api-key",
   "password",
+  "passwd",
+  "pwd",
   "secret",
+  "client_secret",
   "csrf",
+  "csrf_token",
+  "x-csrf-token",
+  "auth",
+  "authorization",
+  "code",
+  "otp",
+  "session",
+  "session_id",
+  "cookie",
 ]);
+
+function isSensitiveParamKey(key) {
+  const normalized = String(key ?? "").trim().toLowerCase();
+  if (!normalized) return false;
+  return (
+    SENSITIVE_QUERY_KEYS.has(normalized) ||
+    /(?:token|secret|password|passwd|pwd|cookie|session|api[_-]?key|csrf|auth|otp)/i.test(normalized)
+  );
+}
 
 function normalizeToken(value) {
   return String(value ?? "").trim().toLowerCase();
 }
 
 export function canAccessPaletteEntry(entry, canFn) {
-  if (typeof canFn !== "function") return true;
   const required = Array.isArray(entry?.permissions) ? entry.permissions : [];
+  if (typeof canFn !== "function") return required.length === 0;
   if (required.length === 0) return Boolean(canFn(""));
   return entry?.anyPermission
     ? required.some((perm) => Boolean(canFn(perm)))
@@ -364,20 +389,60 @@ export function detectTraceTargets(rawQuery, canFn) {
 }
 
 function sanitizeRouteTarget(to) {
-  if (!to || typeof to !== "object") return { path: "/cockpit" };
+  const source = typeof to === "string" ? { path: to } : to;
+  if (!source || typeof source !== "object") return { path: "/cockpit" };
   const clean = {};
-  if (typeof to.path === "string" && to.path.trim()) clean.path = to.path.trim();
-  else if (typeof to.name === "string" && to.name.trim()) clean.name = to.name.trim();
-  else clean.path = "/cockpit";
-  if (to.params && typeof to.params === "object") clean.params = { ...to.params };
-  if (to.query && typeof to.query === "object") {
-    const safeQuery = {};
-    for (const [key, value] of Object.entries(to.query)) {
-      if (SENSITIVE_QUERY_KEYS.has(String(key).toLowerCase())) continue;
-      if (value !== undefined && value !== null && String(value) !== "") safeQuery[key] = String(value);
+  const mergedQuery = {};
+  if (typeof source.path === "string" && source.path.trim()) {
+    const rawPath = source.path.trim();
+    if (
+      rawPath.startsWith("/") &&
+      !rawPath.startsWith("//") &&
+      !rawPath.includes("\\")
+    ) {
+      try {
+        const parsed = new URL(rawPath, "https://local.invalid");
+        if (parsed.origin === "https://local.invalid") {
+          clean.path = parsed.pathname || "/cockpit";
+          for (const [key, value] of parsed.searchParams.entries()) {
+            if (isSensitiveParamKey(key)) continue;
+            if (value !== "") mergedQuery[key] = value;
+          }
+        } else {
+          clean.path = "/cockpit";
+        }
+      } catch {
+        clean.path = "/cockpit";
+      }
+    } else {
+      clean.path = "/cockpit";
     }
-    if (Object.keys(safeQuery).length > 0) clean.query = safeQuery;
+  } else if (typeof source.name === "string" && source.name.trim()) {
+    clean.name = source.name.trim();
+  } else {
+    clean.path = "/cockpit";
   }
+
+  if (source.params && typeof source.params === "object") {
+    const safeParams = {};
+    for (const [key, value] of Object.entries(source.params)) {
+      if (isSensitiveParamKey(key)) continue;
+      if (value !== undefined && value !== null && String(value) !== "") {
+        safeParams[key] = String(value);
+      }
+    }
+    if (Object.keys(safeParams).length > 0) clean.params = safeParams;
+  }
+
+  if (source.query && typeof source.query === "object") {
+    for (const [key, value] of Object.entries(source.query)) {
+      if (isSensitiveParamKey(key)) continue;
+      if (value !== undefined && value !== null && String(value) !== "") {
+        mergedQuery[key] = String(value);
+      }
+    }
+  }
+  if (Object.keys(mergedQuery).length > 0) clean.query = mergedQuery;
   return clean;
 }
 
@@ -474,7 +539,7 @@ export function resolvePaletteRouteRequirement(to) {
   const target = typeof to === "string" ? { path: to } : (to || {});
   const [cleanPathPart, inlineQuery = ""] = String(target.path || "").trim().split(/[?#]/, 2);
   const inlineParams = inlineQuery ? Object.fromEntries(new URLSearchParams(inlineQuery)) : {};
-  const query = { ...inlineParams, ...(target.query && typeof target.query === "object" ? to.query : {}) };
+  const query = { ...inlineParams, ...(target.query && typeof target.query === "object" ? target.query : {}) };
   const routeName = String(target.name || "").trim();
   let path = cleanPathPart;
   if (!path && routeName) {

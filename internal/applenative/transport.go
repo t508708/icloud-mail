@@ -41,6 +41,14 @@ func hardenHTTPTransport(tr *http.Transport, http1Only bool) {
 			PingTimeout:     10 * time.Second,
 		}
 	}
+	if tr.TLSClientConfig == nil {
+		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else {
+		tr.TLSClientConfig = tr.TLSClientConfig.Clone()
+		tr.TLSClientConfig.MinVersion = max(tr.TLSClientConfig.MinVersion, tls.VersionTLS12)
+	}
+	tr.TLSClientConfig.SessionTicketsDisabled = true
+	tr.TLSClientConfig.ClientSessionCache = nil
 }
 
 func isTransientNativeTransportError(err error) bool {
@@ -190,6 +198,8 @@ func ForceHTTP1Transport(rt http.RoundTripper, singleUse bool) http.RoundTripper
 	}
 	cfg := clone.TLSClientConfig
 	cfg.MinVersion = max(cfg.MinVersion, tls.VersionTLS12)
+	cfg.SessionTicketsDisabled = true
+	cfg.ClientSessionCache = nil
 	cfg.NextProtos = []string{"http/1.1"}
 	if cfg.RootCAs == nil {
 		cfg.RootCAs = AppleRootCertPool()

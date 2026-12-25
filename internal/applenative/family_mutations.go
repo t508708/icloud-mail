@@ -475,7 +475,7 @@ func (f *FamilyClient) CreateFamily(ctx context.Context, creds FamilyCredentials
 	} else if errors.Is(preErr, ErrRateLimited) || errors.Is(preErr, ErrNativeSessionExpired) {
 		return domain.FamilySnapshot{}, preErr
 	}
-	writeRes, writeErr := f.writeFamilyJSON(ctx, "createFamily", familySetupURL+"mac/family/createFamily", map[string]any{
+	_, writeErr := f.writeFamilyJSON(ctx, "createFamily", familySetupURL+"mac/family/createFamily", map[string]any{
 		"organizerAppleId": creds.AppleID, "organizerAppleIdForPurchases": creds.AppleID,
 		"organizerShareMyLocationEnabledDefault": false, "organizerShareMyPurchasesEnabledDefault": false,
 	}, creds)
@@ -491,11 +491,6 @@ func (f *FamilyClient) CreateFamily(ctx context.Context, creds FamilyCredentials
 	}
 	details, err := f.confirmRoster(ctx, creds, urls, 4, isOrganizer)
 	if err != nil {
-		if !errors.Is(err, ErrRateLimited) && !errors.Is(err, ErrNativeSessionExpired) {
-			if fallbackDetails, ok := detailsFromCreateResponse(writeRes, creds); ok {
-				return f.confirmedMemberSnapshot(ctx, creds, urls, fallbackDetails)
-			}
-		}
 		return domain.FamilySnapshot{}, err
 	}
 	return f.confirmedMemberSnapshot(ctx, creds, urls, details)
@@ -543,7 +538,7 @@ func (f *FamilyClient) updateFamilyStorage(ctx context.Context, creds FamilyCred
 	case familyStorageActionLeave:
 		storageOp = "leaveStorage"
 	}
-	writeRes, err := f.writeFamilyJSON(ctx, storageOp, familyUpdateURL, map[string]any{
+	_, err := f.writeFamilyJSON(ctx, storageOp, familyUpdateURL, map[string]any{
 		"action": string(action), "path": "APP_ICLOUD_STORAGE", "familyId": roster.id, "organizerDsId": roster.organizerDSID,
 	}, creds)
 	if err != nil {
@@ -570,8 +565,6 @@ func (f *FamilyClient) updateFamilyStorage(ctx context.Context, creds FamilyCred
 	}
 	confirmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	var latestMatched domain.FamilySnapshot
-	haveLatestMatched := false
 	for attempt := range 4 {
 		if attempt > 0 {
 			delay := time.Duration(1<<attempt) * 175 * time.Millisecond
@@ -583,9 +576,6 @@ func (f *FamilyClient) updateFamilyStorage(ctx context.Context, creds FamilyCred
 			if delay > 0 {
 				select {
 				case <-confirmCtx.Done():
-					if haveLatestMatched && !familyResponseError(writeRes) {
-						return latestMatched, nil
-					}
 					return domain.FamilySnapshot{}, errors.Join(ErrFamilyWriteUnconfirmed, confirmCtx.Err())
 				case <-time.After(delay):
 				}
@@ -611,14 +601,9 @@ func (f *FamilyClient) updateFamilyStorage(ctx context.Context, creds FamilyCred
 		if snapErr != nil {
 			continue
 		}
-		latestMatched = snapshot
-		haveLatestMatched = true
 		if matchesStorage(snapshot) {
 			return snapshot, nil
 		}
-	}
-	if haveLatestMatched && !familyResponseError(writeRes) {
-		return latestMatched, nil
 	}
 	return domain.FamilySnapshot{}, ErrFamilyWriteUnconfirmed
 }
@@ -1000,33 +985,41 @@ func (f *FamilyClient) AcceptFamilyInvitation(ctx context.Context, creds FamilyC
 		return r.bound && !r.selfOrganizer && len(r.members) >= 2
 	})
 	if err != nil {
-		if transientPostAcceptError(err) {
-			return acceptedFamilySnapshot(creds, nil), nil
+		if errors.Is(err, ErrRateLimited) || errors.Is(err, ErrNativeSessionExpired) {
+			return domain.FamilySnapshot{}, err
 		}
-		return domain.FamilySnapshot{}, err
+		return domain.FamilySnapshot{}, ErrFamilyWriteUnconfirmed
 	}
-	best := acceptedFamilySnapshot(creds, details)
+	var confirmed domain.FamilySnapshot
+	haveConfirmed := false
 	for attempt := range 5 {
 		if attempt > 0 {
 			select {
 			case <-postCtx.Done():
-				return best, nil
+				if haveConfirmed {
+					return confirmed, nil
+				}
+				return domain.FamilySnapshot{}, ErrFamilyWriteUnconfirmed
 			case <-time.After(350 * time.Millisecond):
 			}
 		}
 		snapshot, err := f.memberSnapshot(postCtx, creds, urls, details, domain.FamilySnapshot{CheckedAt: time.Now().UTC(), APSTokenUsed: len(creds.APSToken) == 32})
 		if err != nil {
-			if transientPostAcceptError(err) {
-				continue
+			if errors.Is(err, ErrRateLimited) || errors.Is(err, ErrNativeSessionExpired) {
+				return domain.FamilySnapshot{}, err
 			}
-			return domain.FamilySnapshot{}, err
+			continue
 		}
-		best = snapshot
+		confirmed = snapshot
+		haveConfirmed = true
 		if snapshot.StorageParticipating && snapshot.StorageEnabled {
 			return snapshot, nil
 		}
 	}
-	return best, nil
+	if haveConfirmed {
+		return confirmed, nil
+	}
+	return domain.FamilySnapshot{}, ErrFamilyWriteUnconfirmed
 }
 
 func explicitLeaveResponseConfirmed(res map[string]any) bool {
@@ -1345,23 +1338,13 @@ func (f *FamilyClient) LeaveFamily(ctx context.Context, creds FamilyCredentials)
 		return domain.FamilySnapshot{}, ErrFamilyPrecondition
 	}
 	// macOS 原生子号主动退出家庭组接口为 /setup/mac/family/leaveFamily（JSON body: familyId）。
-	writeRes, err := f.writeFamilyJSON(ctx, "leaveFamily", familyLeaveURL, map[string]any{
+	_, err = f.writeFamilyJSON(ctx, "leaveFamily", familyLeaveURL, map[string]any{
 		"familyId": before.id,
 	}, creds)
 	if err != nil && !errors.Is(err, ErrFamilyWriteUnconfirmed) {
 		return domain.FamilySnapshot{}, err
 	}
-	explicitConfirmed := err == nil && explicitLeaveResponseConfirmed(writeRes)
-	confirmedByWrite := explicitConfirmed || (err == nil && leaveResponseConfirmed(writeRes))
-	leftConfirmed := explicitConfirmed
-	if !leftConfirmed {
-		pollAttempts := 4
-		if confirmedByWrite {
-			pollAttempts = 1
-		}
-		leftConfirmed = f.confirmLeftFamily(ctx, creds, urls, before, selfDSID, pollAttempts)
-	}
-	if !leftConfirmed && !confirmedByWrite {
+	if !f.confirmLeftFamily(ctx, creds, urls, before, selfDSID, 4) {
 		return domain.FamilySnapshot{}, ErrFamilyWriteUnconfirmed
 	}
 	postCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)

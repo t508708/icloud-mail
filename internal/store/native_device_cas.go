@@ -26,6 +26,9 @@ func (s *Store) CompareAndSwapNativeDeviceAndAPSForAccount(ctx context.Context, 
 		return ErrNativeAccountChanged
 	}
 	return s.nativeWriteTx(ctx, device.AccountID, appleID, &revision, func(tx *sql.Tx) error {
+		if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, aps.Ciphertext); err != nil {
+			return err
+		}
 		var currentAPS string
 		err := s.txQueryRowContext(ctx, tx, `SELECT encrypted_payload FROM apple_aps_devices WHERE account_id=?`, device.AccountID).Scan(&currentAPS)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {

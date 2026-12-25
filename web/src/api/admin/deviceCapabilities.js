@@ -58,6 +58,20 @@ export const IDENTITY_CHECK_CODE_LABELS = createLocalizedLabelMap({
   dual_channel_identity_conflict: ["各端登录的 Apple ID 不一致", "Apple ID mismatch across channels"],
 });
 
+const POSITIVE_IDENTITY_CHECK_CODES = new Set([
+  "persona_bound",
+  "persona_consistent",
+  "timezone_matched",
+  "locale_timezone_aligned",
+  "locale_timezone_from_local_route_defaults",
+  "dual_channel_consistent",
+  "dual_channel_aligned",
+  "native_aps_channel_aligned",
+  "aps_connected",
+  "identity_frozen",
+  "local_snapshot_only",
+]);
+
 const WARNING_IDENTITY_CHECK_CODES = new Set([
   "icloud_plus_snapshot_unavailable",
   "icloud_plus_capacity_unavailable",
@@ -232,8 +246,10 @@ export function formatDeviceStorageBytes(bytes) {
 }
 
 function normalizeAppPasswordStatus(rawStatus) {
-  const value = String(rawStatus || "active").trim().toLowerCase();
-  return value === "revoked" ? "revoked" : "active";
+  const value = String(rawStatus ?? "").trim().toLowerCase();
+  if (value === "active") return "active";
+  if (value === "revoked") return "revoked";
+  return "unknown";
 }
 
 function resolveBoundImapFlag(src) {
@@ -338,16 +354,20 @@ function resolveKnownIdentityCheckLabel(code) {
   return "";
 }
 
-function formatFallbackCheckCodeLabel(code, isWarning = false) {
+function formatFallbackCheckCodeLabel(code, kind = "unknown") {
   const known = resolveKnownIdentityCheckLabel(code);
   if (known) return known;
   const readable = code.replace(/[_-]+/g, " ").trim();
   if (!readable) {
     return dcTt("设备核验项", "Identity Check");
   }
-  return isWarning
-    ? dcTt(`待关注（${readable}）`, `Attention (${readable})`)
-    : dcTt(`已通过（${readable}）`, `Verified (${readable})`);
+  if (kind === "warning") {
+    return dcTt(`待关注（${readable}）`, `Attention (${readable})`);
+  }
+  if (kind === "healthy") {
+    return dcTt(`已通过（${readable}）`, `Verified (${readable})`);
+  }
+  return dcTt(`状态未知（${readable}）`, `Unknown (${readable})`);
 }
 
 export function normalizeIdentityCheckItem(raw = {}, index = 0) {
@@ -355,15 +375,17 @@ export function normalizeIdentityCheckItem(raw = {}, index = 0) {
     const code = raw.trim();
     const key = code || `check_${index + 1}`;
     const isWarningCode = isWarningIdentityCheckCode(code);
+    const isKnownPositiveCode = POSITIVE_IDENTITY_CHECK_CODES.has(code);
+    const status = isWarningCode ? "warning" : isKnownPositiveCode ? "healthy" : "unknown";
     const label = code
-      ? formatFallbackCheckCodeLabel(code, isWarningCode)
+      ? formatFallbackCheckCodeLabel(code, status)
       : dcTt(`检查项 ${index + 1}`, `Check ${index + 1}`);
     return {
       key,
       code: key,
       label,
-      passed: !isWarningCode,
-      status: isWarningCode ? "warning" : "healthy",
+      passed: isKnownPositiveCode && !isWarningCode,
+      status,
       detail: "",
     };
   }
@@ -379,8 +401,9 @@ export function normalizeIdentityCheckItem(raw = {}, index = 0) {
     dcTt(`检查项 ${index + 1}`, `Check ${index + 1}`);
   const statusRaw = String(firstDefined(src, "status", "state") || "").trim().toLowerCase();
   const explicitPassed = firstDefined(src, "passed", "ok", "aligned", "consistent");
+  const hasExplicitPassed = explicitPassed !== undefined && explicitPassed !== null;
   const passed =
-    explicitPassed !== undefined
+    hasExplicitPassed
       ? Boolean(explicitPassed)
       : statusRaw === "ok" ||
         statusRaw === "healthy" ||
@@ -388,12 +411,13 @@ export function normalizeIdentityCheckItem(raw = {}, index = 0) {
         statusRaw === "ready" ||
         statusRaw === "excellent" ||
         statusRaw === "good";
+  const status = statusRaw || (hasExplicitPassed ? (passed ? "healthy" : "warning") : "unknown");
   return {
     key,
     code: key,
     label,
     passed,
-    status: statusRaw || (passed ? "healthy" : "warning"),
+    status,
     detail: String(firstDefined(src, "detail", "message", "summary", "evidence") || ""),
   };
 }

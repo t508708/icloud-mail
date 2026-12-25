@@ -60,10 +60,11 @@ func (s *Service) withFamilyOperationContext(ctx context.Context, first, second 
 			return operation(ctx)
 		}
 	}
-	if err := s.enterLifecycle(ctx); err != nil {
+	ctx, releaseLifecycle, err := s.enterLifecycleContext(ctx)
+	if err != nil {
 		return err
 	}
-	defer s.lifecycle.RUnlock()
+	defer releaseLifecycle()
 	s.challengeMu.Lock()
 	closed := s.closed
 	s.challengeMu.Unlock()

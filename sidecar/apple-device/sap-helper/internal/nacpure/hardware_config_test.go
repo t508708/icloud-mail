@@ -115,59 +115,68 @@ func TestHardwareConfigBinaryItemBeyondU8PrefixFailsLoudly(t *testing.T) {
 	}
 }
 
+func testSynthetic250HardwareConfig() *HardwareConfig {
+	// Purely synthetic 250-byte wire structure (locally administered MAC, synthetic identifiers).
+	return &HardwareConfig{
+		ProductName:     "MacBookPro16,2",                           // 1 + 14 + 1 = 16
+		MACAddress:      []byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}, // 6
+		PlatformSerial:  "SYNTH00001",                               // 1 + 10 + 1 = 12
+		PlatformUUID:    "11111111-2222-4333-8444-555555555555",     // 1 + 36 + 1 = 38
+		RootDiskUUID:    "66666666-7777-4888-9999-AAAAAAAAAAAA",     // 1 + 36 + 1 = 38
+		BoardID:         "Mac-00000001",                             // 1 + 12 + 1 = 14
+		OSBuildNumber:   "23F79",                                    // 1 + 5 + 1 = 7
+		SerialEnc:       lcgStream(401, 17),                         // 1 + 17 = 18
+		PlatformUUIDEnc: lcgStream(402, 17),                         // 1 + 17 = 18
+		RootDiskUUIDEnc: lcgStream(403, 17),                         // 1 + 17 = 18
+		ROM:             []byte{0x02, 0x10, 0x20, 0x30, 0x40, 0x50}, // 1 + 6 = 7
+		ROMEnc:          lcgStream(404, 17),                         // 1 + 17 = 18
+		MLB:             "SYNTHMLB000000001",                        // 1 + 17 = 18
+		MLBEnc:          lcgStream(405, 17),                         // 1 + 17 = 18
+	}
+}
+
 func TestHardwareConfigTypicalMacStructureLength250(t *testing.T) {
-	// Mirrors the live MacBookPro18,3 session250 wire structure (total 250 bytes).
-	cfg := &HardwareConfig{
-		ProductName:     "MacBookPro18,3",                       // 14 + 2 = 16
-		MACAddress:      []byte{0x6c, 0xb1, 0x33, 0xa2, 0x71, 0xc8}, // 6
-		PlatformSerial:  "R7KTC4CR60",                           // 10 + 2 = 12 -> wait live has 10 chars + NUL -> 0x0b
-		PlatformUUID:    "B3F0E711-7EAA-5600-877A-1ADA235D4C97", // 36 + 2 = 38
-		RootDiskUUID:    "7CFDC83A-0F83-49A0-8BCF-EA3AC93D2290", // 36 + 2 = 38
-		BoardID:         "Mac-08000000",                         // 12 + 2 = 14
-		OSBuildNumber:   "25G83",                                // 5 + 2 = 7
-		SerialEnc:       make([]byte, 17),                       // 1 + 17 = 18 (live uses 17? let's check live vector exact lengths)
-		PlatformUUIDEnc: make([]byte, 17),
-		RootDiskUUIDEnc: make([]byte, 17),
-		ROM:             make([]byte, 6),
-		ROMEnc:          make([]byte, 17),
-		MLB:             "C02244600TX043DAU", // 17 + 1 = 18
-		MLBEnc:          make([]byte, 17),
+	cfg := testSynthetic250HardwareConfig()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("synthetic 250B hardware config should validate: %v", err)
 	}
-	// Verify against the actual live session250 vector field-by-field parsing.
-	live := mustHex(t, vecValLiveMintSession250)
-	if len(live) != 250 {
-		t.Fatalf("expected live session250 length 250, got %d", len(live))
+	wire, err := cfg.ToBin()
+	if err != nil {
+		t.Fatalf("ToBin on synthetic 250B hardware config failed: %v", err)
 	}
-	// Parse live session250 according to closed grammar and verify ToBin round-trips it verbatim!
+	if len(wire) != 250 {
+		t.Fatalf("expected synthetic session250 length 250, got %d", len(wire))
+	}
+	// Parse serialized wire bytes according to closed grammar and verify round-trip fidelity.
 	pos := 0
 	readStr := func() string {
-		n := int(live[pos])
+		n := int(wire[pos])
 		pos++
-		s := string(live[pos : pos+n-1])
-		if live[pos+n-1] != 0 {
-			t.Fatalf("missing trailing NUL in live string")
+		s := string(wire[pos : pos+n-1])
+		if wire[pos+n-1] != 0 {
+			t.Fatalf("missing trailing NUL in synthetic string")
 		}
 		pos += n
 		return s
 	}
 	readItem := func() []byte {
-		n := int(live[pos])
+		n := int(wire[pos])
 		pos++
-		b := append([]byte(nil), live[pos:pos+n]...)
+		b := append([]byte(nil), wire[pos:pos+n]...)
 		pos += n
 		return b
 	}
 	parsed := &HardwareConfig{}
 	parsed.ProductName = readStr()
-	parsed.MACAddress = append([]byte(nil), live[pos:pos+6]...)
+	parsed.MACAddress = append([]byte(nil), wire[pos:pos+6]...)
 	pos += 6
 	parsed.PlatformSerial = readStr()
 	parsed.PlatformUUID = readStr()
 	parsed.RootDiskUUID = readStr()
 	parsed.BoardID = readStr()
 	parsed.OSBuildNumber = readStr()
-	if !bytes.Equal(toBinConstant[:], live[pos:pos+4]) {
-		t.Fatalf("live session250 missing constant dword")
+	if !bytes.Equal(toBinConstant[:], wire[pos:pos+4]) {
+		t.Fatalf("synthetic session250 missing constant dword")
 	}
 	pos += 4
 	parsed.SerialEnc = readItem()
@@ -177,17 +186,32 @@ func TestHardwareConfigTypicalMacStructureLength250(t *testing.T) {
 	parsed.ROMEnc = readItem()
 	parsed.MLB = string(readItem())
 	parsed.MLBEnc = readItem()
-	if pos != len(live) {
-		t.Fatalf("live session250 parse ended at %d, want %d", pos, len(live))
+	if pos != len(wire) {
+		t.Fatalf("synthetic session250 parse ended at %d, want %d", pos, len(wire))
+	}
+	if parsed.ProductName != cfg.ProductName ||
+		!bytes.Equal(parsed.MACAddress, cfg.MACAddress) ||
+		parsed.PlatformSerial != cfg.PlatformSerial ||
+		parsed.PlatformUUID != cfg.PlatformUUID ||
+		parsed.RootDiskUUID != cfg.RootDiskUUID ||
+		parsed.BoardID != cfg.BoardID ||
+		parsed.OSBuildNumber != cfg.OSBuildNumber ||
+		!bytes.Equal(parsed.SerialEnc, cfg.SerialEnc) ||
+		!bytes.Equal(parsed.PlatformUUIDEnc, cfg.PlatformUUIDEnc) ||
+		!bytes.Equal(parsed.RootDiskUUIDEnc, cfg.RootDiskUUIDEnc) ||
+		!bytes.Equal(parsed.ROM, cfg.ROM) ||
+		!bytes.Equal(parsed.ROMEnc, cfg.ROMEnc) ||
+		parsed.MLB != cfg.MLB ||
+		!bytes.Equal(parsed.MLBEnc, cfg.MLBEnc) {
+		t.Fatalf("parsed synthetic session250 fields diverged from input")
 	}
 	rebuilt, err := parsed.ToBin()
 	if err != nil {
-		t.Fatalf("ToBin on parsed live session250 failed: %v", err)
+		t.Fatalf("ToBin on parsed synthetic session250 failed: %v", err)
 	}
-	if !bytes.Equal(live, rebuilt) {
-		t.Fatalf("ToBin round-trip of live session250 mismatch")
+	if !bytes.Equal(wire, rebuilt) {
+		t.Fatalf("ToBin round-trip of synthetic session250 mismatch")
 	}
-	_ = cfg
 }
 
 func TestHardwareConfigValidateAllMissingFieldsAndNoSecretLeak(t *testing.T) {

@@ -54,6 +54,7 @@ type Machine struct {
 	entry         entryPoints
 	scratchCursor uint64
 	closed        bool
+	poisoned      bool
 }
 
 type imageSpec struct {
@@ -216,7 +217,7 @@ func openRuntime(ctx context.Context, bundle assets.Bundle, options runtimeOptio
 	return machine, exports, nil
 }
 
-func (m *Machine) Initialize(hardwareID []byte) (uint64, error) {
+func (m *Machine) Initialize(ctx context.Context, hardwareID []byte) (uint64, error) {
 	hardware, err := hardwareBlock(hardwareID)
 	if err != nil {
 		return 0, err
@@ -236,7 +237,7 @@ func (m *Machine) Initialize(hardwareID []byte) (uint64, error) {
 		return 0, err
 	}
 
-	status, err := m.invoke(m.entry.initialize, contextField, hardwareAddress)
+	status, err := m.invokeContext(ctx, m.entry.initialize, contextField, hardwareAddress)
 	if err != nil {
 		return 0, err
 	}
@@ -257,7 +258,7 @@ func (m *Machine) Initialize(hardwareID []byte) (uint64, error) {
 	return contextValue, nil
 }
 
-func (m *Machine) Exchange(version uint32, hardwareID []byte, contextValue uint64, input []byte) ([]byte, int32, error) {
+func (m *Machine) Exchange(ctx context.Context, version uint32, hardwareID []byte, contextValue uint64, input []byte) ([]byte, int32, error) {
 	if uint64(len(input)) > math.MaxUint32 {
 		return nil, 0, errors.New("SAP exchange input is too large")
 	}
@@ -296,7 +297,8 @@ func (m *Machine) Exchange(version uint32, hardwareID []byte, contextValue uint6
 		return nil, 0, err
 	}
 
-	status, err := m.invoke(
+	status, err := m.invokeContext(
+		ctx,
 		m.entry.exchange,
 		uint64(version),
 		hardwareAddress,
@@ -328,7 +330,7 @@ func (m *Machine) Exchange(version uint32, hardwareID []byte, contextValue uint6
 	return output, int32(result), nil
 }
 
-func (m *Machine) Sign(contextValue uint64, input []byte) ([]byte, error) {
+func (m *Machine) Sign(ctx context.Context, contextValue uint64, input []byte) ([]byte, error) {
 	if uint64(len(input)) > math.MaxUint32 {
 		return nil, errors.New("SAP signing input is too large")
 	}
@@ -352,7 +354,8 @@ func (m *Machine) Sign(contextValue uint64, input []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	status, err := m.invoke(
+	status, err := m.invokeContext(
+		ctx,
 		m.entry.sign,
 		contextValue,
 		inputAddress,
@@ -377,7 +380,12 @@ func (m *Machine) Sign(contextValue uint64, input []byte) ([]byte, error) {
 }
 
 func (m *Machine) Teardown(contextValue uint64) error {
-	status, err := m.invoke(m.entry.teardown, contextValue)
+	if m.poisoned {
+		return nil
+	}
+	teardownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	status, err := m.invokeContext(teardownCtx, m.entry.teardown, contextValue)
 	if err != nil {
 		return err
 	}
@@ -390,7 +398,12 @@ func (m *Machine) Teardown(contextValue uint64) error {
 }
 
 func (m *Machine) dispose(output uint64) error {
-	status, err := m.invoke(m.entry.dispose, output)
+	if m.poisoned {
+		return nil
+	}
+	disposeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	status, err := m.invokeContext(disposeCtx, m.entry.dispose, output)
 	if err != nil {
 		return err
 	}
@@ -402,13 +415,33 @@ func (m *Machine) dispose(output uint64) error {
 	return nil
 }
 
-func (m *Machine) invoke(function uint64, arguments ...uint64) (uint64, error) {
+func (m *Machine) invokeContext(ctx context.Context, function uint64, arguments ...uint64) (uint64, error) {
 	if m.closed {
 		return 0, errors.New("SAP guest machine is closed")
+	}
+	if m.poisoned {
+		return 0, errors.New("SAP guest machine is poisoned after previous fault or timeout")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, fmt.Errorf("execute SAP guest function: %w", err)
 	}
 
 	if function == 0 {
 		return 0, errors.New("SAP guest entry point is unavailable")
+	}
+
+	timeout := sapGuestTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return 0, fmt.Errorf("execute SAP guest function: %w", context.DeadlineExceeded)
+		}
+		if remaining < timeout {
+			timeout = remaining
+		}
 	}
 
 	registers := [...]int{
@@ -453,10 +486,19 @@ func (m *Machine) invoke(function uint64, arguments ...uint64) (uint64, error) {
 
 	m.services.resetFault()
 
+	stopWake := context.AfterFunc(ctx, func() {
+		_ = m.engine.Stop()
+	})
+	defer stopWake()
+
 	// SAP's cryptographic routines have input- and host-dependent instruction
 	// counts. Bound execution by wall time without rejecting legitimate work on
 	// slower machines for crossing a fixed instruction limit.
-	if err := m.engine.StartBounded(function, returnAddress, sapGuestTimeout, 0); err != nil {
+	if err := m.engine.StartBounded(function, returnAddress, timeout, 0); err != nil {
+		m.poisoned = true
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, fmt.Errorf("execute SAP guest function: %w", ctxErr)
+		}
 		if m.services.fault != nil {
 			return 0, m.services.fault
 		}
@@ -464,21 +506,30 @@ func (m *Machine) invoke(function uint64, arguments ...uint64) (uint64, error) {
 		return 0, fmt.Errorf("execute SAP guest function: %w", err)
 	}
 
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		m.poisoned = true
+		return 0, fmt.Errorf("execute SAP guest function: %w", ctxErr)
+	}
+
 	if m.services.fault != nil {
+		m.poisoned = true
 		return 0, m.services.fault
 	}
 
 	instruction, err := m.engine.RegRead(unicorn.RegRIP)
 	if err != nil {
+		m.poisoned = true
 		return 0, fmt.Errorf("read SAP guest instruction register: %w", err)
 	}
 
 	if instruction != returnAddress {
+		m.poisoned = true
 		return 0, fmt.Errorf("SAP guest stopped unexpectedly at %#x", instruction)
 	}
 
 	result, err := m.engine.RegRead(unicorn.RegRAX)
 	if err != nil {
+		m.poisoned = true
 		return 0, fmt.Errorf("read SAP guest result register: %w", err)
 	}
 

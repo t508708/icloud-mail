@@ -92,22 +92,28 @@ func validGiftCardBagURL(raw string) (*url.URL, bool) {
 	if host == "" || strings.HasPrefix(host, ".") {
 		return nil, false
 	}
-	if !(strings.HasSuffix(host, ".itunes.apple.com") || strings.HasSuffix(host, ".apple.com")) {
+	if host != "finance-app.itunes.apple.com" && !storeBuyHost(host) {
 		return nil, false
 	}
-	if u.Path != "" && strings.Contains(u.Path, "..") {
+	if u.Path != "" && (strings.Contains(u.Path, "..") || strings.Contains(u.Path, `\`)) {
 		return nil, false
 	}
 	return u, true
 }
 
-// ValidGiftCardSubmitURL validates that submitURL targets an allowed Apple Store HTTPS endpoint.
+// ValidGiftCardSubmitURL validates that submitURL targets an allowed Apple Store
+// finance/redeem HTTPS endpoint and path.
 func ValidGiftCardSubmitURL(raw string) bool {
 	u, ok := validGiftCardBagURL(raw)
 	if !ok {
 		return false
 	}
-	return u.Path != "" && strings.HasPrefix(u.Path, "/") && !strings.Contains(u.Path, "..")
+	if u.Path == "" || !strings.HasPrefix(u.Path, "/") || strings.Contains(u.Path, "..") || strings.Contains(u.Path, `\`) {
+		return false
+	}
+	return u.Path == "/redeem" ||
+		strings.HasPrefix(u.Path, "/redeem/") ||
+		strings.HasPrefix(u.Path, "/WebObjects/MZFinance.woa/wa/")
 }
 
 func (c *StoreClient) validateGiftCardSession(identity StoreIdentity) error {
@@ -701,11 +707,29 @@ func hasGiftCardConfirmationDialog(doc map[string]any) bool {
 	return false
 }
 
+func sanitizeGiftCardErrorCode(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0" {
+		return ""
+	}
+	if len(s) > 32 || strings.ContainsRune(s, '@') {
+		return "upstream_error"
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		valid := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+			(b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+		if !valid {
+			return "upstream_error"
+		}
+	}
+	return s
+}
+
 func giftCardErrorNumber(doc map[string]any) string {
 	for _, key := range []string{"errorNumber", "failureType", "errorCode"} {
-		val := strings.TrimSpace(storeValue(doc[key]))
-		if val != "" && val != "0" {
-			return val
+		if code := sanitizeGiftCardErrorCode(storeValue(doc[key])); code != "" {
+			return code
 		}
 	}
 	return ""
@@ -868,6 +892,8 @@ func isAllASCIIDigits(s string) bool {
 
 func giftCardCurrencyMinorDigits(currency string) int {
 	switch strings.ToUpper(strings.TrimSpace(currency)) {
+	case "BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "TWD", "UGX", "VND", "VUV", "XAF", "XOF", "XPF":
+		return 0
 	case "BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND":
 		return 3
 	default:
@@ -876,7 +902,7 @@ func giftCardCurrencyMinorDigits(currency string) int {
 }
 
 func parseGiftCardAmount(numPart string, maxFracDigits int) (int64, bool) {
-	if numPart == "" || maxFracDigits < 2 || maxFracDigits > 3 {
+	if numPart == "" || maxFracDigits < 0 || maxFracDigits > 3 {
 		return 0, false
 	}
 	for i := 0; i < len(numPart); i++ {
@@ -887,6 +913,40 @@ func parseGiftCardAmount(numPart string, maxFracDigits int) (int64, bool) {
 	}
 	dots := strings.Count(numPart, ".")
 	commas := strings.Count(numPart, ",")
+	if maxFracDigits == 0 {
+		switch {
+		case dots == 0 && commas == 0:
+			if len(numPart) > 14 || !isAllASCIIDigits(numPart) {
+				return 0, false
+			}
+			n, err := strconv.ParseInt(numPart+"000", 10, 64)
+			return n, err == nil
+		case (commas >= 1 && dots == 0) || (dots >= 1 && commas == 0):
+			grpSep := ","
+			if dots > 0 {
+				grpSep = "."
+			}
+			groups := strings.Split(numPart, grpSep)
+			if len(groups) < 2 || len(groups[0]) < 1 || len(groups[0]) > 3 || !isAllASCIIDigits(groups[0]) {
+				return 0, false
+			}
+			var digits strings.Builder
+			digits.WriteString(groups[0])
+			for _, g := range groups[1:] {
+				if len(g) != 3 || !isAllASCIIDigits(g) {
+					return 0, false
+				}
+				digits.WriteString(g)
+			}
+			if digits.Len() < 1 || digits.Len() > 14 {
+				return 0, false
+			}
+			n, err := strconv.ParseInt(digits.String()+"000", 10, 64)
+			return n, err == nil
+		default:
+			return 0, false
+		}
+	}
 	switch {
 	case dots == 0 && commas == 0:
 		if len(numPart) > 14 || !isAllASCIIDigits(numPart) {
@@ -933,7 +993,7 @@ func parseGiftCardAmount(numPart string, maxFracDigits int) (int64, bool) {
 		if digits.Len() < 1 || digits.Len() > 14 {
 			return 0, false
 		}
-		n, err := strconv.ParseInt(digits.String()+(fracPart+"000")[:3], 10, 64)
+		n, err := strconv.ParseInt(digits.String()+(fracPart + "000")[:3], 10, 64)
 		return n, err == nil
 	case dots == 1 && commas == 0, commas == 1 && dots == 0:
 		// For 2-decimal currencies, reject ambiguous 3-digit tails such as "1,234" or "0.001".
@@ -947,7 +1007,7 @@ func parseGiftCardAmount(numPart string, maxFracDigits int) (int64, bool) {
 			len(fracPart) < 1 || len(fracPart) > maxFracDigits || !isAllASCIIDigits(fracPart) {
 			return 0, false
 		}
-		n, err := strconv.ParseInt(intPart+(fracPart+"000")[:3], 10, 64)
+		n, err := strconv.ParseInt(intPart+(fracPart + "000")[:3], 10, 64)
 		return n, err == nil
 	default:
 		return 0, false

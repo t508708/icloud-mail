@@ -3,6 +3,7 @@ package httpserver
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -179,6 +180,18 @@ func (s *Server) adminAPIReceiverInput(c *gin.Context, input adminReceiverInput,
 	if mode == domain.ReceiveModeIMAP && (strings.TrimSpace(input.IMAPHost) == "" || strings.TrimSpace(input.IMAPUsername) == "") {
 		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "IMAP 接收器必须填写 imap_host 和 imap_username")
 		return store.MailReceiver{}, false
+	}
+	if mode == domain.ReceiveModeIMAP {
+		host := strings.TrimSpace(input.IMAPHost)
+		if ip := net.ParseIP(host); ip != nil && (!ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast()) {
+			writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "IMAP 主机必须是公网地址")
+			return store.MailReceiver{}, false
+		}
+		lowerHost := strings.ToLower(strings.TrimSuffix(host, "."))
+		if lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") || lowerHost == "local" || strings.HasSuffix(lowerHost, ".local") {
+			writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "IMAP 主机必须是公网地址")
+			return store.MailReceiver{}, false
+		}
 	}
 	if previous == nil && mode == domain.ReceiveModeIMAP && password == "" {
 		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "创建 IMAP 接收器必须填写 imap_password")

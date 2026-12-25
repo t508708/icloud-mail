@@ -180,24 +180,8 @@ func nativeMailHeaders(req *http.Request, session domain.NativeSessionSecrets, h
 		}
 		req.Header.Set("X-Apple-I-Locale", locale)
 	}
-	if req.URL != nil {
-		host := strings.ToLower(req.URL.Hostname())
-		var webOrigin string
-		switch {
-		case host == "icloud.com.cn" || strings.HasSuffix(host, ".icloud.com.cn"):
-			webOrigin = "https://www.icloud.com.cn"
-		case host == "icloud.com" || strings.HasSuffix(host, ".icloud.com"):
-			webOrigin = "https://www.icloud.com"
-		}
-		if webOrigin != "" {
-			if req.Header.Get("Origin") == "" {
-				req.Header.Set("Origin", webOrigin)
-			}
-			if req.Header.Get("Referer") == "" {
-				req.Header.Set("Referer", webOrigin+"/")
-			}
-		}
-	}
+	req.Header.Del("Origin")
+	req.Header.Del("Referer")
 	req.SetBasicAuth(session.DSID, session.MMEAuthToken)
 }
 
@@ -234,6 +218,14 @@ func nativeMailUserAgent(headers map[string]string) string {
 }
 
 func (c *nativeAccountSettings) request(ctx context.Context, method, endpoint string, payload []byte) ([]byte, int, error) {
+	return c.requestInternal(ctx, method, endpoint, payload, true)
+}
+
+func (c *nativeAccountSettings) requestAllowForbidden(ctx context.Context, method, endpoint string, payload []byte) ([]byte, int, error) {
+	return c.requestInternal(ctx, method, endpoint, payload, false)
+}
+
+func (c *nativeAccountSettings) requestInternal(ctx context.Context, method, endpoint string, payload []byte, treatForbiddenAsExpired bool) ([]byte, int, error) {
 	if numericDSID(c.session.DSID) == "" || c.session.ADSID == "" || c.session.MMEAuthToken == "" {
 		return nil, 0, ErrNativeSessionExpired
 	}
@@ -255,7 +247,9 @@ func (c *nativeAccountSettings) request(ctx context.Context, method, endpoint st
 		req.Header.Set("Content-Type", "application/json")
 	}
 	body, headers, status, err := plusRead(c.http, req)
-	if status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusMisdirectedRequest || status == 450 {
+	expired := status == http.StatusUnauthorized || status == http.StatusMisdirectedRequest || status == 450 ||
+		(treatForbiddenAsExpired && status == http.StatusForbidden)
+	if expired {
 		slog.Warn("native_account_settings_auth_rejected",
 			"method", method,
 			"host", u.Host,

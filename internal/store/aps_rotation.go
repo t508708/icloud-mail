@@ -26,6 +26,9 @@ func (s *Store) RotateAppleAPSToken(ctx context.Context, change APSTokenRotation
 		return ErrNativeAccountChanged
 	}
 	return s.nativeWriteTx(ctx, change.APS.AccountID, change.LoginID, &change.ProxyRevision, func(tx *sql.Tx) error {
+		if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, change.APS.Ciphertext, change.Native.DeviceCiphertext, change.Generation.EncryptedBundle); err != nil {
+			return err
+		}
 		if change.OwnerEpoch > 0 {
 			lease, err := s.accountLeaseTx(ctx, tx, change.APS.AccountID)
 			if err != nil {

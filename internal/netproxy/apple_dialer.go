@@ -67,21 +67,61 @@ func DialAppleUTLS(ctx context.Context, rawConn net.Conn, serverName string, nex
 		cfg.KeyLogWriter = baseTLS.KeyLogWriter
 	}
 
-	spec, err := utls.UTLSIdToSpec(utls.HelloSafari_Auto)
+	spec, err := buildSafariClientHelloSpec(nextProtos, cfg.MinVersion, cfg.MaxVersion)
 	if err != nil {
 		return nil, &utlsHandshakeError{err: err}
 	}
-	applySafariALPN(&spec, nextProtos)
-	applySafariTLSBounds(&spec, cfg.MinVersion, cfg.MaxVersion)
 
 	uconn := utls.UClient(rawConn, cfg, utls.HelloCustom)
 	if err := uconn.ApplyPreset(&spec); err != nil {
 		return nil, &utlsHandshakeError{err: err}
 	}
 	if err := uconn.HandshakeContext(ctx); err != nil {
+		if isUTLSNetworkTransportError(err) {
+			return nil, err
+		}
 		return nil, &utlsHandshakeError{err: err}
 	}
 	return adaptUTLSConn(uconn), nil
+}
+
+// buildSafariClientHelloSpec constructs a Safari-compatible ClientHelloSpec
+// based on HelloSafari_Auto with RFC 8879 compress_certificate (zlib) enabled
+// to align with modern Safari 17/18 (macOS Sonoma/Sequoia) TLS fingerprints.
+func buildSafariClientHelloSpec(nextProtos []string, minVer, maxVer uint16) (utls.ClientHelloSpec, error) {
+	spec, err := utls.UTLSIdToSpec(utls.HelloSafari_Auto)
+	if err != nil {
+		return utls.ClientHelloSpec{}, err
+	}
+	ensureSafariCompressCertExtension(&spec)
+	applySafariALPN(&spec, nextProtos)
+	applySafariTLSBounds(&spec, minVer, maxVer)
+	return spec, nil
+}
+
+func ensureSafariCompressCertExtension(spec *utls.ClientHelloSpec) {
+	if spec == nil {
+		return
+	}
+	for _, ext := range spec.Extensions {
+		if _, ok := ext.(*utls.UtlsCompressCertExtension); ok {
+			return
+		}
+	}
+	compressExt := &utls.UtlsCompressCertExtension{
+		Algorithms: []utls.CertCompressionAlgo{utls.CertCompressionZlib},
+	}
+	// Insert right before trailing padding/GREASE extensions to mirror Safari ordering.
+	insertAt := len(spec.Extensions)
+	for i := len(spec.Extensions) - 1; i >= 0; i-- {
+		switch spec.Extensions[i].(type) {
+		case *utls.UtlsPaddingExtension, *utls.UtlsGREASEExtension:
+			insertAt = i
+		default:
+			i = 0
+		}
+	}
+	spec.Extensions = slices.Insert(spec.Extensions, insertAt, utls.TLSExtension(compressExt))
 }
 
 func applySafariALPN(spec *utls.ClientHelloSpec, nextProtos []string) {

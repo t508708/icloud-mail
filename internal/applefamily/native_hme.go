@@ -200,20 +200,28 @@ func (s *Service) NativeHMECreate(ctx context.Context, id int64, label, note str
 	return s.NativeHMEReserve(ctx, id, generated.HME, label, note)
 }
 
+// NativeHMEGenerate 与 NativeHMEReserve 属于非幂等写操作：仅允许在发出写请求前预检并恢复会话，
+// 严禁在远端写请求发出后经由 withRecoverableNativeHME 自动盲目重放。
 func (s *Service) NativeHMEGenerate(ctx context.Context, id int64) (result apple.Alias, err error) {
-	err = s.withRecoverableNativeHME(ctx, id, func(client *applenative.HMEClient) error {
-		var err error
-		result, err = client.GenerateAlias(ctx)
-		return err
+	if err := s.EnsureNativeSession(ctx, id); err != nil {
+		return apple.Alias{}, err
+	}
+	err = s.withNativeHMEOnce(ctx, id, func(client *applenative.HMEClient) error {
+		var callErr error
+		result, callErr = client.GenerateAlias(ctx)
+		return callErr
 	})
 	return result, err
 }
 
 func (s *Service) NativeHMEReserve(ctx context.Context, id int64, hme, label, note string) (result apple.Alias, err error) {
-	err = s.withRecoverableNativeHME(ctx, id, func(client *applenative.HMEClient) error {
-		var err error
-		result, err = client.ReserveAlias(ctx, hme, label, note)
-		return err
+	if err := s.EnsureNativeSession(ctx, id); err != nil {
+		return apple.Alias{}, err
+	}
+	err = s.withNativeHMEOnce(ctx, id, func(client *applenative.HMEClient) error {
+		var callErr error
+		result, callErr = client.ReserveAlias(ctx, hme, label, note)
+		return callErr
 	})
 	return result, err
 }

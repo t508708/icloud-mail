@@ -372,6 +372,7 @@ func (s *Store) listAliases(ctx context.Context, enabledOnly bool, accountIDs ..
 	if enabledOnly {
 		predicates = append(predicates, `al.enabled = TRUE`)
 	}
+	predicates = append(predicates, `COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'`)
 	if len(predicates) > 0 {
 		query += ` WHERE ` + strings.Join(predicates, ` AND `)
 	}

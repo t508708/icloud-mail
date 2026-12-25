@@ -211,7 +211,7 @@ function normalizeRevealedAliasPayload(data) {
     payload?.alias && typeof payload.alias === "object" && !Array.isArray(payload.alias)
       ? payload.alias
       : payload;
-  return normalizeAlias({
+  const merged = {
     ...rawAlias,
     ...(rawAlias?.api_key === undefined && payload?.api_key !== undefined
       ? { api_key: payload.api_key }
@@ -225,8 +225,24 @@ function normalizeRevealedAliasPayload(data) {
     ...(rawAlias?.otpUrlPath === undefined && payload?.otpUrlPath !== undefined
       ? { otpUrlPath: payload.otpUrlPath }
       : {}),
-    summary_only: false,
-    summaryOnly: false,
+  };
+  const hasRevealedSecret = Boolean(
+    merged.api_key ||
+      merged.apiKey ||
+      merged.imap_password ||
+      merged.imapPassword ||
+      merged.refresh_token ||
+      merged.refreshToken ||
+      merged.otp_url_path ||
+      merged.otpUrlPath ||
+      merged.inbox_share_path ||
+      merged.inboxSharePath ||
+      merged.direct_link_path ||
+      merged.directLinkPath,
+  );
+  return normalizeAlias({
+    ...merged,
+    ...(hasRevealedSecret ? { summary_only: false, summaryOnly: false } : {}),
   });
 }
 
@@ -241,7 +257,7 @@ export async function revealAliasCredentials(aliasId, csrfToken = "", options = 
     });
     return normalizeRevealedAliasPayload(data);
   } catch (error) {
-    if (error?.status === 404 || error?.status === 405) {
+    if (options.allowLegacyFallback === true && (error?.status === 404 || error?.status === 405)) {
       const fallbackData = await apiRequest(`/aliases/${encodedId}`, {
         method: "GET",
         signal: options.signal,

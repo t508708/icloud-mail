@@ -43,6 +43,26 @@ type aliasDeletionItem struct {
 	aliasID int64
 }
 
+// nativeAliasDeletionInterval 控制 Native 批量删除的项间节流间隔，默认与 Web
+// 批量删除对齐为 1s，防止 0ms 紧循环轰炸 Apple 接口。测试可临时覆盖后还原。
+var nativeAliasDeletionInterval = aliasDeletionRequestInterval
+
+func isNativeBatchStoppingError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return apple.IsRateLimited(err) ||
+		errors.Is(err, ErrRateLimited) ||
+		errors.Is(err, ErrSessionExpired) ||
+		errors.Is(err, ErrLoginRequired) ||
+		errors.Is(err, ErrAccountDisabled) ||
+		errors.Is(err, ErrAccountActionRequired) ||
+		errors.Is(err, ErrCredentialsInvalid) ||
+		errors.Is(err, ErrEgressCircuitOpen) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
 type aliasDeletionGroup struct {
 	accountID int64
 	items     []aliasDeletionItem
@@ -173,13 +193,57 @@ func (s *Service) DeleteAliases(ctx context.Context, aliasIDs []int64) ([]AliasD
 					if native, err := s.nativeHMEForOperation(ctx, group.accountID); err != nil {
 						return err
 					} else if native {
+						account, accErr := s.repo.GetAccount(ctx, group.accountID)
+						if accErr != nil {
+							return accErr
+						}
 						slot := aliasDeletionExecutionSlot{pool: slots}
 						if err := slot.acquire(ctx); err != nil {
 							return err
 						}
 						defer slot.release()
-						for _, item := range group.items {
-							complete(item, s.DeleteAlias(ctx, item.aliasID))
+						var stopErr error
+						for i, item := range group.items {
+							if stopErr != nil {
+								complete(item, wrapError(CodeBatchDeferred, ErrBatchDeferred, stopErr))
+								continue
+							}
+							if err := ctx.Err(); err != nil {
+								stopErr = err
+								complete(item, err)
+								continue
+							}
+							if guardErr := s.checkAntiBanGuard(ctx, account, true); guardErr != nil {
+								stopErr = guardErr
+								complete(item, guardErr)
+								continue
+							}
+							if i > 0 && nativeAliasDeletionInterval > 0 {
+								slot.release()
+								waitErr := s.waitAliasDeletion(ctx, nativeAliasDeletionInterval)
+								if waitErr != nil {
+									stopErr = waitErr
+									complete(item, waitErr)
+									continue
+								}
+								if err := slot.acquire(ctx); err != nil {
+									stopErr = err
+									complete(item, err)
+									continue
+								}
+								if guardErr := s.checkAntiBanGuard(ctx, account, true); guardErr != nil {
+									stopErr = guardErr
+									complete(item, guardErr)
+									continue
+								}
+							}
+							itemErr := s.DeleteAlias(ctx, item.aliasID)
+							complete(item, itemErr)
+							if itemErr != nil && (isNativeBatchStoppingError(itemErr) ||
+								s.isPanicStopActive(ctx) ||
+								s.isAccountRiskFrozen(ctx, group.accountID)) {
+								stopErr = itemErr
+							}
 						}
 						return nil
 					}

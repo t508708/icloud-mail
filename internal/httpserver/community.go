@@ -117,7 +117,7 @@ func loadVerifiedCommunity() (verifiedCommunityInfo, error) {
 func mustVerifiedCommunity() verifiedCommunityInfo {
 	info, err := loadVerifiedCommunity()
 	if err != nil {
-		panic(err)
+		return verifiedCommunityInfo{}
 	}
 	return info
 }
@@ -239,6 +239,10 @@ func (s *Server) publicCommunityPayload() publicCommunityInfo {
 
 func (s *Server) communityMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if c.Request.URL.Path == "/healthz" {
+			c.Next()
+			return
+		}
 		if !s.communityOK.Load() {
 			s.writeAPIError(c, http.StatusServiceUnavailable, "SERVICE_INTEGRITY_FAILED", "服务完整性校验未通过")
 			c.Abort()

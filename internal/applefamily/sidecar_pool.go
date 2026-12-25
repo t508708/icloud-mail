@@ -122,6 +122,8 @@ func (s *Service) MigrateSidecarAccount(ctx context.Context, accountID int64, no
 	var reconnect bool
 	var stopped, committed bool
 	var sourceNode string
+	var sameNode bool
+	var stoppedWorker *apsWorker
 	err := s.withAccountLock(ctx, accountID, func() error {
 		if err := runtime.fence(ctx, accountID); err != nil {
 			return err
@@ -147,87 +149,140 @@ func (s *Service) MigrateSidecarAccount(ctx context.Context, accountID int64, no
 		if err := s.certificateRotationAllowed(ctx, accountID); err != nil {
 			return err
 		}
-		if _, err := s.selectedSidecar(ctx, account); err != nil {
-			return err
-		}
 		sourceNode, err = repo.GetAccountSidecarNode(ctx, accountID)
 		if err != nil {
 			return err
 		}
-		same, err := s.sidecarPool.SameNodeContext(ctx, sourceNode, node)
-		if err != nil {
+		if _, err := s.sidecarPool.Node(node); err != nil {
 			return err
 		}
-		if same {
-			return nil
+		sourceOffline := false
+		if strings.TrimSpace(sourceNode) != "" {
+			if _, srcErr := s.sidecarPool.Node(sourceNode); errors.Is(srcErr, applenative.ErrSidecarNodeUnknown) {
+				sourceOffline = true
+			} else if srcErr != nil {
+				return srcErr
+			}
 		}
-		bundle, err := runtime.decodeBundle(account, generation)
-		if err != nil {
-			return err
+		if !sourceOffline {
+			if _, err := s.selectedSidecar(ctx, account); err != nil {
+				return err
+			}
+			same, err := s.sidecarPool.SameNodeContext(ctx, sourceNode, node)
+			if err != nil {
+				return err
+			}
+			if same {
+				sameNode = true
+				return nil
+			}
+		} else if strings.EqualFold(strings.TrimSpace(sourceNode), strings.TrimSpace(node)) {
+			return applenative.ErrSidecarNodeUnknown
 		}
-		if bundle.Snapshot == nil {
-			return ErrAuthRequired
-		}
-		target, err := s.sidecarPool.Node(node)
-		if err != nil {
-			return err
-		}
-		identifier, err := decodeDeviceID(bundle.Identity.IdentifierB64)
-		if err != nil {
-			return err
-		}
-		defer clear(identifier)
 		s.apsMu.Lock()
 		worker := s.apsWorkers[accountID]
 		reconnect = worker != nil && worker.ctx.Err() == nil
 		s.apsMu.Unlock()
-		s.stopAPS(accountID, true)
+		stoppedWorker = s.detachAPSWorker(accountID, true)
 		stopped = true
-		if err := runtime.fence(ctx, accountID); err != nil {
-			return err
-		}
-		if err = target.RestoreSnapshot(ctx, identifier, *bundle.Snapshot); err != nil {
-			return err
-		}
-		token, err := s.apsPushToken(ctx, accountID, bundle.Identity.APSTokenB64)
-		if err != nil {
-			return err
-		}
-		defer clear(token)
-		proxy, proxyErr := s.accountProxy(account)
-		if proxyErr != nil {
-			return proxyErr
-		}
-		requireProxy := (account.Proxy != nil && account.Proxy.Enabled) || strings.TrimSpace(proxy.Endpoint) != ""
-		if requireProxy && strings.TrimSpace(proxy.Endpoint) == "" {
-			return applenative.ErrSidecarProxyRequired
-		}
-		mac, err := s.persistentDeviceMAC(ctx, accountID, bundle.Identity)
-		if err != nil {
-			return err
-		}
-		hwProfile := applenative.ResolveDeviceHardwareProfile(bundle.Identity)
-		target = target.WithDeviceOptions(applenative.SidecarDeviceOptions{
-			ProxyURL:         proxy.Endpoint,
-			UpstreamProxyURL: proxy.Upstream,
-			UserAgent:        hwProfile.AKDUserAgent,
-			OSVersion:        hwProfile.OSVersion,
-			RequireProxy:     requireProxy,
-			IdentityVersion:  bundle.Identity.IdentityVersion,
-			MACAddress:       mac,
-		})
-		if _, err = target.GetHeaders(ctx, identifier, bundle.Identity.SerialNumber, token, applenative.ResolveDeviceHardwareProfile(bundle.Identity)); err != nil {
-			return err
-		}
-		if err = runtime.fence(ctx, accountID); err != nil {
-			return err
-		}
-		if err = repo.CommitAccountSidecarNodeFrom(ctx, lease, generation, sourceNode, node); err != nil {
-			return err
-		}
-		committed = true
 		return nil
 	})
+	s.waitAPSWorkerStopped(stoppedWorker)
+	if err == nil && !sameNode {
+		err = s.withAccountLock(ctx, accountID, func() error {
+			if err := runtime.fence(ctx, accountID); err != nil {
+				return err
+			}
+			lease, err := repo.GetAccountLease(ctx, accountID)
+			if err != nil {
+				return err
+			}
+			if lease.OwnerEpoch != ownerEpoch {
+				return ErrRuntimeNotOwner
+			}
+			generation, err := repo.GetActiveDeviceGeneration(ctx, accountID)
+			if err != nil {
+				return err
+			}
+			if generation.GenerationNo != generationNo || generation.ProfileRevision != revision {
+				return store.ErrDeviceFirstConflict
+			}
+			account, err := s.repo.GetAccount(ctx, accountID)
+			if err != nil {
+				return err
+			}
+			if err := s.certificateRotationAllowed(ctx, accountID); err != nil {
+				return err
+			}
+			currentSource, err := repo.GetAccountSidecarNode(ctx, accountID)
+			if err != nil {
+				return err
+			}
+			if currentSource != sourceNode {
+				return store.ErrDeviceFirstConflict
+			}
+			bundle, err := runtime.decodeBundle(account, generation)
+			if err != nil {
+				return err
+			}
+			if bundle.Snapshot == nil {
+				return ErrAuthRequired
+			}
+			target, err := s.sidecarPool.Node(node)
+			if err != nil {
+				return err
+			}
+			identifier, err := decodeDeviceID(bundle.Identity.IdentifierB64)
+			if err != nil {
+				return err
+			}
+			defer clear(identifier)
+			if err := runtime.fence(ctx, accountID); err != nil {
+				return err
+			}
+			if err = target.RestoreSnapshot(ctx, identifier, *bundle.Snapshot); err != nil {
+				return err
+			}
+			token, err := s.apsPushToken(ctx, accountID, bundle.Identity.APSTokenB64)
+			if err != nil {
+				return err
+			}
+			defer clear(token)
+			proxy, proxyErr := s.accountProxy(account)
+			if proxyErr != nil {
+				return proxyErr
+			}
+			requireProxy := (account.Proxy != nil && account.Proxy.Enabled) || strings.TrimSpace(proxy.Endpoint) != ""
+			if requireProxy && strings.TrimSpace(proxy.Endpoint) == "" {
+				return applenative.ErrSidecarProxyRequired
+			}
+			mac, err := s.persistentDeviceMAC(ctx, accountID, bundle.Identity)
+			if err != nil {
+				return err
+			}
+			hwProfile := applenative.ResolveDeviceHardwareProfile(bundle.Identity)
+			target = target.WithDeviceOptions(applenative.SidecarDeviceOptions{
+				ProxyURL:         proxy.Endpoint,
+				UpstreamProxyURL: proxy.Upstream,
+				UserAgent:        hwProfile.AKDUserAgent,
+				OSVersion:        hwProfile.OSVersion,
+				RequireProxy:     requireProxy,
+				IdentityVersion:  bundle.Identity.IdentityVersion,
+				MACAddress:       mac,
+			})
+			if _, err = target.GetHeaders(ctx, identifier, bundle.Identity.SerialNumber, token, applenative.ResolveDeviceHardwareProfile(bundle.Identity)); err != nil {
+				return err
+			}
+			if err = runtime.fence(ctx, accountID); err != nil {
+				return err
+			}
+			if err = repo.CommitAccountSidecarNodeFrom(ctx, lease, generation, sourceNode, node); err != nil {
+				return err
+			}
+			committed = true
+			return nil
+		})
+	}
 	if reconnect && stopped {
 		reconnectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()

@@ -329,34 +329,61 @@ trap cleanup EXIT INT TERM
 context_dir="$staging_dir/context"
 mkdir -p "$context_dir"
 
-# Copy clean tracked/source files from sidecar/apple-device without mutating working tree
-tar -C "$sidecar_src_dir" \
-    --exclude='./__pycache__' \
-    --exclude='*/__pycache__' \
-    --exclude='*.pyc' \
-    --exclude='./sap-helper/.gocache' \
-    --exclude='./librust_lib_bluebubbles.so' \
-    --exclude='./libfence.so' \
-    --exclude='./sap-signer' \
-    --exclude='./nac-signer' \
-    --exclude='./sap-helper/nac-signer' \
-    --exclude='./sap-cache' \
-    --exclude='./nac-cache' \
-    --exclude='*/nac-cache' \
-    --exclude='./.local' \
-    --exclude='*/.local' \
-    --exclude='*.so' \
-    --exclude='IMDAppleServices' \
-    --exclude='hardware_pool.json' \
-    --exclude='*.oabs' \
-    --exclude='./build-upstream' \
-    --exclude='./vendor' \
-    -cf - . | tar -C "$context_dir" -xf -
+# Copy clean source files from sidecar/apple-device using an allowlist without mutating working tree
+copy_sidecar_source_allowlist() {
+    local rel src dst
+    if command -v git >/dev/null 2>&1 && git -C "$sidecar_src_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        while IFS= read -r -d '' rel; do
+            case "$rel" in
+                build-upstream/*|vendor/*|sap-cache/*|nac-cache/*|*/nac-cache/*|.local/*|*/.local/*|Dockerfile|Dockerfile.*) continue ;;
+                .env|.env.*|*/.env|*/.env.*|access.json|*/access.json|hardware_pool.json|*/hardware_pool.json|IMDAppleServices|*/IMDAppleServices) continue ;;
+                *.key|*.pem|*.crt|*.p12|*.pfx|*.oabs|*.so|*.so.*|*.pyc) continue ;;
+            esac
+            src="$sidecar_src_dir/$rel"
+            [[ -f "$src" && ! -L "$src" ]] || continue
+            dst="$context_dir/$rel"
+            mkdir -p "$(dirname -- "$dst")"
+            cp -p "$src" "$dst"
+        done < <(git -C "$sidecar_src_dir" ls-files -z -- .)
+    else
+        # Fallback allowlist when building from a non-git source archive.
+        for rel in bridge.py worker_provision.py worker_adi.py store_http.py store_sap.py server.py fence.c requirements.txt .dockerignore THIRD_PARTY_NOTICES.md; do
+            src="$sidecar_src_dir/$rel"
+            if [[ -f "$src" && ! -L "$src" ]]; then
+                cp -p "$src" "$context_dir/$rel"
+            fi
+        done
+        while IFS= read -r -d '' src; do
+            rel="${src#"$sidecar_src_dir/"}"
+            case "$rel" in
+                *.py) ;;
+                *) continue ;;
+            esac
+            [[ -f "$src" && ! -L "$src" ]] || continue
+            cp -p "$src" "$context_dir/$rel"
+        done < <(find "$sidecar_src_dir" -maxdepth 1 -type f -name '*.py' -print0)
+        if [[ -d "$sidecar_src_dir/sap-helper" ]]; then
+            while IFS= read -r -d '' src; do
+                rel="${src#"$sidecar_src_dir/"}"
+                case "$rel" in
+                    sap-helper/.gocache/*|*/.gocache/*) continue ;;
+                    *.go|sap-helper/go.mod|sap-helper/go.sum) ;;
+                    *) continue ;;
+                esac
+                [[ -f "$src" && ! -L "$src" ]] || continue
+                dst="$context_dir/$rel"
+                mkdir -p "$(dirname -- "$dst")"
+                cp -p "$src" "$dst"
+            done < <(find "$sidecar_src_dir/sap-helper" -type f -print0)
+        fi
+    fi
+}
+copy_sidecar_source_allowlist
 
 # Keep Dockerfile outside build context so .dockerignore (which lists Dockerfile*) never hides it
 cp -p "$sidecar_src_dir/Dockerfile" "$staging_dir/Dockerfile"
 
-# Assemble offline binary & SAP/Unicorn XDG_CACHE_HOME hierarchy into build context
+# Assemble offline binary & SAP/Unicorn XDG_CACHE_HOME hierarchy into build context using verified allowlist only
 if [[ -n "$custom_openbubbles_so" ]]; then
     install -m 0755 "$custom_openbubbles_so" "$context_dir/librust_lib_bluebubbles.so"
 else
@@ -364,7 +391,20 @@ else
 fi
 
 mkdir -p "$context_dir/sap-cache"
-cp -a "$vendor_dir/sap-linux/ipatool" "$context_dir/sap-cache/ipatool"
+for rel in "${ORDERED_VENDOR_FILES[@]}"; do
+    [[ "$rel" == sap-linux/* ]] || continue
+    if [[ -n "$custom_unicorn_so" && "$rel" == sap-linux/ipatool/unicorn/* ]]; then
+        continue
+    fi
+    sub="${rel#sap-linux/}"
+    dst="$context_dir/sap-cache/$sub"
+    mkdir -p "$(dirname -- "$dst")"
+    mode=0644
+    if [[ "$(basename -- "$dst")" == libunicorn.so* ]]; then
+        mode=0755
+    fi
+    install -m "$mode" "$vendor_dir/$rel" "$dst"
+done
 if [[ -n "$custom_unicorn_so" ]]; then
     mkdir -p "$context_dir/sap-cache/custom"
     install -m 0755 "$custom_unicorn_so" "$context_dir/sap-cache/custom/libunicorn.so.2"
@@ -375,6 +415,13 @@ find "$context_dir/sap-cache" -type d -exec chmod 0755 {} +
 find "$context_dir/sap-cache" -type f -exec chmod 0644 {} +
 find "$context_dir/sap-cache" -name 'libunicorn.so*' -exec chmod 0755 {} +
 install -m 0644 "$notices_src" "$context_dir/THIRD_PARTY_NOTICES.md"
+
+# Reject symlinks or sensitive/secret files in the staged build context before docker build.
+bad_staged=$(find "$context_dir" \( -type l -o -name '.env' -o -name '.env.*' -o -name '*.key' -o -name '*.pem' -o -name '*.p12' -o -name '*.pfx' -o -name 'access.json' -o -name 'hardware_pool.json' -o -name '*.oabs' \) -print -quit)
+if [[ -n "$bad_staged" ]]; then
+    printf 'Refusing to stage disallowed file or symlink in build context: %s\n' "$bad_staged" >&2
+    exit 1
+fi
 
 # Verify staged layout matches Dockerfile & sap-helper runtime expectations
 expected_staged_ob_sha="${custom_openbubbles_sha:-ce260415598b78c0810ae6b917145fbca804f6f19385ca9d34d55921d38210cf}"

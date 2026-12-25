@@ -233,14 +233,14 @@ const liveRefresh = createLiveRefresh(() => poll({ rethrowError: true }), {
   intervalMs: jobStatusPollIntervalMs,
 });
 function syncPolling() {
-  if (alive && !starting.value && !stopping.value && (active.value || !ready.value)) {
+  if (alive && !starting.value && (active.value || stopping.value || !ready.value)) {
     liveRefresh.start({ immediate: false });
   } else {
     liveRefresh.stop();
   }
 }
 async function poll({ rethrowError = false } = {}) {
-  if (!alive || starting.value || stopping.value || (!active.value && ready.value)) {
+  if (!alive || starting.value || (!active.value && !stopping.value && ready.value)) {
     syncPolling();
     return true;
   }
@@ -252,6 +252,7 @@ async function poll({ rethrowError = false } = {}) {
     job.value = next;
     ready.value = true;
     error.value = null;
+    if (!active.value) stopping.value = false;
     return true;
   } catch (e) {
     if (!current()) return true;
@@ -269,7 +270,12 @@ async function load() {
   try {
     const next = await getAliasCreationJob(props.accountId);
     if (!current()) return;
-    if (request === jobRequest) { job.value = next; ready.value = true; error.value = null; }
+    if (request === jobRequest) {
+      job.value = next;
+      ready.value = true;
+      error.value = null;
+      if (!active.value) stopping.value = false;
+    }
   } catch (e) { if (current()) error.value = e; }
   finally { if (current()) { loading.value = false; syncPolling(); } }
 }
@@ -278,9 +284,24 @@ async function start() {
   const n = Number(count.value);
   if (!Number.isInteger(n) || n < 1 || n > 100) { error.value = new Error(tt("数量应为 1-100 的整数", "Count must be an integer between 1 and 100")); return; }
   const current = guard(); ++jobRequest; liveRefresh.stop(); starting.value = true; error.value = null;
-  try { const next = await createAliasCreationJob(props.accountId, { count: n, channel: selectedChannel() }, props.csrfToken); if (current()) job.value = next; }
-  catch (e) { if (current()) { error.value = e; await poll(); } }
-  finally { if (current()) { starting.value = false; syncPolling(); } }
+  try {
+    const next = await createAliasCreationJob(props.accountId, { count: n, channel: selectedChannel() }, props.csrfToken);
+    if (current()) {
+      job.value = next;
+      starting.value = false;
+    }
+  } catch (e) {
+    if (current()) {
+      error.value = e;
+      starting.value = false;
+      await poll();
+    }
+  } finally {
+    if (current()) {
+      starting.value = false;
+      syncPolling();
+    }
+  }
 }
 async function probe() {
   if (probing.value || starting.value || !ready.value || job.value?.status === "running" || !props.accountEnabled || !props.webAuthenticated || props.connectionBusy) return;
@@ -299,8 +320,18 @@ async function probe() {
 async function stop() {
   if (!active.value || stopping.value) return;
   const current = guard(); ++jobRequest; liveRefresh.stop(); stopping.value = true; error.value = null;
-  try { const next = await stopAliasCreationJob(props.accountId, props.csrfToken); if (current()) job.value = next; }
-  catch (e) { if (current()) { error.value = e; stopping.value = false; } }
+  try {
+    const next = await stopAliasCreationJob(props.accountId, props.csrfToken);
+    if (current()) {
+      job.value = next;
+      if (!active.value) stopping.value = false;
+    }
+  } catch (e) {
+    if (current()) {
+      error.value = e;
+      stopping.value = false;
+    }
+  }
   if (current()) syncPolling();
 }
 watch(() => props.accountId, () => {

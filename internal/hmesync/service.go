@@ -164,7 +164,13 @@ func (s *Service) checkAntiBanGuard(ctx context.Context, account domain.Account,
 	if guard == nil {
 		return nil
 	}
-	return guard.CheckAntiBanGuard(ctx, account, writeOp)
+	if err := guard.CheckAntiBanGuard(ctx, account, writeOp); err != nil {
+		return err
+	}
+	if egressGuard, ok := guard.(interface{ IsAccountEgressOpen(domain.Account) bool }); ok && egressGuard.IsAccountEgressOpen(account) {
+		return wrapError(CodeEgressCircuitOpen, ErrEgressCircuitOpen, nil)
+	}
+	return nil
 }
 
 func (s *Service) recordAntiBanRisk(ctx context.Context, account domain.Account, region string, err error) {
@@ -186,13 +192,14 @@ func (s *Service) isDefinitelyUnstartedNativeCreateError(err error) bool {
 		errors.Is(err, store.ErrAliasLimit) || errors.Is(err, ErrAliasCapacity) ||
 		errors.Is(err, ErrForwardingTargetMissing) || errors.Is(err, ErrSessionExpired) ||
 		errors.Is(err, ErrLoginRequired) || errors.Is(err, ErrCredentialsInvalid) ||
-		errors.Is(err, ErrSelfHealIsolated) {
+		errors.Is(err, ErrSelfHealIsolated) || errors.Is(err, ErrEgressCircuitOpen) {
 		return true
 	}
 	switch Code(err) {
 	case CodeAccountDisabled, CodeAccountChanged, CodeMailboxAuthenticationPaused,
 		CodeForwardingTargetMissing, CodeSessionExpired, CodeLoginRequired,
-		CodeCredentialsInvalid, CodeAliasCapacity, CodeSelfHealIsolated:
+		CodeCredentialsInvalid, CodeAliasCapacity, CodeSelfHealIsolated,
+		CodeEgressCircuitOpen:
 		return true
 	default:
 		return false
@@ -210,17 +217,19 @@ func WithChallengeTTL(ttl time.Duration) Option {
 }
 
 type challenge struct {
-	id           string
-	ownerAdminID int64
-	accountID    int64
-	identity     accountIdentity
-	proxy        *domain.AccountProxyConfig
-	appleID      string
-	region       apple.Region
-	session      apple.Session
-	expiresAt    time.Time
-	attempts     int
-	localCode    bool
+	id                  string
+	ownerAdminID        int64
+	accountID           int64
+	identity            accountIdentity
+	proxy               *domain.AccountProxyConfig
+	appleID             string
+	region              apple.Region
+	session             apple.Session
+	expiresAt           time.Time
+	attempts            int
+	localCode           bool
+	lastCodeRequestedAt time.Time
+	codeRequestCount    int
 }
 
 type accountIdentity struct {
@@ -631,9 +640,8 @@ func (s *Service) startAuth(ctx context.Context, ownerAdminID, accountID int64, 
 	}
 
 	if needsVerification {
-		if err := s.removeSessionForIdentity(ctx, accountID, identityOf(account)); err != nil {
-			return AuthResult{}, LocalCodeBinding{}, false, nil, err
-		}
+		// 进入 2FA 挑战阶段时不提前销毁既有可用 Web 会话，避免用户在挑战阶段
+		// 放弃或验证失败时连带打断正在运行的旧会话；仅在新会话验证成功后覆盖。
 		flow, err := s.newChallenge(ownerAdminID, account, appleID, region, session)
 		if err != nil {
 			return AuthResult{}, LocalCodeBinding{}, false, nil, fmt.Errorf("create Apple verification challenge: %w", err)
@@ -1197,12 +1205,17 @@ func (s *Service) createAliasWithChannel(ctx context.Context, accountID int64, c
 }
 
 func (s *Service) createAliasOnChannel(ctx context.Context, accountID int64, channel string, probe bool) (createdAlias domain.Alias, resultErr error) {
+	var riskRegion string
+	var riskRecorded bool
 	defer func() {
+		if riskRecorded {
+			return
+		}
 		if risk, ok := classifyAutoLoginRiskError(resultErr); ok {
 			recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
 			defer cancel()
 			if account, err := s.repo.GetAccount(recordCtx, accountID); err == nil {
-				s.recordAntiBanRisk(recordCtx, account, "", risk)
+				s.recordAntiBanRisk(recordCtx, account, riskRegion, risk)
 			}
 		}
 	}()
@@ -1587,6 +1600,9 @@ func (s *Service) createAliasOnChannel(ctx context.Context, accountID int64, cha
 		return domain.Alias{}, identityErr
 	}
 	normalizeSession(&validated, record.AppleID, session.Region, s.now())
+	if validated.Region != "" {
+		riskRegion = string(validated.Region)
+	}
 
 	// Apple reserve uses the account-wide selectedForwardTo setting and does
 	// not accept a per-request forwarding address. Confirm that target before
@@ -1657,6 +1673,9 @@ func (s *Service) createAliasOnChannel(ctx context.Context, accountID int64, cha
 		return domain.Alias{}, err
 	}
 	listedSession.Region = listedRegion
+	if listedRegion != "" {
+		riskRegion = string(listedRegion)
+	}
 	// Keep an explicit Apple selection, including a newly added reachable email.
 	forwardTarget := account.Email
 	if selected := domain.NormalizeEmail(settings.SelectedForwardTo); selected != "" &&
@@ -1809,7 +1828,7 @@ func (s *Service) createAliasOnChannel(ctx context.Context, accountID int64, cha
 	if err := checkpointSession(ctx, listedSession); err != nil {
 		return domain.Alias{}, wrapPersistenceError(err)
 	}
-	if hasPendingConfirmation && !accountOnly {
+	if hasPendingConfirmation {
 		persistManaged := func(opCtx context.Context, managed apple.AccountSession) error {
 			return s.persistAccountManagementSession(opCtx, accountID, identityOf(account), managed)
 		}
@@ -1837,9 +1856,18 @@ func (s *Service) createAliasOnChannel(ctx context.Context, accountID int64, cha
 		if found {
 			return confirmPendingAlias(ctx, pendingConfirmation.Alias, confirmed, listedSession, 1)
 		}
-		if accountOnly && pendingConfirmation.CreationChannel == "apple_account" && pendingConfirmation.CreationRemoteID == "" {
-			// A single Account directory cannot resolve an uncertain reservation.
-			// Keep its credentials pending until a positive observation arrives.
+		_, hasCompleter := s.client.(accountAliasCompleter)
+		canResumeAccountAlias := hasCompleter &&
+			pendingConfirmation.CreationChannel == "apple_account" &&
+			pendingConfirmation.CreationRemoteID == "" &&
+			listedSession.Account != nil &&
+			listedSession.Account.APIKey != "" &&
+			!listedSession.Account.RefreshRejected &&
+			sameEmail(listedSession.Account.AppleID, record.AppleID)
+		if accountOnly && pendingConfirmation.CreationChannel == "apple_account" && pendingConfirmation.CreationRemoteID == "" && !canResumeAccountAlias {
+			// A single Account directory cannot resolve an uncertain reservation
+			// when idempotent completion is unavailable. Keep it pending until a
+			// positive observation or 24h stale candidate review clears it.
 			return domain.Alias{}, wrapError(CodeAliasConfirmationPending, ErrAliasConfirmationPending, nil)
 		}
 
@@ -1931,7 +1959,10 @@ func (s *Service) createAliasOnChannel(ctx context.Context, accountID int64, cha
 						}
 					}
 				}
-				if resumeErr != nil && (errors.Is(resumeErr, apple.ErrInvalidSession) || apple.IsRateLimited(resumeErr)) {
+				if resumeErr != nil && (errors.Is(resumeErr, apple.ErrInvalidSession) ||
+					apple.IsRateLimited(resumeErr) ||
+					errors.Is(resumeErr, apple.ErrCreationNotAllowed) ||
+					errors.Is(resumeErr, apple.ErrTermsRequired)) {
 					return domain.Alias{}, mapAppleError(resumeErr, false)
 				}
 			}
@@ -2187,7 +2218,12 @@ func (s *Service) createAliasOnChannel(ctx context.Context, accountID int64, cha
 	var mappedCreateErr error
 	if createErr != nil {
 		if normalized, matched := classifyAutoLoginRiskError(createErr); matched {
-			s.recordAntiBanRisk(ctx, account, string(listedSession.Region), normalized)
+			regionForRisk := string(listedSession.Region)
+			if regionForRisk == "" {
+				regionForRisk = riskRegion
+			}
+			s.recordAntiBanRisk(ctx, account, regionForRisk, normalized)
+			riskRecorded = true
 		}
 		mappedCreateErr = createErr
 		var localBudget *store.AppleCreationBudgetError
@@ -2221,6 +2257,25 @@ func (s *Service) createAliasOnChannel(ctx context.Context, accountID int64, cha
 		}
 		return domain.Alias{}, wrapError(CodeUpstreamError, ErrUpstream,
 			errors.New("Apple reserve response omitted the generated alias address"))
+	}
+
+	// PUT /add/complete 返回 HTTP 412 (ErrCreationNotAllowed) 且无 AnonymousID 时，
+	// 远端已明确拒绝提交该候选地址，绝不落 AnonymousID=="" 的 pending 记录，
+	// 立即释放 intent 并将 CodeCreationNotAllowed 直接透传给上层。
+	if strings.TrimSpace(created.AnonymousID) == "" &&
+		(errors.Is(createErr, apple.ErrCreationNotAllowed) || errors.Is(mappedCreateErr, ErrCreationNotAllowed)) {
+		if releaseErr := s.releaseCreationIntent(ctx, intent); releaseErr != nil {
+			return domain.Alias{}, errors.Join(markPendingConfirmation(wrapPersistenceError(releaseErr)), mappedCreateErr)
+		}
+		pendingConfirmationTracked = false
+		if !errors.Is(mappedCreateErr, context.Canceled) &&
+			!errors.Is(mappedCreateErr, context.DeadlineExceeded) &&
+			hasAppleSessionState(updated) {
+			if checkpointErr := checkpointReturnedSession(ctx, &updated, listedSession.Region); checkpointErr != nil {
+				return domain.Alias{}, errors.Join(wrapPersistenceError(checkpointErr), mappedCreateErr)
+			}
+		}
+		return domain.Alias{}, mappedCreateErr
 	}
 
 	address, addressErr := normalizeAutoAliasAddress(created.HME)
@@ -2411,6 +2466,9 @@ func (s *Service) createAliasOnChannel(ctx context.Context, accountID int64, cha
 		combinedErr := errors.Join(confirmationErr, confirmationCause)
 		if !shouldRetryAutoCreateConfirmation(confirmationErr) ||
 			attemptIndex >= len(s.autoCreateConfirmationDelays) {
+			if errors.Is(confirmationCause, ErrCreationNotAllowed) || errors.Is(confirmationCause, apple.ErrCreationNotAllowed) {
+				return domain.Alias{}, confirmationCause
+			}
 			return domain.Alias{}, wrapError(
 				CodeAliasConfirmationPending,
 				ErrAliasConfirmationPending,

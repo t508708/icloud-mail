@@ -372,6 +372,25 @@ func (s *Server) registerAdminGrantRoutesWithRepository(protected *gin.RouterGro
 			s.writeAdminGrantMutationError(c, *input.AccountID, err)
 			return
 		}
+		if *input.AccountID == 0 {
+			rows, listErr := repository.ListAccountGrants(c.Request.Context(), input.AdminID)
+			if listErr != nil {
+				s.auditAdminGrantMutation(c, input.AdminID, 0, "grant_delete", "failed")
+				s.writeAdminAPIStoreReadError(c, listErr)
+				return
+			}
+			for _, row := range rows {
+				if row.AccountID <= 0 {
+					continue
+				}
+				denial := store.AccountGrant{AdminID: input.AdminID, AccountID: row.AccountID, PermissionsJSON: "[]", GrantedBy: mustSession(c).AdminID}
+				if err := s.setEventAccountGrant(c.Request.Context(), repository, denial); err != nil {
+					s.auditAdminGrantMutation(c, input.AdminID, row.AccountID, "grant_delete", "failed")
+					s.writeAdminGrantMutationError(c, row.AccountID, err)
+					return
+				}
+			}
+		}
 		s.auditAdminGrantMutation(c, input.AdminID, *input.AccountID, "grant_delete", "success")
 		c.Set(publicationCommittedKey, true)
 		c.Status(http.StatusNoContent)

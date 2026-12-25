@@ -281,10 +281,10 @@ func TestICloudMailSetupRateLimitedLoggingAndRetryAfter(t *testing.T) {
 
 func TestSanitizeRateLimitEndpointPathRedactsEmailAndDynamicSegments(t *testing.T) {
 	cases := map[string]string{
-		"/setup/web/check_availability/secret.user@icloud.com":            "/setup/web/check_availability/:email",
-		"/setup/web/activate_email/secret.user%40icloud.com":              "/setup/web/activate_email/:email",
+		"/setup/web/check_availability/secret.user@icloud.com":              "/setup/web/check_availability/:email",
+		"/setup/web/activate_email/secret.user%40icloud.com":                "/setup/web/activate_email/:email",
 		"/mailacct/v1/web/custom/user@example.com/1234567890abcdef12345678": "/mailacct/v1/web/custom/:email/:id",
-		"/setup/get_account_settings":                                     "/setup/get_account_settings",
+		"/setup/get_account_settings":                                       "/setup/get_account_settings",
 	}
 	for in, want := range cases {
 		if got := sanitizeRateLimitEndpointPath(in); got != want {

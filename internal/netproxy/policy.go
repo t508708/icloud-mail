@@ -46,6 +46,14 @@ var metadataPrefixes = []netip.Prefix{
 var privateExtraPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("255.255.255.255/32"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("fec0::/10"),
 }
 
 // ParsePolicy parses the textual form of both environment variables.
@@ -68,6 +76,8 @@ func ParsePolicy(blockPrivate, allowCIDRs string) (Policy, error) {
 				return Policy{}, fmt.Errorf("%s 包含无效的 CIDR 或 IP: %q", EnvAllowCIDRs, entry)
 			}
 			prefix = netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen())
+		} else if addr := prefix.Addr(); addr.Is4In6() && prefix.Bits() >= 96 {
+			prefix = netip.PrefixFrom(addr.Unmap(), prefix.Bits()-96)
 		}
 		policy.Allow = append(policy.Allow, prefix.Masked())
 	}

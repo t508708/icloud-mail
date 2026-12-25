@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -468,6 +469,13 @@ func (s *Service) newObservedStoreClient(ctx context.Context, account domain.Acc
 			}
 			upstreamProxyURL = upAddr.String()
 		}
+		var mac []byte
+		if strings.TrimSpace(identity.IdentifierB64) != "" {
+			mac, err = s.persistentDeviceMAC(ctx, account.ID, identity)
+			if err != nil {
+				return nil, err
+			}
+		}
 		signer = signer.WithDeviceOptions(applenative.SidecarDeviceOptions{
 			ProxyURL:         proxyURL,
 			UpstreamProxyURL: upstreamProxyURL,
@@ -475,11 +483,18 @@ func (s *Service) newObservedStoreClient(ctx context.Context, account domain.Acc
 			OSVersion:        persona.HardwareProfile.OSVersion,
 			RequireProxy:     (account.Proxy != nil && account.Proxy.Enabled) || proxyURL != "",
 			IdentityVersion:  identity.IdentityVersion,
+			MACAddress:       mac,
 		})
 	}
 	timeout, attempts := storeClientLimits(ctx, account.ID, s.cfg.NativeTimeout)
 	if useSidecar {
-		base = signer.StoreHTTPTransport(proxyURL, timeout)
+		base = signer.StoreHTTPTransportWithOptions(applenative.StoreHTTPTransportOptions{
+			ProxyURL:         proxyURL,
+			UpstreamProxyURL: upstreamProxyURL,
+			AccountKey:       strconv.FormatInt(account.ID, 10),
+			DirectEgress:     proxyURL == "" && upstreamProxyURL == "",
+			Timeout:          timeout,
+		})
 		name = "sidecar_openssl"
 	}
 	client := applenative.NewStoreClient(observeEgressTransport(base), timeout)

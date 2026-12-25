@@ -184,6 +184,28 @@ func (m *Manager) syncAllRoundDetailedWithContexts(
 		}
 	}
 	var wg sync.WaitGroup
+	drainSlots := make(chan struct{}, min(max(cap(m.syncSlots), 2), 8))
+	spawnBackgroundDrain := func(accountID int64) {
+		if continuations != nil {
+			return
+		}
+		if _, ok := m.repo.(forwardDrainRepository); !ok {
+			return
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case drainSlots <- struct{}{}:
+				defer func() { <-drainSlots }()
+			case <-queueCtx.Done():
+				return
+			case <-workCtx.Done():
+				return
+			}
+			m.logForwardDrainError(accountID, m.SyncForwardDrains(workCtx, accountID))
+		}()
+	}
 	sharedSources := make(map[int64]bool)
 	dispatched := 0
 	for _, account := range accounts {
@@ -195,18 +217,18 @@ func (m *Manager) syncAllRoundDetailedWithContexts(
 		if continuations == nil && account.LastSyncStatus != domain.SyncStatusPending && !m.backgroundPacingAllows(workCtx, account) {
 			continue
 		}
-		if continuations == nil {
-			m.logForwardDrainError(account.ID, m.SyncForwardDrains(workCtx, account.ID))
-		}
 		if !isIMAPReceiveMode(account.ReceiveMode) {
+			spawnBackgroundDrain(account.ID)
 			m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
 			continue
 		}
 		if _, err := accountMailTransport(workCtx, m.repo, account.ID); errors.Is(err, ErrReceiveModeUnconfigured) {
+			spawnBackgroundDrain(account.ID)
 			m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
 			continue
 		}
-		if !m.selfHealManaged() && domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
+		if domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
+			spawnBackgroundDrain(account.ID)
 			if _, continuing := continuations[account.ID]; continuing {
 				m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
 			}
@@ -226,6 +248,7 @@ func (m *Manager) syncAllRoundDetailedWithContexts(
 			}
 			if receiver.Shared {
 				if sharedSources[receiver.ID] {
+					spawnBackgroundDrain(account.ID)
 					continue
 				}
 				sharedSources[receiver.ID] = true
@@ -247,10 +270,52 @@ func (m *Manager) syncAllRoundDetailedWithContexts(
 				}
 				return
 			}
+			if continuations == nil {
+				m.logForwardDrainError(account.ID, m.SyncForwardDrains(workCtx, account.ID))
+			}
 
 			seed := m.newSyncFlowSeed()
 			if active, ok := m.currentSyncFlow(account.ID, domain.MailboxSyncTriggerAutomatic); ok {
 				seed = syncFlowSeed{runID: active.runID, startedAt: active.startedAt}
+			}
+			if m.NativeMailFallback(workCtx, account) {
+				var releaseWeb func()
+				if continuing {
+					lockCtx, cancelLock := m.withTimeout(queueCtx, m.syncTimeout)
+					var err error
+					releaseWeb, err = m.acquireWebMailAccountUntil(lockCtx, retryCtx, account.ID)
+					if err == nil {
+						err = lockCtx.Err()
+					}
+					cancelLock()
+					if err != nil {
+						if releaseWeb != nil {
+							releaseWeb()
+						}
+						m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
+						return
+					}
+				} else {
+					var acquired bool
+					releaseWeb, acquired = m.tryAcquireWebMailAccount(account.ID)
+					if !acquired {
+						return
+					}
+				}
+				defer releaseWeb()
+				if workCtx.Err() != nil {
+					m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
+					return
+				}
+				flow := m.beginProgress(account.ID, domain.MailboxSyncTriggerAutomatic, domain.MailboxSyncPhasePreparing, 3, seed)
+				syncCtx, cancelSync := m.withTimeout(netproxy.WithBackgroundManagement(workCtx, ErrSyncDeferred), m.syncTimeout)
+				defer cancelSync()
+				syncErr := m.syncNativeGatewayWithLifecycle(syncCtx, account.ID, domain.MailboxSyncTriggerAutomatic, flow, false, nil)
+				markResult(account.ID, syncErr)
+				if !errors.Is(syncErr, ErrSyncPending) {
+					m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
+				}
+				return
 			}
 			var release func()
 			if continuing {
@@ -441,8 +506,26 @@ func (m *Manager) syncAllRoundDetailedWithContexts(
 				seed,
 			)
 			syncCtx, cancelSync := m.withTimeout(netproxy.WithBackgroundManagement(workCtx, ErrSyncDeferred), m.syncTimeout)
-			defer cancelSync()
 			syncErr := m.syncAccountLocked(syncCtx, account.ID, domain.MailboxSyncTriggerAutomatic, flow)
+			cancelSync()
+			var fbNative *fallbackToNativeGatewayError
+			var fbShared *fallbackToSharedWebMailError
+			if errors.As(syncErr, &fbNative) {
+				releaseSlot()
+				release()
+				syncErr = m.WithAccountWebMailLock(workCtx, account.ID, func() error {
+					webCtx, cancelWeb := m.withTimeout(netproxy.WithBackgroundManagement(workCtx, ErrSyncDeferred), m.syncTimeout)
+					defer cancelWeb()
+					return m.syncNativeGatewayWithLifecycle(webCtx, account.ID, domain.MailboxSyncTriggerAutomatic, flow, false, fbNative)
+				})
+			} else if errors.As(syncErr, &fbShared) {
+				releaseSlot()
+				release()
+				webCtx, cancelWeb := m.withTimeout(netproxy.WithBackgroundManagement(workCtx, ErrSyncDeferred), m.syncTimeout)
+				syncErr = m.syncSharedWebMailReceiver(webCtx, fbShared.account, fbShared.receiver, fbShared.manual)
+				cancelWeb()
+				m.observePacingFailure(workCtx, account.ID, syncErr)
+			}
 			markResult(account.ID, syncErr)
 			if !errors.Is(syncErr, ErrSyncPending) {
 				m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)

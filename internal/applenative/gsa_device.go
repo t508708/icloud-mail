@@ -72,7 +72,7 @@ func (c *GSAClient) applyAuthKitDeviceHeaders(req *http.Request, anisette map[st
 		req.Header.Set("User-Agent", persona.HardwareProfile.AKDUserAgent)
 	}
 	req.Header.Set("Accept", "*/*")
-	req.Header.Set("Accept-Language", persona.Route.Language)
+	req.Header.Set("Accept-Language", acceptLanguageHeader(persona.Route.Language, ""))
 }
 
 // RegisterDevice submits Apple's AuthKit postdata liveness & PushToken registration.
@@ -124,7 +124,6 @@ func (c *GSAClient) RegisterDevice(ctx context.Context, adsid, heartbeat, device
 		if reqErr != nil {
 			return nil, reqErr
 		}
-		req.Close = true
 		req.GetBody = nil
 		c.applyAuthKitDeviceHeaders(req, anisette)
 		req.Header.Set("Content-Type", "text/x-xml-plist")
@@ -211,7 +210,6 @@ func (c *GSAClient) ListAccountDevices(ctx context.Context, adsid, identityToken
 		if reqErr != nil {
 			return nil, reqErr
 		}
-		req.Close = true
 		c.applyAuthKitDeviceHeaders(req, anisette)
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("X-Apple-Identity-Token", base64.StdEncoding.EncodeToString([]byte(adsid+":"+identityToken)))
@@ -341,7 +339,6 @@ func (c *GSAClient) GetAccountDeviceDetail(ctx context.Context, adsid, identityT
 		if reqErr != nil {
 			return nil, reqErr
 		}
-		req.Close = true
 		c.applyAuthKitDeviceHeaders(req, anisette)
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("X-Apple-Identity-Token", base64.StdEncoding.EncodeToString([]byte(adsid+":"+identityToken)))
@@ -400,7 +397,6 @@ func (c *GSAClient) RemoveAccountDevice(ctx context.Context, adsid, identityToke
 		if reqErr != nil {
 			return nil, reqErr
 		}
-		req.Close = true
 		c.applyAuthKitDeviceHeaders(req, anisette)
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("X-Apple-Identity-Token", base64.StdEncoding.EncodeToString([]byte(adsid+":"+identityToken)))
@@ -491,7 +487,6 @@ func (c *GSAClient) SendCircleStep(ctx context.Context, input CircleStepRequest)
 	if err != nil {
 		return ErrCircleProtocol
 	}
-	req.Close = true
 	req.GetBody = nil
 	c.applyAuthKitDeviceHeaders(req, anisette)
 	req.Header.Set("Content-Type", "text/x-xml-plist")

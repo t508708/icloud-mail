@@ -244,8 +244,8 @@ type testRiskResumeAtError struct {
 	resumeAt time.Time
 }
 
-func (e testRiskResumeAtError) Error() string                { return e.base.Error() }
-func (e testRiskResumeAtError) Unwrap() error                { return e.base }
+func (e testRiskResumeAtError) Error() string                  { return e.base.Error() }
+func (e testRiskResumeAtError) Unwrap() error                  { return e.base }
 func (e testRiskResumeAtError) AccountRiskResumeAt() time.Time { return e.resumeAt }
 
 func TestAntiBanCooldownRetryAfterHeaderAndDetails(t *testing.T) {

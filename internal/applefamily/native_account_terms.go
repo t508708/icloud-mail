@@ -76,27 +76,25 @@ func buildAccountNACHardware(identity domain.NativeDeviceSecrets) *applenative.S
 		return nil
 	}
 	profile := applenative.ResolveDeviceHardwareProfile(identity)
-	var model, board, osBuild string
-	if applenative.IsIntelMacModel(profile.ModelIdentifier) {
-		model = strings.TrimSpace(profile.ModelIdentifier)
-		board = strings.TrimSpace(profile.BoardID)
-		if board == "" {
-			board = "Mac-937A206F2EE63C01"
-		}
-		osBuild = strings.TrimSpace(profile.OSBuild)
-		if osBuild == "" {
-			osBuild = "22F8"
-		}
-		if len(serial) < 10 || len(serial) > 14 {
-			seed := sha256.Sum256([]byte("nac-intel-serial:" + deviceID))
-			serial = applenative.DeriveValidIntelMacSerial(model, seed)
-		}
-	} else {
+	model := strings.TrimSpace(profile.ModelIdentifier)
+	board := strings.TrimSpace(profile.BoardID)
+	osBuild := strings.TrimSpace(profile.OSBuild)
+	if model == "" {
 		seed := sha256.Sum256([]byte("nac-intel-fallback:" + deviceID + ":" + serial))
 		picked := fallbackNACIntelSpecs[int(seed[0])%len(fallbackNACIntelSpecs)]
 		model = picked.model
-		board = picked.board
+		if board == "" {
+			board = picked.board
+		}
+	}
+	if board == "" && applenative.IsIntelMacModel(model) {
+		board = "Mac-937A206F2EE63C01"
+	}
+	if osBuild == "" {
 		osBuild = "22F8"
+	}
+	if len(serial) < 10 || len(serial) > 14 {
+		seed := sha256.Sum256([]byte("nac-serial:" + deviceID + ":" + model))
 		serial = applenative.DeriveValidIntelMacSerial(model, seed)
 	}
 	return &applenative.SidecarNACHardware{
@@ -1356,9 +1354,12 @@ func (s *Service) acceptNativeTermsAndActivateDelegates(ctx context.Context, inp
 		if att == nil || len(att.Validation) == 0 {
 			return nil, applenative.ErrSidecarFailed
 		}
-		if err := applyNACHeaders(maps.Clone(activeHeaders), att); err != nil {
+		updatedHeaders := maps.Clone(activeHeaders)
+		if err := applyNACHeaders(updatedHeaders, att); err != nil {
 			return nil, err
 		}
+		clear(activeHeaders)
+		maps.Copy(activeHeaders, updatedHeaders)
 		accountNAC = att
 		return att, nil
 	}

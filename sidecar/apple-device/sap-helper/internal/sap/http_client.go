@@ -25,6 +25,7 @@ func NewHTTPClient(rawProxy string, timeout time.Duration, redirect func(*http.R
 	tr := &http.Transport{
 		DialContext:            dialer.DialContext,
 		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: AppleRootCertPool()},
+		ForceAttemptHTTP2:      true,
 		TLSHandshakeTimeout:    8 * time.Second,
 		ResponseHeaderTimeout:  15 * time.Second,
 		ExpectContinueTimeout:  time.Second,

@@ -478,3 +478,123 @@ func TestBuildRequestBlobWithAppleCertChainContainer(t *testing.T) {
 		t.Fatalf("OAEP decrypt for SHA1WithRSA leaf failed: %v", err)
 	}
 }
+
+func TestValidateCertChainThreeLevelAndRejectTampered(t *testing.T) {
+	rootPriv := generateTestRSA2048(t)
+	interPriv := generateTestRSA2048(t)
+	leafPriv := generateTestRSA2048(t)
+	roguePriv := generateTestRSA2048(t)
+
+	rootTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(100),
+		Subject:               pkix.Name{CommonName: "Test NAC Root CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	rootDER, err := x509.CreateCertificate(rand.Reader, rootTmpl, rootTmpl, &rootPriv.PublicKey, rootPriv)
+	if err != nil {
+		t.Fatalf("create root cert: %v", err)
+	}
+	rootCert, err := x509.ParseCertificate(rootDER)
+	if err != nil {
+		t.Fatalf("parse root cert: %v", err)
+	}
+
+	interTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(101),
+		Subject:               pkix.Name{CommonName: "Test NAC Intermediate CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	interDER, err := x509.CreateCertificate(rand.Reader, interTmpl, rootCert, &interPriv.PublicKey, rootPriv)
+	if err != nil {
+		t.Fatalf("create intermediate cert: %v", err)
+	}
+	interCert, err := x509.ParseCertificate(interDER)
+	if err != nil {
+		t.Fatalf("parse intermediate cert: %v", err)
+	}
+
+	leafTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(102),
+		Subject:               pkix.Name{CommonName: "Test NAC Leaf"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  false,
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, interCert, &leafPriv.PublicKey, interPriv)
+	if err != nil {
+		t.Fatalf("create leaf cert: %v", err)
+	}
+
+	rogueRootDER, err := x509.CreateCertificate(rand.Reader, rootTmpl, rootTmpl, &roguePriv.PublicKey, roguePriv)
+	if err != nil {
+		t.Fatalf("create rogue root cert: %v", err)
+	}
+	rogueRootCert, err := x509.ParseCertificate(rogueRootDER)
+	if err != nil {
+		t.Fatalf("parse rogue root cert: %v", err)
+	}
+	rogueInterDER, err := x509.CreateCertificate(rand.Reader, interTmpl, rogueRootCert, &interPriv.PublicKey, roguePriv)
+	if err != nil {
+		t.Fatalf("create rogue intermediate cert: %v", err)
+	}
+	leaf2DER, err := x509.CreateCertificate(rand.Reader, leafTmpl, interCert, &roguePriv.PublicKey, interPriv)
+	if err != nil {
+		t.Fatalf("create second leaf cert: %v", err)
+	}
+
+	packChain := func(certs ...[]byte) []byte {
+		var buf bytes.Buffer
+		buf.WriteByte(0x01)
+		buf.WriteByte(byte(len(certs)))
+		for _, c := range certs {
+			var ln [4]byte
+			ln[0] = byte(len(c) >> 24)
+			ln[1] = byte(len(c) >> 16)
+			ln[2] = byte(len(c) >> 8)
+			ln[3] = byte(len(c))
+			buf.Write(ln[:])
+			buf.Write(c)
+		}
+		return buf.Bytes()
+	}
+
+	// Valid 3-level chain passes both ValidateCertChain and BuildRequestBlob.
+	validThree := packChain(rootDER, interDER, leafDER)
+	if err := ValidateCertChain(validThree); err != nil {
+		t.Fatalf("expected valid 3-level chain to pass, got %v", err)
+	}
+	if err := ValidateCertChain(packChain(leafDER, interDER, rootDER)); err != nil {
+		t.Fatalf("expected leaf-first 3-level chain to pass, got %v", err)
+	}
+
+	// Tampered intermediate (signed by rogue key instead of root) must be rejected.
+	if err := ValidateCertChain(packChain(rootDER, rogueInterDER, leafDER)); err == nil {
+		t.Fatal("expected forged intermediate cert to be rejected")
+	}
+	// Extraneous unlinked cert in container must be rejected.
+	if err := ValidateCertChain(packChain(rootDER, interDER, leafDER, rogueRootDER)); err == nil {
+		t.Fatal("expected extraneous unlinked cert in chain to be rejected")
+	}
+	// Multiple leaf certs in container must be rejected.
+	if err := ValidateCertChain(packChain(rootDER, interDER, leafDER, leaf2DER)); err == nil {
+		t.Fatal("expected multiple leaf certs in chain to be rejected")
+	}
+	// Broken chain (root + leaf without intermediate) must be rejected.
+	if err := ValidateCertChain(packChain(rootDER, leafDER)); err == nil {
+		t.Fatal("expected broken chain missing intermediate to be rejected")
+	}
+	// CA-only container without leaf must be rejected.
+	if err := ValidateCertChain(packChain(rootDER, interDER)); err == nil {
+		t.Fatal("expected CA-only chain without leaf to be rejected")
+	}
+}

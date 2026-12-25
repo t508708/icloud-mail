@@ -15,13 +15,19 @@ func TestFrozenSafariWebUserAgent(t *testing.T) {
 	cases := []struct {
 		osVersion   string
 		wantVersion string
+		wantMajor   string
 	}{
-		{"13.4.1", "18.3.1"},
-		{"14.6.1", "18.3.1"},
-		{"15.1", "18.1"},
-		{"15.2", "18.2"},
-		{"15.4", "18.4"},
-		{"", "18.3.1"},
+		{"12.6", "15.6", "Version/15."},
+		{"13.1", "16.1", "Version/16."},
+		{"13.4.1", "16.4", "Version/16."},
+		{"13.6.7", "16.6", "Version/16."},
+		{"14.4.1", "17.4", "Version/17."},
+		{"14.6.1", "17.6", "Version/17."},
+		{"14.7.1", "17.6", "Version/17."},
+		{"15.1", "18.1", "Version/18."},
+		{"15.2", "18.2", "Version/18."},
+		{"15.4", "18.4", "Version/18."},
+		{"", "18.3.1", "Version/18."},
 	}
 	for _, tc := range cases {
 		ver := frozenSafariVersion(tc.osVersion)
@@ -32,8 +38,8 @@ func TestFrozenSafariWebUserAgent(t *testing.T) {
 		if !strings.Contains(ua, "Macintosh; Intel Mac OS X 10_15_7") {
 			t.Fatalf("UA must freeze OS X 10_15_7: %q", ua)
 		}
-		if !strings.Contains(ua, "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.") || !strings.HasSuffix(ua, "Safari/605.1.15") {
-			t.Fatalf("UA must match Safari 18.x format: %q", ua)
+		if !strings.Contains(ua, "AppleWebKit/605.1.15 (KHTML, like Gecko) "+tc.wantMajor) || !strings.HasSuffix(ua, "Safari/605.1.15") {
+			t.Fatalf("UA must match expected Safari major %q format: %q", tc.wantMajor, ua)
 		}
 		for _, forbidden := range []string{"13_4_1", "14_6_1", "15_2", "15_4"} {
 			if strings.Contains(ua, forbidden) {

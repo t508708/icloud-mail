@@ -1,6 +1,7 @@
 package httpserver
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -129,55 +130,92 @@ func (s *Server) adminEventsStreamWithHeartbeat(c *gin.Context, heartbeat <-chan
 	var authRevision uint64
 	var checkedAt time.Time
 	send := func(idle bool) bool {
-		if err := s.credentialRotationMu.RLockContext(ctx); err != nil {
-			return false
-		}
-		defer s.credentialRotationMu.RUnlock()
-		// Serialize a bounded write with session and grant revocations, never
-		// hold either lock while waiting for a publication or heartbeat.
-		if err := s.eventPublicationMu.RLockContext(ctx); err != nil {
-			return false
-		}
-		defer s.eventPublicationMu.RUnlock()
-		var current *adminGrantSnapshot
-		var err error
-		// Heartbeats carry no account data. Local revocations invalidate the
-		// cached session immediately. Bound its age for external changes.
-		now := s.now()
-		if idle && authRevision == s.eventAuthRevision && session.ExpiresAt.After(now) && now.Before(checkedAt.Add(time.Minute)) {
-			if grants.configured {
-				current, err = refreshAdminGrantSnapshot(ctx, s.store, session.AdminID, grants)
-			} else {
-				var configured bool
-				configured, err = s.store.AccountGrantsConfigured(ctx, session.AdminID)
-				if err == nil && !configured {
-					current = grants
-				} else if err == nil {
-					current, err = loadAdminGrantSnapshot(ctx, s.store, session.AdminID)
-				}
-			}
-		} else {
-			current, session, err = s.eventAuthorization(c, grants)
-			checkedAt, authRevision = now, s.eventAuthRevision
-		}
-		if err != nil || !eventsHasView(current) {
-			if sub == nil {
-				if err != nil {
-					writeAdminAPIError(c, http.StatusUnauthorized, "SESSION_EXPIRED", "登录会话已失效")
-				} else {
-					writeAdminAPIError(c, http.StatusForbidden, "FORBIDDEN", "缺少查看权限")
-				}
-			}
-			return false
-		}
-		grants = current
-		initial := sub == nil
-		if initial {
-			sub, err = s.operationalEvents.Subscribe()
-			if err != nil {
-				writeAdminAPIError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "事件订阅已满，请稍后重试")
+		var (
+			frameBuf  bytes.Buffer
+			initial   bool
+			errStatus int
+			errCode   string
+			errMsg    string
+		)
+		// Hold the two read locks only while validating authorization and
+		// assembling the in-memory SSE frame buffer. Release them before any
+		// network write or Flush so slow clients cannot block credential
+		// rotation or grant revocation writers.
+		lockOK := func() bool {
+			if err := s.credentialRotationMu.RLockContext(ctx); err != nil {
 				return false
 			}
+			defer s.credentialRotationMu.RUnlock()
+			if err := s.eventPublicationMu.RLockContext(ctx); err != nil {
+				return false
+			}
+			defer s.eventPublicationMu.RUnlock()
+			var current *adminGrantSnapshot
+			var err error
+			// Heartbeats carry no account data. Local revocations invalidate the
+			// cached session immediately. Bound its age for external changes.
+			now := s.now()
+			if idle && authRevision == s.eventAuthRevision && session.ExpiresAt.After(now) && now.Before(checkedAt.Add(time.Minute)) {
+				if grants.configured {
+					current, err = refreshAdminGrantSnapshot(ctx, s.store, session.AdminID, grants)
+				} else {
+					var configured bool
+					configured, err = s.store.AccountGrantsConfigured(ctx, session.AdminID)
+					if err == nil && !configured {
+						current = grants
+					} else if err == nil {
+						current, err = loadAdminGrantSnapshot(ctx, s.store, session.AdminID)
+					}
+				}
+			} else {
+				current, session, err = s.eventAuthorization(c, grants)
+				checkedAt, authRevision = now, s.eventAuthRevision
+			}
+			if err != nil || !eventsHasView(current) {
+				if sub == nil {
+					if err != nil {
+						errStatus, errCode, errMsg = http.StatusUnauthorized, "SESSION_EXPIRED", "登录会话已失效"
+					} else {
+						errStatus, errCode, errMsg = http.StatusForbidden, "FORBIDDEN", "缺少查看权限"
+					}
+				}
+				return false
+			}
+			grants = current
+			initial = sub == nil
+			if initial {
+				sub, err = s.operationalEvents.Subscribe()
+				if err != nil {
+					errStatus, errCode, errMsg = http.StatusServiceUnavailable, "UNAVAILABLE", "事件订阅已满，请稍后重试"
+					return false
+				}
+				frameBuf.WriteString(": connected\n\n")
+			}
+			if idle {
+				return appendOperationalFrame(&frameBuf, "heartbeat", 0, struct {
+					Time time.Time `json:"time"`
+				}{s.now().UTC()}) == nil
+			}
+			snapshot := s.operationalEvents.Replay(since, func(id int64) bool { return eventsAllowed(grants, id) })
+			since = snapshot.LatestSeq
+			if snapshot.Resync {
+				return appendOperationalFrame(&frameBuf, "resync", 0, gin.H{"resync": true}) == nil
+			}
+			for _, event := range snapshot.Items {
+				if ctx.Err() != nil || !session.ExpiresAt.After(s.now()) {
+					return false
+				}
+				if err = appendOperationalFrame(&frameBuf, "cockpit_event", event.Seq, event); err != nil {
+					return false
+				}
+			}
+			return true
+		}()
+		if !lockOK {
+			if errStatus != 0 {
+				writeAdminAPIError(c, errStatus, errCode, errMsg)
+			}
+			return false
 		}
 		if err := controller.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
 			if initial {
@@ -189,31 +227,13 @@ func (s *Server) adminEventsStreamWithHeartbeat(c *gin.Context, heartbeat <-chan
 			c.Header("Content-Type", "text/event-stream")
 			c.Header("Cache-Control", "no-cache, no-transform")
 			c.Header("X-Accel-Buffering", "no")
-			if _, err := c.Writer.WriteString(": connected\n\n"); err != nil {
+		}
+		if frameBuf.Len() > 0 {
+			if _, err := c.Writer.Write(frameBuf.Bytes()); err != nil {
 				return false
 			}
 		}
-		if idle {
-			err = writeOperationalFrame(c, "heartbeat", 0, struct {
-				Time time.Time `json:"time"`
-			}{s.now().UTC()})
-			return err == nil && controller.Flush() == nil
-		}
-		snapshot := s.operationalEvents.Replay(since, func(id int64) bool { return eventsAllowed(grants, id) })
-		since = snapshot.LatestSeq
-		if snapshot.Resync {
-			err = writeOperationalFrame(c, "resync", 0, gin.H{"resync": true})
-		} else {
-			for _, event := range snapshot.Items {
-				if ctx.Err() != nil || !session.ExpiresAt.After(s.now()) {
-					return false
-				}
-				if err = writeOperationalFrame(c, "cockpit_event", event.Seq, event); err != nil {
-					return false
-				}
-			}
-		}
-		return err == nil && controller.Flush() == nil
+		return controller.Flush() == nil
 	}
 	defer func() {
 		if sub != nil {
@@ -239,16 +259,16 @@ func (s *Server) adminEventsStreamWithHeartbeat(c *gin.Context, heartbeat <-chan
 	}
 }
 
-func writeOperationalFrame(c *gin.Context, kind string, seq uint64, payload any) error {
+func appendOperationalFrame(buf *bytes.Buffer, kind string, seq uint64, payload any) error {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
 	if seq > 0 {
-		if _, err = fmt.Fprintf(c.Writer, "id: %d\n", seq); err != nil {
+		if _, err = fmt.Fprintf(buf, "id: %d\n", seq); err != nil {
 			return err
 		}
 	}
-	_, err = fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", kind, data)
+	_, err = fmt.Fprintf(buf, "event: %s\ndata: %s\n\n", kind, data)
 	return err
 }

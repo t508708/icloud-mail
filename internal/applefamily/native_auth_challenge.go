@@ -141,6 +141,8 @@ func (s *Service) Close() {
 	s.stopRuntime()
 	s.stopKeyRotation()
 	s.closeCodeCoordinator()
+	// 在请求 lifecycle 写锁之前先取消所有在途 APS worker，防止 worker 内部任务与 Close 互卡。
+	s.cancelAllAPSWorkers()
 	s.challengeMu.Lock()
 	for _, ch := range s.challenges {
 		if ch.stopExpiry != nil {

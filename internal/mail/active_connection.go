@@ -5,10 +5,9 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"net"
-	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	imapclient "github.com/emersion/go-imap/v2/imapclient"
@@ -52,15 +51,10 @@ func NativeIMAPHostForRegion(host, region string) string {
 	return host
 }
 
-func cnFallbackIMAPEndpoint(address, host string, native bool) (string, string, bool) {
-	if !isDefaultGlobalICloudIMAPHost(host) && !(native && nativeIMAPHostRegion(host) == "global") {
-		return "", "", false
-	}
-	_, portStr, err := net.SplitHostPort(address)
-	if err != nil || portStr == "" {
-		portStr = strconv.Itoa(domain.DefaultIMAPPort)
-	}
-	return cnICloudIMAPHost, net.JoinHostPort(cnICloudIMAPHost, portStr), true
+// cnFallbackIMAPEndpoint is intentionally disabled: global and CN iCloud
+// partitions must never automatically replay credentials across partitions.
+func cnFallbackIMAPEndpoint(_, _ string, _ bool) (string, string, bool) {
+	return "", "", false
 }
 
 type activeConnectionKey struct{}
@@ -82,7 +76,7 @@ type activeConnection struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	accountID   int64
-	pinned      int
+	pinned      atomic.Int32
 	slot        chan struct{}
 	mu          sync.Mutex
 	client      *imapclient.Client
@@ -279,88 +273,59 @@ func leaseArchiveConnectionWithDial(ctx context.Context, accountID int64, addres
 	if !reused {
 		domain.ReportMailboxSyncProgress(ctx, domain.MailboxSyncPhaseAuthenticating, 10)
 		var err error
-		for {
-			if settings.nativeAuth != nil {
-				authCreds := attestedNativeAuth
-				prepared, prepErr := prepareNativeIMAPAuth(ctx, client, settings.timeout, authCreds, settings.nativeSensitive)
-				if prepErr != nil {
-					err = prepErr
-				} else {
-					fastWindow := min(settings.timeout, nativeIMAPFastWindow)
-					if fastWindow <= 0 {
-						fastWindow = nativeIMAPFastWindow
-					}
-					authDone := make(chan error, 1)
-					go func() {
-						authDone <- authenticatePreparedNativeIMAP(client, prepared)
-					}()
-					timer := time.NewTimer(fastWindow)
-					select {
-					case err = <-authDone:
-						timer.Stop()
-					case <-ctx.Done():
-						timer.Stop()
+		if settings.nativeAuth != nil {
+			authCreds := attestedNativeAuth
+			prepared, prepErr := prepareNativeIMAPAuth(ctx, client, settings.timeout, authCreds, settings.nativeSensitive)
+			if prepErr != nil {
+				err = prepErr
+			} else {
+				fastWindow := min(settings.timeout, nativeIMAPFastWindow)
+				if fastWindow <= 0 {
+					fastWindow = nativeIMAPFastWindow
+				}
+				authDone := make(chan error, 1)
+				go func() {
+					authDone <- authenticatePreparedNativeIMAP(client, prepared)
+				}()
+				timer := time.NewTimer(fastWindow)
+				select {
+				case err = <-authDone:
+					timer.Stop()
+				case <-ctx.Done():
+					timer.Stop()
+					release(false)
+					<-authDone
+					return nil, false, nil, ctx.Err()
+				case <-timer.C:
+					// Hand off this already-connected ATOKEN attempt to a bounded background observer
+					// (e.g., CN iCloud IMAP tarpits rejected ATOKEN for ~34s before replying NO).
+					// Foreground falls back promptly in memory; persistent DB denial is ONLY written
+					// when Apple returns an explicit authentication rejection or unsupported mechanism.
+					if !stop() {
 						release(false)
 						<-authDone
 						return nil, false, nil, ctx.Err()
-					case <-timer.C:
-						// Hand off this already-connected ATOKEN attempt to a bounded background observer
-						// (e.g., CN iCloud IMAP tarpits rejected ATOKEN for ~34s before replying NO).
-						// Foreground falls back promptly in memory; persistent DB denial is ONLY written
-						// when Apple returns an explicit authentication rejection or unsupported mechanism.
-						if !stop() {
-							release(false)
-							<-authDone
-							return nil, false, nil, ctx.Err()
-						}
-						if session != nil {
-							session.forgetClient(client)
-						}
-						unlock()
-						denyFn := settings.nativeDeny
-						hasAlternateToken := authCreds.selectedToken == "" && authCreds.MailToken != "" && authCreds.MMEAuthToken != "" && authCreds.MailToken != authCreds.MMEAuthToken
-						_, _, hasCNFallback := cnFallbackIMAPEndpoint(address, host, true)
-						if hasAlternateToken || hasCNFallback {
-							denyFn = nil
-						}
-						if !settings.nativeObservers.start(func(lifetime context.Context) {
-							observeNativeIMAP(lifetime, client, authDone, denyFn)
-						}) {
-							_ = client.Close()
-							<-authDone
-						}
-						return nil, false, nil, fmt.Errorf("%w: native IMAP authentication exceeded %s fast window", domain.ErrNativeMailUnavailable, fastWindow)
 					}
-				}
-			} else {
-				err = client.Login(username, password).Wait()
-			}
-			cnHost, cnAddress, ok := cnFallbackIMAPEndpoint(address, host, settings.nativeAuth != nil)
-			if !ok || ctx.Err() != nil || !(nativeAuthenticationFailed(err) || errors.Is(err, errNativeAuthUnsupported)) || !stop() {
-				break
-			}
-			if session != nil {
-				session.forgetClient(client)
-			}
-			_ = client.Close()
-			if settings.nativeAuth != nil {
-				attestedNativeAuth, err = attestNativeIMAPAuth(ctx, settings.timeout, *settings.nativeAuth, settings.nativeSensitive)
-				if err != nil {
+					if session != nil {
+						session.forgetClient(client)
+					}
 					unlock()
-					return nil, false, nil, err
+					denyFn := settings.nativeDeny
+					hasAlternateToken := authCreds.selectedToken == "" && authCreds.MailToken != "" && authCreds.MMEAuthToken != "" && authCreds.MailToken != authCreds.MMEAuthToken
+					if hasAlternateToken {
+						denyFn = nil
+					}
+					if !settings.nativeObservers.start(func(lifetime context.Context) {
+						observeNativeIMAP(lifetime, client, authDone, denyFn)
+					}) {
+						_ = client.Close()
+						<-authDone
+					}
+					return nil, false, nil, fmt.Errorf("%w: native IMAP authentication exceeded %s fast window", domain.ErrNativeMailUnavailable, fastWindow)
 				}
 			}
-			client, err = dial(ctx, cnAddress, cnHost, settings)
-			if err != nil {
-				unlock()
-				return nil, false, nil, fmt.Errorf("connect IMAP %s: %w", cnAddress, err)
-			}
-			stop = watchArchiveClient(ctx, client)
-			if session != nil && !session.publishClient(client) {
-				release(false)
-				return nil, false, nil, context.Canceled
-			}
-			host, address = cnHost, cnAddress
+		} else {
+			err = client.Login(username, password).Wait()
 		}
 		if err != nil {
 			release(false)
@@ -374,11 +339,17 @@ func leaseArchiveConnectionWithDial(ctx context.Context, accountID int64, addres
 				}
 				if retry {
 					account := nativeAuthAccount(domain.Account{}, *next.nativeAuth)
-					host, address, username, endpointErr := accountEndpoint(account)
+					nextHost, nextAddress, nextUsername, endpointErr := accountEndpoint(account)
 					if endpointErr != nil {
 						return nil, false, nil, endpointErr
 					}
-					return leaseArchiveConnectionWithDial(ctx, accountID, address, host, username, "", next, dial)
+					// Never replay credentials across global <-> CN partition boundaries.
+					origRegion := nativeIMAPHostRegion(host)
+					nextRegion := nativeIMAPHostRegion(nextHost)
+					if origRegion != "" && nextRegion != "" && origRegion != nextRegion {
+						nextHost, nextAddress = host, address
+					}
+					return leaseArchiveConnectionWithDial(ctx, accountID, nextAddress, nextHost, nextUsername, "", next, dial)
 				}
 			}
 			err = finishNativeIMAPDenial(ctx, settings, err)

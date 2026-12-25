@@ -103,24 +103,61 @@ export function isValidProposedKeyId(keyId) {
   return VALID_KEY_ID_RE.test(trimmed);
 }
 
+export function isValidLoadedKeyId(keyId) {
+  const trimmed = String(keyId ?? "").trim();
+  if (!trimmed) return false;
+  if (trimmed.toLowerCase() === "primary") return true;
+  return !RESERVED_KEY_IDS.has(trimmed.toLowerCase()) && VALID_KEY_ID_RE.test(trimmed);
+}
+
 export function buildKeyRotationCommandPreview(proposedKeyId = "k2026q4", options = {}) {
   const existingPool = Array.isArray(options?.loadedKeyIds) ? options.loadedKeyIds : [];
-  const currentActiveRaw = String(options?.activeKeyId ?? "").trim() || "primary";
+  const rejectedKeyIds = [];
+  const validatedPool = [];
+  for (const rawKid of existingPool) {
+    const kid = String(rawKid ?? "").trim();
+    if (!kid) continue;
+    if (isValidLoadedKeyId(kid)) {
+      validatedPool.push(kid);
+    } else {
+      rejectedKeyIds.push(kid);
+    }
+  }
+
+  const currentActiveInput = String(options?.activeKeyId ?? "").trim();
+  let currentActiveSafe = "primary";
+  if (currentActiveInput) {
+    if (isValidLoadedKeyId(currentActiveInput)) {
+      currentActiveSafe = currentActiveInput;
+    } else {
+      rejectedKeyIds.push(currentActiveInput);
+    }
+  }
+
   const safeId = isValidProposedKeyId(proposedKeyId)
     ? String(proposedKeyId).trim()
-    : defaultProposedKeyId(new Date(), [...existingPool, currentActiveRaw]);
+    : defaultProposedKeyId(new Date(), [...validatedPool, currentActiveSafe]);
 
   const existingNamedKeys = Array.from(
     new Set(
-      existingPool
-        .map((kid) => String(kid ?? "").trim())
+      validatedPool
         .filter((kid) => kid && !RESERVED_KEY_IDS.has(kid.toLowerCase()) && kid !== safeId),
     ),
   );
   const previousActive =
-    currentActiveRaw && currentActiveRaw !== safeId
-      ? currentActiveRaw
+    currentActiveSafe && currentActiveSafe !== safeId
+      ? currentActiveSafe
       : existingNamedKeys[existingNamedKeys.length - 1] || "primary";
+
+  const ringNamedKeys = [...existingNamedKeys];
+  if (
+    previousActive &&
+    previousActive !== "primary" &&
+    previousActive !== safeId &&
+    !ringNamedKeys.includes(previousActive)
+  ) {
+    ringNamedKeys.push(previousActive);
+  }
 
   const english = isEnglishLocale();
   const secretPlaceholder = english
@@ -128,14 +165,23 @@ export function buildKeyRotationCommandPreview(proposedKeyId = "k2026q4", option
     : "<粘贴上方生成的32字节Base64密钥>";
 
   const ringInlineEntries = [
-    ...existingNamedKeys.map((kid) => `${kid}:<keep_existing_${kid}_secret>`),
+    ...ringNamedKeys.map((kid) => `${kid}:<keep_existing_${kid}_secret>`),
     `${safeId}:${secretPlaceholder}`,
   ].join(";");
 
   const ringFileLines = [
-    ...existingNamedKeys.map((kid) => `${kid}:<keep_existing_${kid}_secret>`),
+    ...ringNamedKeys.map((kid) => `${kid}:<keep_existing_${kid}_secret>`),
     `${safeId}:${secretPlaceholder}`,
   ];
+
+  const primaryKeepCommentEn =
+    previousActive === "primary"
+      ? `# Keep existing ICLOUD_API_MASTER_KEY unchanged while active key is primary:`
+      : "";
+  const primaryKeepCommentZh =
+    previousActive === "primary"
+      ? `# 当前主密钥为 primary，请继续保留原有 ICLOUD_API_MASTER_KEY：`
+      : "";
 
   if (english) {
     const mutualExclusionWarning =
@@ -144,6 +190,7 @@ export function buildKeyRotationCommandPreview(proposedKeyId = "k2026q4", option
     const step1InlineSnippet = [
       `# [Step 1 · Env] Append the new key without removing old ones (use semicolons and single quotes):`,
       `# Do not set ICLOUD_API_MASTER_KEY_RING_FILE at the same time.`,
+      ...(primaryKeepCommentEn ? [primaryKeepCommentEn] : []),
       `ICLOUD_API_MASTER_KEY_RING='${ringInlineEntries}'`,
       `# Keep current write key unchanged during Step 1:`,
       `ICLOUD_API_ACTIVE_KEY_ID="${previousActive}"`,
@@ -152,6 +199,7 @@ export function buildKeyRotationCommandPreview(proposedKeyId = "k2026q4", option
     const step1FileSnippet = [
       `# [Step 1 · File] Append a line to /etc/icloud-api/master.keyring (chmod 0600); keep existing lines:`,
       `# Do not set ICLOUD_API_MASTER_KEY_RING at the same time.`,
+      ...(primaryKeepCommentEn ? [primaryKeepCommentEn] : []),
       ...ringFileLines.map((line) => `#   ${line}`),
       `ICLOUD_API_MASTER_KEY_RING_FILE="/etc/icloud-api/master.keyring"`,
       `ICLOUD_API_ACTIVE_KEY_ID="${previousActive}"`,
@@ -163,10 +211,17 @@ export function buildKeyRotationCommandPreview(proposedKeyId = "k2026q4", option
       `ICLOUD_API_ACTIVE_KEY_ID="${safeId}"`,
     ].join("\n");
 
+    const commentedFileAlt = step1FileSnippet
+      .split("\n")
+      .map((line) => (line.startsWith("#") ? line : `# ${line}`))
+      .join("\n");
+
     return {
       keyId: safeId,
       previousActiveKeyId: previousActive,
-      existingNamedKeys,
+      existingNamedKeys: ringNamedKeys,
+      rejectedKeyIds,
+      hasUnsafeServerKeyIds: rejectedKeyIds.length > 0,
       generateCommand: `openssl rand -base64 32`,
       mutualExclusionWarning,
       step1InlineSnippet,
@@ -177,7 +232,8 @@ export function buildKeyRotationCommandPreview(proposedKeyId = "k2026q4", option
         `# ${mutualExclusionWarning}`,
         step1InlineSnippet,
         ``,
-        step1FileSnippet,
+        `# Alternative (uncomment ONLY if you remove ICLOUD_API_MASTER_KEY_RING above):`,
+        commentedFileAlt,
         ``,
         step2ActivateSnippet,
       ].join("\n"),
@@ -195,6 +251,7 @@ export function buildKeyRotationCommandPreview(proposedKeyId = "k2026q4", option
   const step1InlineSnippet = [
     `# [步骤 ① · 环境变量] 追加新密钥，保留旧密钥（分号 ; 分隔，加单引号防止截断）`,
     `# 注意：不能和 ICLOUD_API_MASTER_KEY_RING_FILE 同时设置`,
+    ...(primaryKeepCommentZh ? [primaryKeepCommentZh] : []),
     `ICLOUD_API_MASTER_KEY_RING='${ringInlineEntries}'`,
     `# 先保持当前加密密钥不变：`,
     `ICLOUD_API_ACTIVE_KEY_ID="${previousActive}"`,
@@ -203,6 +260,7 @@ export function buildKeyRotationCommandPreview(proposedKeyId = "k2026q4", option
   const step1FileSnippet = [
     `# [步骤 ① · 文件] 在文件末尾追加新行，保留旧行（权限设为 chmod 0600）`,
     `# 注意：不能和 ICLOUD_API_MASTER_KEY_RING 同时设置`,
+    ...(primaryKeepCommentZh ? [primaryKeepCommentZh] : []),
     `# /etc/icloud-api/master.keyring 内容：`,
     ...ringFileLines.map((line) => `#   ${line}`),
     `ICLOUD_API_MASTER_KEY_RING_FILE="/etc/icloud-api/master.keyring"`,
@@ -216,10 +274,17 @@ export function buildKeyRotationCommandPreview(proposedKeyId = "k2026q4", option
     `ICLOUD_API_ACTIVE_KEY_ID="${safeId}"`,
   ].join("\n");
 
+  const commentedFileAlt = step1FileSnippet
+    .split("\n")
+    .map((line) => (line.startsWith("#") ? line : `# ${line}`))
+    .join("\n");
+
   return {
     keyId: safeId,
     previousActiveKeyId: previousActive,
-    existingNamedKeys,
+    existingNamedKeys: ringNamedKeys,
+    rejectedKeyIds,
+    hasUnsafeServerKeyIds: rejectedKeyIds.length > 0,
     generateCommand: `openssl rand -base64 32`,
     mutualExclusionWarning,
     step1InlineSnippet,
@@ -230,7 +295,8 @@ export function buildKeyRotationCommandPreview(proposedKeyId = "k2026q4", option
       `# ⚠️ ${mutualExclusionWarning}`,
       step1InlineSnippet,
       ``,
-      step1FileSnippet,
+      `# 备选方案（仅在删除上方 ICLOUD_API_MASTER_KEY_RING 后取消注释）：`,
+      commentedFileAlt,
       ``,
       step2ActivateSnippet,
     ].join("\n"),

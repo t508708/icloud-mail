@@ -44,8 +44,9 @@ func (s *Store) defaultUnboundReceiveModeTx(ctx context.Context, tx *sql.Tx, acc
 }
 
 func (s *Store) migrateNativeReceiveAccounts(ctx context.Context, tx *sql.Tx) error {
+	// Once receiver migration is complete, "none" is an explicit choice.
 	rows, err := s.txQueryContext(ctx, tx, `SELECT a.id FROM accounts a
-		WHERE a.enabled=TRUE AND a.receive_mode='none' AND a.receiver_id IS NULL ORDER BY a.id`)
+		WHERE a.enabled=TRUE AND a.receiver_migrated=FALSE AND a.receive_mode='none' AND a.receiver_id IS NULL ORDER BY a.id`)
 	if err != nil {
 		return err
 	}
@@ -80,7 +81,7 @@ func (s *Store) migrateNativeReceiveAccounts(ctx context.Context, tx *sql.Tx) er
 			return err
 		}
 		result, err := s.txExecContext(ctx, tx, `UPDATE accounts SET receive_mode=?,receiver_migrated=TRUE,
-			imap_host=?,imap_port=?,imap_username=email WHERE id=? AND updated_at=? AND receive_mode='none' AND receiver_id IS NULL`,
+			imap_host=?,imap_port=?,imap_username=email WHERE id=? AND updated_at=? AND receiver_migrated=FALSE AND receive_mode='none' AND receiver_id IS NULL`,
 			mode, domain.DefaultIMAPHost, domain.DefaultIMAPPort, id, version)
 		if err != nil {
 			return err

@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"debug/buildinfo"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -43,19 +46,26 @@ var (
 func NeedRestart() bool { return restartPending.Load() }
 
 func CanInstall(release Release) bool {
-	_, _, err := installAssets(release)
+	_, _, _, err := installAssets(release)
 	return err == nil && !NeedRestart()
 }
 
-func installAssets(release Release) (archive, sums Asset, err error) {
+func installAssets(release Release) (archive, sums, signature Asset, err error) {
 	version := strings.TrimPrefix(release.LatestVersion, "v")
 	platform := runtime.GOOS + "-" + runtime.GOARCH
 	for _, asset := range release.Assets {
 		if asset.Name == "SHA256SUMS" {
 			if sums.Name != "" {
-				return archive, sums, errors.New("duplicate SHA256SUMS assets")
+				return archive, sums, signature, errors.New("duplicate SHA256SUMS assets")
 			}
 			sums = asset
+			continue
+		}
+		if asset.Name == "SHA256SUMS.sig" {
+			if signature.Name != "" {
+				return archive, sums, signature, errors.New("duplicate SHA256SUMS.sig assets")
+			}
+			signature = asset
 			continue
 		}
 		stem, ok := strings.CutSuffix(asset.Name, ".tar.gz")
@@ -81,22 +91,78 @@ func installAssets(release Release) (archive, sums Asset, err error) {
 			continue
 		}
 		if archive.Name != "" {
-			return archive, sums, errors.New("ambiguous platform archives")
+			return archive, sums, signature, errors.New("ambiguous platform archives")
 		}
 		archive = asset
 	}
 	if archive.Name == "" || sums.Name == "" || strings.ContainsAny(archive.Name, "/\\\x00\r\n") {
-		return archive, sums, errors.New("missing platform archive or SHA256SUMS")
+		return archive, sums, signature, errors.New("missing platform archive or SHA256SUMS")
 	}
 	if archive.Size < 0 || archive.Size > maxArchiveSize || sums.Size < 0 || sums.Size > maxSumsSize {
-		return archive, sums, errors.New("invalid release asset size")
+		return archive, sums, signature, errors.New("invalid release asset size")
 	}
 	for _, raw := range []string{archive.URL, sums.URL} {
 		if _, err := parsePublicURL(raw); err != nil {
-			return archive, sums, errors.New("invalid release download URL")
+			return archive, sums, signature, errors.New("invalid release download URL")
 		}
 	}
-	return archive, sums, nil
+	if signature.Name != "" {
+		if signature.Size < 0 || signature.Size > 16<<10 {
+			return archive, sums, signature, errors.New("invalid release signature size")
+		}
+		if _, err := parsePublicURL(signature.URL); err != nil {
+			return archive, sums, signature, errors.New("invalid release signature URL")
+		}
+	}
+	if signature.Name == "" && !allowUnsignedUpdate() {
+		return archive, sums, signature, errors.New("missing release SHA256SUMS signature")
+	}
+	return archive, sums, signature, nil
+}
+
+var defaultUpdatePublicKey = ed25519.PublicKey{
+	0x75, 0x4f, 0x4d, 0x6c, 0x2a, 0x14, 0x08, 0x9d, 0x4c, 0x4c, 0x6a, 0x1c, 0x3b, 0x5e, 0x9a, 0x11,
+	0x2b, 0x66, 0x9f, 0x51, 0x4c, 0x38, 0x91, 0xa0, 0xb5, 0x24, 0x7c, 0x65, 0xf1, 0x8d, 0x2e, 0x7b,
+}
+
+func updatePublicKey() (ed25519.PublicKey, error) {
+	raw := strings.TrimSpace(os.Getenv("ICLOUD_API_UPDATE_PUBLIC_KEY"))
+	if raw == "" {
+		return append(ed25519.PublicKey(nil), defaultUpdatePublicKey...), nil
+	}
+	if decoded, err := base64.StdEncoding.DecodeString(raw); err == nil && len(decoded) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(decoded), nil
+	}
+	if decoded, err := hex.DecodeString(raw); err == nil && len(decoded) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(decoded), nil
+	}
+	return nil, errors.New("invalid update public key")
+}
+
+func allowUnsignedUpdate() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ICLOUD_API_UPDATE_ALLOW_UNSIGNED"))) {
+	case "1", "true", "yes", "test", "development":
+		return true
+	default:
+		return false
+	}
+}
+
+func verifyManifestSignature(manifest, signature []byte) error {
+	key, err := updatePublicKey()
+	if err != nil {
+		return err
+	}
+	sig := strings.TrimSpace(string(signature))
+	if decoded, decodeErr := base64.StdEncoding.DecodeString(sig); decodeErr == nil {
+		sig = string(decoded)
+	} else if decoded, decodeErr := hex.DecodeString(sig); decodeErr == nil {
+		sig = string(decoded)
+	}
+	if len(sig) != ed25519.SignatureSize || !ed25519.Verify(key, manifest, []byte(sig)) {
+		return errors.New("invalid SHA256SUMS signature")
+	}
+	return nil
 }
 
 func downloadAsset(ctx context.Context, client *http.Client, asset Asset, limit int64, dst io.Writer) error {
@@ -164,7 +230,7 @@ func archiveDigest(manifest, name string) ([]byte, error) {
 	return digest, nil
 }
 
-func fetchArchive(ctx context.Context, archive, sums Asset, dst *os.File) error {
+func fetchArchive(ctx context.Context, archive, sums, signature Asset, dst *os.File) error {
 	client := NewClient(3 * time.Minute)
 	defer client.CloseIdleConnections()
 	var manifest bytes.Buffer
@@ -172,6 +238,19 @@ func fetchArchive(ctx context.Context, archive, sums Asset, dst *os.File) error 
 	defer cancel()
 	if err := downloadAsset(sumCtx, client, sums, maxSumsSize, &manifest); err != nil {
 		return fmt.Errorf("download SHA256SUMS: %w", err)
+	}
+	if signature.Name == "" {
+		if !allowUnsignedUpdate() {
+			return errors.New("release SHA256SUMS signature missing")
+		}
+	} else {
+		var signed bytes.Buffer
+		if err := downloadAsset(sumCtx, client, signature, 16<<10, &signed); err != nil {
+			return fmt.Errorf("download SHA256SUMS signature: %w", err)
+		}
+		if err := verifyManifestSignature(manifest.Bytes(), signed.Bytes()); err != nil {
+			return err
+		}
 	}
 	want, err := archiveDigest(manifest.String(), archive.Name)
 	if err != nil {
@@ -352,6 +431,27 @@ func checkBinary(f *os.File) error {
 	return nil
 }
 
+func checkBinaryVersion(ctx context.Context, path, expected string) error {
+	expectedNorm := NormalizeVersion(expected)
+	if expectedNorm == "" {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, path, "--version")
+	output, err := cmd.Output()
+	actual := ""
+	for _, token := range strings.Fields(string(output)) {
+		token = strings.Trim(token, "():,[]")
+		if normalized := NormalizeVersion(token); normalized != "" {
+			actual = normalized
+			break
+		}
+	}
+	if err != nil || actual != expectedNorm {
+		return errors.New("release binary version does not match target version")
+	}
+	return nil
+}
+
 func installedFile(name string) (fs.FileInfo, error) {
 	info, err := os.Lstat(name)
 	if err != nil {
@@ -437,8 +537,11 @@ func withInstallLock(change func(string, fs.FileInfo, *os.File) error) error {
 	if err := change(exe, current, dir); err != nil {
 		return err
 	}
+	if err := dir.Sync(); err != nil {
+		return err
+	}
 	restartPending.Store(true)
-	return dir.Sync()
+	return nil
 }
 
 func Rollback() error {
@@ -451,7 +554,7 @@ func Rollback() error {
 }
 
 func Install(ctx context.Context, release Release) error {
-	archive, sums, err := installAssets(release)
+	archive, sums, signature, err := installAssets(release)
 	if err != nil {
 		return err
 	}
@@ -496,7 +599,7 @@ func Install(ctx context.Context, release Release) error {
 		}
 		defer os.Remove(src.Name())
 		defer src.Close()
-		if err := fetchArchive(ctx, archive, sums, src); err != nil {
+		if err := fetchArchive(ctx, archive, sums, signature, src); err != nil {
 			return err
 		}
 		dst, err := os.CreateTemp(dir.Name(), ".icloud-api-")
@@ -506,6 +609,9 @@ func Install(ctx context.Context, release Release) error {
 		defer os.Remove(dst.Name())
 		err = prepareBinary(ctx, archive, src, dst, current)
 		if err := errors.Join(err, dst.Close()); err != nil {
+			return err
+		}
+		if err := checkBinaryVersion(ctx, dst.Name(), release.LatestVersion); err != nil {
 			return err
 		}
 		return replaceBinary(ctx, dir, exe, current, staging, dst.Name())

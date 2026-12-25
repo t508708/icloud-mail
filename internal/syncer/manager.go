@@ -112,7 +112,9 @@ const (
 	maxPersistedSyncErrorRunes = 8000
 	// The default sync budget is 70s. Keep transient recovery within a 15s
 	// window so the default automatic cycle stays inside the external 90s limit.
-	automaticIMAPRetryBudget = 15 * time.Second
+	automaticIMAPRetryBudget     = 15 * time.Second
+	defaultWebMailPrepareTimeout = 25 * time.Second
+	forwardDrainAuthPauseWindow  = time.Hour
 )
 
 var defaultAutomaticIMAPRetryDelays = []time.Duration{time.Second, 3 * time.Second}
@@ -161,6 +163,11 @@ type Manager struct {
 	nativeMailUnavailable      map[int64][32]byte
 	forwardDrainWebMailFetcher ForwardDrainWebMailFetcher
 	sharedWebMailFetcher       SharedWebMailFetcher
+	webMailSessionPreparer     func(context.Context, int64) error
+	webMailPrepareTimeout      time.Duration
+	accountEvictionHook        func(int64)
+	forwardDrainAuthMu         sync.Mutex
+	forwardDrainAuthPaused     map[[32]byte]time.Time
 	logger                     *slog.Logger
 	interval                   time.Duration
 	syncTimeout                time.Duration
@@ -178,10 +185,11 @@ type Manager struct {
 	demandSlots                chan struct{}
 	demandJobs                 sync.WaitGroup
 
-	locksMu   sync.Mutex
-	locks     map[int64]*accountLock
-	imapLocks map[int64]*accountLock
-	stopping  atomic.Bool
+	locksMu      sync.Mutex
+	locks        map[int64]*accountLock
+	imapLocks    map[int64]*accountLock
+	webmailLocks map[int64]*accountLock
+	stopping     atomic.Bool
 
 	manualMu         sync.Mutex
 	manualJobs       map[int64]syncFlowSeed
@@ -198,25 +206,66 @@ func New(repo Repository, cipher CredentialCipher, fetcher MailFetcher, logger *
 		logger = slog.Default()
 	}
 	return &Manager{
-		repo:         repo,
-		cipher:       cipher,
-		fetcher:      fetcher,
-		logger:       logger,
-		interval:     interval,
-		syncTimeout:  2 * time.Minute,
-		syncSlots:    make(chan struct{}, concurrency),
-		withTimeout:  context.WithTimeout,
-		waitInterval: waitForInterval,
-		retryDelays:  append([]time.Duration(nil), defaultAutomaticIMAPRetryDelays...),
-		retryBudget:  automaticIMAPRetryBudget,
-		locks:        make(map[int64]*accountLock),
-		imapLocks:    make(map[int64]*accountLock),
-		manualJobs:   make(map[int64]syncFlowSeed),
-		manualDone:   make(chan struct{}),
-		progress:     make(map[int64]activeMailboxSync),
-		fetchTimes:   make(map[int64]time.Time),
-		demandSlots:  make(chan struct{}, min(max(concurrency*2, 1), 128)),
+		repo:                   repo,
+		cipher:                 cipher,
+		fetcher:                fetcher,
+		logger:                 logger,
+		interval:               interval,
+		syncTimeout:            2 * time.Minute,
+		webMailPrepareTimeout:  defaultWebMailPrepareTimeout,
+		syncSlots:              make(chan struct{}, concurrency),
+		withTimeout:            context.WithTimeout,
+		waitInterval:           waitForInterval,
+		retryDelays:            append([]time.Duration(nil), defaultAutomaticIMAPRetryDelays...),
+		retryBudget:            automaticIMAPRetryBudget,
+		locks:                  make(map[int64]*accountLock),
+		imapLocks:              make(map[int64]*accountLock),
+		webmailLocks:           make(map[int64]*accountLock),
+		forwardDrainAuthPaused: make(map[[32]byte]time.Time),
+		manualJobs:             make(map[int64]syncFlowSeed),
+		manualDone:             make(chan struct{}),
+		progress:               make(map[int64]activeMailboxSync),
+		fetchTimes:             make(map[int64]time.Time),
+		demandSlots:            make(chan struct{}, min(max(concurrency*2, 1), 128)),
 	}
+}
+
+// SetWebMailSessionPreparer installs a pre-fetch session preparer (e.g.
+// EnsureHMEConnection) that is always invoked outside WithAccountIMAPSlot and
+// syncSlots so Apple Web/HME refreshes cannot deadlock with SeenWorker or
+// starve IMAP sync slots.
+func (m *Manager) SetWebMailSessionPreparer(prepare func(context.Context, int64) error) {
+	m.webMailSessionPreparer = prepare
+}
+
+// SetWebMailPrepareTimeout overrides the independent timeout for Webmail
+// session preparation.
+func (m *Manager) SetWebMailPrepareTimeout(timeout time.Duration) {
+	if timeout > 0 {
+		m.webMailPrepareTimeout = timeout
+	}
+}
+
+// SetAccountEvictionHook installs an additional hook invoked when an account's
+// mail connection is evicted (e.g. cancelling an active receiver worker).
+func (m *Manager) SetAccountEvictionHook(hook func(int64)) {
+	m.accountEvictionHook = hook
+}
+
+func (m *Manager) prepareWebMailSession(ctx context.Context, accountID int64) error {
+	if m == nil || m.webMailSessionPreparer == nil || accountID < 1 {
+		return nil
+	}
+	timeout := m.webMailPrepareTimeout
+	if timeout <= 0 {
+		timeout = defaultWebMailPrepareTimeout
+	}
+	if m.syncTimeout > 0 && m.syncTimeout < timeout {
+		timeout = m.syncTimeout
+	}
+	prepCtx, cancel := m.withTimeout(ctx, timeout)
+	defer cancel()
+	return m.webMailSessionPreparer(prepCtx, accountID)
 }
 
 // AccountProgress returns a snapshot of the current process-local sync state.
@@ -677,7 +726,12 @@ func (r *failureRecorder) record(syncErr error) {
 	if r.manager.stopping.Load() {
 		return
 	}
-	messageRunes := []rune(strings.TrimSpace(syncErr.Error()))
+	var sensitive []string
+	if r.account != nil {
+		sensitive = append(sensitive, r.account.Email, r.account.IMAPUsername, r.account.PasswordCiphertext, r.account.AppleLoginID)
+	}
+	scrubbed := redactSyncErrorMessage(syncErr.Error(), sensitive...)
+	messageRunes := []rune(strings.TrimSpace(scrubbed))
 	if len(messageRunes) > maxPersistedSyncErrorRunes {
 		messageRunes = messageRunes[:maxPersistedSyncErrorRunes]
 	}

@@ -264,6 +264,9 @@ func (s *Store) UpdatePoolClientPolicy(ctx context.Context, clientID string, in 
 			}
 			secretCT = upgradedSecret
 		}
+		if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, secretCT); err != nil {
+			return PoolClient{}, err
+		}
 		res, err = s.txExecContext(ctx, tx, `
 			UPDATE pool_clients SET
 				expires_at = ?, request_rate = ?, daily_claim_limit = ?,
@@ -905,10 +908,10 @@ func (s *Store) GetPoolProjectOverviews(ctx context.Context, clientID string, da
 	}
 
 	type statAgg struct {
-		claimsToday   int
-		claimsWindow  int
-		whDelivered   int
-		whFailed      int
+		claimsToday  int
+		claimsWindow int
+		whDelivered  int
+		whFailed     int
 	}
 	dailyStatsByClient := make(map[string]statAgg, len(clients))
 	rows, err = s.queryContext(ctx, `

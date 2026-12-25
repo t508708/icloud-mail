@@ -198,13 +198,9 @@ func (s *Store) RevokeDeviceAppPassword(ctx context.Context, accountID, password
 	if current != "" && s.rowCipher != nil {
 		appSecret, appErr := s.rowCipher.DecryptAppPassword(accountID, ciphertext)
 		accountSecret, accountErr := s.rowCipher.DecryptAccountPassword(accountID, current)
-		if appErr != nil {
-			return appErr
+		if appErr == nil && accountErr == nil {
+			bound = subtle.ConstantTimeCompare([]byte(appSecret), []byte(accountSecret)) == 1
 		}
-		if accountErr != nil {
-			return accountErr
-		}
-		bound = subtle.ConstantTimeCompare([]byte(appSecret), []byte(accountSecret)) == 1
 	}
 	if bound {
 		if err := s.setDeviceAppPasswordIMAPTx(ctx, tx, accountID, version, ""); err != nil {

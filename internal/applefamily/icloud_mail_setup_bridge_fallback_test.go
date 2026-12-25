@@ -24,26 +24,26 @@ import (
 type mailSetupBridgeStub struct {
 	*fakeForwardingBackend
 
-	mu                    sync.Mutex
-	inspectRes            hmesync.ICloudMailBridgeResult
-	inspectOK             bool
-	inspectErr            error
-	inspectCalls          int
-	inspectRefreshCalls   int
-	acceptRes             hmesync.ICloudMailBridgeResult
-	acceptErr             error
-	acceptCalls           int
-	availRes              apple.EmailAvailabilityResult
-	availErr              error
-	availCalls            int
-	availEmails           []string
-	activateEmail         string
-	activateRegion        string
-	activateConfirmedAt   time.Time
-	activateErr           error
-	activateCalls         int
-	activateEmails        []string
-	onActivateSetInspect  bool
+	mu                   sync.Mutex
+	inspectRes           hmesync.ICloudMailBridgeResult
+	inspectOK            bool
+	inspectErr           error
+	inspectCalls         int
+	inspectRefreshCalls  int
+	acceptRes            hmesync.ICloudMailBridgeResult
+	acceptErr            error
+	acceptCalls          int
+	availRes             apple.EmailAvailabilityResult
+	availErr             error
+	availCalls           int
+	availEmails          []string
+	activateEmail        string
+	activateRegion       string
+	activateConfirmedAt  time.Time
+	activateErr          error
+	activateCalls        int
+	activateEmails       []string
+	onActivateSetInspect bool
 }
 
 var _ ICloudMailSetupBridge = (*mailSetupBridgeStub)(nil)

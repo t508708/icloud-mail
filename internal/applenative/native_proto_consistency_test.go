@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -32,7 +33,7 @@ func TestAppleSiliconPresetsAndLegacyConsistency(t *testing.T) {
 		"mba_m4_2025":  {model: "Mac16,12", board: "J713AP", buildNum: 2100},
 		"mba_m3_2024":  {model: "Mac15,12", board: "J613AP", buildNum: 2100},
 		"mini_m4_2024": {model: "Mac16,10", board: "J773gAP", buildNum: 2100},
-		"imac_m4_2024": {model: "Mac16,3", board: "J623AP", buildNum: 2100},
+		"imac_m4_2024": {model: "Mac16,3", board: "J624AP", buildNum: 2100},
 	}
 	for id, want := range wantBoards {
 		preset, ok := GetDevicePreset(id)
@@ -164,14 +165,14 @@ func TestAnisetteClientHeaders_DoesNotHardcodeUTCorEnUS(t *testing.T) {
 }
 
 func TestStoreSession_UnifiedUA_DynamicAttempt_StopOnEmptyOrWAF_AndJitterBackoff(t *testing.T) {
-	t.Run("retry increments attempt and keeps unified Configurator/2.18 UA", func(t *testing.T) {
+	t.Run("pre-send dial retry increments attempt and keeps unified Configurator/2.18 UA", func(t *testing.T) {
 		var mu sync.Mutex
 		var attemptsSeen []string
 		var uasSeen []string
 		var sigsSeen []string
 		var callCount atomic.Int32
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			raw, _ := io.ReadAll(r.Body)
 			var doc map[string]any
 			_, _ = plist.Unmarshal(raw, &doc)
@@ -182,24 +183,26 @@ func TestStoreSession_UnifiedUA_DynamicAttempt_StopOnEmptyOrWAF_AndJitterBackoff
 			mu.Unlock()
 
 			if callCount.Add(1) == 1 {
-				// Non-empty transient 503 should retry with attempt="2"
-				w.Header().Set("Content-Type", "text/plain")
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = w.Write([]byte("temporarily unavailable"))
-				return
+				// Pre-send dial failure may retry once when MaxRetryAttempts >= 2.
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
 			}
-			w.Header().Set("X-Set-Apple-Store-Front", "143441-1,29")
-			w.Header().Set("Pod", "42")
-			w.WriteHeader(http.StatusOK)
 			out, _ := plist.Marshal(map[string]any{
 				"dsPersonId":    "100001",
 				"passwordToken": "tok-123",
 			}, plist.XMLFormat)
-			_, _ = w.Write(out)
-		}))
-		defer srv.Close()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header: http.Header{
+					"X-Set-Apple-Store-Front": {"143441-1,29"},
+					"Pod":                     {"42"},
+				},
+				Body:    io.NopCloser(bytes.NewReader(out)),
+				Request: r,
+			}, nil
+		})
 
-		client := NewStoreClient(familyTestTransport{server: srv, base: srv.Client().Transport}, 5*time.Second)
+		client := NewStoreClient(rt, 5*time.Second)
+		client.MaxRetryAttempts = 2
 		client.retryBackoff = func(int) time.Duration { return 0 }
 		client.sapBag = &StoreSAPBag{AuthEndpoint: storeLoginURL, SetupURL: "https://buy.itunes.apple.com/setup", CertificateURL: "https://buy.itunes.apple.com/cert", Version: 200}
 		client.sapBagGUID = "001122334455"
@@ -288,13 +291,13 @@ func TestStoreSession_UnifiedUA_DynamicAttempt_StopOnEmptyOrWAF_AndJitterBackoff
 
 func TestStorePurchaseAndGiftCard_HeadersSAPAndDynamicAppIDs(t *testing.T) {
 	var (
-		mu             sync.Mutex
-		buyHeaders     http.Header
-		buyPlist       map[string]any
-		giftHeaders    http.Header
-		speedyUA       string
-		buyUA          string
-		giftUA         string
+		mu          sync.Mutex
+		buyHeaders  http.Header
+		buyPlist    map[string]any
+		giftHeaders http.Header
+		speedyUA    string
+		buyUA       string
+		giftUA      string
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

@@ -198,6 +198,7 @@ import { vLiquidSpecular } from "../composables/useLiquidMotion.js";
 import { useI18n } from "../i18n/index.js";
 import { useAuth } from "../stores/auth.js";
 import { formatNumber } from "../utils/format.js";
+import { buildAppPublicPath } from "../utils/runtimePath.js";
 import PoolMonthlyBillingDialog from "./pool/PoolMonthlyBillingDialog.vue";
 
 const _i18n = useI18n();
@@ -473,7 +474,7 @@ async function refreshSla() {
   slaAbortCtrl = ctrl;
   slaLoading.value = true;
   try {
-    const resp = await globalThis.fetch("/api/v1/status", {
+    const resp = await globalThis.fetch(buildAppPublicPath("/api/v1/status"), {
       method: "GET",
       headers: { Accept: "application/json" },
       cache: "no-store",

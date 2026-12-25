@@ -361,7 +361,7 @@ func (s *Service) attachFreshSetupHeaders(
 	if nativeRegion == "" {
 		nativeRegion = strings.TrimSpace(s.resolveAccountNativeRegion(ctx, accountID))
 	}
-	preserveRemotePersona := device.Provider == "remote_v3" || identity.AdiPBB64 != ""
+	preserveRemotePersona := device.Provider != "sidecar_adi" && (device.Provider == "remote_v3" || identity.AdiPBB64 != "")
 	setupClient.SetHeaderSource(func(callCtx context.Context) (map[string]string, error) {
 		if nativeRegion != "" {
 			if existing, _ := callCtx.Value(nativeRegionContextKey{}).(string); strings.TrimSpace(existing) == "" {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"regexp"
 	"strings"
 	"time"
 
@@ -11,6 +12,13 @@ import (
 )
 
 const syncLogRedactedValue = "[REDACTED]"
+
+var syncErrorSensitivePatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\b(authorization|proxy-authorization)\s*[:=]\s*([^\r\n;,]+)`),
+	regexp.MustCompile(`(?i)\b(bearer|basic|atoken|mmetoken)\s+[A-Za-z0-9._~+/=-]{8,}`),
+	regexp.MustCompile(`(?i)\b(cookie|set-cookie|scnt|x-apple-id-session-id|x-apple-session-token|x-apple-hc|x-apple-mme-sharedstreams-client-token|x-apple-i-md|x-apple-i-md-m|password|passwd|secret|token|app_password)\s*[:=]\s*([^\s;,&"'<>]+)`),
+	regexp.MustCompile(`(?i)\b(https?|socks5h?)://([^/\s:@]+):([^/\s@]+)@`),
+}
 
 func syncStageMessage(stage domain.MailboxSyncPhase) string {
 	switch stage {
@@ -218,5 +226,19 @@ func redactSyncLogText(value string, sensitiveValues ...string) string {
 		}
 		value = strings.ReplaceAll(value, sensitive, syncLogRedactedValue)
 	}
+	return value
+}
+
+// redactSyncErrorMessage scrubs explicit sensitive values and common credential/header
+// patterns before persisting LastSyncError or writing sync failure logs.
+func redactSyncErrorMessage(value string, sensitiveValues ...string) string {
+	value = redactSyncLogText(value, sensitiveValues...)
+	if value == "" {
+		return ""
+	}
+	value = syncErrorSensitivePatterns[0].ReplaceAllString(value, "$1: "+syncLogRedactedValue)
+	value = syncErrorSensitivePatterns[1].ReplaceAllString(value, "$1 "+syncLogRedactedValue)
+	value = syncErrorSensitivePatterns[2].ReplaceAllString(value, "$1="+syncLogRedactedValue)
+	value = syncErrorSensitivePatterns[3].ReplaceAllString(value, "$1://"+syncLogRedactedValue+":"+syncLogRedactedValue+"@")
 	return value
 }

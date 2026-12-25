@@ -273,7 +273,7 @@
 
 <script setup>
 import { Refresh } from "@element-plus/icons-vue";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import { assignUnattributedMessage, deleteUnattributedMessage, getAccountPage, getAliasPage } from "../../api/admin.js";
@@ -600,6 +600,25 @@ async function confirmAssign() {
 
 async function discardMessage(row) {
   if (!isAlive || !row?.id || !canOperateMessage(row)) return false;
+  const senderLabel = safeDecodeAddr(row.from_addr) || "-";
+  const subjectLabel = String(row.subject || "").trim() || t("inboxSec.unattributed.noSubject", {}, "（无主题）");
+  try {
+    await ElMessageBox.confirm(
+      tt(
+        `确认永久丢弃该待归属邮件？此操作不可撤销。\n发件人：${senderLabel}\n主题：${subjectLabel}`,
+        `Permanently discard this unmatched email? This cannot be undone.\nFrom: ${senderLabel}\nSubject: ${subjectLabel}`,
+      ),
+      tt("确认丢弃待归属邮件", "Confirm Discard Unmatched Mail"),
+      {
+        type: "warning",
+        confirmButtonText: t("inboxSec.unattributed.discardBtn", {}, "丢弃"),
+        cancelButtonText: t("inboxSec.unattributed.cancelBtn", {}, "取消"),
+      },
+    );
+  } catch {
+    return false;
+  }
+  if (!isAlive || !canOperateMessage(row)) return false;
   const targetId = row.id;
   const reqSeq = ++discardSeq;
   discardingId.value = targetId; error.value = null;

@@ -29,24 +29,36 @@ export async function getAntiBanRiskGraph(options = {}) {
 }
 
 export async function updateAntiBanPolicy(payload, csrfToken) {
-  const body = {
-    panic_stop: Boolean(payload?.panic_stop),
-    panic_stop_reason: String(payload?.panic_stop_reason ?? "").trim(),
-    require_dedicated_proxy: Boolean(payload?.require_dedicated_proxy),
-    egress_cascade_threshold: Number(payload?.egress_cascade_threshold ?? 2),
-    egress_cascade_window_sec: Number(payload?.egress_cascade_window_sec ?? 1800),
-    egress_cooldown_sec: Number(payload?.egress_cooldown_sec ?? 1800),
-    egress_cross_account_spacing_ms: Number(payload?.egress_cross_account_spacing_ms ?? 4000),
-    sensitive_op_min_spacing_ms: Number(payload?.sensitive_op_min_spacing_ms ?? 1000),
-    block_cross_region_sensitive: Boolean(payload?.block_cross_region_sensitive),
-    block_datacenter_sensitive: Boolean(payload?.block_datacenter_sensitive),
-    warmup_enabled: payload?.warmup_enabled !== undefined ? Boolean(payload.warmup_enabled) : true,
-    warmup_stage0_hours: Number(payload?.warmup_stage0_hours ?? 24),
-    warmup_stage0_hourly_limit: Number(payload?.warmup_stage0_hourly_limit ?? 4),
-    warmup_stage1_hours: Number(payload?.warmup_stage1_hours ?? 72),
-    warmup_stage1_hourly_limit: Number(payload?.warmup_stage1_hourly_limit ?? 12),
-    reprovision_daily_limit: Number(payload?.reprovision_daily_limit ?? 2),
+  const src = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
+  const hasField = (key) => Object.prototype.hasOwnProperty.call(src, key) && src[key] !== undefined;
+  const body = {};
+  const assignBool = (key) => {
+    if (hasField(key) && src[key] !== null) body[key] = Boolean(src[key]);
   };
+  const assignNumber = (key) => {
+    if (!hasField(key) || src[key] === null || typeof src[key] === "boolean") return;
+    if (typeof src[key] === "string" && src[key].trim() === "") return;
+    const num = Number(src[key]);
+    if (Number.isFinite(num)) body[key] = num;
+  };
+  assignBool("panic_stop");
+  if (hasField("panic_stop_reason") && src.panic_stop_reason !== null) {
+    body.panic_stop_reason = String(src.panic_stop_reason).trim();
+  }
+  assignBool("require_dedicated_proxy");
+  assignNumber("egress_cascade_threshold");
+  assignNumber("egress_cascade_window_sec");
+  assignNumber("egress_cooldown_sec");
+  assignNumber("egress_cross_account_spacing_ms");
+  assignNumber("sensitive_op_min_spacing_ms");
+  assignBool("block_cross_region_sensitive");
+  assignBool("block_datacenter_sensitive");
+  assignBool("warmup_enabled");
+  assignNumber("warmup_stage0_hours");
+  assignNumber("warmup_stage0_hourly_limit");
+  assignNumber("warmup_stage1_hours");
+  assignNumber("warmup_stage1_hourly_limit");
+  assignNumber("reprovision_daily_limit");
   const data = await apiRequest("/system/antiban/policy", {
     method: "PUT",
     body,

@@ -17,6 +17,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -522,9 +523,15 @@ class SocksBridgeAndChainTest(unittest.TestCase):
         self.assertTrue(lease_apns.bridged)
         self.assertNotEqual(lease_default.tunnel_port, lease_apns.tunnel_port)
 
-        def raw_connect_status(port: int, target: str, payload: bytes = b"") -> tuple[str, bytes]:
+        def raw_connect_status(
+            port: int,
+            target: str,
+            payload: bytes = b"",
+            auth: str | None = None,
+        ) -> tuple[str, bytes]:
             with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
-                s.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("ascii"))
+                auth_hdr = f"Proxy-Authorization: {auth}\r\n" if auth else ""
+                s.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{auth_hdr}\r\n".encode("ascii"))
                 head = b""
                 while b"\r\n\r\n" not in head:
                     c = s.recv(1)
@@ -538,17 +545,23 @@ class SocksBridgeAndChainTest(unittest.TestCase):
                     body = s.recv(1024)
                 return status_line, body
 
-        # Default bridge MUST reject Apple 5223.
-        st, _ = raw_connect_status(lease_default.tunnel_port, "17.57.144.23:5223")
+        # Unauthenticated or wrong-token requests MUST fail closed with 407.
+        st, _ = raw_connect_status(lease_default.tunnel_port, "init.itunes.apple.com:443")
+        self.assertIn("407", st)
+        st, _ = raw_connect_status(lease_apns.tunnel_port, "17.57.144.23:5223", auth="Basic d3Jvbmc6d3Jvbmc=")
+        self.assertIn("407", st)
+
+        # Default bridge MUST reject Apple 5223 even when authenticated.
+        st, _ = raw_connect_status(lease_default.tunnel_port, "17.57.144.23:5223", auth=lease_default.proxy_authorization)
         self.assertIn("403", st)
         # APNs bridge MUST reject non-Apple 5223.
-        st, _ = raw_connect_status(lease_apns.tunnel_port, "192.0.2.1:5223")
+        st, _ = raw_connect_status(lease_apns.tunnel_port, "192.0.2.1:5223", auth=lease_apns.proxy_authorization)
         self.assertIn("403", st)
         # APNs bridge MUST allow Apple IPv4 & IPv6 5223 and format IPv6 authority with brackets upstream.
-        st, body = raw_connect_status(lease_apns.tunnel_port, "17.57.144.23:5223", b"hello-v4")
+        st, body = raw_connect_status(lease_apns.tunnel_port, "17.57.144.23:5223", b"hello-v4", auth=lease_apns.proxy_authorization)
         self.assertIn("200", st)
         self.assertEqual(body, b"UPSTREAM:17.57.144.23:5223:hello-v4")
-        st, body = raw_connect_status(lease_apns.tunnel_port, "[2620:149:a44:200::1]:5223", b"hello-v6")
+        st, body = raw_connect_status(lease_apns.tunnel_port, "[2620:149:a44:200::1]:5223", b"hello-v6", auth=lease_apns.proxy_authorization)
         self.assertIn("200", st)
         self.assertEqual(body, b"UPSTREAM:[2620:149:a44:200::1]:5223:hello-v6")
         self.assertEqual(seen_targets, ["17.57.144.23:5223", "[2620:149:a44:200::1]:5223"])
@@ -559,7 +572,11 @@ class SocksBridgeAndChainTest(unittest.TestCase):
         )
         self.assertIsNotNone(lease_chain)
         self.assertTrue(lease_chain.bridged)
-        self.assertTrue(lease_chain.proxy_url.startswith("http://127.0.0.1:"))
+        parsed_chain = urlsplit(lease_chain.proxy_url)
+        self.assertEqual(parsed_chain.scheme, "http")
+        self.assertEqual(parsed_chain.hostname, "127.0.0.1")
+        self.assertEqual(parsed_chain.username, "sidecar")
+        self.assertTrue(bool(parsed_chain.password))
         self.assertNotIn("exitsecret", lease_chain._key)
         self.assertNotIn("upsecret", lease_chain._key)
         lease_chain.release()
@@ -646,13 +663,14 @@ class SocksBridgeAndChainTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fence_so = pathlib.Path(tmp) / "libfence.so"
             subprocess.run(
-                [gcc, "-shared", "-fPIC", "-O2", str(pathlib.Path(__file__).resolve().parent / "fence.c"), "-o", str(fence_so), "-ldl"],
+                [gcc, "-shared", "-fPIC", "-O2", str(pathlib.Path(__file__).resolve().parent / "fence.c"), "-o", str(fence_so), "-ldl", "-lpthread"],
                 check=True,
             )
             env = dict(os.environ)
             env["LD_PRELOAD"] = str(fence_so)
             env["SIDECAR_FENCE_BLOCK_NON_LOOPBACK"] = "1"
             env["SIDECAR_FENCE_TUNNEL_5223_PORT"] = str(lease.tunnel_port)
+            env["SIDECAR_FENCE_TUNNEL_5223_AUTH"] = lease.tunnel_auth
             if lease.tunnel_v6_port:
                 env["SIDECAR_FENCE_TUNNEL_5223_V6_PORT"] = str(lease.tunnel_v6_port)
 
@@ -780,11 +798,36 @@ class SocksBridgeAndChainTest(unittest.TestCase):
         lease = pool.acquire(exit_url, upstream_proxy_url=up_url)
         self.addCleanup(lease.release)
         self.assertTrue(lease.bridged)
-        bridge_port = int(lease.proxy_url.rsplit(":", 1)[1])
+        bridge_port = urlsplit(lease.proxy_url).port
+        self.assertIsNotNone(bridge_port)
+
+        # Unauthenticated request rejected with 407.
+        with socket.create_connection(("127.0.0.1", bridge_port), timeout=5) as unauth:
+            unauth.sendall(b"CONNECT init.itunes.apple.com:443 HTTP/1.1\r\nHost: init.itunes.apple.com:443\r\n\r\n")
+            r_unauth = unauth.recv(4096)
+            self.assertIn(b"407 Proxy Authentication Required", r_unauth)
+
+        # Authenticated request to non-Apple target rejected with 403.
+        with socket.create_connection(("127.0.0.1", bridge_port), timeout=5) as non_apple:
+            non_apple.sendall(
+                (
+                    "CONNECT remote.apple.example:443 HTTP/1.1\r\n"
+                    "Host: remote.apple.example:443\r\n"
+                    f"Proxy-Authorization: {lease.proxy_authorization}\r\n\r\n"
+                ).encode("ascii")
+            )
+            r_non_apple = non_apple.recv(4096)
+            self.assertIn(b"403 Forbidden", r_non_apple)
 
         client = socket.create_connection(("127.0.0.1", bridge_port), timeout=5)
         self.addCleanup(client.close)
-        client.sendall(b"CONNECT remote.apple.example:443 HTTP/1.1\r\nHost: remote.apple.example:443\r\n\r\n")
+        client.sendall(
+            (
+                "CONNECT init.itunes.apple.com:443 HTTP/1.1\r\n"
+                "Host: init.itunes.apple.com:443\r\n"
+                f"Proxy-Authorization: {lease.proxy_authorization}\r\n\r\n"
+            ).encode("ascii")
+        )
         resp = b""
         while b"\r\n\r\n" not in resp:
             resp += client.recv(4096)
@@ -792,7 +835,7 @@ class SocksBridgeAndChainTest(unittest.TestCase):
         client.sendall(b"PING")
         self.assertEqual(client.recv(64), b"PONG-TWO-HOP")
         self.assertIn(f"http_upstream:127.0.0.1:{socks_srv.server_address[1]}", events)
-        self.assertIn("socks5_exit:remote.apple.example:443", events)
+        self.assertIn("socks5_exit:init.itunes.apple.com:443", events)
         self.assertIn("target:PING", events)
 
 
@@ -919,13 +962,19 @@ class NacBridgeAndForwardingTest(unittest.TestCase):
 
         self.assertEqual(len(captured), 2)
         req1, env1 = captured[0]
-        self.assertTrue(req1["proxy_url"].startswith("http://127.0.0.1:"))
+        p1 = urlsplit(req1["proxy_url"])
+        self.assertEqual((p1.scheme, p1.hostname, p1.username), ("http", "127.0.0.1", "sidecar"))
+        self.assertTrue(bool(p1.password))
+        self.assertTrue(bool(req1.get("proxy_cache_key")))
         self.assertEqual(env1["HTTPS_PROXY"], req1["proxy_url"])
         self.assertEqual(req1["user_agent"], "com.apple.iCloudHelper/282 CFNetwork/1568.300.101 Darwin/24.2.0")
         self.assertEqual(req1["os_version"], "15.2")
 
         req2, env2 = captured[1]
-        self.assertTrue(req2["proxy_url"].startswith("http://127.0.0.1:"))
+        p2 = urlsplit(req2["proxy_url"])
+        self.assertEqual((p2.scheme, p2.hostname, p2.username), ("http", "127.0.0.1", "sidecar"))
+        self.assertTrue(bool(p2.password))
+        self.assertTrue(bool(req2.get("proxy_cache_key")))
         self.assertEqual(env2["HTTP_PROXY"], req2["proxy_url"])
         self.assertEqual(req2["os_version"], "14.6.1")
         self.assertEqual(pool.snapshot_stats()["referenced_bridges"], 0)
@@ -966,7 +1015,10 @@ class SAPExpansionAndForwardingTest(unittest.TestCase):
             )
         self.assertEqual(res["signature_b64"], base64.b64encode(b"sig").decode("ascii"))
         self.assertEqual(len(seen_rpc), 1)
-        self.assertTrue(seen_rpc[0]["effective_proxy"].startswith("http://127.0.0.1:"))
+        sap_p = urlsplit(seen_rpc[0]["effective_proxy"])
+        self.assertEqual((sap_p.scheme, sap_p.hostname, sap_p.username), ("http", "127.0.0.1", "sidecar"))
+        self.assertTrue(bool(sap_p.password))
+        self.assertTrue(seen_rpc[0]["block_non_loopback"])
         self.assertEqual(seen_rpc[0]["user_agent"], "CustomSAP/1.0")
         self.assertEqual(seen_rpc[0]["os_version"], "15.2")
 
@@ -1818,7 +1870,8 @@ class NacDualEngineAndHardeningTest(unittest.TestCase):
             res_native = server.generate_account_nac("acct-native-xnu", {"hardware": bare_hw})
         self.assertTrue(res_native["available"])
         native_payload, native_env = captured[-1]
-        self.assertEqual(native_payload.get("xnu_lib_path"), "/app/nac-cache/libxnu_io_enc.so")
+        # Never allow stdin payload to control dlopen path; only trusted env passes it in native mode.
+        self.assertNotIn("xnu_lib_path", native_payload)
         self.assertEqual(native_env.get("SIDECAR_NAC_XNU_LIB_PATH"), "/app/nac-cache/libxnu_io_enc.so")
 
     def test_nac_stdin_payload_over_5mib_returns_unavailable_without_502(self):
@@ -2081,6 +2134,639 @@ class NacDualEngineAndHardeningTest(unittest.TestCase):
         else:
             self.assertTrue(wave_results["b"]["available"])
             self.assertEqual(wave_results["a2"], {"available": False, "reason": "nac_oabs_shared_disabled", "engine": "pure"})
+
+
+class Wave1PackageFHardeningTest(unittest.TestCase):
+    def test_bridge_target_allowlist_and_bounded_concurrency_503(self):
+        # Allowlist rejects loopback, metadata, RFC1918, non-Apple domains, and non-443/5223 ports.
+        for host, port, allow_5223 in [
+            ("127.0.0.1", 443, False),
+            ("169.254.169.254", 80, False),
+            ("10.0.0.1", 443, False),
+            ("evil.example", 443, False),
+            ("apple.com.evil.example", 443, False),
+            ("init.itunes.apple.com", 8443, False),
+            ("17.57.144.23", 5223, False),
+            ("192.0.2.1", 5223, True),
+        ]:
+            self.assertFalse(
+                store_http._is_allowed_bridge_target(host, port, allow_5223=allow_5223, is_connect=True),
+                f"expected target {host}:{port} (allow_5223={allow_5223}) to be denied",
+            )
+        for host, port, allow_5223 in [
+            ("init.itunes.apple.com", 443, False),
+            ("identity.ess.apple.com", 443, False),
+            ("17.57.144.23", 5223, True),
+            ("2620:149:a44:200::1", 5223, True),
+        ]:
+            self.assertTrue(
+                store_http._is_allowed_bridge_target(host, port, allow_5223=allow_5223, is_connect=True),
+                f"expected target {host}:{port} (allow_5223={allow_5223}) to be allowed",
+            )
+
+        # Bounded concurrency returns 503 when semaphore is exhausted.
+        entered = threading.Event()
+        release = threading.Event()
+
+        class SlowHandler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                entered.set()
+                release.wait(timeout=3.0)
+                try:
+                    self.request.sendall(b"OK")
+                except OSError:
+                    pass
+
+        class TinyBoundedServer(store_http._SocksBridgeTCPServer):
+            max_concurrent_conns = 1
+
+        srv = TinyBoundedServer(("127.0.0.1", 0), SlowHandler)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.addCleanup(lambda: (release.set(), srv.shutdown(), srv.server_close()))
+
+        c1 = socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=3.0)
+        self.addCleanup(c1.close)
+        self.assertTrue(entered.wait(timeout=2.0))
+
+        with socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=3.0) as c2:
+            resp = c2.recv(4096)
+            self.assertIn(b"503 Service Unavailable", resp)
+
+        release.set()
+        self.assertEqual(c1.recv(16), b"OK")
+
+    def test_bridge_monotonic_ports_null_callback_handle_release_and_lib_validation(self):
+        import ctypes as C
+        import hashlib
+        import queue
+
+        # 1. Verify Bridge.call isolates per-call ports so late response cannot poison next call,
+        #    and kind==8 with callback==0 does not dereference NULL.
+        dispatched_ports: list[int] = []
+        backing_bufs: list = []
+
+        # Bind the real post logic via Bridge.__init__ with fake CDLL.
+        def make_fake_bridge():
+            captured_cb = {}
+
+            class _Fn:
+                def __init__(self, fn):
+                    self._fn = fn
+                    self.argtypes = None
+                    self.restype = None
+
+                def __call__(self, *args):
+                    return self._fn(*args)
+
+            def _alloc(n: int) -> int:
+                buf = C.create_string_buffer(max(1, int(n)))
+                backing_bufs.append(buf)
+                return C.addressof(buf)
+
+            class MockCDLL:
+                def __init__(self):
+                    self.dec_calls: list[int] = []
+                    self.inc_calls: list[int] = []
+                    self.frb_get_rust_content_hash = _Fn(lambda: bridge.EXPECTED_CONTENT_HASH)
+                    self.rust_vec_u8_new = _Fn(_alloc)
+                    self.frb_pde_ffi_dispatcher_sync = _Fn(lambda *_args: None)
+                    self.free_wire_sync_rust2dart_sse = _Fn(lambda *_args: None)
+                    self.store_dart_post_cobject = _Fn(lambda cb: captured_cb.__setitem__("fn", cb))
+                    self.frb_pde_ffi_dispatcher_primary = _Fn(self._primary)
+                    setattr(
+                        self,
+                        "frbgen_bluebubbles_rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerFoo",
+                        _Fn(lambda ptr: self.dec_calls.append(ptr)),
+                    )
+                    setattr(
+                        self,
+                        "frbgen_bluebubbles_rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerFoo",
+                        _Fn(lambda ptr: self.inc_calls.append(ptr)),
+                    )
+
+                def _primary(self, func, port, ptr, l1, l2):
+                    dispatched_ports.append(int(port))
+                    if len(dispatched_ports) == 2:
+                        cb = captured_cb["fn"]
+                        late_buf = C.create_string_buffer(b"\x00LATE_STALE")
+                        late_obj = bridge.Object()
+                        late_obj.kind = 8
+                        late_obj.value.external.kind = 0
+                        late_obj.value.external.length = len(b"\x00LATE_STALE")
+                        late_obj.value.external.data = C.cast(late_buf, C.c_void_p)
+                        late_obj.value.external.peer = None
+                        late_obj.value.external.callback = None
+                        cb(dispatched_ports[0], C.byref(late_obj))
+
+                        fresh_buf = C.create_string_buffer(b"\x00FRESH_OK")
+                        fresh_obj = bridge.Object()
+                        fresh_obj.kind = 8
+                        fresh_obj.value.external.kind = 0
+                        fresh_obj.value.external.length = len(b"\x00FRESH_OK")
+                        fresh_obj.value.external.data = C.cast(fresh_buf, C.c_void_p)
+                        fresh_obj.value.external.peer = None
+                        fresh_obj.value.external.callback = None
+                        cb(dispatched_ports[1], C.byref(fresh_obj))
+
+            mock_lib = MockCDLL()
+            with mock.patch.object(bridge, "verify_library_sha256", return_value=pathlib.Path("/fake.so")), \
+                mock.patch.object(bridge.C, "CDLL", return_value=mock_lib):
+                return bridge.Bridge("/fake.so"), mock_lib
+
+        real_br, mock_lib = make_fake_bridge()
+        with self.assertRaises(queue.Empty):
+            real_br.call(1, b"req1", timeout=0.05)
+        self.assertEqual(real_br._pending, {})
+        got = real_br.call(1, b"req2", timeout=1.0)
+        self.assertEqual(got, b"FRESH_OK")
+        self.assertEqual(dispatched_ports, [1, 2])
+
+        # 2. Handle.close() decrements Rust Arc exactly once; consumed handle does not double-free.
+        h = bridge.Handle(real_br, (0xCAFEBABE, 1), "Foo")
+        h.pack(owned=False)
+        self.assertEqual(mock_lib.inc_calls, [0xCAFEBABE])
+        h.close()
+        h.close()
+        self.assertEqual(mock_lib.dec_calls, [0xCAFEBABE])
+
+        h_owned = bridge.Handle(real_br, (0xDEADBEEF, 1), "Foo")
+        h_owned.pack(owned=True)
+        h_owned.close()
+        self.assertEqual(mock_lib.dec_calls, [0xCAFEBABE])
+
+        # 3. validate_shared_library_file rejects symlink, writable mode, and SHA-256 mismatch.
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp) / "libtest.so"
+            p.write_bytes(b"ELF_SYNTHETIC_PAYLOAD")
+            p.chmod(0o600)
+            good_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+            self.assertEqual(bridge.validate_shared_library_file(str(p), expected_sha256=good_sha), p.resolve())
+            with self.assertRaises(RuntimeError):
+                bridge.validate_shared_library_file(str(p), expected_sha256="0" * 64)
+            link = pathlib.Path(tmp) / "link.so"
+            link.symlink_to(p)
+            with self.assertRaises(RuntimeError):
+                bridge.validate_shared_library_file(str(link))
+            p.chmod(0o666)
+            with self.assertRaises(RuntimeError):
+                bridge.validate_shared_library_file(str(p))
+
+    def test_fence_c_fail_closed_on_port0_truncated_addrlen_and_unknown_family(self):
+        gcc = shutil.which("gcc")
+        if not gcc:
+            self.skipTest("gcc is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            fence_so = pathlib.Path(tmp) / "libfence.so"
+            subprocess.run(
+                [
+                    gcc, "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-O2",
+                    str(pathlib.Path(__file__).resolve().parent / "fence.c"),
+                    "-o", str(fence_so), "-ldl", "-lpthread",
+                ],
+                check=True,
+            )
+            env = dict(os.environ)
+            env["LD_PRELOAD"] = str(fence_so)
+            env["SIDECAR_FENCE_BLOCK_NON_LOOPBACK"] = "1"
+            probe = textwrap.dedent(
+                """
+                import ctypes, errno, socket, struct
+                libc = ctypes.CDLL(None, use_errno=True)
+                libc.connect.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+                libc.connect.restype = ctypes.c_int
+
+                # 1) Non-loopback IPv4 with port==0 MUST be blocked with EACCES (never fail-open).
+                s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                err1 = s1.connect_ex(("8.8.8.8", 0))
+                s1.close()
+                assert err1 == errno.EACCES, f"port=0 non-loopback expected EACCES, got {err1}"
+
+                # 2) Truncated addrlen MUST be blocked with EACCES.
+                s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                buf_trunc = ctypes.create_string_buffer(struct.pack("=HH", socket.AF_INET, 0))
+                ctypes.set_errno(0)
+                rc2 = libc.connect(s2.fileno(), buf_trunc, 4)
+                e2 = ctypes.get_errno()
+                s2.close()
+                assert rc2 == -1 and e2 == errno.EACCES, f"truncated addr expected EACCES, got rc={rc2} errno={e2}"
+
+                # 3) Unknown sa_family MUST be blocked with EACCES.
+                s3 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                buf_unk = ctypes.create_string_buffer(struct.pack("=H14s", 42, b"\\x00" * 14))
+                ctypes.set_errno(0)
+                rc3 = libc.connect(s3.fileno(), buf_unk, 16)
+                e3 = ctypes.get_errno()
+                s3.close()
+                assert rc3 == -1 and e3 == errno.EACCES, f"unknown family expected EACCES, got rc={rc3} errno={e3}"
+
+                # 4) Valid loopback 127.0.0.1 connect is still allowed by fence.
+                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(1)
+                port = srv.getsockname()[1]
+                c = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                conn, _ = srv.accept()
+                conn.close()
+                c.close()
+                srv.close()
+                print("FENCE_OK")
+                """
+            )
+            res = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout} stderr={res.stderr}")
+            self.assertEqual(res.stdout.strip(), "FENCE_OK")
+
+    def test_adi_worker_id_mismatch_closes_worker_and_require_proxy_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_dir = pathlib.Path(tmp) / "profile"
+            profile_dir.mkdir()
+            # require_proxy=True without proxy must fail closed before spawning.
+            with self.assertRaises(server.ProxyRequiredError):
+                server.ADIWorkerProcess(
+                    profile_dir,
+                    dict(DEVICE_BODY, require_proxy=True),
+                )
+
+            # Fake worker replying with mismatched req id must cause immediate close & error.
+            fake_worker_script = pathlib.Path(tmp) / "fake_mismatch_worker.py"
+            fake_worker_script.write_text(
+                textwrap.dedent(
+                    """
+                    import json, sys
+                    _ = sys.stdin.readline()
+                    sys.stdout.write(json.dumps({"ready": True}) + "\\n")
+                    sys.stdout.flush()
+                    req = json.loads(sys.stdin.readline())
+                    sys.stdout.write(json.dumps({"id": req["id"] + 999, "ok": True, "result": {}}) + "\\n")
+                    sys.stdout.flush()
+                    """
+                ),
+                encoding="utf-8",
+            )
+            w = server.ADIWorkerProcess(
+                profile_dir,
+                dict(DEVICE_BODY),
+                worker_script=fake_worker_script,
+            )
+            self.addCleanup(lambda: w.close(force=True))
+            with self.assertRaisesRegex(RuntimeError, "mismatch"):
+                w.request("headers")
+            self.assertFalse(w.alive())
+
+    def test_handler_auth_before_semaphore_and_connection_close_on_unread_body(self):
+        srv = server.BoundedThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+
+        token = "s" * max(32, server.MIN_TOKEN_LENGTH)
+        # Exhaust all _work_sem slots before sending an unauthenticated request.
+        acquired = 0
+        while srv._work_sem.acquire(blocking=False):
+            acquired += 1
+        try:
+            with mock.patch.object(server, "SHARED_TOKEN", token):
+                with socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=3.0) as s:
+                    # Send headers with unread Content-Length body and no auth header.
+                    s.sendall(
+                        b"POST /v1/profiles/acct-1/headers HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Content-Length: 64\r\n"
+                        b"Connection: keep-alive\r\n\r\n"
+                    )
+                    resp = s.recv(4096)
+                    self.assertIn(b"401 Unauthorized", resp)
+                    self.assertIn(b"Connection: close", resp)
+        finally:
+            for _ in range(acquired):
+                srv._work_sem.release()
+
+    def test_bounded_subprocess_caps_output_and_kills_process_group_on_timeout(self):
+        # Oversized stdout fails closed immediately instead of growing unboundedly in memory.
+        with self.assertRaisesRegex(RuntimeError, "stdout exceeded"):
+            server._run_bounded_subprocess(
+                [sys.executable, "-c", "import sys; sys.stdout.write('A' * 4096)"],
+                input_text="",
+                env=dict(os.environ),
+                timeout=5.0,
+                max_stdout_bytes=128,
+                max_stderr_bytes=128,
+            )
+
+        # Timeout kills entire process group (including grandchild sleeper).
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = pathlib.Path(tmp) / "child.pid"
+            script = textwrap.dedent(
+                f"""
+                import pathlib, subprocess, sys, time
+                p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+                pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding="utf-8")
+                time.sleep(30)
+                """
+            )
+            with self.assertRaises(subprocess.TimeoutExpired):
+                server._run_bounded_subprocess(
+                    [sys.executable, "-c", script],
+                    input_text="",
+                    env=dict(os.environ),
+                    timeout=0.35,
+                )
+            if pid_file.exists():
+                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                time.sleep(0.1)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+
+    def test_close_all_skips_busy_workers_and_delete_profile_surfaces_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = server.SidecarManager(data_dir=pathlib.Path(tmp), max_adi_workers=4)
+            idle_w = FakeWorker(DEVICE_BODY)
+            busy_w = FakeWorker(DEVICE_BODY)
+            busy_w.busy = True
+            mgr._workers["idle-1"] = idle_w
+            mgr._workers["busy-1"] = busy_w
+            mgr.close_all()
+            self.assertEqual(idle_w.closed_force, False)
+            self.assertIsNone(busy_w.closed_force)
+
+            prof = mgr.data_dir / "acct-err"
+            prof.mkdir(parents=True, exist_ok=True)
+            with mock.patch.object(server.shutil, "rmtree", side_effect=PermissionError("denied")):
+                with self.assertRaises(PermissionError):
+                    mgr.delete_profile("acct-err")
+
+    def test_store_http_never_replays_non_idempotent_post_and_enforces_require_proxy(self):
+        # require_proxy=True without proxy fails closed.
+        with self.assertRaises(store_http.StoreRequestRejectedError):
+            store_http.execute_store_http(
+                {
+                    "method": "GET",
+                    "url": "https://init.itunes.apple.com/bag.xml",
+                    "require_proxy": True,
+                }
+            )
+
+        pool = store_http._StoreHTTPConnectionPool(max_total=4, max_per_key=2, idle_ttl_sec=5.0)
+        self.addCleanup(pool.close_all)
+        dials = {"count": 0}
+        stop_ev = threading.Event()
+        self.addCleanup(stop_ev.set)
+
+        def make_peer(responses: list[bytes]):
+            a, b = socket.socketpair()
+            a.settimeout(3.0)
+            b.settimeout(3.0)
+
+            def serve():
+                try:
+                    for raw_resp in responses:
+                        req = b""
+                        while b"\r\n\r\n" not in req:
+                            chunk = b.recv(4096)
+                            if not chunk:
+                                return
+                            req += chunk
+                        if raw_resp == b"DROP":
+                            return
+                        b.sendall(raw_resp)
+                    stop_ev.wait(5.0)
+                finally:
+                    b.close()
+
+            threading.Thread(target=serve, daemon=True).start()
+            return a
+
+        ok_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        scripts = [
+            [ok_resp, b"DROP"],  # 1st GET populates keep-alive pool; 2nd POST gets dropped after send!
+            [ok_resp],           # MUST NOT be dialed for POST replay!
+        ]
+
+        def fake_dial(host, port, proxy_spec, remaining):
+            idx = dials["count"]
+            dials["count"] += 1
+            return make_peer(scripts[idx])
+
+        # Warm the pooled keep-alive connection with a GET.
+        r1 = store_http.execute_store_http(
+            {
+                "method": "GET",
+                "url": "https://init.itunes.apple.com/bag.xml",
+                "account_key": "acct-post",
+                "direct_egress": True,
+            },
+            dial_tls_fn=fake_dial,
+            conn_pool=pool,
+        )
+        self.assertEqual(r1["status"], 200)
+        self.assertEqual(dials["count"], 1)
+
+        # POST on pooled conn drops after headers sent -> must NOT replay on a second connection.
+        with self.assertRaises(store_http.StoreTransportError):
+            store_http.execute_store_http(
+                {
+                    "method": "POST",
+                    "url": "https://init.itunes.apple.com/submit",
+                    "body_b64": base64.b64encode(b"mutation-payload").decode("ascii"),
+                    "account_key": "acct-post",
+                    "direct_egress": True,
+                },
+                dial_tls_fn=fake_dial,
+                conn_pool=pool,
+            )
+        self.assertEqual(dials["count"], 1, "non-idempotent POST must not be replayed after sending headers")
+
+    def test_sap_worker_blocking_io_retry_timeout_isolation_and_require_proxy(self):
+        # 1. require_proxy=True without proxy fails closed.
+        sap_pool = store_sap.SAPSignerPool(max_workers=1, max_signers_per_worker=2)
+        self.addCleanup(sap_pool.close)
+        with self.assertRaises(store_http.StoreRequestRejectedError):
+            sap_pool.sign(
+                {
+                    "hardware_hex": "AABBCCDDEEFF",
+                    "setup_url": "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/signSapSetup",
+                    "cert_url": "https://static.ips.apple.com/sap/cert.plist",
+                    "body_b64": base64.b64encode(b"hi").decode("ascii"),
+                    "require_proxy": True,
+                }
+            )
+
+        # 2. _build_env injects LD_PRELOAD + SIDECAR_FENCE_BLOCK_NON_LOOPBACK when fence exists.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_fence = pathlib.Path(tmp) / "libfence.so"
+            fake_fence.write_bytes(b"fence")
+            w_env = store_sap.SAPSignerWorker(fence_path=str(fake_fence), block_non_loopback=True)
+            env = w_env._build_env(block_non_loopback=True, require_fence=True)
+            self.assertEqual(env["LD_PRELOAD"], str(fake_fence))
+            self.assertEqual(env["SIDECAR_FENCE_BLOCK_NON_LOOPBACK"], "1")
+
+            # Missing fence when require_fence=True fails closed.
+            w_missing = store_sap.SAPSignerWorker(fence_path=str(pathlib.Path(tmp) / "missing.so"))
+            with self.assertRaises(store_http.StoreTransportError):
+                w_missing._build_env(block_non_loopback=True, require_fence=True)
+
+            # 3. BlockingIOError during stdin write retries cleanly, and single-request timeout does NOT kill
+            #    shared worker with another concurrent in-flight signing request.
+            fake_bin = pathlib.Path(tmp) / "fake_sap_bin.py"
+            fake_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                + textwrap.dedent(
+                    """
+                    import base64, json, sys, threading, time
+                    sys.stdout.write(json.dumps({"ready": True}) + "\\n")
+                    sys.stdout.flush()
+                    lock = threading.Lock()
+                    def handle(req):
+                        if req.get("op") == "shutdown":
+                            with lock:
+                                sys.stdout.write(json.dumps({"id": req["id"], "ok": True}) + "\\n")
+                                sys.stdout.flush()
+                            return
+                        body = base64.b64decode(req["body_b64"])
+                        if body == b"slow":
+                            time.sleep(0.55)
+                        else:
+                            time.sleep(0.25)
+                        with lock:
+                            sys.stdout.write(json.dumps({
+                                "id": req["id"],
+                                "ok": True,
+                                "signature_b64": base64.b64encode(b"sig:" + body).decode("ascii"),
+                            }) + "\\n")
+                            sys.stdout.flush()
+                    for line in sys.stdin:
+                        req = json.loads(line)
+                        if req.get("op") == "shutdown":
+                            handle(req)
+                            break
+                        threading.Thread(target=handle, args=(req,), daemon=True).start()
+                    """
+                ),
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+            worker = store_sap.SAPSignerWorker(
+                binary_path=str(fake_bin),
+                max_signers_per_worker=4,
+                fence_path="",
+            )
+            self.addCleanup(worker.close)
+
+            # Inject a transient BlockingIOError on the first os.write call.
+            real_os_write = os.write
+            injected = {"done": False}
+
+            def flaky_write(fd, data):
+                if not injected["done"] and worker._proc is not None and worker._proc.stdin and fd == worker._proc.stdin.fileno():
+                    injected["done"] = True
+                    raise BlockingIOError(errno.EAGAIN, "try again")
+                return real_os_write(fd, data)
+
+            results: dict[str, object] = {}
+
+            def run_req(name: str, body: bytes, timeout_ms: int):
+                try:
+                    results[name] = worker.sign(
+                        {
+                            "hardware_hex": "AABBCCDDEEFF",
+                            "setup_url": "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/signSapSetup",
+                            "cert_url": "https://static.ips.apple.com/sap/cert.plist",
+                            "body_b64": base64.b64encode(body).decode("ascii"),
+                            "timeout_ms": timeout_ms,
+                        },
+                        deadline=time.monotonic() + (timeout_ms / 1000.0),
+                    )
+                except Exception as exc:
+                    results[name] = exc
+
+            with mock.patch.object(store_sap.os, "write", side_effect=flaky_write):
+                t_slow = threading.Thread(target=run_req, args=("slow", b"slow", 120))
+                t_fast = threading.Thread(target=run_req, args=("fast", b"fast", 3000))
+                t_slow.start()
+                time.sleep(0.03)
+                t_fast.start()
+                t_slow.join(timeout=5.0)
+                t_fast.join(timeout=5.0)
+
+            self.assertTrue(injected["done"])
+            self.assertIsInstance(results.get("slow"), store_http.StoreTimeoutError)
+            self.assertEqual(
+                results.get("fast"),
+                {"signature_b64": base64.b64encode(b"sig:fast").decode("ascii")},
+            )
+            self.assertTrue(worker.alive(), "shared SAP worker must survive single-request timeout while peer is active")
+
+    def test_validate_hw_info_plist_and_atomic_write_bytes(self):
+        hp = bridge.normalize_hardware_profile(None)
+        dev_id = "11111111-2222-3333-4444-555555555555"
+        good_plist = {
+            "os_config": {
+                "device_id": dev_id,
+                "os_version": hp["os_version"],
+                "helper_user_agent": hp["helper_user_agent"],
+                "helper_version": hp["helper_version"],
+                "inner": {
+                    "product_name": hp["model_identifier"],
+                    "mac_address": b"\x38\xf9\xd3\x11\x22\x33",
+                    "platform_serial_number": "C02TESTSERIAL",
+                    "platform_uuid": dev_id,
+                    "root_disk_uuid": dev_id,
+                    "board_id": hp["board_id"],
+                    "os_build_num": hp["os_build"],
+                },
+            }
+        }
+        # Valid nested hw_info.plist passes without raising.
+        bridge.validate_hw_info_plist(
+            good_plist,
+            mac_address=b"\x38\xf9\xd3\x11\x22\x33",
+            serial="C02TESTSERIAL",
+            device_id=dev_id,
+            hardware_profile=hp,
+            explicit_profile=True,
+            identity_version=0,
+        )
+        # Wrong os_build_num type (bool) or mismatched MAC/board_id must raise RuntimeError.
+        bad_bool = {
+            "os_config": {
+                **good_plist["os_config"],
+                "inner": {**good_plist["os_config"]["inner"], "os_build_num": True},
+            }
+        }
+        with self.assertRaises(RuntimeError):
+            bridge.validate_hw_info_plist(
+                bad_bool,
+                mac_address=b"\x38\xf9\xd3\x11\x22\x33",
+                serial="C02TESTSERIAL",
+                device_id=dev_id,
+                hardware_profile=hp,
+                explicit_profile=True,
+                identity_version=0,
+            )
+        bad_mac = {
+            "os_config": {
+                **good_plist["os_config"],
+                "inner": {**good_plist["os_config"]["inner"], "mac_address": b"\x00\x11\x22\x33\x44\x55"},
+            }
+        }
+        with self.assertRaises(RuntimeError):
+            bridge.validate_hw_info_plist(
+                bad_mac,
+                mac_address=b"\x38\xf9\xd3\x11\x22\x33",
+                serial="C02TESTSERIAL",
+                device_id=dev_id,
+                hardware_profile=hp,
+                explicit_profile=True,
+                identity_version=0,
+            )
+
+        # atomic_write_bytes writes atomically with mode 0600 and leaves no temporary files.
+        with tempfile.TemporaryDirectory() as tmp:
+            target = pathlib.Path(tmp) / "state.plist"
+            bridge.atomic_write_bytes(target, b"first-version")
+            bridge.atomic_write_bytes(target, b"second-version")
+            self.assertEqual(target.read_bytes(), b"second-version")
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertEqual([p.name for p in pathlib.Path(tmp).iterdir()], ["state.plist"])
 
 
 if __name__ == "__main__":

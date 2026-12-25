@@ -13,11 +13,30 @@ import (
 var sixDigits = regexp.MustCompile(`^[0-9]{6}$`)
 var digitRuns = regexp.MustCompile(`[0-9]+`)
 
+// 时间戳、日期与小数片段正则：在提取 6 位数字前剥离，防止 ISO 微秒（如 .482910Z）或金额小数被误认成验证码。
+var (
+	isoTimestampRe = regexp.MustCompile(`\b\d{4}[-/]\d{1,2}[-/]\d{1,2}[T\s]\d{1,2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:?\d{2})?\b`)
+	timeOfDayRe    = regexp.MustCompile(`\b\d{1,2}:\d{2}:\d{2}(?:\.\d{1,9})?\b`)
+	dateOnlyRe     = regexp.MustCompile(`\b(?:19|20)\d{2}[-/]\d{1,2}[-/]\d{1,2}\b`)
+	decimalNumRe   = regexp.MustCompile(`\b\d+\.\d+\b`)
+	// 屏蔽紧跟在业务干扰词后的数字，避免订单号/金额/运单号等被误判为验证码。
+	noiseNumberRe = regexp.MustCompile(`(?i)(?:订单号|订单|訂單號|訂單|单号|單號|运单号|運單號|运单|運單|金额|金額|交易号|交易號|流水号|流水號|发票号|發票號|发票|發票|尾号|尾號|编号|編號|order(?:\s*(?:id|no|num|number))?|invoice(?:\s*(?:id|no|num|number))?|tracking(?:\s*(?:id|no|num|number))?|amount)\s*[:：#¥￥$]*\s*[0-9]+`)
+)
+
+type stampCandidate struct {
+	stamp    time.Time
+	explicit bool
+	depth    int
+}
+
 type candidates struct {
-	codes         map[string]struct{}
-	stamp         *time.Time
-	stampPriority int
-	invalid       bool
+	codes   map[string]struct{}
+	stamps  []stampCandidate
+	invalid bool
+}
+
+func validVerificationCode(code string) bool {
+	return sixDigits.MatchString(code) && code != "000000"
 }
 
 func parseResponse(body []byte) (Result, error) {
@@ -27,6 +46,9 @@ func parseResponse(body []byte) (Result, error) {
 	}
 	if body[0] != '{' && body[0] != '[' {
 		if sixDigits.Match(body) {
+			if !validVerificationCode(string(body)) {
+				return Result{}, ErrNoCode
+			}
 			return Result{Code: string(body)}, nil
 		}
 		if bytes.ContainsAny(body, "<>") {
@@ -57,13 +79,81 @@ func parseResponse(body []byte) (Result, error) {
 	}
 	c := candidates{codes: make(map[string]struct{})}
 	c.collect(root, 0)
-	if c.invalid || len(c.codes) > 1 {
+	stamp, stampConflict := c.resolveStamp()
+	if c.invalid || stampConflict || len(c.codes) > 1 {
 		return Result{}, ErrInvalidResponse
 	}
 	for code := range c.codes {
-		return Result{Code: code, ReceivedAt: c.stamp}, nil
+		return Result{Code: code, ReceivedAt: stamp}, nil
 	}
 	return Result{}, ErrNoCode
+}
+
+func (c *candidates) resolveStamp() (*time.Time, bool) {
+	if len(c.stamps) == 0 {
+		return nil, false
+	}
+	// 优先级：明确到达字段（explicit=true）严格高于通用时间字段；同类中浅层（depth 更小）优先。
+	bestExplicit := false
+	bestDepth := int(^uint(0) >> 1)
+	for _, cand := range c.stamps {
+		if cand.explicit && !bestExplicit {
+			bestExplicit = true
+			bestDepth = cand.depth
+			continue
+		}
+		if cand.explicit == bestExplicit && cand.depth < bestDepth {
+			bestDepth = cand.depth
+		}
+	}
+	var chosen *time.Time
+	for _, cand := range c.stamps {
+		if cand.explicit != bestExplicit || cand.depth != bestDepth {
+			continue
+		}
+		if chosen == nil {
+			t := cand.stamp
+			chosen = &t
+		} else if !chosen.Equal(cand.stamp) {
+			return nil, true
+		}
+	}
+	return chosen, false
+}
+
+func isEmptyPayloadValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	switch val := v.(type) {
+	case string:
+		return strings.TrimSpace(val) == ""
+	case []any:
+		return len(val) == 0
+	case map[string]any:
+		return len(val) == 0
+	default:
+		return false
+	}
+}
+
+func isEnvelopeStatusCode(obj map[string]any) bool {
+	hasEmptyPayload := false
+	hasPendingMsg := false
+	for key, value := range obj {
+		normalized := strings.ToLower(strings.ReplaceAll(key, "_", ""))
+		switch normalized {
+		case "data", "result", "payload":
+			if isEmptyPayloadValue(value) {
+				hasEmptyPayload = true
+			}
+		case "msg", "message", "status", "detail", "reason":
+			if text, ok := value.(string); ok && hasNegativeStatusMarker(text) {
+				hasPendingMsg = true
+			}
+		}
+	}
+	return hasEmptyPayload || hasPendingMsg
 }
 
 func (c *candidates) collect(obj map[string]any, depth int) {
@@ -74,18 +164,23 @@ func (c *candidates) collect(obj map[string]any, depth int) {
 	if failedResponse(obj) {
 		return
 	}
+	envelopeStatus := isEnvelopeStatusCode(obj)
 	for key, value := range obj {
 		normalized := strings.ToLower(strings.ReplaceAll(key, "_", ""))
 		switch normalized {
 		case "code", "otp", "verificationcode", "verifycode", "smscode", "authcode":
+			if normalized == "code" && envelopeStatus {
+				continue
+			}
 			text, ok := value.(string)
 			if !ok && normalized != "code" {
 				if number, numeric := value.(json.Number); numeric {
 					text, ok = number.String(), true
 				}
 			}
-			if ok && sixDigits.MatchString(strings.TrimSpace(text)) {
-				c.codes[strings.TrimSpace(text)] = struct{}{}
+			trimmed := strings.TrimSpace(text)
+			if ok && validVerificationCode(trimmed) {
+				c.codes[trimmed] = struct{}{}
 			}
 		case "message", "msg", "sms", "smstext", "content", "text":
 			if text, ok := value.(string); ok {
@@ -102,8 +197,11 @@ func (c *candidates) collect(obj map[string]any, depth int) {
 				c.collect(nested, depth+1)
 			}
 			if text, ok := value.(string); ok {
-				if sixDigits.MatchString(strings.TrimSpace(text)) {
-					c.codes[strings.TrimSpace(text)] = struct{}{}
+				trimmed := strings.TrimSpace(text)
+				if sixDigits.MatchString(trimmed) {
+					if validVerificationCode(trimmed) {
+						c.codes[trimmed] = struct{}{}
+					}
 				} else {
 					code, ambiguous := textCode(text)
 					if ambiguous {
@@ -114,23 +212,56 @@ func (c *candidates) collect(obj map[string]any, depth int) {
 					}
 				}
 			}
-		case "receivedat", "receivedtime", "timestamp", "time", "date", "createtime":
+		case "receivedat", "receivedtime", "createtime", "createdat", "smsreceivedat", "messagetime", "arrivedat", "sentat":
 			if stamp := parseTimestamp(value); stamp != nil {
-				priority := depth * 2
-				if normalized == "receivedat" || normalized == "receivedtime" || normalized == "createtime" {
-					priority++
-				}
-				// A top-level server timestamp is not evidence of when the SMS arrived.
-				if priority == 0 {
-					continue
-				}
-				if c.stamp == nil || priority > c.stampPriority {
-					c.stamp, c.stampPriority = stamp, priority
-				} else if priority == c.stampPriority && !c.stamp.Equal(*stamp) {
-					c.invalid = true
-				}
+				c.stamps = append(c.stamps, stampCandidate{stamp: *stamp, explicit: true, depth: depth})
+			}
+		case "timestamp", "time", "date", "ts":
+			// 顶层服务器时间不是短信到达证据，仅采信嵌套字段中的通用时间戳。
+			if depth == 0 {
+				continue
+			}
+			if stamp := parseTimestamp(value); stamp != nil {
+				c.stamps = append(c.stamps, stampCandidate{stamp: *stamp, explicit: false, depth: depth})
 			}
 		}
+	}
+}
+
+func isZeroOrEmptyErrorValue(value any) bool {
+	if value == nil {
+		return true
+	}
+	switch v := value.(type) {
+	case bool:
+		return !v
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "", "0", "false", "none", "null", "ok", "success":
+			return true
+		default:
+			return false
+		}
+	case json.Number:
+		if i, err := v.Int64(); err == nil {
+			return i == 0
+		}
+		if f, err := v.Float64(); err == nil {
+			return f == 0
+		}
+		return false
+	case float64:
+		return v == 0
+	case int:
+		return v == 0
+	case int64:
+		return v == 0
+	case []any:
+		return len(v) == 0
+	case map[string]any:
+		return len(v) == 0
+	default:
+		return false
 	}
 }
 
@@ -147,8 +278,8 @@ func failedResponse(obj map[string]any) bool {
 					return true
 				}
 			}
-		case "error", "errors":
-			if value != nil && value != false && value != "" {
+		case "error", "errors", "err":
+			if !isZeroOrEmptyErrorValue(value) {
 				return true
 			}
 		}
@@ -156,23 +287,58 @@ func failedResponse(obj map[string]any) bool {
 	return false
 }
 
+func hasNegativeStatusMarker(text string) bool {
+	lower := strings.ToLower(text)
+	for _, marker := range []string{
+		"失败", "错误", "已失效", "已过期", "暂无", "暂未收到", "未收到", "等待", "排队", "无验证码", "没有验证码", "尚未收到", "获取中", "请稍候",
+		"failed", "invalid", "expired", "error", "waiting", "pending", "no code", "not received",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPositiveCodeContext(text string) bool {
+	lower := strings.ToLower(text)
+	for _, marker := range []string{
+		"验证码", "驗證碼", "安全码", "安全代码", "安全代碼",
+		"账户代码", "帐户代码", "帳戶代碼", "动态码", "動態碼",
+		"校验码", "校驗碼", "登录码", "登入碼",
+		"verification code", "security code", "apple id code", "apple account code",
+		"two-factor", "passcode", "otp",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripNonCodeNumbers(text string) string {
+	cleaned := isoTimestampRe.ReplaceAllString(text, " ")
+	cleaned = timeOfDayRe.ReplaceAllString(cleaned, " ")
+	cleaned = dateOnlyRe.ReplaceAllString(cleaned, " ")
+	cleaned = decimalNumRe.ReplaceAllString(cleaned, " ")
+	cleaned = noiseNumberRe.ReplaceAllString(cleaned, " ")
+	return cleaned
+}
+
 func textCode(text string) (string, bool) {
 	if strings.ContainsAny(text, "<>") {
 		return "", false
 	}
-	lower := strings.ToLower(text)
-	for _, marker := range []string{"失败", "错误", "已失效", "已过期", "failed", "invalid", "expired", "error"} {
-		if strings.Contains(lower, marker) {
-			return "", false
-		}
-	}
-	context := strings.Contains(text, "验证码") || strings.Contains(text, "驗證碼") || strings.Contains(lower, "verification code") || strings.Contains(lower, "security code") || strings.Contains(lower, "apple id code") || strings.Contains(lower, "apple account code")
-	if !context {
+	if hasNegativeStatusMarker(text) {
 		return "", false
 	}
+	if !hasPositiveCodeContext(text) {
+		return "", false
+	}
+	cleaned := stripNonCodeNumbers(text)
 	codes := make(map[string]struct{})
-	for _, digits := range digitRuns.FindAllString(text, -1) {
-		if sixDigits.MatchString(digits) {
+	for _, digits := range digitRuns.FindAllString(cleaned, -1) {
+		if validVerificationCode(digits) {
 			codes[digits] = struct{}{}
 		}
 	}

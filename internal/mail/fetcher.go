@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"icloud-api/internal/domain"
@@ -61,8 +62,32 @@ type Fetcher struct {
 	nativeAuthProvider NativeAuthProvider
 	nativeObservers    nativeIMAPObservers
 	connections        connectionPool
+	junkCache          junkMailboxCache
+	guardMu            sync.RWMutex
+	egressGuard        func(ctx context.Context, accountID int64) error
 
 	now func() time.Time
+}
+
+// SetEgressGuard registers an anti-ban / emergency-stop gate invoked before
+// acquiring or dialing upstream IMAP connections.
+func (f *Fetcher) SetEgressGuard(fn func(ctx context.Context, accountID int64) error) {
+	if f == nil {
+		return
+	}
+	f.guardMu.Lock()
+	f.egressGuard = fn
+	f.guardMu.Unlock()
+}
+
+func (f *Fetcher) currentEgressGuard() func(ctx context.Context, accountID int64) error {
+	if f == nil {
+		return nil
+	}
+	f.guardMu.RLock()
+	fn := f.egressGuard
+	f.guardMu.RUnlock()
+	return fn
 }
 
 // NewFetcher returns a fetcher with production defaults. Configuration may
@@ -133,6 +158,8 @@ func (f *Fetcher) FetchAliasIncremental(ctx context.Context, account domain.Acco
 
 type fetchSettings struct {
 	pool                      *connectionPool
+	junkCache                 *junkMailboxCache
+	egressGuard               func(ctx context.Context, accountID int64) error
 	connection                *activeConnection
 	nativeObservers           *nativeIMAPObservers
 	nativeAuth                *NativeIMAPAuth
@@ -172,6 +199,9 @@ func (f *Fetcher) accountSettings(account domain.Account, settings fetchSettings
 	if f == nil || (f.ProxyAccountDecrypt == nil && f.ProxyDecrypt == nil) {
 		return settings, errors.New("IMAP account proxy decryptor is unavailable")
 	}
+	if account.Proxy.AccountID > 0 && account.ID > 0 && account.Proxy.AccountID != account.ID {
+		return settings, errors.New("IMAP account proxy ownership mismatch")
+	}
 	ownerID := account.Proxy.AccountID
 	if ownerID <= 0 {
 		ownerID = account.ID
@@ -207,7 +237,7 @@ func (settings fetchSettings) dialContext(ctx context.Context, address string) (
 	if settings.proxy != nil {
 		return settings.proxy.DialContext(dialCtx, "tcp", address)
 	}
-	return (&net.Dialer{}).DialContext(dialCtx, "tcp", address)
+	return netproxy.GuardedPublicDialContext(dialCtx, "tcp", address)
 }
 
 func (f *Fetcher) settings() fetchSettings {
@@ -228,6 +258,8 @@ func (f *Fetcher) settings() fetchSettings {
 	}
 	settings.nativeObservers = &f.nativeObservers
 	settings.pool = &f.connections
+	settings.junkCache = &f.junkCache
+	settings.egressGuard = f.currentEgressGuard()
 	if f.IMAPTimeout > 0 {
 		settings.timeout = f.IMAPTimeout
 	}

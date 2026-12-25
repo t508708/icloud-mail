@@ -259,8 +259,16 @@ func (s *Store) BackfillInboxSearch(ctx context.Context) error {
 			after = item.id
 			metadata, body, attachments, readErr := s.readInboxSearchProjection(item.message, item.path)
 			if readErr != nil {
-				// Keep the pending projection intact and retry the file after a pause.
-				unresolved = true
+				// Isolate one unreadable archive row so it cannot hold the whole
+				// projection job hostage. Metadata remains searchable.
+				if _, markErr := s.execContext(ctx, `UPDATE archived_messages
+					SET search_text=?, search_body='', search_has_attachment=FALSE,
+						search_version=1, content_path='', content_state='missing'
+					WHERE id=? AND (search_version=0 OR search_text='')
+					  AND content_version=? AND synced_at=? AND content_path=?`,
+					inboxSearchMetadata(item.message), item.id, item.version, item.synced, item.path); markErr != nil {
+					return markErr
+				}
 				continue
 			}
 			result, err := s.execContext(ctx, `UPDATE archived_messages SET search_text=?, search_body=?, search_has_attachment=?, search_version=1 WHERE id=? AND (search_version=0 OR search_text='') AND content_version=? AND synced_at=? AND content_path=?`, metadata, body, attachments, item.id, item.version, item.synced, item.path)

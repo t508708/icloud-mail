@@ -26,7 +26,7 @@ func (m *Manager) observePacing503(ctx context.Context, id int64, err error) {
 		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalStatePersistTimeout)
 		defer cancel()
 		if err := repo.RecordAccountPacingThrottle(persistCtx, id, m.now()); err != nil {
-			m.logger.Warn("record account pacing observation failed", "account_id", id)
+			m.logger.Warn("record account pacing observation failed", "account_id", id, "error", err)
 		}
 	}
 }

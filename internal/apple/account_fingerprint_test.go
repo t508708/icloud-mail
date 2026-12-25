@@ -455,9 +455,9 @@ func TestAccountFingerprint_ModelArchitectureConsistency(t *testing.T) {
 
 	intelAllowedCores := map[string]bool{"4": true, "6": true, "8": true, "12": true}
 	intelAllowedGPUs := map[string]bool{
-		"Intel Inc./Intel(R) Iris(TM) Plus Graphics":                    true,
-		"Intel Inc./Intel(R) UHD Graphics 630":                          true,
-		"ATI Technologies Inc./AMD Radeon Pro 5300M OpenGL Engine":      true,
+		"Intel Inc./Intel(R) Iris(TM) Plus Graphics":               true,
+		"Intel Inc./Intel(R) UHD Graphics 630":                     true,
+		"ATI Technologies Inc./AMD Radeon Pro 5300M OpenGL Engine": true,
 	}
 	intelAllowedScreens := map[string]bool{}
 	for _, p := range intelMacDisplayProfiles {

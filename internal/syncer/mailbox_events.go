@@ -140,8 +140,21 @@ func (m *MailboxEvents) source(ctx context.Context, account domain.Account) (mai
 			}
 			identityAccount.ReceiveMode = domain.ReceiveModeNative
 		} else if receiver.Shared {
-			// A shared password source has no dependency on one bound account.
-			identityAccount = domain.Account{ID: -receiver.ID, Enabled: true, ReceiveMode: receiver.ReceiverType, Proxy: account.Proxy}
+			// A shared password source pins its egress proxy deterministically
+			// to the receiver owner (or lowest-ID enabled member) rather than
+			// drifting across whichever bound member triggered reconciliation.
+			pinned, pinErr := pinSharedReceiverAccount(ctx, m.repo, receiver, domain.Account{
+				ID:          -receiver.ID,
+				Enabled:     true,
+				ReceiveMode: receiver.ReceiverType,
+			})
+			if pinErr != nil {
+				return source, pinErr
+			}
+			pinned.ID = -receiver.ID
+			pinned.Enabled = true
+			pinned.ReceiveMode = receiver.ReceiverType
+			identityAccount = pinned
 		}
 		identityAccount.IMAPHost, identityAccount.IMAPPort = receiver.IMAPHost, receiver.IMAPPort
 		identityAccount.IMAPUsername = receiver.IMAPUsername
@@ -230,7 +243,7 @@ func (m *MailboxEvents) Run(ctx context.Context) {
 				if err != nil {
 					continue
 				}
-				if !selfHealManaged && domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
+				if domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
 					continue
 				}
 				bindings[account.ID] = id
@@ -379,6 +392,10 @@ func (m *MailboxEvents) runSource(ctx context.Context, source mailboxEventSource
 					cancel()
 					return
 				}
+				if domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(err.Error()) {
+					cancel()
+					return
+				}
 				if _, selfHealManaged := m.repo.(selfHealRepository); !selfHealManaged && domain.IsIMAPAuthenticationFailure(err.Error()) {
 					cancel()
 					return
@@ -451,6 +468,15 @@ func (m *MailboxEvents) runSource(ctx context.Context, source mailboxEventSource
 			syncErr := m.syncAccount(ctx, account.ID)
 			if errors.Is(syncErr, ErrAccountQuarantined) || isolated() {
 				state.isolatedExit.Store(true)
+				return
+			}
+			watchMode := domain.NormalizeReceiveMode(account.ReceiveMode)
+			if source.receiver != nil {
+				watchMode = domain.NormalizeReceiveMode(source.receiver.ReceiverType)
+			}
+			// Never replay static IMAP passwords in a reconnect loop after an
+			// authentication failure, even when self-heal tracking is enabled.
+			if watchMode != domain.ReceiveModeNative {
 				return
 			}
 			if _, selfHealManaged := m.repo.(selfHealRepository); !selfHealManaged {

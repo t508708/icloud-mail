@@ -122,9 +122,9 @@ func (s *Store) UpsertAccountRiskState(ctx context.Context, state domain.Account
 			region = excluded.region,
 			risk_score = excluded.risk_score,
 			frozen_until = CASE WHEN excluded.frozen_until IS NOT NULL
-				AND account_risk_states.frozen_until > excluded.updated_at
-				AND account_risk_states.state <> 'healthy'
-				THEN account_risk_states.frozen_until ELSE excluded.frozen_until END,
+				THEN CASE WHEN account_risk_states.frozen_until IS NOT NULL AND account_risk_states.frozen_until > excluded.frozen_until
+					THEN account_risk_states.frozen_until ELSE excluded.frozen_until END
+				ELSE account_risk_states.frozen_until END,
 			auto_disabled = excluded.auto_disabled,
 			updated_at = excluded.updated_at
 		WHERE (account_risk_states.state = 'healthy' OR account_risk_states.state = ''

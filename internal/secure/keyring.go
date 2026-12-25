@@ -44,6 +44,7 @@ var (
 		"aap1": {},
 		"ast1": {},
 		"dg1":  {},
+		"anp1": {},
 	}
 	v2EnvelopeVersions = map[string]struct{}{
 		"ap2":  {},

@@ -77,14 +77,23 @@ func circlePaddedG() []byte {
 }
 
 func circlePad384(v *big.Int) []byte {
-	return v.FillBytes(make([]byte, 384))
+	out := make([]byte, 384)
+	if v == nil || v.Sign() <= 0 {
+		return out
+	}
+	if v.BitLen() > 384*8 {
+		v = new(big.Int).Mod(v, circleN())
+	}
+	return v.FillBytes(out)
 }
 
-func circleIntBytes(v *big.Int) []byte {
-	if v == nil {
-		return nil
+func circleValidPublicKey(v, n *big.Int) bool {
+	if v == nil || n == nil {
+		return false
 	}
-	return v.Bytes()
+	one := big.NewInt(1)
+	nMinusOne := new(big.Int).Sub(n, one)
+	return v.Cmp(one) > 0 && v.Cmp(nMinusOne) < 0
 }
 
 // PeekCirclePAKEStep reads only the routing integer, leaving body validation to
@@ -207,7 +216,7 @@ func (c *CircleClient) AcceptStep1(pakeB64 string) error {
 	}
 	n := circleN()
 	b := new(big.Int).SetBytes(body.Public)
-	if b.Sign() == 0 || b.Cmp(n) >= 0 {
+	if !circleValidPublicKey(b, n) {
 		return ErrCircleProtocol
 	}
 	c.salt = append([]byte(nil), body.Salt...)
@@ -220,11 +229,14 @@ func (c *CircleClient) Prove(pairingCode string) (string, error) {
 		return "", ErrCircleProtocol
 	}
 	n := circleN()
+	if !circleValidPublicKey(c.publicA, n) || !circleValidPublicKey(c.publicB, n) {
+		return "", ErrCircleProtocol
+	}
 	g := big.NewInt(5)
-	nBytes := n.Bytes()
+	nBytes := circlePad384(n)
 	paddedG := circlePaddedG()
-	aBytes := circleIntBytes(c.publicA)
-	bBytes := circleIntBytes(c.publicB)
+	aBytes := circlePad384(c.publicA)
+	bBytes := circlePad384(c.publicB)
 	k := new(big.Int).SetBytes(circleHash(nBytes, paddedG))
 	u := new(big.Int).SetBytes(circleHash(aBytes, bBytes))
 	if u.Sign() == 0 {
@@ -236,7 +248,9 @@ func (c *CircleClient) Prove(pairingCode string) (string, error) {
 	base := new(big.Int).Mod(new(big.Int).Sub(c.publicB, kgx), n)
 	exp := new(big.Int).Add(c.secretA, new(big.Int).Mul(u, x))
 	premaster := new(big.Int).Exp(base, exp, n)
-	key := circleHash(circleIntBytes(premaster))
+	premasterBytes := circlePad384(premaster)
+	defer clear(premasterBytes)
+	key := circleHash(premasterBytes)
 	m1 := circleHash(circleXOR(nBytes, paddedG), circleHash([]byte(c.dsid)), c.salt, aBytes, bBytes, key)
 	m2 := circleHash(aBytes, m1, key)
 	c.key = key
@@ -337,7 +351,7 @@ func NewCircleResponder(dsid, transaction, idmsData, pakeStep0B64 string) (*Circ
 	}
 	n := circleN()
 	a := new(big.Int).SetBytes(s0.Public)
-	if len(s0.Public) > 384 || a.Sign() == 0 || a.Cmp(n) >= 0 {
+	if len(s0.Public) > 384 || !circleValidPublicKey(a, n) {
 		return nil, "", ErrCircleProtocol
 	}
 	otp, err := circleRandom6Digits()
@@ -357,20 +371,25 @@ func NewCircleResponder(dsid, transaction, idmsData, pakeStep0B64 string) (*Circ
 		b = big.NewInt(1)
 	}
 	g := big.NewInt(5)
-	nBytes := n.Bytes()
+	nBytes := circlePad384(n)
 	paddedG := circlePaddedG()
 	k := new(big.Int).SetBytes(circleHash(nBytes, paddedG))
 	x := new(big.Int).SetBytes(circleHash(salt, circleHash([]byte(dsid+":"+otp))))
 	v := new(big.Int).Exp(g, x, n)
 	pubB := new(big.Int).Mod(new(big.Int).Add(new(big.Int).Mul(k, v), new(big.Int).Exp(g, b, n)), n)
-	aBytes := circleIntBytes(a)
-	bBytes := circleIntBytes(pubB)
+	if !circleValidPublicKey(pubB, n) {
+		return nil, "", ErrCircleProtocol
+	}
+	aBytes := circlePad384(a)
+	bBytes := circlePad384(pubB)
 	u := new(big.Int).SetBytes(circleHash(aBytes, bBytes))
 	if u.Sign() == 0 {
 		return nil, "", ErrCircleProtocol
 	}
 	premaster := new(big.Int).Exp(new(big.Int).Mod(new(big.Int).Mul(a, new(big.Int).Exp(v, u, n)), n), b, n)
-	key := circleHash(circleIntBytes(premaster))
+	premasterBytes := circlePad384(premaster)
+	defer clear(premasterBytes)
+	key := circleHash(premasterBytes)
 	m1 := circleHash(circleXOR(nBytes, paddedG), circleHash([]byte(dsid)), salt, aBytes, bBytes, key)
 	m2 := circleHash(aBytes, m1, key)
 

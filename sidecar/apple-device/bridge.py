@@ -7,7 +7,9 @@ import os
 import pathlib
 import queue
 import re
+import stat
 import struct
+import tempfile
 import threading
 import uuid
 
@@ -133,7 +135,160 @@ def hardware_profile_binding_tuple(raw: dict | None) -> tuple:
         p["os_build"],
         p["os_build_num"],
         p["helper_user_agent"],
+        p["helper_version"],
     )
+
+
+def fsync_directory(dir_path: pathlib.Path) -> None:
+    """Best-effort fsync on a directory so atomic renames survive power loss."""
+    fd = os.open(str(dir_path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic_write_bytes(path: pathlib.Path, data: bytes, *, mode: int = 0o600) -> None:
+    """Atomically write bytes via sibling temp file + fsync + os.replace + dir fsync."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp_path: pathlib.Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = pathlib.Path(handle.name)
+            os.chmod(tmp_path, mode)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+        fsync_directory(path.parent)
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _parse_optional_mac_or_rom(val) -> bytes | None:
+    if val is None:
+        return None
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val)
+    if isinstance(val, str):
+        cleaned = val.replace(":", "").replace("-", "").strip()
+        if len(cleaned) % 2 == 0 and cleaned:
+            try:
+                return bytes.fromhex(cleaned)
+            except ValueError:
+                return None
+    return None
+
+
+def _matches_os_build_value(val, hardware_profile: dict) -> bool:
+    """Type-aware comparison for plist os_build / os_build_num fields."""
+    if val is None:
+        return True
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return val == int(hardware_profile["os_build_num"])
+    if isinstance(val, str):
+        clean = val.strip()
+        if not clean:
+            return True
+        return clean == str(hardware_profile["os_build"])
+    return False
+
+
+def validate_hw_info_plist(
+    hw: dict,
+    *,
+    device_id: str,
+    serial: str,
+    mac_address: bytes,
+    hardware_profile: dict,
+    explicit_profile: bool,
+    identity_version: int = 0,
+    rom_hex: str | None = None,
+    check_serial: bool = True,
+) -> None:
+    """Validate persisted hw_info.plist fields against the requested device binding."""
+    if not isinstance(hw, dict):
+        raise RuntimeError("native hardware plist is not a dict")
+    cfg_map = hw.get("os_config")
+    if not isinstance(cfg_map, dict):
+        raise RuntimeError("native hardware binding mismatch")
+    inner_map = cfg_map.get("inner")
+    if not isinstance(inner_map, dict):
+        raise RuntimeError("native hardware binding mismatch")
+
+    try:
+        existing_device_id = str(uuid.UUID(str(cfg_map.get("device_id") or "")))
+    except ValueError as exc:
+        raise RuntimeError("native hardware binding mismatch") from exc
+    if existing_device_id != device_id:
+        raise RuntimeError("native hardware binding mismatch")
+
+    if check_serial:
+        existing_serial = str(inner_map.get("platform_serial_number") or "").strip().upper()
+        if existing_serial != str(serial).strip().upper():
+            raise RuntimeError("native hardware binding mismatch")
+
+    for mac_key in ("mac_address", "io_mac_address", "hardware_address"):
+        if mac_key in inner_map and inner_map[mac_key] is not None:
+            existing_mac = _parse_optional_mac_or_rom(inner_map[mac_key])
+            if existing_mac != bytes(mac_address):
+                raise RuntimeError("native hardware MAC binding mismatch")
+
+    expected_platform_uuid, expected_root_uuid = device_hardware_uuids(device_id, identity_version)
+    if inner_map.get("platform_uuid"):
+        if str(inner_map.get("platform_uuid")).strip().lower() != expected_platform_uuid.lower():
+            raise RuntimeError("native hardware platform_uuid binding mismatch")
+    if inner_map.get("root_disk_uuid"):
+        if str(inner_map.get("root_disk_uuid")).strip().lower() != expected_root_uuid.lower():
+            raise RuntimeError("native hardware root_disk_uuid binding mismatch")
+
+    if "rom" in inner_map and inner_map["rom"] is not None:
+        existing_rom = _parse_optional_mac_or_rom(inner_map["rom"])
+        expected_rom = None
+        if rom_hex:
+            cleaned_rom = str(rom_hex).replace(":", "").strip()
+            if len(cleaned_rom) == 12:
+                try:
+                    expected_rom = bytes.fromhex(cleaned_rom)
+                except ValueError:
+                    expected_rom = None
+        if expected_rom is None and is_intel_mac_model(hardware_profile["model_identifier"]):
+            if identity_version >= 3:
+                expected_rom = derive_deterministic_rom(device_id, serial, mac_address)
+            else:
+                expected_rom = bytes(mac_address)
+        if expected_rom is not None and existing_rom != expected_rom:
+            raise RuntimeError("native hardware ROM binding mismatch")
+
+    if explicit_profile:
+        if inner_map.get("product_name") != hardware_profile["model_identifier"]:
+            raise RuntimeError("native hardware preset mismatch")
+        if inner_map.get("board_id") not in (None, "", hardware_profile["board_id"]):
+            raise RuntimeError("native hardware board_id mismatch")
+        if not _matches_os_build_value(inner_map.get("os_build_num"), hardware_profile):
+            raise RuntimeError("native hardware os_build mismatch")
+        if inner_map.get("os_build") not in (None, "", hardware_profile["os_build"]):
+            raise RuntimeError("native hardware os_build mismatch")
+        if cfg_map.get("os_version") not in (None, "", hardware_profile["os_version"]):
+            raise RuntimeError("native hardware os_version mismatch")
+        if not _matches_os_build_value(cfg_map.get("os_build_num"), hardware_profile):
+            raise RuntimeError("native hardware os_build_num mismatch")
+        if cfg_map.get("helper_user_agent") not in (None, "", hardware_profile["helper_user_agent"]):
+            raise RuntimeError("native hardware helper_user_agent mismatch")
+        if cfg_map.get("helper_version") not in (None, "", hardware_profile["helper_version"]):
+            raise RuntimeError("native hardware helper_version mismatch")
 
 
 class SyncResult(C.Structure):
@@ -297,6 +452,34 @@ def derive_opencore_mlb(model_identifier: str, serial: str) -> str:
     return prefix16 + _OPENCORE_BASE34[check_idx]
 
 
+def validate_shared_library_file(
+    library_path: str,
+    *,
+    expected_sha256: str = "",
+) -> pathlib.Path:
+    """Verify a native shared library is a non-symlink regular file without group/world write bits."""
+    raw = str(library_path or "").strip()
+    if not raw:
+        raise RuntimeError("empty shared library path")
+    p = pathlib.Path(raw)
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError("refusing to load symlink shared library")
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("refusing to load non-regular shared library")
+    if (st.st_mode & 0o022) != 0:
+        raise RuntimeError("refusing to load group/world-writable shared library")
+    resolved = p.resolve(strict=True)
+    if expected_sha256:
+        clean_expected = expected_sha256.strip().lower()
+        if not _SHA256_HEX_RE.match(clean_expected):
+            raise RuntimeError("invalid expected SHA-256 digest")
+        digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+        if digest != clean_expected:
+            raise RuntimeError(f"native shared library SHA-256 mismatch (got {digest}, expected {clean_expected})")
+    return resolved
+
+
 def xnu_io_encrypt(raw: bytes) -> bytes | None:
     global _XNU_LOADED, _XNU_LIB
     if not raw:
@@ -305,13 +488,14 @@ def xnu_io_encrypt(raw: bytes) -> bytes | None:
         if not _XNU_LOADED:
             _XNU_LOADED = True
             cand = os.environ.get("SIDECAR_NAC_XNU_LIB_PATH", "").strip() or "/app/nac-cache/libxnu_io_enc.so"
+            expected_sha = os.environ.get("SIDECAR_NAC_XNU_LIB_SHA256", "").strip()
             try:
-                if pathlib.Path(cand).is_file():
-                    lib = C.CDLL(cand)
-                    lib.xnu_io_encrypt.argtypes = [C.c_char_p, C.c_size_t, C.c_void_p]
-                    lib.xnu_io_encrypt.restype = C.c_int32
-                    _XNU_LIB = lib
-            except OSError:
+                safe_path = validate_shared_library_file(cand, expected_sha256=expected_sha)
+                lib = C.CDLL(str(safe_path))
+                lib.xnu_io_encrypt.argtypes = [C.c_char_p, C.c_size_t, C.c_void_p]
+                lib.xnu_io_encrypt.restype = C.c_int32
+                _XNU_LIB = lib
+            except (OSError, RuntimeError):
                 _XNU_LIB = None
         lib = _XNU_LIB
     if lib is None:
@@ -428,12 +612,13 @@ def device_hardware_uuids(device_id: str, identity_version: int = 0) -> tuple[st
 
 
 def verify_library_sha256(library_path: str) -> pathlib.Path:
-    path = pathlib.Path(library_path).resolve(strict=True)
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
     expected = expected_linux_sha256()
-    if digest != expected:
-        raise RuntimeError(f"native Linux module SHA-256 mismatch (got {digest}, expected {expected})")
-    return path
+    try:
+        return validate_shared_library_file(library_path, expected_sha256=expected)
+    except RuntimeError as exc:
+        if "SHA-256 mismatch" in str(exc):
+            raise RuntimeError(str(exc).replace("native shared library", "native Linux module")) from exc
+        raise
 
 
 class Bridge:
@@ -455,18 +640,43 @@ class Bridge:
             C.c_int32, C.c_int64, C.c_void_p, C.c_int32, C.c_int32,
         ]
         self.library.frb_pde_ffi_dispatcher_primary.restype = None
-        self.responses = queue.Queue()
+        self._port_lock = threading.Lock()
+        self._next_port = 1
+        self._pending: dict[int, queue.Queue] = {}
 
         def post(port, obj_ptr):
+            if not obj_ptr:
+                return False
             obj = obj_ptr.contents
             if obj.kind == 8:
                 data = obj.value.external
-                self.responses.put((port, C.string_at(data.data, data.length)))
-                C.CFUNCTYPE(None, C.c_void_p, C.c_void_p)(data.callback)(None, data.peer)
+                try:
+                    if data.length < 0 or (data.length > 0 and not data.data):
+                        return False
+                    payload = C.string_at(data.data, data.length) if data.length > 0 else b""
+                finally:
+                    if data.callback:
+                        C.CFUNCTYPE(None, C.c_void_p, C.c_void_p)(data.callback)(None, data.peer)
+                with self._port_lock:
+                    slot = self._pending.get(int(port))
+                if slot is not None:
+                    try:
+                        slot.put_nowait(payload)
+                    except queue.Full:
+                        pass
                 return True
             if obj.kind == 7:
                 data = obj.value.typed
-                self.responses.put((port, C.string_at(data.data, data.length)))
+                if data.length < 0 or (data.length > 0 and not data.data):
+                    return False
+                payload = C.string_at(data.data, data.length) if data.length > 0 else b""
+                with self._port_lock:
+                    slot = self._pending.get(int(port))
+                if slot is not None:
+                    try:
+                        slot.put_nowait(payload)
+                    except queue.Full:
+                        pass
                 return True
             return False
 
@@ -476,6 +686,8 @@ class Bridge:
 
     def prepare(self, data: bytes):
         ptr = self.library.rust_vec_u8_new(len(data))
+        if not ptr:
+            raise RuntimeError("native buffer allocation returned NULL")
         if data:
             C.memmove(ptr, data, len(data))
         return ptr
@@ -488,14 +700,25 @@ class Bridge:
     def sync(self, func: int, data: bytes = b"") -> bytes:
         res = self.library.frb_pde_ffi_dispatcher_sync(func, self.prepare(data), len(data), len(data))
         try:
-            raw = C.string_at(res.ptr, res.length)
+            if res.length < 0 or (res.length > 0 and not res.ptr):
+                raise RuntimeError("invalid native sync response")
+            raw = C.string_at(res.ptr, res.length) if res.length > 0 else b""
         finally:
             self.library.free_wire_sync_rust2dart_sse(res)
         return self.unwrap(raw)
 
     def call(self, func: int, data: bytes = b"", timeout: float = 45.0) -> bytes:
-        self.library.frb_pde_ffi_dispatcher_primary(func, 1, self.prepare(data), len(data), len(data))
-        _, raw = self.responses.get(timeout=timeout)
+        slot: queue.Queue = queue.Queue(maxsize=1)
+        with self._port_lock:
+            port = self._next_port
+            self._next_port += 1
+            self._pending[port] = slot
+        try:
+            self.library.frb_pde_ffi_dispatcher_primary(func, port, self.prepare(data), len(data), len(data))
+            raw = slot.get(timeout=timeout)
+        finally:
+            with self._port_lock:
+                self._pending.pop(port, None)
         return self.unwrap(raw)
 
     def handle(self, result: bytes, kind: str) -> "Handle":
@@ -505,20 +728,60 @@ class Bridge:
 
 
 class Handle:
+    _ARC_PREFIX = (
+        "frbgen_bluebubbles_rust_arc_"
+    )
+    _ARC_SUFFIX = (
+        "_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInner"
+    )
+
     def __init__(self, bridge: Bridge, value, kind: str):
         self.bridge = bridge
         self.value = value
         self.kind = kind
+        self._lock = threading.Lock()
+        self._consumed = False
+        self._closed = False
 
     def pack(self, owned: bool = False) -> bytes:
-        if owned:
-            return struct.pack("<Q", self.value[0])
-        sym = (
-            "frbgen_bluebubbles_rust_arc_increment_strong_count_RustOpaque_"
-            "flutter_rust_bridgefor_generatedRustAutoOpaqueInner" + self.kind
-        )
+        with self._lock:
+            if self._closed or self._consumed:
+                raise RuntimeError(f"native handle {self.kind} already released")
+            ptr = self.value[0]
+            if owned:
+                self._consumed = True
+                return struct.pack("<Q", ptr)
+        sym = f"{self._ARC_PREFIX}increment_strong_count{self._ARC_SUFFIX}{self.kind}"
         inc = getattr(self.bridge.library, sym)
         inc.argtypes = [C.c_void_p]
         inc.restype = None
-        inc(self.value[0])
-        return struct.pack("<Q", self.value[0])
+        inc(ptr)
+        return struct.pack("<Q", ptr)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed or self._consumed:
+                return
+            self._closed = True
+            ptr = self.value[0]
+        if not ptr:
+            return
+        sym = f"{self._ARC_PREFIX}decrement_strong_count{self._ARC_SUFFIX}{self.kind}"
+        dec = getattr(self.bridge.library, sym, None)
+        if dec is None:
+            return
+        dec.argtypes = [C.c_void_p]
+        dec.restype = None
+        dec(ptr)
+
+    def __enter__(self) -> "Handle":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

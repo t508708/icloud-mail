@@ -16,13 +16,13 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -987,10 +987,11 @@ func TestReadNACRequestSizeLimit(t *testing.T) {
 }
 
 func TestCertCacheReadOnlyPrimaryFallsBackToTempDir(t *testing.T) {
+	_, roCertV1 := makeRSA2048TestCert(t)
 	var hits atomic.Int32
 	client := newTrustedAppleMockClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := hits.Add(1)
-		raw, err := plist.Marshal(map[string]any{"cert": []byte("ro-cert-v" + strconv.Itoa(int(n)))}, plist.XMLFormat)
+		hits.Add(1)
+		raw, err := plist.Marshal(map[string]any{"cert": roCertV1}, plist.XMLFormat)
 		if err != nil {
 			t.Fatalf("marshal plist: %v", err)
 		}
@@ -1045,14 +1046,20 @@ func TestCertCacheReadOnlyPrimaryFallsBackToTempDir(t *testing.T) {
 				context.Background(), client, "socks5h://u:p@10.0.0.9:1080", "TestUA/1.0", cache1,
 				certEndpoint, bagEndpoint, initEndpoint,
 			)
-			if err != nil || string(cert1) != "ro-cert-v1" || init1 != initEndpoint || hits.Load() != 1 {
-				t.Fatalf("initial fetch unexpected: cert=%q init=%q hits=%d err=%v", string(cert1), init1, hits.Load(), err)
+			if err != nil || !bytes.Equal(cert1, roCertV1) || init1 != initEndpoint || hits.Load() != 1 {
+				t.Fatalf("initial fetch unexpected: len=%d init=%q hits=%d err=%v", len(cert1), init1, hits.Load(), err)
 			}
 
-			expectedFallbackDir := filepath.Join(fallbackTmpRoot, "icloud-mail-nac-cache")
+			expectedFallbackDir := filepath.Join(fallbackTmpRoot, fmt.Sprintf("icloud-mail-nac-cache-%d", os.Getuid()))
 			entries, err := os.ReadDir(expectedFallbackDir)
-			if err != nil || len(entries) != 1 {
-				t.Fatalf("expected 1 persisted cache file in fallback dir %s, got entries=%d err=%v", expectedFallbackDir, len(entries), err)
+			jsonCount := 0
+			for _, e := range entries {
+				if strings.HasSuffix(e.Name(), ".json") {
+					jsonCount++
+				}
+			}
+			if err != nil || jsonCount != 1 {
+				t.Fatalf("expected 1 persisted cache json file in fallback dir %s, got json=%d total=%d err=%v", expectedFallbackDir, jsonCount, len(entries), err)
 			}
 
 			// New cache instance with empty memory must hit persisted TempDir fallback without HTTP fetch.
@@ -1062,9 +1069,76 @@ func TestCertCacheReadOnlyPrimaryFallsBackToTempDir(t *testing.T) {
 				context.Background(), client, "socks5h://u:p@10.0.0.9:1080", "TestUA/1.0", cache2,
 				certEndpoint, bagEndpoint, initEndpoint,
 			)
-			if err != nil || string(cert2) != "ro-cert-v1" || init2 != initEndpoint || hits.Load() != 1 {
-				t.Fatalf("expected TempDir fallback cache hit with hits=1, got cert=%q init=%q hits=%d err=%v", string(cert2), init2, hits.Load(), err)
+			if err != nil || !bytes.Equal(cert2, roCertV1) || init2 != initEndpoint || hits.Load() != 1 {
+				t.Fatalf("expected TempDir fallback cache hit with hits=1, got len=%d init=%q hits=%d err=%v", len(cert2), init2, hits.Load(), err)
 			}
 		})
+	}
+}
+
+func TestPreventSharingEnforcedFailClosed(t *testing.T) {
+	hw := makeSyntheticHardwareConfig("C02PRIV1JHCC", "C02901100J9LPRIV1", "123456789abc")
+
+	// Encrypted OABS has OABS header flag=1 -> PreventSharing=true.
+	oabsEncNoShare := makeSyntheticOABSExport(t, hw, "com.apple.iCloudHelper/282 CFNetwork/1498.700.2 Darwin/23.6.0", "14.6.1", "PRIV-ACT-CODE")
+
+	// Plain OABS with explicit OABS header flag=1 -> PreventSharing=true without activation code.
+	plainZero := makeSyntheticOABSExport(t, hw, "com.apple.iCloudHelper/282 CFNetwork/1498.700.2 Darwin/23.6.0", "14.6.1", "")
+	rawPlain, err := base64.StdEncoding.DecodeString(plainZero)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawPlain[4] = 1 // OABS flag=1 => PreventSharing=true
+	oabsPlainNoShare := base64.StdEncoding.EncodeToString(rawPlain)
+
+	t.Setenv("SIDECAR_NAC_HARDWARE_JSON", "")
+	t.Setenv("SIDECAR_NAC_HARDWARE_FILE", "")
+	t.Setenv("SIDECAR_NAC_OABS_EXPORT", "")
+	t.Setenv("SIDECAR_NAC_OABS_FILE", "")
+	t.Setenv("SIDECAR_NAC_OABS_CODE", "")
+	t.Setenv("SIDECAR_NAC_OABS_CODE_FILE", "")
+	t.Setenv("SIDECAR_NAC_OABS_OWNER_ACCOUNT_KEY", "")
+	t.Setenv("NAC_ALLOW_SHARED_HARDWARE_FALLBACK", "1")
+
+	// 1. Shared pool (Priority 4): PreventSharing=true must ALWAYS fail closed with nac_oabs_shared_disabled.
+	_, err = resolveHardwareForRequest(&nacRequest{
+		AccountKey: "acct-victim",
+		HardwarePool: []nacHardwareJSON{
+			{OABSExport: oabsEncNoShare, OABSCode: "PRIV-ACT-CODE"},
+		},
+	}, nil)
+	if err == nil || err.Error() != "nac_oabs_shared_disabled" {
+		t.Fatalf("expected nac_oabs_shared_disabled for shared pool PreventSharing entry, got %v", err)
+	}
+
+	// 2. Global env OABS (Priority 3) while shared fallback is enabled must reject PreventSharing.
+	t.Setenv("SIDECAR_NAC_OABS_EXPORT", oabsEncNoShare)
+	t.Setenv("SIDECAR_NAC_OABS_CODE", "PRIV-ACT-CODE")
+	_, err = resolveHardwareForRequest(&nacRequest{AccountKey: "acct-a"}, nil)
+	if err == nil || err.Error() != "nac_oabs_shared_disabled" {
+		t.Fatalf("expected nac_oabs_shared_disabled for global OABS with shared fallback enabled, got %v", err)
+	}
+
+	// 3. Global env OABS with SIDECAR_NAC_OABS_OWNER_ACCOUNT_KEY rejects mismatched owner and allows owner.
+	t.Setenv("NAC_ALLOW_SHARED_HARDWARE_FALLBACK", "")
+	t.Setenv("SIDECAR_NAC_OABS_OWNER_ACCOUNT_KEY", "acct-owner")
+	if _, err := resolveHardwareForRequest(&nacRequest{AccountKey: "acct-other"}, nil); err == nil || err.Error() != "nac_oabs_shared_disabled" {
+		t.Fatalf("expected nac_oabs_shared_disabled for mismatched owner, got %v", err)
+	}
+	res, err := resolveHardwareForRequest(&nacRequest{AccountKey: "acct-owner"}, nil)
+	if err != nil || res.Hardware.Serial != hw.PlatformSerial {
+		t.Fatalf("expected matching owner to succeed, got serial=%q err=%v", res.Hardware.Serial, err)
+	}
+
+	// 4. Plain request-scoped PreventSharing OABS without AccountKey fails closed, with AccountKey succeeds.
+	t.Setenv("SIDECAR_NAC_OABS_EXPORT", "")
+	t.Setenv("SIDECAR_NAC_OABS_CODE", "")
+	t.Setenv("SIDECAR_NAC_OABS_OWNER_ACCOUNT_KEY", "")
+	if _, err := resolveHardwareForRequest(&nacRequest{OABSExport: oabsPlainNoShare}, nil); err == nil || err.Error() != "nac_oabs_shared_disabled" {
+		t.Fatalf("expected nac_oabs_shared_disabled when AccountKey is empty, got %v", err)
+	}
+	res, err = resolveHardwareForRequest(&nacRequest{AccountKey: "acct-bound", OABSExport: oabsPlainNoShare}, nil)
+	if err != nil || res.Hardware.Serial != hw.PlatformSerial {
+		t.Fatalf("expected request-scoped OABS with AccountKey to succeed, got serial=%q err=%v", res.Hardware.Serial, err)
 	}
 }

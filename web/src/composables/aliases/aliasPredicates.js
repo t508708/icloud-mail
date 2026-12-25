@@ -126,7 +126,7 @@ export function sanitizeCsvCell(rawValue) {
 
 export function resolveAliasStatusText(alias) {
   if (isAliasConfirmationPending(alias)) return tt("等待目录确认", "Pending Sync");
-  if (!alias?.accountEnabled && alias?.configuredEnabled) return tt("随主号暂停", "Paused by Account");
+  if (alias?.accountEnabled === false && alias?.configuredEnabled) return tt("随主号暂停", "Paused by Account");
   if (alias?.enabled === false || alias?.configuredEnabled === false) return tt("已停用", "Disabled");
   return tt("正常启用", "Active");
 }
@@ -149,7 +149,7 @@ export function buildAliasesCsvText(
     "latest_received_at",
   ];
   const secretHeaders = includeCredentials
-    ? ["otp_url_path", "inbox_share_path", "imap_password", "client_id", "refresh_token"]
+    ? ["api_key", "otp_url_path", "inbox_share_path", "imap_password", "client_id", "refresh_token"]
     : [];
   const headers = [...baseHeaders, ...secretHeaders];
   const rows = [headers.join(",")];
@@ -173,6 +173,7 @@ export function buildAliasesCsvText(
     ];
     const secretCols = includeCredentials
       ? [
+          item?.apiKey ?? item?.api_key ?? "",
           item?.otpUrlPath ?? "",
           item?.inboxSharePath ?? item?.inbox_share_path ?? "",
           item?.imapPassword ?? "",
@@ -211,6 +212,7 @@ export function buildAliasesJsonText(
       latestReceivedAt: item?.latestReceivedAt || null,
     };
     if (includeCredentials) {
+      entry.apiKey = item?.apiKey || item?.api_key || "";
       entry.otpUrlPath = item?.otpUrlPath || "";
       entry.inboxSharePath = item?.inboxSharePath || item?.inbox_share_path || "";
       entry.imapPassword = item?.imapPassword || "";

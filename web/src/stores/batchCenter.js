@@ -62,6 +62,16 @@ export function triggerBatchFlight(options = {}) {
   state.flightSeq += 1;
 }
 
+export function resetBatchCenter() {
+  state.drawerOpen = false;
+  state.activeTab = "queue";
+  state.focusJobId = null;
+  state.activeCount = 0;
+  state.deadLetterCount = 0;
+  state.draftPreset = null;
+  state.lastFlightPayload = null;
+}
+
 export function useBatchCenter() {
   return {
     state,
@@ -69,5 +79,6 @@ export function useBatchCenter() {
     closeBatchCenter,
     setBatchCenterCounts,
     triggerBatchFlight,
+    resetBatchCenter,
   };
 }

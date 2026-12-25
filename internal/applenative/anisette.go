@@ -55,6 +55,25 @@ func (d AnisetteDevice) mdlu() string {
 	return hex.EncodeToString(sum[:])
 }
 
+// anisetteMDLUFromUUID computes X-Apple-I-MD-LU using the exact same formula as
+// AnisetteDevice.mdlu(): SHA-256 over the raw 16-byte UUID (lowercase hex).
+// Falls back to hashing the uppercased string only when input is not a 16-byte UUID.
+func anisetteMDLUFromUUID(platformUUID string) string {
+	clean := strings.TrimSpace(platformUUID)
+	if clean == "" {
+		return ""
+	}
+	hexOnly := strings.ReplaceAll(clean, "-", "")
+	if len(hexOnly) == 32 {
+		if raw, err := hex.DecodeString(hexOnly); err == nil && len(raw) == 16 {
+			sum := sha256.Sum256(raw)
+			return hex.EncodeToString(sum[:])
+		}
+	}
+	sum := sha256.Sum256([]byte(strings.ToUpper(clean)))
+	return hex.EncodeToString(sum[:])
+}
+
 type AnisetteClient struct {
 	mu           sync.Mutex
 	server       string

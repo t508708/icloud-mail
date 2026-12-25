@@ -58,6 +58,36 @@ func redactWebhookURL(raw string) string {
 	return u.String()
 }
 
+func redactWebhookPayload(raw string) string {
+	var value any
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		return "{}"
+	}
+	var redact func(any)
+	redact = func(v any) {
+		switch item := v.(type) {
+		case map[string]any:
+			for key, child := range item {
+				if strings.Contains(strings.ToLower(key), "otp") {
+					item[key] = "[REDACTED]"
+				} else {
+					redact(child)
+				}
+			}
+		case []any:
+			for _, child := range item {
+				redact(child)
+			}
+		}
+	}
+	redact(value)
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return "{}"
+	}
+	return string(encoded)
+}
+
 func (s *Store) migrateWebhookDeliveries(ctx context.Context, tx *sql.Tx) error {
 	for _, q := range []string{
 		`CREATE TABLE IF NOT EXISTS webhook_deliveries (
@@ -96,9 +126,12 @@ func (s *Store) migrateWebhookDeliveries(ctx context.Context, tx *sql.Tx) error 
 }
 
 func (s *Store) journalWebhookTx(ctx context.Context, tx *sql.Tx, eventID, target, payload, event string) error {
+	if _, err := s.txExecContext(ctx, tx, `DELETE FROM webhook_deliveries WHERE status='pending' AND created_at<?`, timestamp(s.now().Add(-24*time.Hour))); err != nil {
+		return err
+	}
 	_, err := s.txExecContext(ctx, tx, `INSERT INTO webhook_deliveries(id,event_id,event_type,client_id,target_url,payload_json,created_at)
 	SELECT id,event_id,?,client_id,?,?,created_at FROM pool_webhook_deliveries WHERE event_id=?
-	ON CONFLICT(id) DO NOTHING`, NormalizedWebhookEvent(event), redactWebhookURL(target), payload, eventID)
+	ON CONFLICT(id) DO NOTHING`, NormalizedWebhookEvent(event), redactWebhookURL(target), redactWebhookPayload(payload), eventID)
 	return err
 }
 

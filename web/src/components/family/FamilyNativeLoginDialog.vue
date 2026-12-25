@@ -274,16 +274,21 @@ function backToLogin() {
 
 async function fillLocalCode() {
   if (localCodeLoading.value || props.ctx.dialogLoading.value) return;
+  const targetAccountId = Number(props.accountId);
+  if (!Number.isFinite(targetAccountId) || targetAccountId <= 0) return;
   localCodeLoading.value = true;
   props.ctx.dialogError.value = null;
   try {
-    const res = await generateAccountDeviceCode(props.accountId, props.csrfToken);
+    const res = await generateAccountDeviceCode(targetAccountId, props.csrfToken);
+    if (Number(props.accountId) !== targetAccountId) return;
     if (res?.code) {
       props.ctx.verificationCode.value = res.code;
       ElMessage.success(tt("已填入本机 6 位验证码", "Filled local 6-digit code"));
     }
   } catch (err) {
-    props.ctx.dialogError.value = err;
+    if (Number(props.accountId) === targetAccountId) {
+      props.ctx.dialogError.value = err;
+    }
   } finally {
     localCodeLoading.value = false;
   }

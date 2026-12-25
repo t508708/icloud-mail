@@ -278,6 +278,8 @@ func (s *Store) finishArchiveFileGCIntent(ctx context.Context, relative string) 
 	if relative == "" {
 		return nil
 	}
+	s.unattributedArchiveMu.Lock()
+	defer s.unattributedArchiveMu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -290,15 +292,20 @@ func (s *Store) finishArchiveFileGCIntent(ctx context.Context, relative string) 
 	} else if err != nil {
 		return err
 	}
-	if err := s.lockAccountForUpdate(ctx, tx, account); err != nil && !errors.Is(err, ErrNotFound) {
-		return err
+	if account > 0 {
+		if err := s.lockAccountForUpdate(ctx, tx, account); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
 	}
 	var references int
-	if err := s.txQueryRowContext(ctx, tx, `SELECT (SELECT COUNT(*) FROM archived_messages WHERE content_path=?) + (SELECT COUNT(*) FROM unattributed_messages WHERE raw_content_path=?)`, relative, relative).Scan(&references); err != nil {
+	if err := s.txQueryRowContext(ctx, tx, `SELECT (SELECT COUNT(*) FROM archived_messages WHERE content_path=?) + (SELECT COUNT(*) FROM unattributed_messages WHERE raw_content_path=?) + (SELECT COUNT(*) FROM archive_eviction_intents WHERE content_path=?)`, relative, relative, relative).Scan(&references); err != nil {
 		return err
 	}
 	if references > 0 {
-		return nil
+		if _, err := s.txExecContext(ctx, tx, `DELETE FROM archive_file_gc_intents WHERE content_path=? AND content_version=?`, relative, version); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	path, ok := s.safeArchivePath(relative)
 	if !ok {

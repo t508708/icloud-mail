@@ -22,14 +22,14 @@ import (
 
 type nativeMailboxTestRepo struct {
 	*finishTestRepo
-	mu                     sync.Mutex
-	mailTransportSetCalls  int
-	lastMailTransportMode  string
-	riskEvents             []domain.AccountRiskState
-	generations            map[int64]store.DeviceGeneration
-	capabilitySessions     map[int64][]store.CapabilitySession
-	authChallenges         map[string]store.AuthChallenge
-	autoLoginConfigs       map[int64]domain.AccountAutoLoginConfig
+	mu                    sync.Mutex
+	mailTransportSetCalls int
+	lastMailTransportMode string
+	riskEvents            []domain.AccountRiskState
+	generations           map[int64]store.DeviceGeneration
+	capabilitySessions    map[int64][]store.CapabilitySession
+	authChallenges        map[string]store.AuthChallenge
+	autoLoginConfigs      map[int64]domain.AccountAutoLoginConfig
 }
 
 func newNativeMailboxTestRepo(base *fakeDeviceRepo) *nativeMailboxTestRepo {
@@ -439,11 +439,11 @@ func TestNativeAuthFinishSkipsRedundantMailboxBootstrapForExistingICloudAddress(
 	}
 
 	for _, tc := range []struct {
-		name              string
-		email             string
-		delegatePrimary   string
-		termsNeeded       bool
-		wantInspectCalls  int32
+		name             string
+		email            string
+		delegatePrimary  string
+		termsNeeded      bool
+		wantInspectCalls int32
 	}{
 		{
 			name:             "existing_icloud_account_email_skips_setup_probe",

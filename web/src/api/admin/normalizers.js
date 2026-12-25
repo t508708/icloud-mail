@@ -371,9 +371,13 @@ export function normalizeAlias(raw = {}) {
   const configuredEnabled = Boolean(
     firstDefined(raw, "configured_enabled", "configuredEnabled", "ConfiguredEnabled") ?? enabled,
   );
-  const accountEnabled = Boolean(
-    firstDefined(raw, "account_enabled", "accountEnabled", "AccountEnabled") ?? true,
-  );
+  const rawAccountEnabled = firstDefined(raw, "account_enabled", "accountEnabled", "AccountEnabled");
+  const accountEnabled =
+    rawAccountEnabled === undefined || rawAccountEnabled === null
+      ? null
+      : typeof rawAccountEnabled === "string"
+        ? !["false", "0", "no", "off", ""].includes(rawAccountEnabled.trim().toLowerCase())
+        : Boolean(rawAccountEnabled);
   const lastSyncError =
     firstDefined(raw, "last_sync_error", "lastSyncError", "LastSyncError") ||
     "";
@@ -493,12 +497,17 @@ export function normalizeAlias(raw = {}) {
         directLinkPath ||
         legacyDirectLinkPath),
   );
+  const rawCanReveal = firstDefined(
+    raw,
+    "can_reveal_credentials",
+    "canRevealCredentials",
+  );
   const canRevealCredentials =
-    raw?.can_reveal_credentials !== undefined
-      ? Boolean(raw.can_reveal_credentials)
-      : raw?.canRevealCredentials !== undefined
-        ? Boolean(raw.canRevealCredentials)
-        : true;
+    rawCanReveal !== undefined && rawCanReveal !== null
+      ? typeof rawCanReveal === "string"
+        ? !["false", "0", "no", "off", ""].includes(rawCanReveal.trim().toLowerCase())
+        : Boolean(rawCanReveal)
+      : null;
 
   const rawPoolState = firstDefined(
     raw,

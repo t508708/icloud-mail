@@ -2,11 +2,10 @@ package apple
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
+	_ "time/tzdata"
 )
 
 // AccountPersona contains account-owned locale settings shared by web requests.
@@ -51,13 +50,47 @@ func accountPersonaFromContextForSession(ctx context.Context, region Region, cou
 	return defaultAccountPersonaForSession(region, countryCode)
 }
 
-func (p AccountPersona) locale() (string, *time.Location) {
-	language := strings.TrimSpace(p.Language)
+func normalizePersonaLanguage(raw string) string {
+	language := strings.TrimSpace(raw)
+	if first, _, found := strings.Cut(language, ","); found {
+		language = strings.TrimSpace(first)
+	}
+	if first, _, found := strings.Cut(language, ";"); found {
+		language = strings.TrimSpace(first)
+	}
+	language = strings.ReplaceAll(language, "_", "-")
 	if language == "" || strings.IndexFunc(language, func(r rune) bool {
 		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-')
 	}) >= 0 {
-		language = "en-US"
+		return "en-US"
 	}
+	parts := strings.Split(language, "-")
+	cleaned := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		cleaned = append(cleaned, part)
+	}
+	if len(cleaned) == 0 || len(cleaned[0]) < 2 {
+		return "en-US"
+	}
+	cleaned[0] = strings.ToLower(cleaned[0])
+	for i := 1; i < len(cleaned); i++ {
+		switch len(cleaned[i]) {
+		case 2:
+			cleaned[i] = strings.ToUpper(cleaned[i])
+		case 4:
+			cleaned[i] = strings.ToUpper(cleaned[i][:1]) + strings.ToLower(cleaned[i][1:])
+		default:
+			cleaned[i] = strings.ToLower(cleaned[i])
+		}
+	}
+	return strings.Join(cleaned, "-")
+}
+
+func (p AccountPersona) locale() (string, *time.Location) {
+	language := normalizePersonaLanguage(p.Language)
 	location := time.UTC
 	if name := strings.TrimSpace(p.Timezone); name != "" && name != "Local" {
 		if configured, err := time.LoadLocation(name); err == nil {
@@ -85,6 +118,10 @@ func applyBrowserOnlyPersonaHeaders(headers http.Header, persona AccountPersona)
 }
 
 func applyAccountPersonaHeaders(headers http.Header, persona AccountPersona, now time.Time) {
+	applyAccountPersonaHeadersWithSeed(headers, persona, "", "", now)
+}
+
+func applyAccountPersonaHeadersWithSeed(headers http.Header, persona AccountPersona, seed, model string, now time.Time) {
 	language, location := persona.locale()
 	ua := strings.TrimSpace(persona.UserAgent)
 	if ua == "" || strings.IndexFunc(ua, func(r rune) bool { return r < 32 || r > 126 }) >= 0 {
@@ -102,15 +139,6 @@ func applyAccountPersonaHeaders(headers http.Header, persona AccountPersona, now
 	}
 	headers.Set("X-Apple-I-TimeZone", location.String())
 	if headers.Get("X-Apple-I-FD-Client-Info") != "" {
-		_, offset := now.In(location).Zone()
-		sign := "+"
-		if offset < 0 {
-			sign, offset = "-", -offset
-		}
-		fd, _ := json.Marshal(map[string]string{
-			"U": ua, "L": language, "Z": fmt.Sprintf("GMT%s%02d:%02d", sign, offset/3600, offset%3600/60),
-			"V": "1.1", "F": accountFingerprint(now.In(location)),
-		})
-		headers.Set("X-Apple-I-FD-Client-Info", string(fd))
+		applyAccountFDClientInfo(headers, persona, seed, model, now)
 	}
 }
