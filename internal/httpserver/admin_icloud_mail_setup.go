@@ -579,14 +579,19 @@ func (s *Server) writeAppleWebOperationError(c *gin.Context, scope string, err e
 			return true
 		}
 	}
-	if apiErr.Status == http.StatusTooManyRequests {
-		if s.writeRetryAfterHeader(c, err) == 0 && apiErr.RetryAfterSeconds > 0 {
-			writeRetryAfterSecondsHeader(c, apiErr.RetryAfterSeconds)
-		}
+	if apiErr.RetryAfterSeconds > 0 {
+		writeRetryAfterSecondsHeader(c, apiErr.RetryAfterSeconds)
+	} else if apiErr.Status == http.StatusTooManyRequests {
+		s.writeRetryAfterHeader(c, err)
 	}
 	s.logAdminUpstreamError(c, scope, apiErr.Status, apiErr.Code, err)
 	if d := apiErr.AccountActionDiagnostics; d != nil && (d.Reason == "terms_update" || d.Reason == "account_repair") {
-		writeErrorEnvelopeEx(c, apiErr.Status, apiErr.Code, apiErr.Message, errorEnvelopeOptions{ErrorExtra: gin.H{"account_action": d}})
+		writeErrorEnvelopeEx(c, apiErr.Status, apiErr.Code, apiErr.Message, errorEnvelopeOptions{
+			Details:    apiErr.Details,
+			ErrorExtra: gin.H{"account_action": d},
+		})
+	} else if len(apiErr.Details) > 0 {
+		writeAdminAPIErrorDetails(c, apiErr.Status, apiErr.Code, apiErr.Message, apiErr.Details)
 	} else {
 		writeAdminAPIError(c, apiErr.Status, apiErr.Code, apiErr.Message)
 	}

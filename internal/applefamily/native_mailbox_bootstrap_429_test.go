@@ -297,7 +297,7 @@ func TestNativeAuthFinishMailboxBootstrapDeferrable429PreservesSessionAndRecords
 			guardFinishCalls int
 		)
 		func() {
-			finish, gErr := svc.guardEgress(context.Background(), account)
+			guardedCtx, finish, gErr := svc.guardEgress(context.Background(), account)
 			if gErr != nil {
 				t.Fatal(gErr)
 			}
@@ -318,7 +318,7 @@ func TestNativeAuthFinishMailboxBootstrapDeferrable429PreservesSessionAndRecords
 					capturedRiskErr = ch.deferredRiskErr
 				}
 			}()
-			res, operationErr = svc.finishNativeLogin(context.Background(), ch)
+			res, operationErr = svc.finishNativeLogin(guardedCtx, ch)
 		}()
 
 		if operationErr != nil {

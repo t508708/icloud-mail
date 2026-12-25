@@ -449,13 +449,14 @@ func TestEgressBreakerSequencedCallbacksAndRestoreProtection(t *testing.T) {
 			mu.Unlock()
 		})
 
-		// 连续 Trip -> RiskEvent -> Reset -> Trip -> ResetAll
+		// 连续 RiskEvent(1) -> RiskEvent(2, 触发 risk_cascade) -> Reset -> RiskEvent(1) -> RiskEvent(2, 再次触发) -> ResetAll
 		b.RecordRiskEvent(id, applenative.ErrAccountLocked)
 		b.RecordRiskEvent(id, applenative.ErrRiskBlocked)
 		if !b.Reset(fp) {
 			t.Fatalf("expected Reset(%q) to return true", fp)
 		}
 		b.RecordRiskEvent(id, applenative.ErrAccountLocked)
+		b.RecordRiskEvent(id, applenative.ErrRiskBlocked)
 		if count := b.ResetAll(); count < 1 {
 			t.Fatalf("expected ResetAll() >= 1, got %d", count)
 		}
@@ -464,8 +465,8 @@ func TestEgressBreakerSequencedCallbacksAndRestoreProtection(t *testing.T) {
 		got := append([]seqRecord(nil), seen...)
 		mu.Unlock()
 
-		if len(got) != 5 {
-			t.Fatalf("expected 5 sequenced notifications for key %s, got %d: %+v", fp, len(got), got)
+		if len(got) != 6 {
+			t.Fatalf("expected 6 sequenced notifications for key %s, got %d: %+v", fp, len(got), got)
 		}
 		for i, rec := range got {
 			wantSeq := uint64(i + 1)
@@ -476,17 +477,20 @@ func TestEgressBreakerSequencedCallbacksAndRestoreProtection(t *testing.T) {
 				t.Fatalf("seq not strictly increasing at %d: %d <= %d", i, rec.seq, got[i-1].seq)
 			}
 		}
-		if got[0].openUntil == nil || !got[0].trippedByRisk {
-			t.Fatalf("event 0 (Trip) expected openUntil!=nil and trippedByRisk=true, got %+v", got[0])
+		if got[0].openUntil != nil || got[0].trippedByRisk {
+			t.Fatalf("event 0 (single lock on shared egress) expected openUntil==nil and trippedByRisk=false, got %+v", got[0])
+		}
+		if got[1].openUntil == nil || !got[1].trippedByRisk {
+			t.Fatalf("event 1 (cascade Trip) expected openUntil!=nil and trippedByRisk=true, got %+v", got[1])
 		}
 		if got[2].openUntil != nil || got[2].trippedByRisk {
 			t.Fatalf("event 2 (Reset) expected cleared openUntil and trippedByRisk=false, got %+v", got[2])
 		}
-		if got[3].openUntil == nil || !got[3].trippedByRisk {
-			t.Fatalf("event 3 (second Trip) expected openUntil!=nil and trippedByRisk=true, got %+v", got[3])
+		if got[4].openUntil == nil || !got[4].trippedByRisk {
+			t.Fatalf("event 4 (second cascade Trip) expected openUntil!=nil and trippedByRisk=true, got %+v", got[4])
 		}
-		if got[4].openUntil != nil || got[4].trippedByRisk {
-			t.Fatalf("event 4 (ResetAll) expected cleared openUntil and trippedByRisk=false, got %+v", got[4])
+		if got[5].openUntil != nil || got[5].trippedByRisk {
+			t.Fatalf("event 5 (ResetAll) expected cleared openUntil and trippedByRisk=false, got %+v", got[5])
 		}
 	})
 
@@ -500,8 +504,11 @@ func TestEgressBreakerSequencedCallbacksAndRestoreProtection(t *testing.T) {
 		idColdRestore := EgressIdentity{Endpoint: "socks5://127.0.0.1:32003"}
 
 		oldBreaker.RecordRiskEvent(idRuntimeTrip, applenative.ErrAccountLocked)
+		oldBreaker.RecordRiskEvent(idRuntimeTrip, applenative.ErrRiskBlocked)
 		oldBreaker.RecordRiskEvent(idRuntimeReset, applenative.ErrAccountLocked)
+		oldBreaker.RecordRiskEvent(idRuntimeReset, applenative.ErrRiskBlocked)
 		oldBreaker.RecordRiskEvent(idColdRestore, applenative.ErrAccountLocked)
+		oldBreaker.RecordRiskEvent(idColdRestore, applenative.ErrRiskBlocked)
 		staleRecords := oldBreaker.ExportPersistedStates()
 		if len(staleRecords) != 3 {
 			t.Fatalf("expected 3 exported stale records, got %d", len(staleRecords))
@@ -513,8 +520,10 @@ func TestEgressBreakerSequencedCallbacksAndRestoreProtection(t *testing.T) {
 
 		// Key 1：运行期已 Trip（10 分钟冷却），晚到的 2 小时旧记录不得覆盖它
 		live.RecordRiskEvent(idRuntimeTrip, applenative.ErrAccountLocked)
+		live.RecordRiskEvent(idRuntimeTrip, applenative.ErrRiskBlocked)
 		// Key 2：运行期先 Trip 后 Reset，并模拟电路已从 map 中移除但 touchedKeys 仍保留，晚到旧记录不得令其复活
 		live.RecordRiskEvent(idRuntimeReset, applenative.ErrAccountLocked)
+		live.RecordRiskEvent(idRuntimeReset, applenative.ErrRiskBlocked)
 		if !live.Reset(idRuntimeReset.Fingerprint()) {
 			t.Fatalf("expected Reset on runtime reset key to succeed")
 		}

@@ -84,7 +84,7 @@ func (s *Service) ResolveNativeIMAPAuth(ctx context.Context, accountID int64, re
 			}
 		}
 		ctx = withEgressObservation(ctx)
-		finish, err := s.guardAccountEgress(ctx, accountID)
+		ctx, finish, err := s.guardAccountEgress(ctx, accountID)
 		if err != nil {
 			return err
 		}

@@ -219,6 +219,25 @@ func (s *Store) ClearAccountRiskState(ctx context.Context, accountID int64) erro
 	return err
 }
 
+// ClearUnsupportedDeviceRiskStates clears historical 72h freezes caused solely by
+// DELEGATE_HTTP_409_ICLOUD_UNSUPPORTED_DEVICE without touching genuine lock/risk freezes.
+func (s *Store) ClearUnsupportedDeviceRiskStates(ctx context.Context) (int64, error) {
+	now := s.now().UTC()
+	res, err := s.execContext(ctx, `UPDATE account_risk_states
+		SET state = ?, reason_code = '', reason_detail = '', egress_fingerprint = '', region = '',
+			risk_score = 0, frozen_until = NULL, auto_disabled = FALSE, updated_at = ?
+		WHERE state = ?`,
+		domain.RiskStateHealthy, now, domain.RiskStateFrozenUnsupportedDevice)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return affected, nil
+}
+
 func (s *Store) ListFrozenAccountRiskStates(ctx context.Context, now time.Time) ([]domain.AccountRiskState, error) {
 	items := []domain.AccountRiskState{}
 	rows, err := s.queryContext(ctx, `SELECT account_id, state, reason_code, reason_detail, egress_fingerprint, region, risk_score, frozen_until, auto_disabled, updated_at

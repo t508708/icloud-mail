@@ -77,6 +77,10 @@ func (m *Manager) recordSharedReceiverFailure(ctx context.Context, accounts []do
 }
 
 func (m *Manager) syncSharedReceiver(ctx context.Context, account domain.Account, receiver domain.MailReceiver) error {
+	return m.syncSharedReceiverForTarget(ctx, account, receiver, false)
+}
+
+func (m *Manager) syncSharedReceiverForTarget(ctx context.Context, account domain.Account, receiver domain.MailReceiver, manual bool) error {
 	repo, ok := m.repo.(sharedReceiverRepository)
 	if !ok {
 		return errors.New("shared receiver repository unavailable")
@@ -104,10 +108,12 @@ func (m *Manager) syncSharedReceiver(ctx context.Context, account domain.Account
 		if !found {
 			return ErrSyncDeferred
 		}
-		if err := m.allowSelfHealSync(ctx, account.ID); err != nil {
-			return err
+		if !manual {
+			if err := m.allowSelfHealSync(ctx, account.ID); err != nil {
+				return err
+			}
 		}
-		probingTarget := m.isValidSelfHealProbe(ctx, account.ID)
+		probingTarget := !manual && m.isValidSelfHealProbe(ctx, account.ID)
 		if !probingTarget && current.OwnerAccountID != nil && *current.OwnerAccountID > 0 && *current.OwnerAccountID != account.ID {
 			if err := m.allowSelfHealSync(ctx, *current.OwnerAccountID); err != nil {
 				return err
@@ -157,10 +163,10 @@ func (m *Manager) syncSharedReceiver(ctx context.Context, account domain.Account
 			}
 			if current.OwnerAccountID != nil && *current.OwnerAccountID == owner.ID {
 				trackedOwner = &owner
-				if !probingTarget && owner.ID != account.ID {
-					if err := m.allowSelfHealSync(ctx, owner.ID); err != nil {
-						return err
-					}
+			}
+			if !probingTarget && owner.ID != account.ID {
+				if err := m.allowSelfHealSync(ctx, owner.ID); err != nil {
+					return err
 				}
 			}
 			if err = m.waitForFetchInterval(ctx, -current.ID); err != nil {

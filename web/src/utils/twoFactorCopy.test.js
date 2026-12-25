@@ -35,7 +35,7 @@ export function computed(getter) {
   });
 }
 
-const { normalizeNativeAuthError } = await import("./twoFactorCopy.js");
+const { normalizeNativeAuthError, resolveActionableApiErrorMessage } = await import("./twoFactorCopy.js");
 const { setLocale } = await import("../i18n/index.js");
 const {
   extractMailboxBootstrapWarning,
@@ -155,4 +155,79 @@ test("DeviceOnboardForm and useTrustedDeviceNativeLogin read both top-level and 
   assert.match(composableSrc, /res\?\.verification\?\.mailboxBootstrapWarning/);
   assert.match(composableSrc, /res\?\.verification\?\.mailbox_bootstrap_warning/);
   assert.match(composableSrc, /handleMailboxBootstrapWarning\(res\)/);
+});
+
+test("resolveActionableApiErrorMessage preserves specific anti-ban details and handles i18n fallbacks", () => {
+  setLocale("zh-CN");
+
+  const detailedEgress = resolveActionableApiErrorMessage({
+    code: "EGRESS_CIRCUIT_OPEN",
+    message:
+      "当前出口已暂缓请求（共享出口触发 Apple 频率限制），约 5 分钟后自动恢复，可在系统设置 → 防封熔断面板一键解除或切换代理",
+    details: { reason: "shared_rate_limit", scope: "shared", retry_after_seconds: 300 },
+  });
+  assert.match(detailedEgress, /共享出口触发 Apple 频率限制/);
+  assert.match(detailedEgress, /约 5 分钟后自动恢复/);
+  assert.match(detailedEgress, /一键解除或切换代理/);
+
+  const detailedRiskFrozen = resolveActionableApiErrorMessage({
+    code: "ACCOUNT_RISK_FROZEN",
+    message: "该账号因触发风控保护已冻结，请先确认安全后手动解冻（约 2 分钟后自动恢复）",
+    details: { retry_after_seconds: 120 },
+  });
+  assert.match(detailedRiskFrozen, /约 2 分钟后自动恢复/);
+
+  const detailedSelfHealCooldown = resolveActionableApiErrorMessage({
+    code: "SELF_HEAL_COOLDOWN",
+    message: "手动探针冷却中，请约 42 秒后再试",
+    details: { retry_after_seconds: 42 },
+  });
+  assert.equal(detailedSelfHealCooldown, "手动探针冷却中，请约 42 秒后再试");
+
+  const genericSelfHealCooldown = resolveActionableApiErrorMessage({
+    code: "SELF_HEAL_COOLDOWN",
+    message: "account probe cooldown is active",
+  });
+  assert.equal(genericSelfHealCooldown, "手动探针冷却中，请稍后再试");
+
+  const isolatedZh = resolveActionableApiErrorMessage({
+    code: "ACCOUNT_SELF_HEAL_ISOLATED",
+    message: "",
+  });
+  assert.match(isolatedZh, /自愈隔离状态/);
+  assert.match(isolatedZh, /探针恢复/);
+
+  const bareEgressWithSeconds = resolveActionableApiErrorMessage({
+    code: "EGRESS_CIRCUIT_OPEN",
+    message: "当前出口暂缓请求，请稍后重试",
+    details: { retry_after_seconds: 25 },
+  });
+  assert.match(bareEgressWithSeconds, /25 秒/);
+
+  setLocale("en-US");
+
+  const enDetailedFromZhRaw = resolveActionableApiErrorMessage({
+    code: "EGRESS_CIRCUIT_OPEN",
+    message: "当前出口已暂缓请求（代理出口连续网络异常），约 45 秒后自动恢复",
+    details: { reason: "network", scope: "shared", retry_after_seconds: 45 },
+  });
+  assert.match(enDetailedFromZhRaw, /Requests from this proxy exit are paused/i);
+  assert.match(enDetailedFromZhRaw, /45s/);
+  assert.doesNotMatch(enDetailedFromZhRaw, /[\u4e00-\u9fff]/);
+
+  const enCooldownFromZhRaw = resolveActionableApiErrorMessage({
+    code: "SELF_HEAL_COOLDOWN",
+    message: "手动探针冷却中，请约 30 秒后再试",
+    details: { retry_after_seconds: 30 },
+  });
+  assert.match(enCooldownFromZhRaw, /Account probe cooldown is active/i);
+  assert.match(enCooldownFromZhRaw, /30s/);
+
+  const enIsolated = resolveActionableApiErrorMessage({
+    code: "ACCOUNT_SELF_HEAL_ISOLATED",
+    message: "该账号当前处于自愈隔离状态，请确认代理或账号状态后使用「探针恢复」或手动重试",
+  });
+  assert.match(enIsolated, /isolated by self-heal protection/i);
+
+  setLocale("zh-CN");
 });

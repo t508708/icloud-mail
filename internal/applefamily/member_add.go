@@ -319,7 +319,7 @@ func (s *Service) startFamilyMemberAdd(ctx context.Context, organizerID, targetI
 		if err := s.verifyFamilyAccountsRegionCompatible(ctx, organizerID, targetID); err != nil {
 			return err
 		}
-		finish, err := s.guardAccountEgress(ctx, organizerID)
+		ctx, finish, err := s.guardAccountEgress(ctx, organizerID)
 		if err != nil {
 			return err
 		}
@@ -714,7 +714,7 @@ func (s *Service) verifyFamilyMemberAddSelected(ctx context.Context, organizerID
 			s.removeMemberAdd(organizerID, id)
 			return errors.Join(ErrChallengeExpired, err)
 		}
-		finish, err := s.guardEgress(ctx, ch.organizer)
+		ctx, finish, err := s.guardEgress(ctx, ch.organizer)
 		if err != nil {
 			return err
 		}

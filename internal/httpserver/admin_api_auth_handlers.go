@@ -500,12 +500,21 @@ func (s *Server) adminAPIDeleteAccount(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
+type accountSyncReader interface {
+	GetAccount(context.Context, int64) (domain.Account, error)
+	GetAccountMailTransport(context.Context, int64) (string, error)
+}
+
 func (s *Server) adminAPISyncAccount(c *gin.Context) {
 	id, ok := adminAPIParseID(c)
 	if !ok {
 		return
 	}
-	account, err := s.store.GetAccount(c.Request.Context(), id)
+	reader := s.accountSyncReader
+	if reader == nil {
+		reader = s.store
+	}
+	account, err := reader.GetAccount(c.Request.Context(), id)
 	if err != nil {
 		s.writeAdminAPIStoreReadError(c, err)
 		return
@@ -514,7 +523,7 @@ func (s *Server) adminAPISyncAccount(c *gin.Context) {
 		writeAdminAPIError(c, http.StatusConflict, "ACCOUNT_DISABLED", "主号已停用，请先启用主号后再同步邮件")
 		return
 	}
-	transport, err := s.store.GetAccountMailTransport(c.Request.Context(), id)
+	transport, err := reader.GetAccountMailTransport(c.Request.Context(), id)
 	if err != nil {
 		s.writeAdminAPIStoreReadError(c, err)
 		return
@@ -533,10 +542,14 @@ func (s *Server) adminAPISyncAccount(c *gin.Context) {
 	}
 	result := "success"
 	var syncErr error
-	if s.sync == nil {
+	syncFn := s.manualSync
+	if syncFn == nil {
+		syncFn = s.sync
+	}
+	if syncFn == nil {
 		syncErr = errors.New("sync service is unavailable")
 	} else {
-		syncErr = s.sync(id)
+		syncErr = syncFn(id)
 	}
 	pending := errors.Is(syncErr, syncer.ErrSyncPending) || errors.Is(syncErr, syncer.ErrSyncQueued)
 	if syncErr != nil && !pending {
@@ -549,10 +562,19 @@ func (s *Server) adminAPISyncAccount(c *gin.Context) {
 			writeAdminAPIError(c, http.StatusConflict, "RECEIVE_MODE_UNCONFIGURED", "该主号尚未配置收件方式")
 			return
 		}
+		if errors.Is(syncErr, syncer.ErrAccountQuarantined) {
+			writeAdminAPIError(c, http.StatusConflict, "ACCOUNT_SELF_HEAL_ISOLATED", "该账号当前处于自愈隔离状态，请确认代理或账号状态后使用「探针恢复」或手动重试")
+			return
+		}
 		writeAdminAPIError(c, http.StatusBadGateway, "SYNC_FAILED", "同步失败，请检查连接状态")
 		return
 	}
-	detail, err := s.adminAPIAccountDetail(c.Request.Context(), id, c)
+	var detail adminAPIAccountDetailDTO
+	if s.accountSyncDetail != nil {
+		detail, err = s.accountSyncDetail(c.Request.Context(), id, c)
+	} else {
+		detail, err = s.adminAPIAccountDetail(c.Request.Context(), id, c)
+	}
 	if err != nil {
 		s.writeAdminAPIStoreReadError(c, err)
 		return

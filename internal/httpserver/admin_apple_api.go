@@ -475,6 +475,7 @@ type adminAPIAppleError struct {
 	Code                      string
 	Message                   string
 	RetryAfterSeconds         int64
+	Details                   gin.H
 	UpstreamOperation         string
 	UpstreamStatus            int
 	UpstreamServiceCode       string
@@ -576,7 +577,7 @@ func classifyAdminAPIAppleErrorAt(err error, now time.Time) (result adminAPIAppl
 	if errors.Is(err, context.DeadlineExceeded) {
 		return adminAPIAppleError{Status: http.StatusGatewayTimeout, Code: hmesync.CodeUpstreamError, Message: "Apple 服务响应超时，请稍后再试"}
 	}
-	if apiErr, ok := classifyAppleAntiBanError(err); ok {
+	if apiErr, ok := classifyAppleAntiBanErrorAt(err, now); ok {
 		return apiErr
 	}
 	var budgetErr *store.AppleCreationBudgetError
@@ -759,11 +760,18 @@ func (s *Server) adminAPIFinishAppleFailure(
 		)
 	}
 	s.audit(c, &adminSession.AdminID, adminSession.Username, action, "account", strconv.FormatInt(accountID, 10), "failed", apiErr.Code)
-	if apiErr.Status == http.StatusTooManyRequests && apiErr.RetryAfterSeconds > 0 && c != nil && c.Writer.Header().Get("Retry-After") == "" {
+	if apiErr.RetryAfterSeconds > 0 && c != nil && c.Writer.Header().Get("Retry-After") == "" {
 		writeRetryAfterSecondsHeader(c, apiErr.RetryAfterSeconds)
 	}
 	if apiErr.AccountActionDiagnostics != nil {
-		writeErrorEnvelopeEx(c, apiErr.Status, apiErr.Code, apiErr.Message, errorEnvelopeOptions{ErrorExtra: gin.H{"account_action": apiErr.AccountActionDiagnostics}})
+		writeErrorEnvelopeEx(c, apiErr.Status, apiErr.Code, apiErr.Message, errorEnvelopeOptions{
+			Details:    apiErr.Details,
+			ErrorExtra: gin.H{"account_action": apiErr.AccountActionDiagnostics},
+		})
+		return
+	}
+	if len(apiErr.Details) > 0 {
+		writeAdminAPIErrorDetails(c, apiErr.Status, apiErr.Code, apiErr.Message, apiErr.Details)
 		return
 	}
 	writeAdminAPIError(c, apiErr.Status, apiErr.Code, apiErr.Message)
@@ -792,8 +800,12 @@ func (s *Server) adminAPIFinishAppleAliasDeleteFailure(
 ) {
 	apiErr = adminAPIAppleAliasDeleteFailure(apiErr)
 	s.auditAppleAliasDeleteFailure(c, adminSession, aliasID, apiErr)
-	if apiErr.Status == http.StatusTooManyRequests && apiErr.RetryAfterSeconds > 0 && c != nil && c.Writer.Header().Get("Retry-After") == "" {
+	if apiErr.RetryAfterSeconds > 0 && c != nil && c.Writer.Header().Get("Retry-After") == "" {
 		writeRetryAfterSecondsHeader(c, apiErr.RetryAfterSeconds)
+	}
+	if len(apiErr.Details) > 0 {
+		writeAdminAPIErrorDetails(c, apiErr.Status, apiErr.Code, apiErr.Message, apiErr.Details)
+		return
 	}
 	writeAdminAPIError(c, apiErr.Status, apiErr.Code, apiErr.Message)
 }

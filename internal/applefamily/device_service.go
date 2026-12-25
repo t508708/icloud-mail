@@ -726,7 +726,7 @@ func (s *Service) registerTrustedDeviceOnce(ctx context.Context, accountID int64
 			}
 		}()
 		ctx = withEgressObservation(ctx)
-		finish, err := s.guardAccountEgress(ctx, accountID)
+		ctx, finish, err := s.guardAccountEgress(ctx, accountID)
 		if err != nil {
 			return err
 		}
@@ -991,7 +991,7 @@ func (s *Service) removeTrustedDevicesOnce(ctx context.Context, accountID int64,
 	var result TrustedDevicesRemoveResult
 	err = func() (operationErr error) {
 		ctx = withEgressObservation(ctx)
-		finish, err := s.guardAccountEgress(ctx, accountID)
+		ctx, finish, err := s.guardAccountEgress(ctx, accountID)
 		if err != nil {
 			return err
 		}

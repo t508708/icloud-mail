@@ -130,11 +130,12 @@ func TestEgressErrorCategory(t *testing.T) {
 	}
 }
 
-func TestEgressBreakerSingleLockCascade(t *testing.T) {
+func TestEgressBreakerSingleLockIsolatedAndTwoAccountCascade(t *testing.T) {
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 	b := NewEgressBreakerWithOptions(func() time.Time { return now }, EgressBreakerOptions{})
 	id1 := EgressIdentity{Endpoint: "http://proxy.local:8080", AccountID: 1}
 	id2 := EgressIdentity{Endpoint: "http://proxy.local:8080", AccountID: 2}
+	id3 := EgressIdentity{Endpoint: "http://proxy.local:8080", AccountID: 3}
 
 	p, err := b.Begin(id1)
 	if err != nil {
@@ -142,31 +143,47 @@ func TestEgressBreakerSingleLockCascade(t *testing.T) {
 	}
 	b.Observe(p, applenative.ErrAccountLocked)
 
-	if !b.IsOpen(id1) || !b.IsOpen(id2) {
-		t.Fatalf("single account lock must trip shared egress for all accounts")
+	if !b.IsOpen(id1) {
+		t.Fatalf("single account lock must isolate the locked account circuit")
+	}
+	if b.IsOpen(id2) {
+		t.Fatalf("single account lock must not cascade to shared egress for peer accounts")
 	}
 	snaps := b.Snapshots()
-	var shared *EgressSnapshot
+	var shared, acct *EgressSnapshot
 	fp := id1.Fingerprint()
+	acctKey := egressAccountKey(fp, 1)
 	for i := range snaps {
 		if snaps[i].Fingerprint == fp {
 			shared = &snaps[i]
 		}
+		if snaps[i].Fingerprint == acctKey {
+			acct = &snaps[i]
+		}
 	}
-	if shared == nil || !shared.TrippedByRisk || shared.Reason != "risk_lock_cascade" || shared.TrippedAt == nil || shared.RiskFailures != 1 {
-		t.Fatalf("unexpected shared snapshot: %+v", shared)
+	if acct == nil || !acct.TrippedByRisk || acct.Reason != "risk_lock_isolated" || acct.TrippedAt == nil || acct.RiskFailures != 1 {
+		t.Fatalf("unexpected locked account snapshot: %+v", acct)
+	}
+	if shared == nil || shared.State != "closed" || shared.TrippedByRisk || shared.Reason != "" || shared.RiskFailures != 1 {
+		t.Fatalf("unexpected shared snapshot after single lock: %+v", shared)
+	}
+
+	// Second distinct account lock on same shared proxy triggers shared risk_cascade.
+	b.RecordRiskEvent(id2, applenative.ErrAccountLocked)
+	if !b.IsOpen(id3) {
+		t.Fatalf("two distinct accounts locked on shared proxy must trip shared risk_cascade")
 	}
 	if !b.Reset(fp) {
 		t.Fatalf("expected Reset(fp) to return true")
 	}
-	if b.IsOpen(id2) {
+	if b.IsOpen(id3) {
 		t.Fatalf("expected shared egress to close after Reset")
 	}
 	if n := b.ResetAll(); n < 1 {
-		t.Fatalf("expected ResetAll to clear remaining account circuit, got %d", n)
+		t.Fatalf("expected ResetAll to clear remaining account circuits, got %d", n)
 	}
-	if b.IsOpen(id1) {
-		t.Fatalf("expected account circuit closed after ResetAll")
+	if b.IsOpen(id1) || b.IsOpen(id2) {
+		t.Fatalf("expected account circuits closed after ResetAll")
 	}
 }
 
@@ -233,12 +250,13 @@ func TestEgressBreakerSharedRateLimitDoesNotDowngradeRisk(t *testing.T) {
 		t.Fatalf("unexpected shared rate limit snapshot: %+v", shared)
 	}
 
-	// Escalate to lock cascade (30m), then observe rate limit: must not downgrade.
+	// Escalate to two-account risk cascade (30m), then observe rate limit: must not downgrade.
 	b.RecordRiskEvent(id1, applenative.ErrAccountLocked)
+	b.RecordRiskEvent(id2, applenative.ErrSignInRestricted)
 	b.RecordRiskEvent(id2, applenative.ErrRateLimited)
 	for _, s := range b.Snapshots() {
 		if s.Fingerprint == fp {
-			if s.Reason != "risk_lock_cascade" || !s.TrippedByRisk || !s.OpenUntil.Equal(now.Add(30*time.Minute)) {
+			if s.Reason != "risk_cascade" || !s.TrippedByRisk || !s.OpenUntil.Equal(now.Add(30*time.Minute)) {
 				t.Fatalf("rate limit downgraded risk cascade: %+v", s)
 			}
 		}
@@ -321,12 +339,15 @@ func TestAntiBanGuardPaceAndPolicy(t *testing.T) {
 		t.Fatalf("unexpected restricted risk state: %+v", st)
 	}
 
-	// Unsupported device freezes only that account for 72h.
+	// Unsupported device must NOT freeze the account or trip shared egress.
 	s.ResetEgressBreaker("", true)
 	unsupportedErr := &applenative.GSAAuthError{AppleErrorCode: diagUnsupportedDeviceHTTP, Err: applenative.ErrUpstreamService}
 	s.RecordAccountRiskOutcome(context.Background(), domain.Account{ID: 12}, "us", unsupportedErr)
-	if st, _ := repo.GetAccountRiskState(context.Background(), 12); st.State != domain.RiskStateFrozenUnsupportedDevice || st.FrozenUntil == nil || !st.FrozenUntil.Equal(now.Add(72*time.Hour)) {
-		t.Fatalf("unexpected unsupported device state: %+v", st)
+	if st, _ := repo.GetAccountRiskState(context.Background(), 12); st.State != domain.RiskStateHealthy || st.FrozenUntil != nil {
+		t.Fatalf("unsupported device must not write frozen state, got: %+v", st)
+	}
+	if s.IsAccountRiskFrozen(context.Background(), 12) {
+		t.Fatalf("unsupported device account must not be frozen")
 	}
 	if s.breaker.IsOpen(EgressIdentity{AccountID: 99}) {
 		t.Fatalf("unsupported device must not trip shared egress")
@@ -336,7 +357,7 @@ func TestAntiBanGuardPaceAndPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AntiBanOverview failed: %v", err)
 	}
-	if len(ov.FrozenAccounts) != 3 || ov.DirectSharedAccountCount != 3 || !ov.Protections["egress_cascade_breaker"] {
+	if len(ov.FrozenAccounts) != 2 || ov.DirectSharedAccountCount != 3 || !ov.Protections["egress_cascade_breaker"] {
 		t.Fatalf("unexpected overview: %+v", ov)
 	}
 

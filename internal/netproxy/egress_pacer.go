@@ -11,10 +11,25 @@ type backgroundManagementKey struct{}
 
 // WithManualEgress exempts an interactive request from local background pacing.
 func WithManualEgress(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return context.WithValue(ctx, manualEgressKey{}, true)
 }
 
+// WithoutManualEgress explicitly strips any inherited manual-egress exemption
+// so detached background or batch workers never bypass local protections.
+func WithoutManualEgress(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, manualEgressKey{}, false)
+}
+
 func ManualEgress(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
 	manual, _ := ctx.Value(manualEgressKey{}).(bool)
 	return manual
 }

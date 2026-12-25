@@ -30,7 +30,7 @@ var errAppPasswordSessionRequired = errors.New("apple account session required")
 func (s *Server) registerAdminAppPasswordRoutes(api *gin.RouterGroup) {
 	for _, prefix := range []string{"/admin", ""} {
 		group := api.Group(prefix)
-		group.Use(s.adminAPIAuth(), s.adminAPICSRF())
+		group.Use(s.adminAPIAuth(), s.adminAPICSRF(), s.adminAPIManualEgress())
 		group.GET("/accounts/:id/apple-app-passwords", s.adminAPIListAppleAppPasswords)
 		group.POST("/accounts/:id/apple-app-passwords", s.adminAPICreateAppleAppPassword)
 	}

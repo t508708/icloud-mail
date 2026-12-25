@@ -47,9 +47,13 @@ type Server struct {
 	publicStatusUntil   time.Time
 	systemMaintenance   systemMaintenanceState
 	challengeCounts     challengeCountCache
-	statusPageHandler   http.Handler
-	sync                func(int64) error
-	selfHealProbe       func(context.Context, int64) error
+	statusPageHandler    http.Handler
+	sync                 func(int64) error
+	manualSync           func(int64) error
+	accountSyncReader    accountSyncReader
+	accountSyncDetail    func(context.Context, int64, *gin.Context) (adminAPIAccountDetailDTO, error)
+	selfHealProbe        func(context.Context, int64) error
+	selfHealProbeAccount func(context.Context, int64, bool) (store.AccountSelfHeal, error)
 	syncProgress        func(int64) (domain.MailboxSyncProgress, bool)
 	mailSyncObserver    MailSyncObserver
 	mailboxWatchHealthy func(int64) bool
@@ -205,6 +209,12 @@ func (s *Server) evictAccountRuntime(ctx context.Context, accountID int64) error
 // link consumes a message. It is optional for embedders without that worker.
 func (s *Server) SetSeenNotifier(notify func()) {
 	s.seenNotify = notify
+}
+
+// SetManualSync installs the interactive single-account sync callback,
+// keeping manual triggers isolated from detached background/batch sync paths.
+func (s *Server) SetManualSync(fn func(int64) error) {
+	s.manualSync = fn
 }
 
 // SetSyncProgressProvider exposes the sync manager's in-memory activity to

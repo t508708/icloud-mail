@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -306,15 +308,34 @@ func TestAntiBanFullGapsStoreQueries(t *testing.T) {
 	conn.queryFn = func(query string, args []driver.NamedValue) (driver.Rows, error) {
 		switch {
 		case strings.Contains(query, "FROM apple_family_snapshots"):
-			if len(args) != 1 || !strings.Contains(query, "DISTINCT") || !strings.Contains(query, "(member = TRUE OR organizer = TRUE)") ||
-				!strings.Contains(query, "ORDER BY account_id") {
+			if len(args) != 1 || !strings.Contains(query, "SELECT members_json FROM apple_family_snapshots") ||
+				!strings.Contains(query, "account_id = $1 AND (member = TRUE OR organizer = TRUE)") || strings.Contains(query, "family_group_key") {
 				t.Fatalf("family query: %s, args %v", query, args)
 			}
-			rows := &stubRows{cols: []string{"family_group_key", "account_id"}}
-			if args[0].Value == int64(7) {
-				rows.data = [][]driver.Value{{"family", int64(4)}, {"family", int64(7)}}
+			rows := &stubRows{cols: []string{"members_json"}}
+			switch args[0].Value {
+			case int64(7):
+				rows.data = [][]driver.Value{{`[{"apple_id":" A@example.org "},{"apple_id":"b@example.org"},{"apple_id":"a@example.org"},{"apple_id":"c@example.org","local_account_id":99}]`}}
+			case int64(4):
+				rows.data = [][]driver.Value{{`[{"apple_id":"c@example.org"},{"apple_id":"B@example.org"},{"apple_id":"a@example.org"}]`}}
+			case int64(9):
+				rows.data = [][]driver.Value{{"{"}}
+			case int64(10):
+				rows.data = [][]driver.Value{{""}}
+			case int64(11):
+				rows.data = [][]driver.Value{{strings.Repeat(" ", 4096) + `[{"apple_id":"a@example.org"}]`}}
+			case int64(12):
+				rows.data = [][]driver.Value{{"[]"}}
 			}
 			return rows, nil
+		case strings.Contains(query, "FROM accounts a"):
+			if !strings.Contains(query, "COALESCE(ams.mailbox_type,'icloud')='icloud'") || len(args) < 3 {
+				t.Fatalf("family identity query: %s %v", query, args)
+			}
+			return &stubRows{cols: []string{"id", "login", "account_role"}, data: [][]driver.Value{
+				{int64(7), "a@example.org", ""}, {int64(4), "b@example.org", ""},
+				{int64(15), "c@example.org", ""}, {int64(16), "c@example.org", ""},
+			}}, nil
 		case strings.Contains(query, "FROM apple_native_devices"):
 			if !strings.Contains(query, "ORDER BY account_id") || len(args) != 0 {
 				t.Fatalf("device query: %s, args %v", query, args)
@@ -342,11 +363,17 @@ func TestAntiBanFullGapsStoreQueries(t *testing.T) {
 	ctx := context.Background()
 	s := newStubStore(conn, now)
 	defer s.db.Close()
-	if family, members, err := s.ListFamilyGroupAccountIDs(ctx, 7); err != nil || family != "family" || len(members) != 2 || members[0] != 4 || members[1] != 7 {
+	family, members, err := s.ListFamilyGroupAccountIDs(ctx, 7)
+	if err != nil || !regexp.MustCompile("^family:[0-9a-f]{16}$").MatchString(family) || !slices.Equal(members, []int64{4, 7}) {
 		t.Fatalf("family: %q, %v, %v", family, members, err)
 	}
-	if family, members, err := s.ListFamilyGroupAccountIDs(ctx, 8); err != nil || family != "" || len(members) != 0 {
-		t.Fatalf("missing family: %q, %v, %v", family, members, err)
+	if other, ids, err := s.ListFamilyGroupAccountIDs(ctx, 4); err != nil || other != family || !slices.Equal(ids, members) {
+		t.Fatalf("reordered family: %q, %v, %v", other, ids, err)
+	}
+	for _, id := range []int64{8, 9, 10, 11, 12} {
+		if key, ids, err := s.ListFamilyGroupAccountIDs(ctx, id); err != nil || key != "" || ids == nil || len(ids) != 0 {
+			t.Fatalf("invalid snapshot %d: %q, %v, %v", id, key, ids, err)
+		}
 	}
 	if devices, err := s.ListNativeDeviceCiphertexts(ctx); err != nil || len(devices) != 1 || devices[0].AccountID != 7 || devices[0].DeviceCiphertext != "box" {
 		t.Fatalf("devices: %+v, %v", devices, err)

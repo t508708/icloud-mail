@@ -15,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"icloud-api/internal/domain"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 	"icloud-api/internal/syncer"
 )
@@ -322,6 +323,7 @@ func (s *Server) notifyBatchJobs() {
 
 // ProcessBatchJobsOnce runs one durable shard and is also used by deterministic cases.
 func (s *Server) ProcessBatchJobsOnce(ctx context.Context) error {
+	ctx = netproxy.WithoutManualEgress(ctx)
 	s.batchMu.Lock()
 	defer s.batchMu.Unlock()
 	limit := 1
@@ -375,7 +377,7 @@ func (s *Server) ProcessBatchJobsOnce(ctx context.Context) error {
 	return nil
 }
 func (s *Server) executeBatchItem(ctx context.Context, job store.BatchJob, item store.BatchJobItem) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, batchItemTimeout(job.Kind))
+	ctx, cancel := context.WithTimeout(netproxy.WithoutManualEgress(ctx), batchItemTimeout(job.Kind))
 	defer cancel()
 	var options batchJobRequest
 	if err := json.Unmarshal([]byte(job.OptionsJSON), &options); err != nil {
@@ -481,6 +483,7 @@ func batchItemTimeout(kind string) time.Duration {
 
 // StartBatchJobWorker blocks until cancellation; the caller waits for its return during shutdown.
 func (s *Server) StartBatchJobWorker(ctx context.Context) {
+	ctx = netproxy.WithoutManualEgress(ctx)
 	stopSelfHeal := s.startSelfHealWorker(ctx)
 	defer stopSelfHeal()
 	recoverItems := func(cutoff time.Time) {

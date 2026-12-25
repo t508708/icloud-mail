@@ -14,6 +14,7 @@ import (
 	"icloud-api/internal/apple"
 	"icloud-api/internal/domain"
 	"icloud-api/internal/hmesync"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/secure"
 	"icloud-api/internal/store"
 )
@@ -77,7 +78,7 @@ func (s *Server) StartAliasDeletionJobs(ctx context.Context) error {
 	if err := s.store.InterruptAliasDeletionJobs(ctx); err != nil {
 		return err
 	}
-	runtime.ctx = ctx
+	runtime.ctx = netproxy.WithoutManualEgress(ctx)
 	runtime.active = make(map[aliasDeletionJobKey]struct{})
 	return nil
 }
@@ -233,7 +234,7 @@ func (s *Server) adminAPIStartAliasDeletionJob(c *gin.Context, admin domain.Sess
 	key := aliasDeletionJobKey{adminID: job.AdminID, id: job.ID}
 	runtime.active[key] = struct{}{}
 	runtime.wg.Add(1)
-	workerContext := runtime.ctx
+	workerContext := netproxy.WithoutManualEgress(runtime.ctx)
 	// Copy before starting the worker: the worker mutates its own item slice.
 	dto := adminAPIAliasDeletionJobFromRecord(job)
 	job.Items = append([]domain.AliasDeletionJobItem(nil), job.Items...)
@@ -435,7 +436,7 @@ func (s *Server) saveAliasDeletionJob(job domain.AliasDeletionJob, audit *domain
 }
 
 func (s *Server) runAliasDeletionJob(parent context.Context, job domain.AliasDeletionJob, admin domain.Session, sessionHash []byte, ip string) {
-	ctx, cancel := context.WithTimeout(parent, aliasDeletionJobTimeout)
+	ctx, cancel := context.WithTimeout(netproxy.WithoutManualEgress(parent), aliasDeletionJobTimeout)
 	defer cancel()
 	defer func() {
 		runtime := &s.aliasDeletionJobs

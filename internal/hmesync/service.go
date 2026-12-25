@@ -278,12 +278,12 @@ type Service struct {
 	bgAutoLoginGateMu            sync.Mutex
 	bgAutoLoginSem               chan struct{}
 	bgAutoLoginLastAt            time.Time
-	bgAutoLoginCooldownUntil     time.Time
+	bgAutoLoginRouteCooldowns    map[string]time.Time
 	bgAutoLoginMinSpacing        time.Duration
-	antiBanMu                 sync.RWMutex
-	antiBanGuard              AntiBanGuard
-	explicitManageDemandMu    sync.Mutex
-	explicitManageDemandUntil map[int64]time.Time
+	antiBanMu                    sync.RWMutex
+	antiBanGuard                 AntiBanGuard
+	explicitManageDemandMu       sync.Mutex
+	explicitManageDemandUntil    map[int64]time.Time
 }
 
 type keepAliveRecoveryKey struct {
@@ -317,11 +317,12 @@ func New(repo Repository, cipher SessionCipher, client AppleClient, locker Accou
 			[]time.Duration(nil),
 			defaultAutoCreateConfirmationDelays[:]...,
 		),
-		challenges:            make(map[string]challenge),
-		accountFlows:          make(map[int64]string),
-		operationLock:         make(map[int64]*operationLock),
-		bgAutoLoginSem:        make(chan struct{}, 1),
-		bgAutoLoginMinSpacing: 30 * time.Second,
+		challenges:                make(map[string]challenge),
+		accountFlows:              make(map[int64]string),
+		operationLock:             make(map[int64]*operationLock),
+		bgAutoLoginSem:            make(chan struct{}, 1),
+		bgAutoLoginRouteCooldowns: make(map[string]time.Time),
+		bgAutoLoginMinSpacing:     30 * time.Second,
 	}
 	for _, option := range options {
 		if option != nil {
@@ -358,16 +359,87 @@ func (s *Service) beginForegroundAuth() func() {
 	}
 }
 
-func (s *Service) deferBackgroundAutoLogin(cooldown time.Duration) {
+const maxBgAutoLoginRouteCooldowns = 1024
+
+func normalizeBgAutoLoginRouteKey(routeKey string) string {
+	routeKey = strings.TrimSpace(routeKey)
+	if routeKey == "" {
+		return "direct"
+	}
+	return routeKey
+}
+
+func (s *Service) currentTime() time.Time {
+	if s != nil && s.now != nil {
+		return s.now()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Service) pruneBgAutoLoginRouteCooldownsLocked(now time.Time) {
+	for k, until := range s.bgAutoLoginRouteCooldowns {
+		if !until.After(now) {
+			delete(s.bgAutoLoginRouteCooldowns, k)
+		}
+	}
+}
+
+func (s *Service) deferBackgroundAutoLogin(routeKey string, cooldown time.Duration) {
 	if s == nil || cooldown <= 0 {
 		return
 	}
-	until := s.now().Add(cooldown)
+	routeKey = normalizeBgAutoLoginRouteKey(routeKey)
+	now := s.currentTime()
+	until := now.Add(cooldown)
 	s.bgAutoLoginGateMu.Lock()
-	if until.After(s.bgAutoLoginCooldownUntil) {
-		s.bgAutoLoginCooldownUntil = until
+	defer s.bgAutoLoginGateMu.Unlock()
+	if s.bgAutoLoginRouteCooldowns == nil {
+		s.bgAutoLoginRouteCooldowns = make(map[string]time.Time)
 	}
-	s.bgAutoLoginGateMu.Unlock()
+	s.pruneBgAutoLoginRouteCooldownsLocked(now)
+	if existing, ok := s.bgAutoLoginRouteCooldowns[routeKey]; ok {
+		if until.After(existing) {
+			s.bgAutoLoginRouteCooldowns[routeKey] = until
+		}
+		return
+	}
+	for len(s.bgAutoLoginRouteCooldowns) >= maxBgAutoLoginRouteCooldowns {
+		var (
+			evictKey   string
+			evictUntil time.Time
+			hasEvict   bool
+		)
+		for k, u := range s.bgAutoLoginRouteCooldowns {
+			if !hasEvict || u.Before(evictUntil) || (u.Equal(evictUntil) && k < evictKey) {
+				evictKey = k
+				evictUntil = u
+				hasEvict = true
+			}
+		}
+		if !hasEvict {
+			break
+		}
+		delete(s.bgAutoLoginRouteCooldowns, evictKey)
+	}
+	s.bgAutoLoginRouteCooldowns[routeKey] = until
+}
+
+func (s *Service) backgroundAutoLoginWaitLocked(routeKey string, now time.Time) time.Duration {
+	s.pruneBgAutoLoginRouteCooldownsLocked(now)
+	var earliest time.Time
+	if until, ok := s.bgAutoLoginRouteCooldowns[routeKey]; ok && until.After(now) {
+		earliest = until
+	}
+	if s.autoLoginWait == nil && s.bgAutoLoginMinSpacing > 0 && !s.bgAutoLoginLastAt.IsZero() {
+		spacingUntil := s.bgAutoLoginLastAt.Add(s.bgAutoLoginMinSpacing)
+		if spacingUntil.After(earliest) {
+			earliest = spacingUntil
+		}
+	}
+	if earliest.After(now) {
+		return earliest.Sub(now)
+	}
+	return 0
 }
 
 func (s *Service) waitBackgroundSleep(ctx context.Context, d time.Duration) error {
@@ -387,62 +459,82 @@ func (s *Service) waitBackgroundSleep(ctx context.Context, d time.Duration) erro
 	}
 }
 
-func (s *Service) acquireBackgroundAutoLoginPermit(ctx context.Context) (func(), error) {
-	for s.fgAuthActive.Load() > 0 {
-		if err := s.waitBackgroundSleep(ctx, 1500*time.Millisecond); err != nil {
-			return nil, err
-		}
-	}
+func (s *Service) acquireBackgroundAutoLoginPermit(ctx context.Context, routeKey string) (func(), error) {
+	routeKey = normalizeBgAutoLoginRouteKey(routeKey)
 	s.bgAutoLoginGateMu.Lock()
 	if s.bgAutoLoginSem == nil {
 		s.bgAutoLoginSem = make(chan struct{}, 1)
 	}
 	sem := s.bgAutoLoginSem
-	spacing := s.bgAutoLoginMinSpacing
 	s.bgAutoLoginGateMu.Unlock()
 
-	select {
-	case sem <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-
-	releaseSem := func() {
-		s.bgAutoLoginGateMu.Lock()
-		s.bgAutoLoginLastAt = s.now()
-		s.bgAutoLoginGateMu.Unlock()
-		<-sem
-	}
-
-	for s.fgAuthActive.Load() > 0 {
-		if err := s.waitBackgroundSleep(ctx, 1500*time.Millisecond); err != nil {
-			<-sem
-			return nil, err
-		}
-	}
-
-	if s.autoLoginWait == nil {
-		s.bgAutoLoginGateMu.Lock()
-		last := s.bgAutoLoginLastAt
-		cooldownUntil := s.bgAutoLoginCooldownUntil
-		s.bgAutoLoginGateMu.Unlock()
-		var earliest time.Time
-		if spacing > 0 && !last.IsZero() {
-			earliest = last.Add(spacing)
-		}
-		if cooldownUntil.After(earliest) {
-			earliest = cooldownUntil
-		}
-		if !earliest.IsZero() {
-			if wait := earliest.Sub(s.now()); wait > 0 {
-				if err := s.waitBackgroundSleep(ctx, wait); err != nil {
-					<-sem
+	for {
+		// Wait for foreground auth and per-route cooldown/spacing before acquiring
+		// sem so one rate-limited egress route never holds the slot while sleeping.
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if s.fgAuthActive.Load() > 0 {
+				if err := s.waitBackgroundSleep(ctx, 1500*time.Millisecond); err != nil {
 					return nil, err
 				}
+				continue
 			}
+			now := s.currentTime()
+			s.bgAutoLoginGateMu.Lock()
+			wait := s.backgroundAutoLoginWaitLocked(routeKey, now)
+			s.bgAutoLoginGateMu.Unlock()
+			if wait > 0 {
+				if err := s.waitBackgroundSleep(ctx, wait); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			break
 		}
+
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+
+		// Re-check after acquiring sem; if foreground auth started or cooldown was
+		// recorded while waiting on sem, release sem immediately before sleeping.
+		if s.fgAuthActive.Load() > 0 {
+			<-sem
+			if err := s.waitBackgroundSleep(ctx, 1500*time.Millisecond); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		now := s.currentTime()
+		s.bgAutoLoginGateMu.Lock()
+		wait := s.backgroundAutoLoginWaitLocked(routeKey, now)
+		s.bgAutoLoginGateMu.Unlock()
+		if wait > 0 {
+			<-sem
+			if err := s.waitBackgroundSleep(ctx, wait); err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		var releaseOnce sync.Once
+		releaseSem := func() {
+			releaseOnce.Do(func() {
+				s.bgAutoLoginGateMu.Lock()
+				s.bgAutoLoginLastAt = s.currentTime()
+				s.bgAutoLoginGateMu.Unlock()
+				<-sem
+			})
+		}
+		return releaseSem, nil
 	}
-	return releaseSem, nil
 }
 
 func (s *Service) StartAuthWithOptions(ctx context.Context, ownerAdminID, accountID int64, appleID, password string, region apple.Region, useLocalDeviceCode bool) (AuthResult, error) {

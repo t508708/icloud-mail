@@ -2,10 +2,13 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -89,27 +92,43 @@ func (s *Store) nowUTC() time.Time {
 }
 
 func (s *Store) ListFamilyGroupAccountIDs(ctx context.Context, accountID int64) (string, []int64, error) {
-	rows, err := s.queryContext(ctx, `SELECT DISTINCT family_group_key, account_id
-		FROM apple_family_snapshots
-		WHERE family_group_key = (
-			SELECT family_group_key FROM apple_family_snapshots
-			WHERE account_id = ? AND TRIM(family_group_key) <> '' AND (member = TRUE OR organizer = TRUE)
-		)
-		ORDER BY account_id`, accountID)
+	var roster sql.NullString
+	err := s.queryRowContext(ctx, `SELECT members_json FROM apple_family_snapshots
+		WHERE account_id = ? AND (member = TRUE OR organizer = TRUE)`, accountID).Scan(&roster)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", []int64{}, nil
+	}
 	if err != nil {
 		return "", nil, err
 	}
-	defer rows.Close()
-	var familyID string
-	ids := []int64{}
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&familyID, &id); err != nil {
-			return "", nil, err
-		}
-		ids = append(ids, id)
+	var snapshot domain.FamilySnapshot
+	if decodeFamilyMembers(roster.String, &snapshot) != nil {
+		return "", []int64{}, nil
 	}
-	return familyID, ids, rows.Err()
+	// Include non-local identities so the fingerprint is independent of local bindings.
+	logins := make([]string, 0, len(snapshot.Members))
+	for _, member := range snapshot.Members {
+		if login := strings.ToLower(strings.TrimSpace(member.AppleID)); login != "" {
+			logins = append(logins, login)
+		}
+	}
+	if len(logins) == 0 {
+		return "", []int64{}, nil
+	}
+	slices.Sort(logins)
+	sum := sha256.Sum256([]byte(strings.Join(slices.Compact(logins), "\n")))
+	members, err := s.ResolveFamilyMembers(ctx, snapshot.Members)
+	if err != nil {
+		return "", nil, err
+	}
+	ids := make([]int64, 0, len(members))
+	for _, member := range members {
+		if member.LocalAccountID > 0 && member.AppleID != "" {
+			ids = append(ids, member.LocalAccountID)
+		}
+	}
+	slices.Sort(ids)
+	return "family:" + hex.EncodeToString(sum[:8]), slices.Compact(ids), nil
 }
 
 func (s *Store) ListNativeDeviceCiphertexts(ctx context.Context) ([]domain.NativeDevice, error) {

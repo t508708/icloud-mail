@@ -202,7 +202,8 @@ func (p *RemoteAnisetteHeaders) allowReprovisionMemory(accountID int64, deviceKe
 	}
 	if len(filtered) >= limit {
 		p.reprovisionHistory[scopeKey] = append([]time.Time(nil), filtered...)
-		return ErrAnisetteReprovisionRateLimited
+		retryAfter := reprovisionRetryAfter(filtered, limit, window, now)
+		return wrapRetryAfterSentinel(ErrAnisetteReprovisionRateLimited, retryAfter)
 	}
 	filtered = append(filtered, now)
 	p.reprovisionHistory[scopeKey] = append([]time.Time(nil), filtered...)

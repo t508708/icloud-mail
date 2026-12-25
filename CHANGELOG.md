@@ -2,6 +2,17 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.10 - 2026-12-25
+
+- **全仓本地限流、出口熔断与风控冷却机制统一根治（彻底消除 `503 EGRESS_CIRCUIT_OPEN` 共享代理连坐与误冻/误拦）**：
+  - **解除单号锁号连坐共享代理出口 & 启动自动清洗遗留脏熔断**：彻底移除 `applefamily.EgressBreaker.observeLocked` 中单号锁号一步熔断整个共享代理出口的 `risk_lock_cascade` 逻辑（单号锁号仅隔离该异常账号 `acct` 电路，共享出口仅在多号风控级联达阈值时阻断后台自动任务）；`RestorePersistedStates` 清洗范围扩展至所有共享出口 key 上历史遗留的 `risk_lock_cascade` 脏锁并回调同步清理数据库；新增结构化 `*EgressOpenError` 与 `IsOpenFor(identity, manual)`/`OpenError(identity)`。
+  - **手动交互独立旁路 & 消除信号污染、17ms 双重记账与 409 误冻 72h**：重构 `EgressBreaker.begin(identity, true)` 使用独立 `manualBypass`/`acctBypass`（绝不抢占后台半开单探针、不受 1024 槽位满阻断；手动成功后仅清非风控 `network`/单号冷却、严格保留 `sharedRateUntil`/`rateEvents`/`riskEvents` 并触发带序号持久化）；移除 `guardEgress` 中会用中间 429 覆盖成功 `nil` 的 `replaceOnNil`，将 `guardEgress`/`guardAccountEgress` 升级为返回 `(ctx, finish, err)` 并以共享原子标记 `egressRiskGuard` 确保同链路内 `recordAccountRiskState` 最多记账 1 次（同步移除 `native_auth_finish.go` 重复调用）；停止将 `DELEGATE_HTTP_409_ICLOUD_UNSUPPORTED_DEVICE` 写入 72h 账号冻结、在 `accountRiskPause` 放行历史态并新增 `store.ClearUnsupportedDeviceRiskStates` 于启动阶段幂等清理历史误冻记录；`WaitSensitiveOpPace*` 与 `checkAccountEgressAvailable` 对手动交互全面豁免。
+  - **严格隔离手动交互与后台/批量流量边界**：新增 `netproxy.WithoutManualEgress(ctx)`；管理端中间件 `adminAPIManualEgress` 仅对写操作（`POST`/`PUT`/`PATCH`/`DELETE`）及显式 `GET ?refresh=1/true` 注入手动标记（普通只读 `GET` 绝不误标）；全部后台异步与批量任务执行器入口（批量作业、批量建/删别名、邮箱池退役/对账、设备能力刷新、自愈巡检与默认同步队列）统一显式剥离 `WithoutManualEgress`。
+  - **后台自动登录按代理路由隔离冷却 & 手动按需穿透退避**：将 `hmesync` 全局 `bgAutoLoginCooldownUntil` 重构为按代理路由键 `routeKey` 隔离的 `bgAutoLoginRouteCooldowns`（锁外解析路由、惰性过期清理 + 1024 容量上限），`acquireBackgroundAutoLoginPermit` 在抢占并发信号量 `sem` 前等待前台认证与同路由冷却（抢槽后二次复查不满足即释放 `sem`），彻底杜绝单出口 429 连坐其他代理账号；在 `store.AccountAutoLoginDemand` 新增 `BypassBackoff`（清 `next_attempt_at` 唤醒 `retry_wait -> idle` 同时严格保留 `failures`/`last_error_code` 且不越权清 `needs_action`），`hmesync.requestHMEConnection` 对手动按需操作穿透旧后台退避不再误报 `HME_CONNECTION_RETRY_WAIT`。
+  - **根治家庭组风控查询 `SQLSTATE 42703` & 打通手动同步穿透自愈隔离**：重写 `store.ListFamilyGroupAccountIDs` 改查真实存在的 `apple_family_snapshots.members_json`（异常/空快照安全降级、复用 `ResolveFamilyMembers` 按 `icloud` 唯一身份反查排序去重），并强制输出 SHA-256 脱敏稳定指纹 `family:<hex16>`（零明文 AppleID 泄露）；`syncer.QueueAccountSync` 对非手动隔离账号入队前置拦截返回 `ErrAccountQuarantined`，单号手动同步通过 `Server.SetManualSync` 穿透目标账号自身隔离并在成功后自动恢复健康态（严格保护共享收件器所有者独立隔离）。
+  - **全量防封/熔断/冷却响应透出 `Retry-After`、精确原因与前端无损展示**：统一 `EGRESS_CIRCUIT_OPEN`、`ACCOUNT_RISK_FROZEN`、`FAMILY_RISK_OBSERVE_COOLDOWN`、`ANISETTE_REPROVISION_RATE_LIMITED`、`SELF_HEAL_COOLDOWN` 透出 `Retry-After` 响应头、剩余秒数中文原因与结构化 `details`（`ACCOUNT_SELF_HEAL_ISOLATED` 映射 `409`）；`web/src/utils/twoFactorCopy.js` 补齐自愈隔离与冷却词条并在中文下优先保留服务端精确原因与剩余时间，英文下按 `retry_after_seconds` 追加倒计时。
+  - **补齐 4 套端到端专项回归测试**：新增 `internal/applefamily/egress_antiban_unification_test.go`、`internal/hmesync/route_cooldown_and_demand_test.go`、`internal/httpserver/manual_egress_antiban_errors_test.go` 与 `internal/syncer/manual_self_heal_test.go`，同步完善 `internal/netproxy/egress_pacer_test.go`、`internal/store/{antiban_extended_test.go,antiban_guard_test.go,auto_login_test.go}` 与 `web/src/utils/twoFactorCopy.test.js`。
+
 ## v0.3.0-rc.9 - 2026-12-25
 
 - **彻底根治高频 Apple HTTP 429 限流与后台 13~15 分钟自动重登风暴（5 项底层协议与调度根因修复，零人为睡眠/本地排队补丁）**：

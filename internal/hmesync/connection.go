@@ -8,6 +8,7 @@ import (
 
 	"icloud-api/internal/apple"
 	"icloud-api/internal/domain"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/secure"
 	"icloud-api/internal/store"
 )
@@ -155,6 +156,7 @@ func (s *Service) requestHMEConnection(ctx context.Context, adminID, accountID i
 		}
 		channels := s.hmeRequiredChannels(x, intent, requiredChannel, mode)
 		resetBackoff := mode == hmeExplicitReconnect
+		manualDemand := mode == hmeOperationDemand && netproxy.ManualEgress(ctx)
 		for _, channel := range channels {
 			if action := x.actions[channel]; action != nil && !(resetBackoff && store.IsReconnectableAutoLoginAction(x.states[channel])) {
 				result.RequiredAction = action
@@ -195,13 +197,19 @@ func (s *Service) requestHMEConnection(ctx context.Context, adminID, accountID i
 			if state.ConfigRevision == 0 {
 				state = domain.AccountAutoLoginState{AccountID: accountID, Channel: channel}
 			}
-			if !resetBackoff && state.NextAttemptAt != nil && state.NextAttemptAt.After(now) && state.Status != "logging_in" && state.Status != "waiting_code" {
+			bypassBackoff := manualDemand && (state.Status == "idle" || state.Status == "retry_wait" || state.Status == "authenticated")
+			if !resetBackoff && !bypassBackoff && state.NextAttemptAt != nil && state.NextAttemptAt.After(now) && state.Status != "logging_in" && state.Status != "waiting_code" {
 				retrying = true
 				nextRetryAt = earliestConnectionTime(nextRetryAt, state.NextAttemptAt)
 			}
 			reset := resetBackoff && (state.Status == "needs_action" && state.LastErrorCode == codeAutoLoginNoProvider ||
 				store.IsReconnectableAutoLoginAction(state))
-			requests = append(requests, store.AccountAutoLoginDemand{Expected: state, ResetAction: reset, ResetBackoff: resetBackoff})
+			requests = append(requests, store.AccountAutoLoginDemand{
+				Expected:      state,
+				ResetAction:   reset,
+				ResetBackoff:  resetBackoff,
+				BypassBackoff: bypassBackoff,
+			})
 		}
 		if err := repo.RequestAccountAutoLoginDemand(ctx, accountID, x.config.Revision, requests, now); err != nil {
 			if errors.Is(err, store.ErrAutoLoginConfigChanged) || errors.Is(err, store.ErrAutoLoginStateChanged) {

@@ -641,10 +641,18 @@ func TestEgressBreakerPersistExportRestoreAndOnStateChange(t *testing.T) {
 		cbMu.Unlock()
 	})
 
-	// 场景 A：已熔断的出口（单号锁定触发级联熔断）
-	lockedID := EgressIdentity{Endpoint: "http://proxy-a:8080", AccountID: 1}
-	lockedPeer := EgressIdentity{Endpoint: "http://proxy-a:8080", AccountID: 2}
-	b1.RecordRiskEvent(lockedID, applenative.ErrAccountLocked)
+	// 场景 A：已熔断的出口（双号锁定触发共享级联熔断；单号只隔离自身不连坐）
+	lockedID1 := EgressIdentity{Endpoint: "http://proxy-a:8080", AccountID: 1}
+	lockedID2 := EgressIdentity{Endpoint: "http://proxy-a:8080", AccountID: 2}
+	lockedPeer := EgressIdentity{Endpoint: "http://proxy-a:8080", AccountID: 3}
+	b1.RecordRiskEvent(lockedID1, applenative.ErrAccountLocked)
+	if b1.IsOpen(lockedPeer) {
+		t.Fatal("single account lock must not trip shared egress for peer")
+	}
+	b1.RecordRiskEvent(lockedID2, applenative.ErrAccountLocked)
+	if !b1.IsOpen(lockedPeer) {
+		t.Fatal("two distinct locked accounts must trip shared risk_cascade")
+	}
 
 	// 场景 B：尚未熔断但已有 1 个账号风险事件的级联窗口
 	cascadeID1 := EgressIdentity{Endpoint: "http://proxy-b:8080", AccountID: 10}
@@ -698,7 +706,7 @@ func TestEgressBreakerPersistExportRestoreAndOnStateChange(t *testing.T) {
 
 	// Reset 也触发 OnStateChange
 	beforeReset := restoreCBHits.Load()
-	if !b2.Reset(lockedID.Fingerprint()) {
+	if !b2.Reset(lockedID1.Fingerprint()) {
 		t.Fatal("expected Reset to succeed")
 	}
 	if restoreCBHits.Load() <= beforeReset {

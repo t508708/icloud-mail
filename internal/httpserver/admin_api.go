@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"icloud-api/internal/applefamily"
 	"icloud-api/internal/domain"
 	"icloud-api/internal/hmesync"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 )
 
@@ -46,6 +48,7 @@ func (s *Server) registerAdminAPIRoutes(api *gin.RouterGroup) {
 	protected.Use(
 		s.adminAPIAuth(),
 		s.adminAPICSRF(),
+		s.adminAPIManualEgress(),
 		s.adminAPICredentialAuditAfterPublication(),
 		s.adminAPIResourceAuthorizationWithRepository(s.store),
 		s.adminAPICredentialPublicationRoutes(),
@@ -181,6 +184,33 @@ func (s *Server) registerAdminAPIRoutes(api *gin.RouterGroup) {
 	protected.GET("/audit", s.adminAPIListAuditLogs)
 	protected.GET("/audit-logs", s.adminAPIListAuditLogs)
 	protected.GET("/logs", s.adminAPIListApplicationLogs)
+}
+
+func (s *Server) adminAPIManualEgress() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c != nil && c.Request != nil && shouldMarkAdminManualEgress(c.Request) {
+			c.Request = c.Request.WithContext(netproxy.WithManualEgress(c.Request.Context()))
+		}
+		c.Next()
+	}
+}
+
+func shouldMarkAdminManualEgress(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	switch req.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	case http.MethodGet:
+		if req.URL == nil {
+			return false
+		}
+		refresh := strings.ToLower(strings.TrimSpace(req.URL.Query().Get("refresh")))
+		return refresh == "1" || refresh == "true"
+	default:
+		return false
+	}
 }
 
 type adminAPIAdminDTO struct {

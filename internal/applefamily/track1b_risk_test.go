@@ -49,7 +49,7 @@ func TestDirectRiskIsolationAndLegacyRestore(t *testing.T) {
 	}
 }
 
-func TestManualEgressBypassesOnlySharedRateCooldown(t *testing.T) {
+func TestManualEgressBypassesSharedRateCooldownAndPreservesIt(t *testing.T) {
 	now := time.Now()
 	b := NewEgressBreakerWithOptions(func() time.Time { return now }, EgressBreakerOptions{})
 	s := &Service{repo: newFakeAntiBanRepo(), breaker: b, now: func() time.Time { return now }}
@@ -57,11 +57,11 @@ func TestManualEgressBypassesOnlySharedRateCooldown(t *testing.T) {
 		b.RecordRiskEvent(EgressIdentity{AccountID: id}, apple.ErrRateLimited)
 	}
 	account := domain.Account{ID: 3, MailboxType: domain.MailboxTypeICloud}
-	if _, err := s.guardEgress(context.Background(), account); !errors.Is(err, ErrEgressOpen) {
+	if _, _, err := s.guardEgress(context.Background(), account); !errors.Is(err, ErrEgressOpen) {
 		t.Fatalf("background: %v", err)
 	}
 	ctx := netproxy.WithManualEgress(context.Background())
-	finish, err := s.guardEgress(ctx, account)
+	_, finish, err := s.guardEgress(ctx, account)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestManualEgressBypassesOnlySharedRateCooldown(t *testing.T) {
 		t.Fatal("manual success cleared shared cooldown")
 	}
 	s.RecordAccountRiskOutcome(ctx, account, "", apple.ErrAccountLocked)
-	if _, err := s.guardEgress(ctx, account); !errors.Is(err, ErrAccountRiskFrozen) {
+	if _, _, err := s.guardEgress(ctx, account); !errors.Is(err, ErrAccountRiskFrozen) {
 		t.Fatalf("manual locked account: %v", err)
 	}
 }

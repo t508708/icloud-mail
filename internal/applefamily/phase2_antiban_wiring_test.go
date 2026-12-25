@@ -247,17 +247,19 @@ func TestServiceEgressBreakerPersistenceAndRestore(t *testing.T) {
 	svc1.breaker.now = func() time.Time { return now }
 	defer svc1.Close()
 
-	id := EgressIdentity{Endpoint: "http://proxy-persist:8080", AccountID: 1}
-	peer := EgressIdentity{Endpoint: "http://proxy-persist:8080", AccountID: 2}
-	svc1.breaker.RecordRiskEvent(id, applenative.ErrAccountLocked)
+	id1 := EgressIdentity{Endpoint: "http://proxy-persist:8080", AccountID: 1}
+	id2 := EgressIdentity{Endpoint: "http://proxy-persist:8080", AccountID: 2}
+	peer := EgressIdentity{Endpoint: "http://proxy-persist:8080", AccountID: 3}
+	svc1.breaker.RecordRiskEvent(id1, applenative.ErrAccountLocked)
+	svc1.breaker.RecordRiskEvent(id2, applenative.ErrSignInRestricted)
 
 	// 等待异步回调写回持久化表
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		repo.mu.Lock()
-		n := len(repo.breakerStates)
+		_, hasShared := repo.breakerStates[id1.Fingerprint()]
 		repo.mu.Unlock()
-		if n > 0 {
+		if hasShared {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -279,7 +281,7 @@ func TestServiceEgressBreakerPersistenceAndRestore(t *testing.T) {
 	}
 
 	// Reset 后触发异步删除持久化记录
-	fp := id.Fingerprint()
+	fp := id1.Fingerprint()
 	svc2.ResetEgressBreaker(fp, false)
 	deadline = time.Now().Add(2 * time.Second)
 	for {

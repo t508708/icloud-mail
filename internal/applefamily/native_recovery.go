@@ -303,7 +303,7 @@ func (s *Service) refreshNativeFamilyServiceToken(ctx context.Context, accountID
 			}
 			s.nativeRecovery[accountID] = nativeRecoveryAttempt{ciphertext: source.session.SessionCiphertext, fingerprint: sourceFP, credentialRevision: revision, next: s.now().Add(backoff), err: resultErr}
 		}()
-		finish, err := s.guardEgress(ctx, source.account)
+		ctx, finish, err := s.guardEgress(ctx, source.account)
 		if err != nil {
 			return err
 		}
@@ -464,7 +464,7 @@ func (s *Service) needsNativeKeepaliveVerify(ctx context.Context, accountID int6
 
 func (s *Service) verifyNativeSessionKeepalive(ctx context.Context, accountID int64) (upstreamErr error) {
 	ctx = withEgressObservation(ctx)
-	finish, err := s.guardAccountEgress(ctx, accountID)
+	ctx, finish, err := s.guardAccountEgress(ctx, accountID)
 	if err != nil {
 		return err
 	}
@@ -686,7 +686,7 @@ func (s *Service) recoverNativeSession(ctx context.Context, accountID int64, exp
 			defer transport.CloseIdleConnections()
 		}
 		s.invalidateAnisetteHeadersCacheForAccount(ctx, accountID)
-		finish, err := s.guardEgress(ctx, account)
+		ctx, finish, err := s.guardEgress(ctx, account)
 		if err != nil {
 			return err
 		}

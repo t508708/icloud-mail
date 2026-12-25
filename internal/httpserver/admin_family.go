@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -822,7 +823,146 @@ func (s *Server) adminFamilyRefreshError(c *gin.Context, err error) {
 	s.writeAppleOperationError(c, "apple_family", err)
 }
 
+func antiBanRetryAfterDuration(err error, now time.Time) time.Duration {
+	if err == nil {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var maxDelay time.Duration
+	update := func(d time.Duration) {
+		if d > maxDelay {
+			maxDelay = d
+		}
+	}
+	var openErr *applefamily.EgressOpenError
+	if errors.As(err, &openErr) && openErr != nil {
+		if d := openErr.RetryAfterDuration(); d > 0 {
+			update(d)
+		} else if openErr.RetryAfter > 0 {
+			update(openErr.RetryAfter)
+		}
+	}
+	var retryAfterMethod interface{ RetryAfter() time.Duration }
+	if errors.As(err, &retryAfterMethod) && retryAfterMethod != nil {
+		update(retryAfterMethod.RetryAfter())
+	}
+	var retryAfterDurationMethod interface{ RetryAfterDuration() time.Duration }
+	if errors.As(err, &retryAfterDurationMethod) && retryAfterDurationMethod != nil {
+		update(retryAfterDurationMethod.RetryAfterDuration())
+	}
+	var riskResumeAt interface{ AccountRiskResumeAt() time.Time }
+	if errors.As(err, &riskResumeAt) && riskResumeAt != nil {
+		if resumeAt := riskResumeAt.AccountRiskResumeAt(); !resumeAt.IsZero() && resumeAt.After(now) {
+			update(resumeAt.Sub(now))
+		}
+	}
+	if d := retryAfterDuration(err, now); d > 0 {
+		update(d)
+	}
+	return maxDelay
+}
+
+func antiBanRetryAfterSeconds(err error, now time.Time) int64 {
+	return retryAfterSecondsFromDuration(antiBanRetryAfterDuration(err, now))
+}
+
+func formatAntiBanRetryAfterZh(seconds int64) string {
+	if seconds <= 0 {
+		return ""
+	}
+	if seconds < 60 {
+		return fmt.Sprintf("约 %d 秒后自动恢复", seconds)
+	}
+	if seconds < 3600 {
+		minutes := (seconds + 59) / 60
+		return fmt.Sprintf("约 %d 分钟后自动恢复", minutes)
+	}
+	hours := seconds / 3600
+	mins := (seconds%3600 + 59) / 60
+	if mins == 60 {
+		hours++
+		mins = 0
+	}
+	if mins > 0 {
+		return fmt.Sprintf("约 %d 小时 %d 分钟后自动恢复", hours, mins)
+	}
+	return fmt.Sprintf("约 %d 小时后自动恢复", hours)
+}
+
+func egressOpenReasonLabel(reason, scope string) string {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "network":
+		return "代理出口连续网络异常"
+	case "shared_rate_limit":
+		return "共享出口触发 Apple 频率限制"
+	case "risk_cascade":
+		return "共享出口多号触发风控级联"
+	case "rate_limited":
+		return "单号请求频率冷却"
+	case "risk_isolated", "risk_lock_isolated":
+		return "单号风控隔离"
+	case "capacity_exhausted":
+		return "出口并发槽位已满"
+	default:
+		switch strings.ToLower(strings.TrimSpace(scope)) {
+		case "account":
+			return "单号出口保护"
+		case "shared":
+			return "共享代理出口熔断"
+		default:
+			return ""
+		}
+	}
+}
+
+func formatEgressOpenError(openErr *applefamily.EgressOpenError, retrySec int64) (string, gin.H) {
+	if openErr == nil && retrySec <= 0 {
+		return "当前出口暂缓请求，请稍后重试", nil
+	}
+	reasonLabel := ""
+	if openErr != nil {
+		reasonLabel = egressOpenReasonLabel(openErr.Reason, openErr.Scope)
+	}
+	msg := "当前出口暂缓请求"
+	if reasonLabel != "" {
+		msg = "当前出口已暂缓请求（" + reasonLabel + "）"
+	}
+	if retrySec > 0 {
+		msg += "，" + formatAntiBanRetryAfterZh(retrySec)
+	}
+	if openErr != nil {
+		msg += "，可在系统设置 → 防封熔断面板一键解除或切换代理"
+	} else {
+		msg += "，请稍后重试"
+	}
+	details := gin.H{}
+	if openErr != nil {
+		if r := strings.TrimSpace(openErr.Reason); r != "" {
+			details["reason"] = r
+		}
+		if sc := strings.TrimSpace(openErr.Scope); sc != "" {
+			details["scope"] = sc
+		}
+		if openErr.TrippedByRisk {
+			details["tripped_by_risk"] = true
+		}
+	}
+	if retrySec > 0 {
+		details["retry_after_seconds"] = retrySec
+	}
+	if len(details) == 0 {
+		details = nil
+	}
+	return msg, details
+}
+
 func classifyAppleAntiBanError(err error) (adminAPIAppleError, bool) {
+	return classifyAppleAntiBanErrorAt(err, time.Now())
+}
+
+func classifyAppleAntiBanErrorAt(err error, now time.Time) (adminAPIAppleError, bool) {
 	switch {
 	case errors.Is(err, applefamily.ErrAntiBanPanicStop):
 		return adminAPIAppleError{
@@ -831,16 +971,34 @@ func classifyAppleAntiBanError(err error) (adminAPIAppleError, bool) {
 			Message: "防封全局急停已开启，敏感操作已暂停",
 		}, true
 	case errors.Is(err, applefamily.ErrAccountRiskFrozen):
+		msg := "该账号因触发风控保护已冻结，请先确认安全后手动解冻"
+		retrySec := antiBanRetryAfterSeconds(err, now)
+		var details gin.H
+		if retrySec > 0 {
+			msg += "（" + formatAntiBanRetryAfterZh(retrySec) + "）"
+			details = gin.H{"retry_after_seconds": retrySec}
+		}
 		return adminAPIAppleError{
-			Status:  http.StatusConflict,
-			Code:    "ACCOUNT_RISK_FROZEN",
-			Message: "该账号因触发风控保护已冻结，请先确认安全后手动解冻",
+			Status:            http.StatusConflict,
+			Code:              "ACCOUNT_RISK_FROZEN",
+			Message:           msg,
+			RetryAfterSeconds: retrySec,
+			Details:           details,
 		}, true
 	case errors.Is(err, applefamily.ErrFamilyRiskObserveCooldown):
+		msg := "同家庭组近期触发风控，该账号处于安全观察冷却期，请确认风险解除后再操作或手动解除观察期"
+		retrySec := antiBanRetryAfterSeconds(err, now)
+		var details gin.H
+		if retrySec > 0 {
+			msg += "（" + formatAntiBanRetryAfterZh(retrySec) + "）"
+			details = gin.H{"retry_after_seconds": retrySec}
+		}
 		return adminAPIAppleError{
-			Status:  http.StatusConflict,
-			Code:    "FAMILY_RISK_OBSERVE_COOLDOWN",
-			Message: "同家庭组近期触发风控，该账号处于安全观察冷却期，请确认风险解除后再操作或手动解除观察期",
+			Status:            http.StatusConflict,
+			Code:              "FAMILY_RISK_OBSERVE_COOLDOWN",
+			Message:           msg,
+			RetryAfterSeconds: retrySec,
+			Details:           details,
 		}, true
 	case errors.Is(err, applefamily.ErrDedicatedProxyRequired):
 		return adminAPIAppleError{
@@ -861,10 +1019,19 @@ func classifyAppleAntiBanError(err error) (adminAPIAppleError, bool) {
 			Message: "当前代理出口为机房 IP，高敏操作已被防封策略拦截",
 		}, true
 	case errors.Is(err, applefamily.ErrAnisetteReprovisionRateLimited):
+		msg := "该账号 24 小时内设备重建次数已达上限，请稍后再试"
+		retrySec := antiBanRetryAfterSeconds(err, now)
+		var details gin.H
+		if retrySec > 0 {
+			msg += "（" + formatAntiBanRetryAfterZh(retrySec) + "）"
+			details = gin.H{"retry_after_seconds": retrySec}
+		}
 		return adminAPIAppleError{
-			Status:  http.StatusTooManyRequests,
-			Code:    "ANISETTE_REPROVISION_RATE_LIMITED",
-			Message: "该账号 24 小时内设备重建次数已达上限，请稍后再试",
+			Status:            http.StatusTooManyRequests,
+			Code:              "ANISETTE_REPROVISION_RATE_LIMITED",
+			Message:           msg,
+			RetryAfterSeconds: retrySec,
+			Details:           details,
 		}, true
 	case errors.Is(err, applefamily.ErrAPSReconnectBreakerOpen):
 		return adminAPIAppleError{
@@ -873,10 +1040,18 @@ func classifyAppleAntiBanError(err error) (adminAPIAppleError, bool) {
 			Message: "推送通道连续重连失败已触发熔断保护，请稍后重试",
 		}, true
 	case errors.Is(err, applefamily.ErrEgressOpen):
+		var openErr *applefamily.EgressOpenError
+		if !errors.As(err, &openErr) {
+			openErr = nil
+		}
+		retrySec := antiBanRetryAfterSeconds(err, now)
+		msg, details := formatEgressOpenError(openErr, retrySec)
 		return adminAPIAppleError{
-			Status:  http.StatusServiceUnavailable,
-			Code:    "EGRESS_CIRCUIT_OPEN",
-			Message: "当前出口暂缓请求，请稍后重试",
+			Status:            http.StatusServiceUnavailable,
+			Code:              "EGRESS_CIRCUIT_OPEN",
+			Message:           msg,
+			RetryAfterSeconds: retrySec,
+			Details:           details,
 		}, true
 	default:
 		return adminAPIAppleError{}, false
@@ -888,15 +1063,21 @@ func (s *Server) writeAppleAntiBanError(c *gin.Context, scope string, err error)
 		// 保持 writeAppleOperationError / admin_icloud_mail_setup 的既有 ErrEgressOpen 处理分支不变。
 		return false
 	}
-	apiErr, ok := classifyAppleAntiBanError(err)
+	apiErr, ok := classifyAppleAntiBanErrorAt(err, s.currentTime())
 	if !ok {
 		return false
 	}
-	if apiErr.Status == http.StatusTooManyRequests {
+	if apiErr.RetryAfterSeconds > 0 {
+		writeRetryAfterSecondsHeader(c, apiErr.RetryAfterSeconds)
+	} else if apiErr.Status == http.StatusTooManyRequests {
 		s.writeRetryAfterHeader(c, err)
 	}
 	if apiErr.Status == http.StatusServiceUnavailable {
 		s.logAdminUpstreamError(c, scope, apiErr.Status, apiErr.Code, err)
+	}
+	if len(apiErr.Details) > 0 {
+		writeAdminAPIErrorDetails(c, apiErr.Status, apiErr.Code, apiErr.Message, apiErr.Details)
+		return true
 	}
 	writeAdminAPIError(c, apiErr.Status, apiErr.Code, apiErr.Message)
 	return true
@@ -971,7 +1152,15 @@ func (s *Server) writeAppleOperationError(c *gin.Context, scope string, err erro
 		writeAdminAPIError(c, http.StatusConflict, "FAMILY_OPERATION_BUSY", "家庭操作正在进行，请完成后再试")
 	case errors.Is(err, applefamily.ErrEgressOpen):
 		s.logAdminUpstreamError(c, scope, http.StatusServiceUnavailable, "EGRESS_CIRCUIT_OPEN", err)
-		writeAdminAPIError(c, http.StatusServiceUnavailable, "EGRESS_CIRCUIT_OPEN", "当前出口暂缓请求，请稍后重试")
+		apiErr, _ := classifyAppleAntiBanErrorAt(err, s.currentTime())
+		if apiErr.RetryAfterSeconds > 0 {
+			writeRetryAfterSecondsHeader(c, apiErr.RetryAfterSeconds)
+		}
+		if len(apiErr.Details) > 0 {
+			writeAdminAPIErrorDetails(c, http.StatusServiceUnavailable, "EGRESS_CIRCUIT_OPEN", apiErr.Message, apiErr.Details)
+		} else {
+			writeAdminAPIError(c, http.StatusServiceUnavailable, "EGRESS_CIRCUIT_OPEN", apiErr.Message)
+		}
 	case errors.Is(err, applefamily.ErrAnisetteNotConfigured):
 		s.logAdminUpstreamError(c, scope, http.StatusServiceUnavailable, "ANISETTE_NOT_CONFIGURED", err)
 		msg := "未启用 Apple 原生认证服务（device-sidecar）：请先执行 bash scripts/stage-and-build-sidecar.sh --fetch --build，在 .env 配置 ICLOUD_API_DEVICE_SIDECAR_TOKEN 后使用 docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait 启动（升级时也需保留 -f compose.sidecar.yaml）；若暂不部署边车，可切换至「高级兼容接入」完成网页登录"

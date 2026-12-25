@@ -1,6 +1,6 @@
 # 安装与交付
 
-官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.9**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
+官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.10**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
 ## 1. 标准镜像安装（GHCR / 私有镜像仓库）
 
@@ -82,8 +82,8 @@ docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-unzip icloud-mail-v0.3.0-rc.9-linux-amd64.zip
-cd icloud-mail-v0.3.0-rc.9
+unzip icloud-mail-v0.3.0-rc.10-linux-amd64.zip
+cd icloud-mail-v0.3.0-rc.10
 cp -n .env.example .env
 chmod 600 .env
 docker load -i images/linux-amd64.tar.gz
@@ -91,6 +91,11 @@ docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull n
 ```
 
 ## 发布记录
+
+### v0.3.0-rc.10（2026-12-25 · 预发布候选版）
+
+- **全仓本地限流、出口熔断与风控冷却机制统一根治（消除 `503 EGRESS_CIRCUIT_OPEN` 共享代理连坐与误冻/误拦）**：彻底移除 `EgressBreaker` 单号锁号一步连坐共享代理出口（`risk_lock_cascade`）的错误逻辑，仅隔离该异常账号自身，并在启动恢复阶段自动清洗所有共享出口遗留的 `risk_lock_cascade` 脏熔断记录与历史 `frozen_unsupported_device` 误冻记录；重构手动交互旁路机制（独立 `manualBypass`/`acctBypass` 不抢占后台半开探针、不受 1024 槽位上限阻断、手动打通仅清理非风控网络/单号冷却并严格保留共享限频且带序号持久化），消除 `guardEgress` 中间 429 污染成功态（移除 `replaceOnNil`）与 17ms 双重风控记账，停止将 `409 UNSUPPORTED_DEVICE` 误冻结 72 小时并豁免手动高敏节流。
+- **手动交互边界隔离、后台自动登录路由分桶、家庭组 SQL 崩溃修复与精确错误透出**：管理端中间件精准对写请求与 `?refresh=1/true` 注入手动豁免（普通只读 `GET` 不误标），全部异步/批量执行器入口统一 `WithoutManualEgress` 剥离防止批任务穿透防线；将后台自动登录 429 冷却由全局单锁重构为按代理出口 `routeKey` 隔离并在抢占并发槽前等待，手动按需登录通过 `BypassBackoff` 穿透历史退避且保留失败计数；重写 `store.ListFamilyGroupAccountIDs` 查询真实 `members_json` 列彻底消除 `SQLSTATE 42703` 并强制 SHA-256 脱敏 `family:<hex16>` 指纹；打通单号手动同步穿透自身自愈隔离（保护共享收件器所有者且成功后自动恢复）；全量防封/熔断/冷却响应补齐 `Retry-After` 头、结构化原因与剩余秒数，前端优先展示后端精确中文提示。
 
 ### v0.3.0-rc.9（2026-12-25 · 预发布候选版）
 

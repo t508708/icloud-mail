@@ -51,7 +51,7 @@ func (s *Service) withNativeHMEOnce(ctx context.Context, accountID int64, operat
 		})
 	}
 	ctx = withEgressObservation(ctx)
-	finish, err := s.guardAccountEgress(ctx, accountID)
+	ctx, finish, err := s.guardAccountEgress(ctx, accountID)
 	if err != nil {
 		return err
 	}

@@ -14,6 +14,7 @@ import (
 	"icloud-api/internal/applenative"
 	"icloud-api/internal/autologincode"
 	"icloud-api/internal/domain"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/secure"
 	"icloud-api/internal/store"
 )
@@ -48,6 +49,7 @@ type automaticLoginAttempt struct {
 	proactive          bool
 	manual             bool
 	signInWindowActive bool
+	routeKey           string
 }
 
 func (s *Service) runAutomaticLoginChannel(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, logger *slog.Logger) {
@@ -120,17 +122,56 @@ func (s *Service) executeAutomaticLoginFlight(ctx context.Context, config domain
 	_ = s.executeLoginChannel(ctx, config, channel, logger, false, ready)
 }
 
+func (s *Service) backgroundAutoLoginRouteKey(ctx context.Context, accountID int64) string {
+	if s == nil || s.repo == nil || accountID <= 0 {
+		return "direct"
+	}
+	key, err := s.BackgroundEgressRoute(ctx, accountID)
+	if err != nil {
+		return "direct"
+	}
+	return normalizeBgAutoLoginRouteKey(key)
+}
+
+func (s *Service) automaticAttemptRouteKey(ctx context.Context, attempt *automaticLoginAttempt) string {
+	if attempt == nil {
+		return "direct"
+	}
+	if attempt.appleCtx != nil {
+		cfg, _ := apple.ProxyConfigFromContext(attempt.appleCtx)
+		if key, err := netproxy.EgressRouteKey(cfg); err == nil {
+			return normalizeBgAutoLoginRouteKey(key)
+		}
+		return "direct"
+	}
+	if attempt.routeKey != "" {
+		return normalizeBgAutoLoginRouteKey(attempt.routeKey)
+	}
+	if s != nil && attempt.account.Proxy != nil && attempt.account.Proxy.Enabled {
+		if proxyCtx, err := s.accountProxyForAccount(ctx, attempt.account); err == nil {
+			cfg, _ := apple.ProxyConfigFromContext(proxyCtx)
+			if key, keyErr := netproxy.EgressRouteKey(cfg); keyErr == nil {
+				return normalizeBgAutoLoginRouteKey(key)
+			}
+		}
+		return "direct"
+	}
+	return s.backgroundAutoLoginRouteKey(ctx, attempt.account.ID)
+}
+
 func (s *Service) executeLoginChannel(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, logger *slog.Logger, manual bool, ready func() bool) error {
 	ctx, finish, flowErr := s.beginRuntimeFlow(ctx, config.AccountID)
 	if flowErr != nil {
 		return flowErr
 	}
 	defer finish()
+	routeKey := ""
 	if !manual {
 		if s.isPanicStopActive(ctx) || s.isAccountRiskFrozen(ctx, config.AccountID) || !s.automaticChannelDue(ctx, config, channel) {
 			return nil
 		}
-		releaseBgPermit, permitErr := s.acquireBackgroundAutoLoginPermit(ctx)
+		routeKey = s.backgroundAutoLoginRouteKey(ctx, config.AccountID)
+		releaseBgPermit, permitErr := s.acquireBackgroundAutoLoginPermit(ctx, routeKey)
 		if permitErr != nil {
 			return permitErr
 		}
@@ -157,6 +198,7 @@ func (s *Service) executeLoginChannel(ctx context.Context, config domain.Account
 		}
 		return nil
 	}
+	attempt.routeKey = routeKey
 	defer func() { attempt.credentials = secure.AccountAutoLoginCredentials{} }()
 	err = s.withCodePermit(ctx, attempt.account.ID, func(permitCtx context.Context) error {
 		if err := s.WithAutoLoginSettingsLock(permitCtx, attempt.account.ID, func() error {
@@ -793,7 +835,8 @@ func (s *Service) finishAutomaticLogin(ctx context.Context, attempt *automaticLo
 	} else {
 		var rateErr *apple.Error
 		if errors.As(result, &rateErr) && rateErr.StatusCode == 429 {
-			s.deferBackgroundAutoLogin(60 * time.Second)
+			routeKey := s.automaticAttemptRouteKey(ctx, attempt)
+			s.deferBackgroundAutoLogin(routeKey, 60*time.Second)
 		}
 		state.Status, state.LastErrorCode = "retry_wait", Code(result)
 		var accountAction *apple.Error

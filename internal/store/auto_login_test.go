@@ -106,16 +106,26 @@ func TestRequestAccountAutoLoginDemandAdvancesDemandedAtAfterAuthentication(t *t
 	oldDemand := time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
 	confirmedAt := time.Date(2026, 12, 22, 8, 5, 0, 0, time.UTC)
 	newDemand := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	nextAttempt := newDemand.Add(time.Hour)
 
 	cases := []struct {
 		name            string
 		status          string
 		resetBackoff    bool
+		bypassBackoff   bool
+		wantBypass      bool
 		wantSQLSubstr   string
 		forbidSQLSubstr string
 		wantArgCount    int
 		wantSecondArg   bool
 	}{
+		{name: "bypass_retry", status: "retry_wait", bypassBackoff: true, wantBypass: true, wantArgCount: 5, wantSecondArg: true},
+		{name: "bypass_idle", status: "idle", bypassBackoff: true, wantBypass: true, wantArgCount: 5, wantSecondArg: true},
+		{name: "bypass_authenticated", status: "authenticated", bypassBackoff: true, wantBypass: true, wantArgCount: 5, wantSecondArg: true},
+		{name: "bypass_preserves_action", status: "needs_action", bypassBackoff: true, wantSQLSubstr: "SET demanded_at = CASE", wantArgCount: 5, wantSecondArg: true},
+		{name: "bypass_preserves_login", status: "logging_in", bypassBackoff: true, wantSQLSubstr: "SET demanded_at = COALESCE", wantArgCount: 4},
+		{name: "bypass_preserves_code", status: "waiting_code", bypassBackoff: true, wantSQLSubstr: "SET demanded_at = COALESCE", wantArgCount: 4},
+		{name: "reset_takes_precedence", status: "retry_wait", bypassBackoff: true, resetBackoff: true, wantSQLSubstr: "last_error_code = '', failures = 0", wantArgCount: 4},
 		{
 			name:            "explicit_reconnect_overwrites_stale_demanded_at",
 			status:          "authenticated",
@@ -168,8 +178,8 @@ func TestRequestAccountAutoLoginDemandAdvancesDemandedAtAfterAuthentication(t *t
 								"last_error_code", "last_attempt_at", "last_success_at", "next_attempt_at", "demanded_at",
 							},
 							data: [][]driver.Value{{
-								int64(7), domain.AutoLoginChannelAppleAccount, int64(1), tc.status, int64(0),
-								"", nil, timestamp(confirmedAt), nil, timestamp(oldDemand),
+								int64(7), domain.AutoLoginChannelAppleAccount, int64(1), tc.status, int64(3),
+								"UPSTREAM_ERROR", nil, timestamp(confirmedAt), timestamp(nextAttempt), timestamp(oldDemand),
 							}},
 						}, nil
 					default:
@@ -192,13 +202,31 @@ func TestRequestAccountAutoLoginDemandAdvancesDemandedAtAfterAuthentication(t *t
 					Channel:        domain.AutoLoginChannelAppleAccount,
 					ConfigRevision: 1,
 					Status:         tc.status,
+					Failures:       3,
+					LastErrorCode:  "UPSTREAM_ERROR",
+					NextAttemptAt:  &nextAttempt,
 					LastSuccessAt:  &confirmedAt,
 					DemandedAt:     &oldDemand,
 				},
-				ResetBackoff: tc.resetBackoff,
+				ResetBackoff:  tc.resetBackoff,
+				BypassBackoff: tc.bypassBackoff,
 			}
 			if err := s.RequestAccountAutoLoginDemand(context.Background(), 7, 1, []AccountAutoLoginDemand{req}, newDemand); err != nil {
 				t.Fatalf("RequestAccountAutoLoginDemand: %v", err)
+			}
+			if tc.bypassBackoff && !tc.resetBackoff {
+				if strings.Contains(capturedSQL, "failures") || strings.Contains(capturedSQL, "last_error_code") {
+					t.Fatalf("bypass discarded failure history: %s", capturedSQL)
+				}
+				if tc.wantBypass {
+					if !strings.Contains(capturedSQL, "status = CASE WHEN status = 'retry_wait' THEN 'idle' ELSE status END") ||
+						!strings.Contains(capturedSQL, "next_attempt_at = NULL") ||
+						!strings.Contains(capturedSQL, "CASE WHEN demanded_at IS NULL OR demanded_at < $1 THEN $2 ELSE demanded_at END") {
+						t.Fatalf("incorrect bypass: %s", capturedSQL)
+					}
+				} else if strings.Contains(capturedSQL, "status") || strings.Contains(capturedSQL, "next_attempt_at") {
+					t.Fatalf("bypass changed protected state: %s", capturedSQL)
+				}
 			}
 			if !strings.Contains(capturedSQL, tc.wantSQLSubstr) {
 				t.Fatalf("expected SQL containing %q, got: %s", tc.wantSQLSubstr, capturedSQL)

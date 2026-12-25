@@ -14,6 +14,7 @@ import (
 	"icloud-api/internal/apple"
 	"icloud-api/internal/domain"
 	"icloud-api/internal/hmesync"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 )
 
@@ -46,7 +47,7 @@ func (s *Server) StartAliasCreationJobs(ctx context.Context) error {
 	if err := s.store.InterruptAliasCreationJobs(ctx); err != nil {
 		return err
 	}
-	r.ctx = ctx
+	r.ctx = netproxy.WithoutManualEgress(ctx)
 	r.cancel = make(map[int64]context.CancelFunc)
 	return nil
 }
@@ -153,7 +154,7 @@ func (s *Server) adminAPIStartAliasCreationJob(c *gin.Context) {
 		}
 		return
 	}
-	waitCtx, cancel := context.WithTimeout(r.ctx, aliasCreationJobLifetime)
+	waitCtx, cancel := context.WithTimeout(netproxy.WithoutManualEgress(r.ctx), aliasCreationJobLifetime)
 	r.cancel[id] = cancel
 	r.wg.Add(1)
 	accepted = true
@@ -209,6 +210,7 @@ func (s *Server) adminAPIStopAliasCreationJob(c *gin.Context) {
 }
 
 func (s *Server) runAliasCreationJob(waitCtx context.Context, creator manualChannelAliasCreator, j store.AliasCreationJob) {
+	waitCtx = netproxy.WithoutManualEgress(waitCtx)
 	r := &s.aliasCreationJobs
 	defer r.wg.Done()
 	defer func() {

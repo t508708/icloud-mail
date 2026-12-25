@@ -305,11 +305,14 @@ func run() error {
 	}
 	defer publicIMAPService.Close()
 	web, err := httpserver.New(db, cipher, cfg, logger, func(accountID int64) error {
-		return manager.QueueAccountSync(workerContext, accountID)
+		return manager.QueueAccountSync(netproxy.WithoutManualEgress(workerContext), accountID)
 	})
 	if err != nil {
 		return fmt.Errorf("初始化 HTTP 服务: %w", err)
 	}
+	web.SetManualSync(func(id int64) error {
+		return manager.QueueAccountSync(netproxy.WithManualEgress(workerContext), id)
+	})
 	web.SetAccountLocker(manager.WithAccountLock)
 	web.SetSelfHealProbe(func(ctx context.Context, accountID int64) error {
 		err := manager.SyncAccountWithTimeout(ctx, accountID)

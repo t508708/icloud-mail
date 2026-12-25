@@ -59,3 +59,43 @@ func TestEgressRouteKeyExcludesCredentials(t *testing.T) {
 		t.Fatalf("route keys: %q %q %v", a, b, err)
 	}
 }
+
+func TestWithoutManualEgressStripsExemption(t *testing.T) {
+	if ManualEgress(WithoutManualEgress(nil)) {
+		t.Fatal("WithoutManualEgress(nil) must return non-manual context")
+	}
+	manualCtx := WithManualEgress(context.Background())
+	if !ManualEgress(manualCtx) {
+		t.Fatal("WithManualEgress must mark context as manual")
+	}
+	stripped := WithoutManualEgress(manualCtx)
+	if ManualEgress(stripped) {
+		t.Fatal("WithoutManualEgress must strip inherited manual exemption")
+	}
+
+	deferredErr := context.DeadlineExceeded
+	bgWithManual := WithBackgroundManagement(manualCtx, deferredErr)
+	if got := BackgroundManagementDeferred(bgWithManual); got != nil {
+		t.Fatalf("manual context should bypass background deferral, got %v", got)
+	}
+	bgStripped := WithoutManualEgress(bgWithManual)
+	if got := BackgroundManagementDeferred(bgStripped); got != deferredErr {
+		t.Fatalf("stripped context must preserve background deferral, got %v want %v", got, deferredErr)
+	}
+
+	var p EgressPacer
+	now := time.Now()
+	gap := 2 * time.Second
+	first, retry := p.TryStart(context.Background(), "direct", now, gap, false)
+	if first == nil || retry != 0 {
+		t.Fatalf("initial admission failed: retry=%v", retry)
+	}
+	if release, wait := p.TryStart(manualCtx, "direct", now.Add(time.Second), gap, false); release == nil || wait != 0 {
+		t.Fatalf("manual context should bypass pacer, got release=%v wait=%v", release != nil, wait)
+	} else {
+		release()
+	}
+	if release, wait := p.TryStart(stripped, "direct", now.Add(time.Second), gap, false); release != nil || wait != time.Second {
+		t.Fatalf("stripped context must be paced by remaining gap, got release=%v wait=%v", release != nil, wait)
+	}
+}

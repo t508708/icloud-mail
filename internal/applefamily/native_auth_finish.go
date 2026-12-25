@@ -832,7 +832,6 @@ func (s *Service) trySyncDeviceCredentialsInPlace(ctx context.Context, accountID
 }
 
 func (s *Service) recordAccountLockedOnExpiredNativeSession(ctx context.Context, account domain.Account) {
-	s.RecordAccountRiskOutcome(ctx, account, "", applenative.ErrAccountLocked)
 	_ = s.withAccountLock(ctx, account.ID, func() error {
 		cur, err := s.repo.GetNativeSession(ctx, account.ID)
 		if err != nil || cur.Status == "authenticated" || cur.LastErrorCode == applenative.ErrAccountLocked.Error() {

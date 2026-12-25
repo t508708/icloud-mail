@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"icloud-api/internal/hmesync"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 )
 
@@ -56,7 +57,7 @@ func (s *Server) StartPoolAliasRetirementJobs(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	runtime.ctx = ctx
+	runtime.ctx = netproxy.WithoutManualEgress(ctx)
 	runtime.active = make(map[string]struct{})
 	runtime.reconcileResume = make(map[string]bool)
 	runtime.startupObservations = jobs
@@ -175,7 +176,7 @@ func (s *Server) adminAPIPoolAliasRetirementStart(c *gin.Context) {
 	}
 	runtime.active[job.OperationID] = struct{}{}
 	runtime.wg.Add(1)
-	workerContext := runtime.ctx
+	workerContext := netproxy.WithoutManualEgress(runtime.ctx)
 	runtime.mu.Unlock()
 	go func() {
 		defer func() {
@@ -290,7 +291,7 @@ func (s *Server) poolAliasRetirementApplePreflightError(c *gin.Context, err erro
 }
 
 func (s *Server) runPoolAliasRetirementJob(parent context.Context, client store.PoolClient, job store.PoolAliasRetirementJob) {
-	ctx, cancel := context.WithTimeout(parent, poolAliasRetirementJobTimeout)
+	ctx, cancel := context.WithTimeout(netproxy.WithoutManualEgress(parent), poolAliasRetirementJobTimeout)
 	defer cancel()
 	finished := false
 	defer func() {

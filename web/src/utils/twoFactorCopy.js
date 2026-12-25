@@ -402,7 +402,76 @@ const ADMIN_ANTIBAN_ERROR_COPY = {
     "当前出口暂缓请求，请稍后重试",
     "Requests from this proxy exit are paused. Try again later.",
   ],
+  ACCOUNT_SELF_HEAL_ISOLATED: [
+    "该账号当前处于自愈隔离状态，请确认代理或账号状态后使用「探针恢复」或手动重试",
+    "This account is isolated by self-heal protection. Check the proxy or account status, then run a probe recovery or retry manually.",
+  ],
+  SELF_HEAL_COOLDOWN: [
+    "手动探针冷却中，请稍后再试",
+    "Account probe cooldown is active. Try again later.",
+  ],
 };
+
+const LEGACY_GENERIC_ANTIBAN_MESSAGES = new Set([
+  "当前出口暂缓请求，请稍后重试",
+  "account probe cooldown is active",
+  "Request could not be completed",
+  "Requests from this proxy exit are paused, please try again later",
+  "Account probe cooldown is active, please try again later",
+  "This account is frozen for risk protection, please review and unfreeze manually",
+  "A related family account recently triggered risk controls; observation cooldown is active",
+  "This account reached its 24-hour device rebuild limit, please try again later",
+]);
+
+function extractAntiBanRetryAfterSeconds(error) {
+  const details = error?.details && typeof error.details === "object" ? error.details : null;
+  const raw = Number(
+    details?.retry_after_seconds ?? details?.retryAfterSeconds ?? error?.retryAfterSeconds ?? 0,
+  );
+  return Number.isFinite(raw) && raw > 0 ? Math.ceil(raw) : 0;
+}
+
+function resolveAntiBanErrorMessage(error, localized, rawMsg) {
+  const details = error?.details && typeof error.details === "object" ? error.details : null;
+  const retrySec = extractAntiBanRetryAfterSeconds(error);
+  const hasDetails = Boolean(
+    Number(details?.retry_after_seconds ?? details?.retryAfterSeconds ?? 0) > 0 ||
+      String(details?.reason ?? "").trim(),
+  );
+  const hasCJK = /[\u4e00-\u9fff]/.test(rawMsg);
+  const isGenericRaw =
+    !rawMsg ||
+    isGenericPlaceholderErrorMessage(rawMsg) ||
+    LEGACY_GENERIC_ANTIBAN_MESSAGES.has(rawMsg) ||
+    rawMsg === localized[0] ||
+    rawMsg === localized[1];
+
+  if (isEnglish.value) {
+    if (rawMsg && !hasCJK && !isGenericRaw) {
+      if (retrySec > 0 && !/\d+\s*(?:s|sec|second|min|minute|h|hour)/i.test(rawMsg)) {
+        return `${rawMsg} (retry in ~${retrySec}s)`;
+      }
+      return rawMsg;
+    }
+    return retrySec > 0 ? `${localized[1]} (retry in ~${retrySec}s)` : localized[1];
+  }
+
+  if (rawMsg && !isGenericPlaceholderErrorMessage(rawMsg)) {
+    const isLegacyEnglishOnly = !hasCJK && LEGACY_GENERIC_ANTIBAN_MESSAGES.has(rawMsg);
+    if (!isLegacyEnglishOnly) {
+      if (!isGenericRaw) {
+        return rawMsg;
+      }
+      if (hasDetails) {
+        if (retrySec > 0 && !/\d+/.test(rawMsg)) {
+          return `${rawMsg}（约 ${retrySec} 秒后重试）`;
+        }
+        return rawMsg;
+      }
+    }
+  }
+  return retrySec > 0 ? `${localized[0]}（约 ${retrySec} 秒后重试）` : localized[0];
+}
 
 export function resolveActionableApiErrorMessage(error, fallback = "") {
   if (!error) return fallback;
@@ -411,9 +480,9 @@ export function resolveActionableApiErrorMessage(error, fallback = "") {
     return clean && !HTML_DOC_PREFIX_RE.test(clean) ? clean : fallback;
   }
   const code = String(error.code ?? "").trim().toUpperCase();
-  const localized = ADMIN_ANTIBAN_ERROR_COPY[code];
-  if (localized) return tt(localized[0], localized[1]);
   const rawMsg = String(error.message ?? "").trim();
+  const localized = ADMIN_ANTIBAN_ERROR_COPY[code];
+  if (localized) return resolveAntiBanErrorMessage(error, localized, rawMsg);
   const detailMsg = extractActionableErrorDetail(error.details, { allowMachineSummary: true });
   if (rawMsg && !isGenericPlaceholderErrorMessage(rawMsg)) {
     const appleMsg = String(error.details?.apple_message ?? error.details?.appleMessage ?? "").trim();

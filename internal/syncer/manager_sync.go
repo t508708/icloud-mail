@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"icloud-api/internal/domain"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 )
 
@@ -79,6 +80,11 @@ func (m *Manager) QueueAccountSync(ctx context.Context, accountID int64) error {
 	}
 	if accountID < 1 {
 		return errors.New("manual sync account ID must be positive")
+	}
+	if !netproxy.ManualEgress(ctx) {
+		if err := m.allowSelfHealSync(ctx, accountID); err != nil {
+			return err
+		}
 	}
 	if _, err := accountMailTransport(ctx, m.repo, accountID); err != nil {
 		return err
@@ -279,7 +285,23 @@ func (m *Manager) syncAccountLocked(
 	flow syncFlowSnapshot,
 ) (syncErr error) {
 	defer func() { m.observePacingFailure(ctx, accountID, syncErr) }()
-	if err := m.allowSelfHealSync(ctx, accountID); err != nil {
+	manual := trigger == domain.MailboxSyncTriggerManual && netproxy.ManualEgress(ctx)
+	if manual {
+		defer func() {
+			if syncErr != nil {
+				return
+			}
+			if resetter, ok := m.repo.(interface {
+				ResetAccountSelfHeal(context.Context, int64, string, time.Time) error
+			}); ok {
+				if resetErr := resetter.ResetAccountSelfHeal(ctx, accountID, "manual_sync_succeeded", time.Now().UTC()); resetErr != nil {
+					slog.WarnContext(ctx, "manual_sync_self_heal_reset_failed",
+						slog.Int64("account_id", accountID),
+						slog.String("error", resetErr.Error()))
+				}
+			}
+		}()
+	} else if err := m.allowSelfHealSync(ctx, accountID); err != nil {
 		return err
 	}
 	// The automatic round drains before filtering or deduplicating receivers.
@@ -301,7 +323,7 @@ func (m *Manager) syncAccountLocked(
 					m.evictMailConnection(accountID)
 					return store.ErrAccountDisabled
 				}
-				return m.syncSharedReceiver(withNativeRoute(ctx, m.repo, m.cipher, account, &receiver), account, receiver)
+				return m.syncSharedReceiverForTarget(withNativeRoute(ctx, m.repo, m.cipher, account, &receiver), account, receiver, manual)
 			}
 		}
 	}

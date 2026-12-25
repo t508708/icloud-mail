@@ -25,6 +25,69 @@ var (
 	ErrFamilyRiskObserveCooldown = errors.New("FAMILY_RISK_OBSERVE_COOLDOWN")
 )
 
+type retryAfterSentinelError struct {
+	sentinel   error
+	retryAfter time.Duration
+}
+
+func wrapRetryAfterSentinel(sentinel error, retryAfter time.Duration) error {
+	if retryAfter < 0 {
+		retryAfter = 0
+	}
+	return &retryAfterSentinelError{
+		sentinel:   sentinel,
+		retryAfter: retryAfter,
+	}
+}
+
+func (e *retryAfterSentinelError) Error() string {
+	if e == nil || e.sentinel == nil {
+		return ""
+	}
+	return e.sentinel.Error()
+}
+
+func (e *retryAfterSentinelError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.sentinel
+}
+
+func (e *retryAfterSentinelError) RetryAfter() time.Duration {
+	if e == nil || e.retryAfter < 0 {
+		return 0
+	}
+	return e.retryAfter
+}
+
+func (e *retryAfterSentinelError) RetryAfterDuration() time.Duration {
+	return e.RetryAfter()
+}
+
+func reprovisionRetryAfter(timestamps []time.Time, limit int, window time.Duration, now time.Time) time.Duration {
+	if limit <= 0 || window <= 0 || len(timestamps) < limit {
+		return 0
+	}
+	sorted := slices.Clone(timestamps)
+	slices.SortFunc(sorted, func(a, b time.Time) int {
+		switch {
+		case a.Before(b):
+			return -1
+		case a.After(b):
+			return 1
+		default:
+			return 0
+		}
+	})
+	idx := len(sorted) - limit
+	remaining := sorted[idx].Add(window).Sub(now)
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
 const (
 	antiBanPolicyCacheTTL             = 3 * time.Second
 	antiBanAccountSilence             = 72 * time.Hour
@@ -132,9 +195,10 @@ type antiBanGuardState struct {
 	familyObservations    map[int64]FamilyRiskObservation
 	familyObserveRestored bool
 	familyObserveDur      time.Duration
-	breakerPersistBound   bool
-	breakerRestored       bool
-	breakerPersistLocks   map[string]*egressPersistLock
+	breakerPersistBound      bool
+	breakerRestored          bool
+	unsupportedDeviceCleaned bool
+	breakerPersistLocks      map[string]*egressPersistLock
 	sensitiveOpEventSem   chan struct{}
 	reprovisionBound      bool
 	proxyGeoEndpoints     []string
@@ -260,6 +324,7 @@ func (s *Service) RestoreEgressBreakerStates(ctx context.Context) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	s.clearLegacyUnsupportedDeviceRiskStatesOnce(ctx)
 	familyErr := s.restoreFamilyRiskObservations(ctx)
 	if s.breaker == nil {
 		return 0, familyErr
@@ -315,16 +380,32 @@ func (s *Service) attachReprovisionPersistence() {
 		}
 		if accountID > 0 {
 			if repo, ok := s.repo.(antiBanEventRepository); ok {
-				count, err := repo.CountAccountAntiBanEventsSince(ctx, accountID, domain.AntiBanEventKindReprovision, now.Add(-24*time.Hour))
+				windowStart := now.Add(-defaultAnisetteReprovisionWindow)
+				count, err := repo.CountAccountAntiBanEventsSince(ctx, accountID, domain.AntiBanEventKindReprovision, windowStart)
 				if err != nil {
 					slog.ErrorContext(ctx, "antiban_reprovision_count_failed_fail_closed",
 						slog.Int64("account_id", accountID),
 						slog.String("reason", reason),
 						slog.String("error", err.Error()))
-					return ErrAnisetteReprovisionRateLimited
+					return wrapRetryAfterSentinel(ErrAnisetteReprovisionRateLimited, 0)
 				}
 				if count >= limit {
-					return ErrAnisetteReprovisionRateLimited
+					retryAfter := defaultAnisetteReprovisionWindow
+					if events, listErr := repo.ListAccountAntiBanEventsSince(ctx, domain.AntiBanEventKindReprovision, windowStart); listErr == nil {
+						times := make([]time.Time, 0, count)
+						for _, ev := range events {
+							if ev.AccountID == accountID && !ev.CreatedAt.Before(windowStart) {
+								times = append(times, ev.CreatedAt)
+							}
+						}
+						if len(times) >= limit {
+							retryAfter = reprovisionRetryAfter(times, limit, defaultAnisetteReprovisionWindow, now)
+							if retryAfter <= 0 {
+								retryAfter = time.Second
+							}
+						}
+					}
+					return wrapRetryAfterSentinel(ErrAnisetteReprovisionRateLimited, retryAfter)
 				}
 				return nil
 			}
@@ -361,12 +442,54 @@ func (s *Service) attachReprovisionPersistence() {
 	}))
 }
 
+type unsupportedDeviceRiskCleaner interface {
+	ClearUnsupportedDeviceRiskStates(context.Context) (int64, error)
+}
+
+func (s *Service) clearLegacyUnsupportedDeviceRiskStatesOnce(ctx context.Context) {
+	if s == nil || s.repo == nil {
+		return
+	}
+	cleaner, ok := s.repo.(unsupportedDeviceRiskCleaner)
+	if !ok {
+		return
+	}
+	s.antiBan.mu.Lock()
+	if s.antiBan.unsupportedDeviceCleaned {
+		s.antiBan.mu.Unlock()
+		return
+	}
+	s.antiBan.unsupportedDeviceCleaned = true
+	s.antiBan.mu.Unlock()
+
+	cleanCtx := ctx
+	if cleanCtx == nil {
+		cleanCtx = context.Background()
+	}
+	cleanCtx, cancel := context.WithTimeout(cleanCtx, 3*time.Second)
+	defer cancel()
+	cleared, err := cleaner.ClearUnsupportedDeviceRiskStates(cleanCtx)
+	if err != nil {
+		s.antiBan.mu.Lock()
+		s.antiBan.unsupportedDeviceCleaned = false
+		s.antiBan.mu.Unlock()
+		slog.WarnContext(cleanCtx, "antiban_clear_unsupported_device_risk_states_failed",
+			slog.String("error", err.Error()))
+		return
+	}
+	if cleared > 0 {
+		slog.InfoContext(cleanCtx, "antiban_cleared_legacy_unsupported_device_risk_states",
+			slog.Int64("cleared_count", cleared))
+	}
+}
+
 func (s *Service) ensureAntiBanPersistenceWired(ctx context.Context) {
 	if s == nil {
 		return
 	}
 	s.attachEgressBreakerPersistence()
 	s.attachReprovisionPersistence()
+	s.clearLegacyUnsupportedDeviceRiskStatesOnce(ctx)
 
 	s.antiBan.mu.Lock()
 	alreadyRestored := s.antiBan.breakerRestored
@@ -481,6 +604,9 @@ func (s *Service) IsAccountRiskFrozen(ctx context.Context, accountID int64) bool
 		slog.ErrorContext(ctx, "antiban risk state lookup failed", "account_id", accountID, "error", err)
 		return true
 	}
+	if state.State == domain.RiskStateFrozenUnsupportedDevice {
+		return false
+	}
 	return state.IsFrozen(s.clock())
 }
 
@@ -507,6 +633,9 @@ func (s *Service) accountRiskPause(ctx context.Context, id int64) error {
 	state, err := s.AccountRiskState(ctx, id)
 	if err != nil {
 		return errors.Join(ErrAccountRiskFrozen, err)
+	}
+	if state.State == domain.RiskStateFrozenUnsupportedDevice {
+		return nil
 	}
 	if state.IsFrozen(s.clock()) {
 		return accountRiskPausedError{store.AccountRiskResumeAt(state)}
@@ -730,8 +859,12 @@ func (s *Service) CheckFamilyObserveGuard(ctx context.Context, accountID int64) 
 	if err := s.restoreFamilyRiskObservations(ctx); err != nil {
 		return err
 	}
-	if _, active := s.FamilyRiskObservationForAccount(accountID); active {
-		return ErrFamilyRiskObserveCooldown
+	if obs, active := s.FamilyRiskObservationForAccount(accountID); active {
+		remaining := obs.ObserveUntil.Sub(s.clock())
+		if remaining < 0 {
+			remaining = 0
+		}
+		return wrapRetryAfterSentinel(ErrFamilyRiskObserveCooldown, remaining)
 	}
 	return nil
 }
@@ -744,11 +877,27 @@ func (s *Service) checkFamilyAddObserveGuard(ctx context.Context, organizerID, t
 }
 
 func (s *Service) WaitSensitiveOpPace(ctx context.Context, accountID int64) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if netproxy.ManualEgress(ctx) {
+		return nil
+	}
 	return s.waitSensitiveOpPace(ctx, accountID, "")
 }
 
 // WaitSensitiveOpPaceForAccount 执行「账号级 + 同出口 IP 跨账号级」双维节律锁，并有界异步记录 sensitive_op 事件。
 func (s *Service) WaitSensitiveOpPaceForAccount(ctx context.Context, account domain.Account) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if netproxy.ManualEgress(ctx) {
+		return nil
+	}
 	egressFP := ""
 	if s != nil {
 		if identity, err := s.egressIdentityForAccount(account); err == nil {
@@ -909,7 +1058,29 @@ func (s *Service) waitSensitiveOpPace(ctx context.Context, accountID int64, egre
 	}
 }
 
+func matchesAccountRiskStateError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return isAccountLockError(err) ||
+		errors.Is(err, applenative.ErrSignInRestricted) ||
+		errors.Is(err, apple.ErrSignInRestricted) ||
+		applenative.AccountRiskEvidence(err) != nil
+}
+
 func (s *Service) RecordAccountRiskOutcome(ctx context.Context, account domain.Account, region string, err error) {
+	if s == nil || err == nil {
+		return
+	}
+	if guard, ok := egressRiskGuardFromContext(ctx); ok {
+		if !matchesAccountRiskStateError(err) {
+			return
+		}
+		if guard.recorded.CompareAndSwap(false, true) {
+			s.recordAccountRiskState(ctx, account, region, err, false)
+		}
+		return
+	}
 	s.recordAccountRiskState(ctx, account, region, err, true)
 }
 
@@ -970,21 +1141,13 @@ func (s *Service) recordAccountRiskState(ctx context.Context, account domain.Acc
 		}
 	default:
 		if code := unsupportedDeviceDiagCode(err); code != "" {
-			matched = true
-			triggerEgress = false
-			until := now.Add(antiBanAccountSilence)
-			riskState = domain.AccountRiskState{
-				AccountID:         account.ID,
-				State:             domain.RiskStateFrozenUnsupportedDevice,
-				ReasonCode:        code,
-				ReasonDetail:      safeRiskReasonDetail(err),
-				EgressFingerprint: egressFP,
-				Region:            strings.TrimSpace(region),
-				RiskScore:         60,
-				FrozenUntil:       &until,
-				AutoDisabled:      false,
-				UpdatedAt:         now,
-			}
+			slog.WarnContext(ctx, "antiban unsupported device diagnostic ignored for risk freeze",
+				slog.Int64("account_id", account.ID),
+				slog.String("reason_code", code),
+				slog.String("reason_detail", safeRiskReasonDetail(err)),
+				slog.String("egress_fingerprint", egressFP),
+				slog.String("region", strings.TrimSpace(region)))
+			return
 		}
 	}
 

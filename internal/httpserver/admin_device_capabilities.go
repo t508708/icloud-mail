@@ -15,6 +15,7 @@ import (
 	"icloud-api/internal/applefamily"
 	"icloud-api/internal/applenative"
 	"icloud-api/internal/domain"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 )
 
@@ -278,7 +279,7 @@ func (s *Server) adminDevicePosture(c *gin.Context) {
 	if s.familyService != nil && !localPlusVerified && plus.NativeAuthenticated {
 		familySvc := s.familyService
 		go func(accountID, operatorID int64) {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			bgCtx, cancel := context.WithTimeout(netproxy.WithoutManualEgress(context.Background()), 10*time.Second)
 			defer cancel()
 			_, _ = familySvc.LoadPlusOverview(bgCtx, accountID, operatorID, true)
 		}(id, adminID)

@@ -10,6 +10,7 @@ import (
 
 	"icloud-api/internal/apple"
 	"icloud-api/internal/hmesync"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 )
 
@@ -108,7 +109,7 @@ func (s *Server) adminAPIPoolAliasRetirementReconcile(c *gin.Context) {
 	runtime.active[job.OperationID] = struct{}{}
 	runtime.reconcileResume[job.OperationID] = resume
 	runtime.wg.Add(1)
-	parent := runtime.ctx
+	parent := netproxy.WithoutManualEgress(runtime.ctx)
 	runtime.mu.Unlock()
 	go func() {
 		defer func() {
@@ -124,7 +125,7 @@ func (s *Server) adminAPIPoolAliasRetirementReconcile(c *gin.Context) {
 }
 
 func (s *Server) runPoolAliasRetirementReconcile(parent context.Context, client store.PoolClient, job store.PoolAliasRetirementJob, resume bool, reconciler hmeRetirementReconciler) {
-	ctx, cancel := context.WithTimeout(parent, poolAliasRetirementJobTimeout)
+	ctx, cancel := context.WithTimeout(netproxy.WithoutManualEgress(parent), poolAliasRetirementJobTimeout)
 	defer cancel()
 	finished := false
 	defer func() {
@@ -267,6 +268,7 @@ func (s *Server) observePoolAliasRetirementJobs(ctx context.Context, jobs []stor
 		if parent == nil {
 			parent = ctx
 		}
+		parent = netproxy.WithoutManualEgress(parent)
 		runtime.mu.Unlock()
 		items := make([]store.PoolAliasRetirementItemInput, len(job.Items))
 		for index, item := range job.Items {

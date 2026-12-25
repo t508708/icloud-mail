@@ -339,7 +339,7 @@ func (s *Service) startNativeLoginWithID(ctx context.Context, accountID, adminID
 			ch              *nativeChallenge
 			deferredRiskErr error
 		)
-		finish, err := s.guardEgress(ctx, account)
+		ctx, finish, err := s.guardEgress(ctx, account)
 		if err != nil {
 			return err
 		}
@@ -894,7 +894,7 @@ func (s *Service) requestNativeCode(ctx context.Context, accountID, adminID int6
 			if repairBridge == nil {
 				return ErrICloudMailBridgeRequired
 			}
-			finish, err := s.guardEgress(ctx, ch.account)
+			ctx, finish, err := s.guardEgress(ctx, ch.account)
 			if err != nil {
 				return err
 			}
@@ -927,7 +927,7 @@ func (s *Service) requestNativeCode(ctx context.Context, accountID, adminID int6
 		if now.Before(ch.requestAfter) {
 			return &applenative.RetryError{Kind: applenative.ErrCodeCooldown, After: ch.requestAfter.Sub(now)}
 		}
-		finish, err := s.guardEgress(ctx, ch.account)
+		ctx, finish, err := s.guardEgress(ctx, ch.account)
 		if err != nil {
 			return err
 		}
@@ -1044,7 +1044,7 @@ func (s *Service) verifyNativeCode(ctx context.Context, accountID, adminID int64
 		if err := ch.validateMethod(method, phoneID); err != nil {
 			return err
 		}
-		finish, err := s.guardEgress(opCtx, ch.account)
+		ctx, finish, err := s.guardEgress(ctx, ch.account)
 		if err != nil {
 			return err
 		}

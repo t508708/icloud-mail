@@ -6,11 +6,11 @@
 
 **Self-hosted multi-account Apple Hide My Email manager, auto OTP receiver, and Family Sharing platform**
 
-[简体中文](README.md) · English · **v0.3.0-rc.9**
+[简体中文](README.md) · English · **v0.3.0-rc.10**
 
 [Quick Start](#quick-start) · [Virtual Device Sidecar](#optional-virtual-device-sidecar) · [API Examples](#quick-api-examples) · [Docs](#documentation) · [Changelog](CHANGELOG.md)
 
-[![Releases](https://img.shields.io/badge/Release-v0.3.0--rc.9-0ea5e9?style=flat-square)](https://github.com/t508708/icloud-mail/releases)
+[![Releases](https://img.shields.io/badge/Release-v0.3.0--rc.10-0ea5e9?style=flat-square)](https://github.com/t508708/icloud-mail/releases)
 [![QQ Group](https://img.shields.io/badge/QQ%20Group-1105888476-2563eb?style=flat-square)](https://qm.qq.com/q/6KWBNKKDEk)
 [![Telegram](https://img.shields.io/badge/Telegram-Community-0284c7?style=flat-square)](https://t.me/+gvFwlbwqkCo2YWI1)
 

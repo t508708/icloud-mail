@@ -14,6 +14,28 @@ import (
 	"icloud-api/internal/domain"
 )
 
+func TestClearUnsupportedDeviceRiskStatesOnly(t *testing.T) {
+	now := time.Now().UTC()
+	s := newStubStore(&stubConn{execFn: func(q string, args []driver.NamedValue) (driver.Result, error) {
+		_, predicate, ok := strings.Cut(q, "WHERE")
+		if !ok || strings.TrimSpace(predicate) != "state = $3" || !strings.Contains(q, "UPDATE account_risk_states") ||
+			len(args) != 3 || args[0].Value != "healthy" || args[1].Value != now || args[2].Value != "frozen_unsupported_device" {
+			t.Fatalf("expected only unsupported device rows to change: %s %v", q, args)
+		}
+		var affected int64
+		for _, state := range []string{"frozen_locked", "frozen_unsupported_device", "frozen_restricted"} {
+			if state == args[2].Value {
+				affected++
+			}
+		}
+		return driver.RowsAffected(affected), nil
+	}}, now)
+	defer s.db.Close()
+	if n, err := s.ClearUnsupportedDeviceRiskStates(context.Background()); err != nil || n != 1 {
+		t.Fatalf("updated=%d err=%v", n, err)
+	}
+}
+
 func TestSchemaRevisionAppendsAccountRiskStates(t *testing.T) {
 	if got := ExpectedUnifiedSchemaRevision(); got != 40 {
 		t.Fatalf("expected 40 schema revisions, got %d", got)
