@@ -674,7 +674,8 @@ def build_worker_env(
     proxy_url: str | None = None,
     *,
     block_non_loopback: bool = False,
-    allow_5223: bool = False,
+    tunnel_5223_port: int = 0,
+    tunnel_5223_v6_port: int = 0,
 ) -> dict[str, str]:
     """Build a strict allowlist environment for worker subprocesses (never leaks SIDECAR_TOKEN or sensitive NAC secrets)."""
     env = {
@@ -702,8 +703,12 @@ def build_worker_env(
     parse_proxy_url(proxy_url)
     if with_fence:
         env["LD_PRELOAD"] = FENCE_PATH
-        if allow_5223:
-            env["SIDECAR_FENCE_ALLOW_5223"] = "1"
+        v4_tunnel = int(tunnel_5223_port or 0)
+        v6_tunnel = int(tunnel_5223_v6_port or 0)
+        if 1 <= v4_tunnel <= 65535:
+            env["SIDECAR_FENCE_TUNNEL_5223_PORT"] = str(v4_tunnel)
+        if 1 <= v6_tunnel <= 65535:
+            env["SIDECAR_FENCE_TUNNEL_5223_V6_PORT"] = str(v6_tunnel)
         if block_non_loopback or os.environ.get("SIDECAR_FENCE_BLOCK_NON_LOOPBACK", "").strip() == "1":
             env["SIDECAR_FENCE_BLOCK_NON_LOOPBACK"] = "1"
             allowed_proxy_addresses = _proxy_target_addresses(proxy_url)
@@ -1485,6 +1490,8 @@ class SidecarManager:
                         bridge_lease = self._bridge_pool.acquire(
                             raw_proxy,
                             upstream_proxy_url=raw_upstream or None,
+                            allow_5223=True,
+                            force_bridge=True,
                         )
                     except StoreBusyError as exc:
                         raise PoolBusyError(str(exc)) from exc
@@ -1498,6 +1505,17 @@ class SidecarManager:
                         or (bridge_lease is not None and bridge_lease.bridged)
                     )
                 )
+                tunnel_5223_port = 0
+                tunnel_5223_v6_port = 0
+                if fence_provision and bridge_lease is not None:
+                    raw_t4 = getattr(bridge_lease, "tunnel_port", 0)
+                    raw_t6 = getattr(bridge_lease, "tunnel_v6_port", 0)
+                    tunnel_5223_port = int(raw_t4) if isinstance(raw_t4, int) and not isinstance(raw_t4, bool) and 1 <= raw_t4 <= 65535 else 0
+                    tunnel_5223_v6_port = int(raw_t6) if isinstance(raw_t6, int) and not isinstance(raw_t6, bool) and 1 <= raw_t6 <= 65535 else 0
+                    if tunnel_5223_port == 0 and _is_loopback_proxy_url(effective_proxy):
+                        parsed_eff = parse_proxy_url(effective_proxy)
+                        if parsed_eff is not None and 1 <= parsed_eff[2] <= 65535:
+                            tunnel_5223_port = parsed_eff[2]
 
                 payload = {
                     "identifier_b64": body["identifier_b64"],
@@ -1534,12 +1552,43 @@ class SidecarManager:
                         with_fence=fence_provision,
                         proxy_url=effective_proxy,
                         block_non_loopback=fence_provision,
-                        allow_5223=fence_provision,
+                        tunnel_5223_port=tunnel_5223_port,
+                        tunnel_5223_v6_port=tunnel_5223_v6_port,
                     ),
                     timeout=run_timeout,
                 )
                 if proc.returncode != 0:
-                    err_tail = " ".join((proc.stderr or "").strip().split())[:160]
+                    err_tail = " ".join((proc.stderr or "").strip().split())
+                    if not err_tail and (proc.stdout or "").strip():
+                        last_line = (proc.stdout or "").strip().splitlines()[-1]
+                        try:
+                            parsed_err = json.loads(last_line)
+                        except Exception:
+                            parsed_err = None
+                        if isinstance(parsed_err, dict):
+                            raw_err = parsed_err.get("error")
+                            if isinstance(raw_err, str) and raw_err.strip():
+                                err_tail = " ".join(raw_err.strip().split())
+                            else:
+                                err_tail = "non-zero exit without structured error"
+                        else:
+                            err_tail = " ".join(last_line.split())
+                    if err_tail:
+                        lower_err = err_tail.lower()
+                        if any(
+                            tok in lower_err
+                            for tok in (
+                                "private_key",
+                                "certificate_pem",
+                                "push_token",
+                                "-----begin",
+                                "mmeauthtoken",
+                                "authorization:",
+                            )
+                        ):
+                            err_tail = "non-zero exit with redacted output"
+                        else:
+                            err_tail = re.sub(r"://[^/@\s]+@", "://<redacted>@", err_tail)[:160]
                     raise RuntimeError(f"APS provisioning worker exited {proc.returncode}: {err_tail}")
                 line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
                 if not line:

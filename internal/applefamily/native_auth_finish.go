@@ -18,10 +18,19 @@ import (
 )
 
 func shouldRetryNativeDelegateTermsViaWeb(err error) bool {
-	return errors.Is(err, applenative.ErrDelegateRejected) &&
-		!isUnsupportedDeviceDelegateError(err) &&
-		!applenative.IsInvalidMacIdentityDelegateError(err) &&
-		!applenative.IsNACRefreshFailedDelegateError(err)
+	if !errors.Is(err, applenative.ErrDelegateRejected) ||
+		isUnsupportedDeviceDelegateError(err) ||
+		applenative.IsNACRefreshFailedDelegateError(err) {
+		return false
+	}
+	_, nacReason, _ := applenative.DelegateNACDiagnostics(err)
+	if applenative.IsOABSConfigNACReason(nacReason) {
+		return false
+	}
+	if applenative.IsInvalidMacIdentityDelegateError(err) {
+		return applenative.IsUnprovenInvalidMacIdentityDelegateError(err)
+	}
+	return true
 }
 
 func sameNativeRootCheckpoint(a, b domain.NativeSessionSecrets) bool {
@@ -149,6 +158,9 @@ func (s *Service) checkpointVerifiedNativeRoot(ctx context.Context, ch *nativeCh
 }
 
 func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (NativeAuthResult, error) {
+	if existingRegion, _ := ctx.Value(nativeRegionContextKey{}).(string); strings.TrimSpace(existingRegion) == "" && strings.TrimSpace(ch.region) != "" {
+		ctx = context.WithValue(ctx, nativeRegionContextKey{}, strings.TrimSpace(ch.region))
+	}
 	riskRegion := s.resolveAccountNativeRegion(ctx, ch.account.ID)
 	abortWithRisk := func(err error) (NativeAuthResult, error) {
 		if err != nil {
@@ -315,38 +327,49 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 	delegate, err := s.loginNativeDelegates(ctx, account, state, ch.transport, headers, ch.client)
 	var bootstrappedMailbox string
 	nativeMailboxNeedsBridge := false
-	if err == nil {
+	didRunWebMailboxBootstrap := false
+	runNativeMailboxBootstrap := func(activeHeaders map[string]string) error {
+		nativeMailboxNeedsBridge = false
 		if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
-			return NativeAuthResult{}, paceErr
+			return paceErr
 		}
-		claimedMail, nativeMailErr := s.bootstrapFirstICloudMailboxNatively(ctx, account, state, ch.transport, headers, &delegate)
+		claimedMail, nativeMailErr := s.bootstrapFirstICloudMailboxNatively(ctx, account, state, ch.transport, activeHeaders, &delegate)
 		if nativeMailErr == nil {
 			bootstrappedMailbox = claimedMail
-		} else if errors.Is(nativeMailErr, applenative.ErrNativeSetupBridgeRequired) {
-			nativeMailboxNeedsBridge = true
-		} else {
-			slog.WarnContext(ctx, "apple_native_first_mailbox_native_failed",
-				"account_id", account.ID, "error", nativeMailErr.Error())
-			err = nativeMailErr
+			return nil
 		}
+		if errors.Is(nativeMailErr, applenative.ErrNativeSetupBridgeRequired) {
+			nativeMailboxNeedsBridge = true
+			return nil
+		}
+		slog.WarnContext(ctx, "apple_native_first_mailbox_native_failed",
+			"account_id", account.ID, "error", nativeMailErr.Error())
+		err = nativeMailErr
+		return nil
 	}
-	if ((!isHardwareQualificationUnsupportedError(err) && isUnsupportedDeviceDelegateError(err)) || nativeMailboxNeedsBridge) && s.icloudMailBridge() != nil {
+	runWebMailboxBootstrap := func(activeHeaders map[string]string) error {
+		if didRunWebMailboxBootstrap || s.icloudMailBridge() == nil {
+			return nil
+		}
+		didRunWebMailboxBootstrap = true
 		if len(plainPassword) == 0 && ch.passwordBox != "" && s.cipher != nil {
 			if dec, decErr := s.cipher.DecryptNativeChallengePassword(ch.passwordBinding(), ch.passwordBox); decErr == nil {
 				plainPassword = dec
 			}
 		}
 		if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
-			return NativeAuthResult{}, paceErr
+			return paceErr
 		}
 		bootDelegate, claimedMail, bootErr := s.bootstrapFirstICloudMailboxForNativeLogin(
-			ctx, ch.adminID, account, state, ch.transport, headers, ch.client, plainPassword,
+			ctx, ch.adminID, account, state, ch.transport, activeHeaders, ch.client, plainPassword,
 		)
 		if bootErr == nil {
 			delegate = bootDelegate
 			bootstrappedMailbox = claimedMail
+			nativeMailboxNeedsBridge = false
 			err = nil
-		} else if stopDelegateActivation(bootErr) {
+		} else if stopDelegateActivation(bootErr) || isHardwareQualificationUnsupportedError(bootErr) ||
+			(applenative.IsInvalidMacIdentityDelegateError(bootErr) && !applenative.IsUnprovenInvalidMacIdentityDelegateError(bootErr)) {
 			err = bootErr
 		} else {
 			var appleOp, appleServiceCode string
@@ -363,6 +386,17 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 				"apple_op", appleOp,
 				"apple_status", appleStatus,
 				"apple_service_code", appleServiceCode)
+		}
+		return nil
+	}
+	if err == nil {
+		if paceErr := runNativeMailboxBootstrap(headers); paceErr != nil {
+			return NativeAuthResult{}, paceErr
+		}
+	}
+	if (!isHardwareQualificationUnsupportedError(err) && isUnsupportedDeviceDelegateError(err)) || nativeMailboxNeedsBridge {
+		if paceErr := runWebMailboxBootstrap(headers); paceErr != nil {
+			return NativeAuthResult{}, paceErr
 		}
 	}
 	if shouldRetryNativeDelegateTermsViaWeb(err) {
@@ -381,10 +415,18 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 					delegate, retryErr = s.loginNativeDelegates(ctx, account, state, ch.transport, freshHeaders, ch.client)
 					if retryErr == nil {
 						err = nil
+						if paceErr := runNativeMailboxBootstrap(freshHeaders); paceErr != nil {
+							return NativeAuthResult{}, paceErr
+						}
 					} else if stopDelegateActivation(retryErr) {
 						err = retryErr
 					} else {
 						err = applenative.PreferDelegateError(err, retryErr)
+					}
+					if (!isHardwareQualificationUnsupportedError(err) && isUnsupportedDeviceDelegateError(err)) || nativeMailboxNeedsBridge {
+						if paceErr := runWebMailboxBootstrap(freshHeaders); paceErr != nil {
+							return NativeAuthResult{}, paceErr
+						}
 					}
 				} else if stopDelegateActivation(hErr) {
 					err = hErr

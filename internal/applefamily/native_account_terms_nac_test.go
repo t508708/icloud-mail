@@ -150,6 +150,7 @@ func TestMaskUUIDForLog(t *testing.T) {
 }
 
 func TestNativeDelegateWebTermsRetryEligibility(t *testing.T) {
+	missing, attached := false, true
 	for _, tc := range []struct {
 		err  error
 		want bool
@@ -159,13 +160,17 @@ func TestNativeDelegateWebTermsRetryEligibility(t *testing.T) {
 		{&applenative.DelegateError{Code: "DELEGATE_STATUS_3005"}, false},
 		{&applenative.DelegateError{Code: "DELEGATE_HTTP_409_STATUS_3005"}, false},
 		{&applenative.DelegateError{Code: "DELEGATE_HTTP_403", Detail: "reason=invalid_mac_identity"}, false},
+		{&applenative.DelegateError{Code: "DELEGATE_HTTP_400_REASON_3005", HasNAC: &attached, NACSource: "oabs_export"}, false},
+		{&applenative.DelegateError{Code: "DELEGATE_HTTP_400_REASON_3005", HasNAC: &missing, NACReason: applenative.NACReasonOABSAccountMismatch}, false},
+		{&applenative.DelegateError{Code: "DELEGATE_HTTP_400_REASON_3005", HasNAC: &missing, NACReason: applenative.NACReasonOABSSharedDisabled}, false},
+		{&applenative.DelegateError{Code: "DELEGATE_HTTP_400_REASON_3005", HasNAC: &missing, NACReason: "nac_hardware_enc_unavailable"}, true},
 		{&applenative.DelegateError{Code: "DELEGATE_HTTP_409_ICLOUD_UNSUPPORTED_DEVICE"}, false},
 		{&applenative.DelegateError{Code: applenative.DelegateCodeNACRefreshFailed}, false},
 		{&applenative.DelegateError{Code: "DELEGATE_HTTP_403"}, true},
 		{&applenative.DelegateError{Code: "DELEGATE_STATUS_3001"}, true},
 	} {
 		if got := shouldRetryNativeDelegateTermsViaWeb(tc.err); got != tc.want {
-			t.Errorf("retry(%v)=%v want %v", tc.err, got, tc.want)
+			t.Errorf("retry(%+v)=%v want %v", tc.err, got, tc.want)
 		}
 	}
 }

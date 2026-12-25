@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 import pathlib
@@ -234,31 +235,34 @@ class ShutdownTest(unittest.TestCase):
 class ProvisionTest(unittest.TestCase):
     def test_provision_fence_follows_effective_proxy_route(self):
         cases = (
-            ("", "", False, False, False),
-            ("http://127.0.0.1:8080", "http://127.0.0.1:8080", False, False, True),
-            ("http://203.0.113.8:8080", "http://203.0.113.8:8080", True, False, True),
-            ("socks5h://203.0.113.8:1080", "http://127.0.0.1:18080", False, True, True),
-            ("http://203.0.113.8:8080", "http://203.0.113.8:8080", False, False, False),
+            ("", "", False, False, 0, 0, False),
+            ("http://127.0.0.1:8080", "http://127.0.0.1:18080", False, True, 18080, 18081, True),
+            ("http://203.0.113.8:8080", "http://127.0.0.1:18082", True, True, 18082, 18083, True),
+            ("socks5h://203.0.113.8:1080", "http://127.0.0.1:18084", False, True, 18084, 0, True),
+            ("http://203.0.113.8:8080", "http://127.0.0.1:18086", False, True, 18086, 18087, True),
         )
         reply = dict(ok=True, device_id="d", certificate_pem="c", private_key_pem="k", push_token_hex="00")
-        for raw, effective, required, bridged, fenced in cases:
+        for raw, effective, required, bridged, t4, t6, fenced in cases:
             with self.subTest(proxy=raw, require_proxy=required, bridged=bridged), \
                     tempfile.TemporaryDirectory() as tmp:
                 mgr = make_manager(tmp, None)
-                lease = mock.Mock(proxy_url=effective, bridged=bridged)
+                lease = mock.Mock(proxy_url=effective, bridged=bridged, tunnel_port=t4, tunnel_v6_port=t6)
                 body = dict(DEVICE_BODY, proxy_url=raw, upstream_proxy_url="", require_proxy=required)
                 proc = subprocess.CompletedProcess([], 0, stdout=json.dumps(reply), stderr="")
                 try:
                     with mock.patch.object(server, "EGRESS_PROXY", ""), \
                             mock.patch.object(server, "UPSTREAM_PROXY", ""), \
-                            mock.patch.object(mgr._bridge_pool, "acquire", return_value=lease), \
+                            mock.patch.object(mgr._bridge_pool, "acquire", return_value=lease) as acq, \
                             mock.patch.object(server.subprocess, "run", return_value=proc) as run:
                         mgr.provision_aps("a" * 16, body)
                     env = run.call_args.kwargs["env"]
                     self.assertEqual("LD_PRELOAD" in env, fenced)
                     self.assertEqual("SIDECAR_FENCE_BLOCK_NON_LOOPBACK" in env, fenced)
-                    self.assertEqual("SIDECAR_FENCE_ALLOW_5223" in env, fenced)
+                    self.assertNotIn("SIDECAR_FENCE_ALLOW_5223", env)
+                    self.assertEqual(env.get("SIDECAR_FENCE_TUNNEL_5223_PORT"), str(t4) if fenced and t4 else None)
+                    self.assertEqual(env.get("SIDECAR_FENCE_TUNNEL_5223_V6_PORT"), str(t6) if fenced and t6 else None)
                     if raw:
+                        acq.assert_called_once_with(raw, upstream_proxy_url=None, allow_5223=True, force_bridge=True)
                         lease.release.assert_called_once_with()
                 finally:
                     mgr.close_all()
@@ -276,6 +280,53 @@ class ProvisionTest(unittest.TestCase):
             self.assertTrue(msg.startswith("APS provisioning worker exited 3: line1 xxx"))
             self.assertNotIn("\n", msg)
             self.assertEqual(len(msg.split(": ", 1)[1]), 160)
+
+    def test_nonzero_exit_falls_back_to_stdout_json_error_redacted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = make_manager(tmp, None)
+            self.addCleanup(mgr.close_all)
+            stdout = json.dumps({
+                "ok": False,
+                "error": "RuntimeError: proxy http://user:secretpass@127.0.0.1:7890 failed\nline2",
+            }) + "\n"
+            proc = subprocess.CompletedProcess([], 1, stdout=stdout, stderr="")
+            with mock.patch.object(server.subprocess, "run", return_value=proc):
+                with self.assertRaises(RuntimeError) as cm:
+                    mgr.provision_aps("a" * 16, dict(DEVICE_BODY))
+            msg = str(cm.exception)
+            self.assertIn("RuntimeError: proxy http://<redacted>@127.0.0.1:7890 failed line2", msg)
+            self.assertNotIn("secretpass", msg)
+            self.assertNotIn("\n", msg)
+
+    def test_nonzero_exit_never_echoes_secret_json_without_error_field(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = make_manager(tmp, None)
+            self.addCleanup(mgr.close_all)
+            secret_json = json.dumps({
+                "ok": True,
+                "private_key_pem": "-----BEGIN RSA PRIVATE KEY-----\nSUPERSECRETKEY\n-----END RSA PRIVATE KEY-----",
+                "certificate_pem": "-----BEGIN CERTIFICATE-----\nCERTDATA\n-----END CERTIFICATE-----",
+                "push_token_hex": "deadbeef" * 8,
+            }) + "\n"
+            secret_json_with_err = json.dumps({
+                "ok": False,
+                "error": "failed after key -----BEGIN RSA PRIVATE KEY----- SUPERSECRETKEY",
+            }) + "\n"
+            for raw_stdout, raw_stderr in (
+                (secret_json, ""),
+                ("-----BEGIN RSA PRIVATE KEY----- SUPERSECRETKEY\n", ""),
+                (secret_json_with_err, ""),
+                ("", "traceback: private_key=SUPERSECRETKEY push_token=deadbeef\n"),
+            ):
+                proc = subprocess.CompletedProcess([], 1, stdout=raw_stdout, stderr=raw_stderr)
+                with mock.patch.object(server.subprocess, "run", return_value=proc):
+                    with self.assertRaises(RuntimeError) as cm:
+                        mgr.provision_aps("a" * 16, dict(DEVICE_BODY))
+                msg = str(cm.exception)
+                self.assertNotIn("SUPERSECRETKEY", msg)
+                self.assertNotIn("CERTDATA", msg)
+                self.assertNotIn("deadbeef", msg)
+                self.assertNotIn("BEGIN", msg)
 
 
 class KeepAliveTest(unittest.TestCase):
@@ -390,12 +441,19 @@ class BridgeOSBuildNumTest(unittest.TestCase):
 
 
 class FenceProxyAllowlistTest(unittest.TestCase):
-    def test_5223_permission_requires_explicit_fence_opt_in(self):
-        with mock.patch.dict(os.environ, {"SIDECAR_FENCE_ALLOW_5223": "1"}):
-            for fenced, allowed in ((False, False), (False, True), (True, False), (True, True)):
-                with self.subTest(fenced=fenced, allowed=allowed):
-                    env = server.build_worker_env(fenced, proxy_url="", allow_5223=allowed)
-                    self.assertEqual("SIDECAR_FENCE_ALLOW_5223" in env, fenced and allowed)
+    def test_5223_tunnel_env_requires_explicit_fence_and_valid_ports(self):
+        with mock.patch.dict(os.environ, {"SIDECAR_FENCE_TUNNEL_5223_PORT": "9999", "SIDECAR_FENCE_ALLOW_5223": "1"}):
+            for fenced, t4, t6 in ((False, 0, 0), (False, 18080, 18081), (True, 0, 0), (True, 18080, 0), (True, 18080, 18081)):
+                with self.subTest(fenced=fenced, t4=t4, t6=t6):
+                    env = server.build_worker_env(
+                        fenced,
+                        proxy_url="",
+                        tunnel_5223_port=t4,
+                        tunnel_5223_v6_port=t6,
+                    )
+                    self.assertNotIn("SIDECAR_FENCE_ALLOW_5223", env)
+                    self.assertEqual(env.get("SIDECAR_FENCE_TUNNEL_5223_PORT"), str(t4) if fenced and t4 else None)
+                    self.assertEqual(env.get("SIDECAR_FENCE_TUNNEL_5223_V6_PORT"), str(t6) if fenced and t6 else None)
 
     def test_fenced_worker_allows_resolved_proxy_target(self):
         with mock.patch.object(
@@ -427,6 +485,74 @@ class SocksBridgeAndChainTest(unittest.TestCase):
         self.assertEqual(lease_http.proxy_url, "http://u:secret@127.0.0.1:8080")
         lease_http.release()
 
+    def test_apns_5223_bridge_isolation_and_target_allowlist(self):
+        seen_targets: list[str] = []
+
+        class UpstreamEchoProxy(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                raw = b""
+                while b"\r\n\r\n" not in raw:
+                    c = self.request.recv(4096)
+                    if not c:
+                        return
+                    raw += c
+                line = raw.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+                parts = line.split(" ")
+                target = parts[1] if len(parts) >= 2 else ""
+                seen_targets.append(target)
+                self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                data = self.request.recv(1024)
+                if data:
+                    self.request.sendall(b"UPSTREAM:" + target.encode("ascii") + b":" + data)
+
+        upstream = store_http._SocksBridgeTCPServer(("127.0.0.1", 0), UpstreamEchoProxy)
+        t = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (upstream.shutdown(), upstream.server_close()))
+        upstream_url = f"http://u:p@127.0.0.1:{upstream.server_address[1]}"
+
+        pool = store_http.SocksBridgePool(max_bridges=8, idle_ttl_sec=0)
+        self.addCleanup(pool.close_all)
+        # Default bridge (allow_5223=False) and APNs bridge (allow_5223=True) use distinct pool keys.
+        lease_default = pool.acquire(upstream_url, force_bridge=True, allow_5223=False)
+        lease_apns = pool.acquire(upstream_url, force_bridge=True, allow_5223=True)
+        self.addCleanup(lease_default.release)
+        self.addCleanup(lease_apns.release)
+        self.assertTrue(lease_default.bridged)
+        self.assertTrue(lease_apns.bridged)
+        self.assertNotEqual(lease_default.tunnel_port, lease_apns.tunnel_port)
+
+        def raw_connect_status(port: int, target: str, payload: bytes = b"") -> tuple[str, bytes]:
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
+                s.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("ascii"))
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    c = s.recv(1)
+                    if not c:
+                        break
+                    head += c
+                status_line = head.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+                body = b""
+                if " 200 " in status_line and payload:
+                    s.sendall(payload)
+                    body = s.recv(1024)
+                return status_line, body
+
+        # Default bridge MUST reject Apple 5223.
+        st, _ = raw_connect_status(lease_default.tunnel_port, "17.57.144.23:5223")
+        self.assertIn("403", st)
+        # APNs bridge MUST reject non-Apple 5223.
+        st, _ = raw_connect_status(lease_apns.tunnel_port, "192.0.2.1:5223")
+        self.assertIn("403", st)
+        # APNs bridge MUST allow Apple IPv4 & IPv6 5223 and format IPv6 authority with brackets upstream.
+        st, body = raw_connect_status(lease_apns.tunnel_port, "17.57.144.23:5223", b"hello-v4")
+        self.assertIn("200", st)
+        self.assertEqual(body, b"UPSTREAM:17.57.144.23:5223:hello-v4")
+        st, body = raw_connect_status(lease_apns.tunnel_port, "[2620:149:a44:200::1]:5223", b"hello-v6")
+        self.assertIn("200", st)
+        self.assertEqual(body, b"UPSTREAM:[2620:149:a44:200::1]:5223:hello-v6")
+        self.assertEqual(seen_targets, ["17.57.144.23:5223", "[2620:149:a44:200::1]:5223"])
+
         lease_chain = pool.acquire(
             "socks5h://exituser:exitsecret@127.0.0.1:1080",
             upstream_proxy_url="http://upuser:upsecret@127.0.0.1:8081",
@@ -437,6 +563,136 @@ class SocksBridgeAndChainTest(unittest.TestCase):
         self.assertNotIn("exitsecret", lease_chain._key)
         self.assertNotIn("upsecret", lease_chain._key)
         lease_chain.release()
+
+    def test_apns_bridge_v6_thread_start_failure_cleans_up_v4_server(self):
+        created_v4: list[store_http._SocksBridgeTCPServer] = []
+        created_v6: list[store_http._SocksBridgeIPv6TCPServer] = []
+        orig_v4_init = store_http._SocksBridgeTCPServer.__init__
+        orig_v6_init = store_http._SocksBridgeIPv6TCPServer.__init__
+        orig_thread_start = threading.Thread.start
+
+        def track_v4(self_srv, *args, **kwargs):
+            orig_v4_init(self_srv, *args, **kwargs)
+            created_v4.append(self_srv)
+
+        def track_v6(self_srv, *args, **kwargs):
+            orig_v6_init(self_srv, *args, **kwargs)
+            created_v6.append(self_srv)
+
+        def fail_v6_start(thread_self):
+            if thread_self.name == "socks-http-bridge-v6":
+                raise RuntimeError("can't start new thread")
+            return orig_thread_start(thread_self)
+
+        with mock.patch.object(store_http._SocksBridgeTCPServer, "__init__", track_v4), \
+            mock.patch.object(store_http._SocksBridgeIPv6TCPServer, "__init__", track_v6), \
+            mock.patch.object(threading.Thread, "start", fail_v6_start):
+            with self.assertRaises(RuntimeError):
+                store_http._start_proxy_http_bridge_pair(
+                    [("http", "127.0.0.1", 8080, "", "")],
+                    allow_5223=True,
+                )
+
+        self.assertEqual(len(created_v4), 1)
+        self.assertEqual(created_v4[0].socket.fileno(), -1)
+        if created_v6:
+            self.assertEqual(created_v6[0].socket.fileno(), -1)
+
+    def test_nonblocking_apns_5223_does_not_block_caller_during_slow_upstream_dial(self):
+        gcc = shutil.which("gcc")
+        if not gcc:
+            self.skipTest("gcc not available")
+        delay_sec = 1.2
+
+        class SlowUpstreamProxy(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                raw = b""
+                while b"\r\n\r\n" not in raw:
+                    c = self.request.recv(4096)
+                    if not c:
+                        return
+                    raw += c
+                line = raw.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+                target = line.split(" ")[1] if len(line.split(" ")) >= 2 else ""
+                time.sleep(delay_sec)
+                if target == "17.57.144.99:5223":
+                    self.request.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                    return
+                self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                data = self.request.recv(4096)
+                if data:
+                    self.request.sendall(b"SLOW-OK:" + data)
+
+        class _SlowProxyServer(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        slow_srv = _SlowProxyServer(("127.0.0.1", 0), SlowUpstreamProxy)
+        slow_thread = threading.Thread(target=slow_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        slow_thread.start()
+        self.addCleanup(slow_srv.server_close)
+        self.addCleanup(slow_srv.shutdown)
+
+        pool = store_http.SocksBridgePool(max_bridges=8, idle_ttl_sec=0)
+        self.addCleanup(pool.close_all)
+        lease = pool.acquire(
+            f"http://127.0.0.1:{slow_srv.server_address[1]}",
+            allow_5223=True,
+            force_bridge=True,
+        )
+        self.assertIsNotNone(lease)
+        self.addCleanup(lease.release)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fence_so = pathlib.Path(tmp) / "libfence.so"
+            subprocess.run(
+                [gcc, "-shared", "-fPIC", "-O2", str(pathlib.Path(__file__).resolve().parent / "fence.c"), "-o", str(fence_so), "-ldl"],
+                check=True,
+            )
+            env = dict(os.environ)
+            env["LD_PRELOAD"] = str(fence_so)
+            env["SIDECAR_FENCE_BLOCK_NON_LOOPBACK"] = "1"
+            env["SIDECAR_FENCE_TUNNEL_5223_PORT"] = str(lease.tunnel_port)
+            if lease.tunnel_v6_port:
+                env["SIDECAR_FENCE_TUNNEL_5223_V6_PORT"] = str(lease.tunnel_v6_port)
+
+            probe = textwrap.dedent(
+                """
+                import select, socket, time, sys
+                # 1) Slow upstream success: non-blocking connect() must return quickly (<0.5s), then stream works.
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setblocking(False)
+                t0 = time.monotonic()
+                err = s.connect_ex(("17.57.144.23", 5223))
+                elapsed = time.monotonic() - t0
+                assert err == 0, f"expected 0, got {err}"
+                assert elapsed < 0.5, f"non-blocking connect blocked for {elapsed:.2f}s"
+                assert not s.getblocking(), "non-blocking flag lost"
+                s.sendall(b"ping-nb")
+                r, _, _ = select.select([s], [], [], 5.0)
+                assert r, "timed out waiting for slow upstream echo"
+                reply = s.recv(1024)
+                assert reply == b"SLOW-OK:ping-nb", f"unexpected reply {reply!r}"
+                s.close()
+
+                # 2) Slow upstream rejection: non-blocking connect() returns fast, then cleanly EOFs without leaking 502 HTML.
+                s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s2.setblocking(False)
+                t1 = time.monotonic()
+                err2 = s2.connect_ex(("17.57.144.99", 5223))
+                elapsed2 = time.monotonic() - t1
+                assert err2 == 0 and elapsed2 < 0.5, f"err2={err2} elapsed2={elapsed2}"
+                r2, _, _ = select.select([s2], [], [], 5.0)
+                assert r2, "timed out waiting for upstream close"
+                tail = s2.recv(1024)
+                assert tail == b"", f"expected clean EOF on upstream reject, got {tail!r}"
+                s2.close()
+                print("OK")
+                """
+            )
+            res = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout} stderr={res.stderr}")
+            self.assertEqual(res.stdout.strip(), "OK")
 
     def test_two_hop_chain_bridge_end_to_end(self):
         events: list[str] = []
@@ -804,23 +1060,185 @@ class FenceNonLoopbackTest(unittest.TestCase):
                 "13",
             )
 
-            for value in ("1", "true", "TRUE", "yes", "Yes", "0", "false", "2", ""):
-                env["SIDECAR_FENCE_ALLOW_5223"] = value
-                # The loopback port may be closed; EACCES identifies fence denial.
-                port_probe = probe[:probe.index("print(json.dumps")] + textwrap.dedent("""
-                    print(json.dumps({
-                        "loop_5223": try_conn("127.0.0.1", 5223),
-                        "pub_443": try_conn("192.0.2.1", 443),
-                        "pub_5223": try_conn("192.0.2.1", 5223),
-                    }))
-                """)
-                result = json.loads(subprocess.check_output([sys.executable, "-c", port_probe], env=env, text=True))
-                if value.lower() in ("1", "true", "yes"):
-                    self.assertNotEqual(result["loop_5223"], 13)
-                else:
-                    self.assertEqual(result["loop_5223"], 13)
-                self.assertEqual(result["pub_443"], 13)
-                self.assertEqual(result["pub_5223"], 13)
+            # Without tunnel port configured, ALL port 5223 (including Apple APNs) is strictly blocked.
+            no_tunnel_probe = probe[:probe.index("print(json.dumps")] + textwrap.dedent("""
+                def try_nb(family, host, port):
+                    s = socket.socket(family, socket.SOCK_STREAM)
+                    s.setblocking(False)
+                    try:
+                        return s.connect_ex((host, port))
+                    except OSError as e:
+                        return e.errno
+                    finally:
+                        s.close()
+                def try_udp(host, port):
+                    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    try:
+                        s.sendto(b"x", (host, port))
+                        return 0
+                    except OSError as e:
+                        return e.errno
+                    finally:
+                        s.close()
+                print(json.dumps({
+                    "loop_5223": try_conn("127.0.0.1", 5223),
+                    "pub_443": try_conn("192.0.2.1", 443),
+                    "pub_5223": try_conn("192.0.2.1", 5223),
+                    "apple_v4_5223": try_nb(socket.AF_INET, "17.57.144.23", 5223),
+                    "apple_v4mapped_5223": try_nb(socket.AF_INET6, "::ffff:17.57.144.23", 5223),
+                    "apple_v6_5223": try_nb(socket.AF_INET6, "2620:149:a44:100::1", 5223),
+                    "apple_v4_443": try_nb(socket.AF_INET, "17.57.144.23", 443),
+                    "apple_udp_5223": try_udp("17.57.144.23", 5223),
+                }))
+            """)
+            env.pop("SIDECAR_FENCE_TUNNEL_5223_PORT", None)
+            env.pop("SIDECAR_FENCE_TUNNEL_5223_V6_PORT", None)
+            blocked_res = json.loads(subprocess.check_output([sys.executable, "-c", no_tunnel_probe], env=env, text=True))
+            for k, v in blocked_res.items():
+                self.assertEqual(v, 13, f"expected EACCES without tunnel for {k}, got {v}")
+
+            # With loopback HTTP CONNECT tunnel configured, Apple APNs TCP 5223 MUST tunnel through
+            # loopback proxy (zero direct public egress) while preserving exact stream framing,
+            # non-blocking flags, and fail-closed rejection on proxy error or non-Apple targets.
+            seen_connects: list[str] = []
+            reject_mode = {"reject": False}
+
+            class MockConnectProxy(socketserver.BaseRequestHandler):
+                def handle(self) -> None:
+                    head = b""
+                    while b"\r\n\r\n" not in head:
+                        c = self.request.recv(4096)
+                        if not c:
+                            return
+                        head += c
+                    req_line = head.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+                    parts = req_line.split(" ")
+                    target = parts[1] if len(parts) >= 2 else ""
+                    seen_connects.append(target)
+                    if reject_mode["reject"]:
+                        self.request.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                        return
+                    # Immediately follow 200 headers with an early server byte to prove fence.c
+                    # never over-reads past \r\n\r\n into TLS/application framing.
+                    self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\nPRE:" + target.encode("ascii") + b"|")
+                    payload = self.request.recv(1024)
+                    if payload:
+                        self.request.sendall(b"ECHO:" + payload)
+
+            proxy_v4 = store_http._SocksBridgeTCPServer(("127.0.0.1", 0), MockConnectProxy)
+            t_v4 = threading.Thread(target=proxy_v4.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t_v4.start()
+            self.addCleanup(lambda: (proxy_v4.shutdown(), proxy_v4.server_close()))
+            tunnel_v4_port = proxy_v4.server_address[1]
+
+            proxy_v6 = None
+            tunnel_v6_port = 0
+            try:
+                proxy_v6 = store_http._SocksBridgeIPv6TCPServer(("::1", 0), MockConnectProxy)
+                t_v6 = threading.Thread(target=proxy_v6.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                t_v6.start()
+                self.addCleanup(lambda: (proxy_v6.shutdown(), proxy_v6.server_close()))
+                tunnel_v6_port = proxy_v6.server_address[1]
+            except OSError:
+                proxy_v6 = None
+
+            tunnel_env = dict(env)
+            tunnel_env["SIDECAR_FENCE_TUNNEL_5223_PORT"] = str(tunnel_v4_port)
+            if tunnel_v6_port:
+                tunnel_env["SIDECAR_FENCE_TUNNEL_5223_V6_PORT"] = str(tunnel_v6_port)
+
+            tunnel_probe = textwrap.dedent(f"""
+                import errno, json, select, socket
+
+                def run_stream(family, host, port, nonblocking):
+                    s = socket.socket(family, socket.SOCK_STREAM)
+                    try:
+                        if nonblocking:
+                            s.setblocking(False)
+                            rc = s.connect_ex((host, port))
+                            if rc not in (0, errno.EINPROGRESS):
+                                return {{"errno": rc, "nb_preserved": not s.getblocking()}}
+                            nb_preserved = not s.getblocking()
+                            s.setblocking(True)
+                            s.settimeout(3.0)
+                        else:
+                            s.settimeout(3.0)
+                            s.connect((host, port))
+                            nb_preserved = s.getblocking()
+                        s.sendall(b"PING")
+                        chunks = b""
+                        while b"ECHO:PING" not in chunks:
+                            c = s.recv(1024)
+                            if not c:
+                                break
+                            chunks += c
+                        return {{"errno": 0, "data": chunks.decode("ascii"), "flag_ok": nb_preserved}}
+                    except OSError as e:
+                        return {{"errno": e.errno}}
+                    finally:
+                        s.close()
+
+                def try_err(family, host, port, socktype=socket.SOCK_STREAM):
+                    s = socket.socket(family, socktype)
+                    s.settimeout(1.0)
+                    try:
+                        if socktype == socket.SOCK_DGRAM:
+                            s.sendto(b"x", (host, port))
+                        else:
+                            s.connect((host, port))
+                        return 0
+                    except OSError as e:
+                        return e.errno
+                    finally:
+                        s.close()
+
+                out = {{
+                    "v4_block": run_stream(socket.AF_INET, "17.57.144.23", 5223, False),
+                    "v4_nonblock": run_stream(socket.AF_INET, "17.57.145.35", 5223, True),
+                    "v4mapped": run_stream(socket.AF_INET6, "::ffff:17.57.144.24", 5223, False),
+                    "pub_5223": try_err(socket.AF_INET, "192.0.2.1", 5223),
+                    "loop_5223": try_err(socket.AF_INET, "127.0.0.1", 5223),
+                    "apple_443": try_err(socket.AF_INET, "17.57.144.23", 443),
+                    "apple_udp_5223": try_err(socket.AF_INET, "17.57.144.23", 5223, socket.SOCK_DGRAM),
+                }}
+                if {tunnel_v6_port}:
+                    out["v6_pure"] = run_stream(socket.AF_INET6, "2620:149:a44:200::1", 5223, True)
+                print(json.dumps(out))
+            """)
+            tres = json.loads(subprocess.check_output([sys.executable, "-c", tunnel_probe], env=tunnel_env, text=True))
+            self.assertEqual(tres["v4_block"], {"errno": 0, "data": "PRE:17.57.144.23:5223|ECHO:PING", "flag_ok": True})
+            self.assertEqual(tres["v4_nonblock"], {"errno": 0, "data": "PRE:17.57.145.35:5223|ECHO:PING", "flag_ok": True})
+            self.assertEqual(tres["v4mapped"], {"errno": 0, "data": "PRE:17.57.144.24:5223|ECHO:PING", "flag_ok": True})
+            if tunnel_v6_port:
+                self.assertEqual(tres["v6_pure"], {"errno": 0, "data": "PRE:[2620:149:a44:200::1]:5223|ECHO:PING", "flag_ok": True})
+            self.assertEqual(tres["pub_5223"], 13)
+            self.assertEqual(tres["loop_5223"], 13)
+            self.assertEqual(tres["apple_443"], 13)
+            self.assertEqual(tres["apple_udp_5223"], 13)
+            self.assertIn("17.57.144.23:5223", seen_connects)
+            self.assertIn("17.57.145.35:5223", seen_connects)
+            self.assertIn("17.57.144.24:5223", seen_connects)
+            if tunnel_v6_port:
+                self.assertIn("[2620:149:a44:200::1]:5223", seen_connects)
+
+            # Fail-closed when proxy rejects CONNECT (403 -> ECONNREFUSED, never falls back to direct).
+            reject_mode["reject"] = True
+            reject_probe = textwrap.dedent("""
+                import socket
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(2.0)
+                try:
+                    s.connect(("17.57.144.23", 5223))
+                    print(0)
+                except OSError as e:
+                    print(e.errno)
+                finally:
+                    s.close()
+            """)
+            self.assertEqual(
+                int(subprocess.check_output([sys.executable, "-c", reject_probe], env=tunnel_env, text=True).strip()),
+                errno.ECONNREFUSED,
+            )
 
             env["SIDECAR_FENCE_ALLOW_ADDRS"] = " , \r\n192.0.2.1 \t\r\n, "
             allow_probe = textwrap.dedent("""

@@ -246,6 +246,12 @@ func (s *Service) nativeProviderConfigured() bool {
 	return s.sidecar != nil || s.sidecarPool != nil || len(s.cfg.AnisetteServers) > 0
 }
 
+// NativeProviderConfigured reports whether a usable Apple native auth backend
+// (device-sidecar or configured Anisette header service) is enabled.
+func (s *Service) NativeProviderConfigured() bool {
+	return s != nil && s.nativeProviderConfigured() && (s.headers != nil || s.sidecar != nil)
+}
+
 func nativeSessionHasDeviceCredentials(secrets domain.NativeSessionSecrets) bool {
 	if secrets.GSAAppSession != nil &&
 		strings.TrimSpace(secrets.GSAAppSession.IdentityToken) != "" &&

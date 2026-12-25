@@ -164,7 +164,7 @@ func TestAnisetteClientHeaders_DoesNotHardcodeUTCorEnUS(t *testing.T) {
 }
 
 func TestStoreSession_UnifiedUA_DynamicAttempt_StopOnEmptyOrWAF_AndJitterBackoff(t *testing.T) {
-	t.Run("retry increments attempt and keeps unified Configurator/2.21 UA", func(t *testing.T) {
+	t.Run("retry increments attempt and keeps unified Configurator/2.18 UA", func(t *testing.T) {
 		var mu sync.Mutex
 		var attemptsSeen []string
 		var uasSeen []string
@@ -215,8 +215,8 @@ func TestStoreSession_UnifiedUA_DynamicAttempt_StopOnEmptyOrWAF_AndJitterBackoff
 			t.Fatalf("expected attempts [1 2], got %v", attemptsSeen)
 		}
 		for i, ua := range uasSeen {
-			if !strings.HasPrefix(ua, "Configurator/2.21 ") {
-				t.Fatalf("request %d UA=%q, want Configurator/2.21", i, ua)
+			if !strings.HasPrefix(ua, "Configurator/2.18 ") {
+				t.Fatalf("request %d UA=%q, want Configurator/2.18", i, ua)
 			}
 		}
 		if sigsSeen[0] == "" || sigsSeen[1] == "" || sigsSeen[0] == sigsSeen[1] {
@@ -413,7 +413,7 @@ func TestStorePurchaseAndGiftCard_HeadersSAPAndDynamicAppIDs(t *testing.T) {
 	}
 
 	// 4) Unified UA across speedysub, buyProduct, and giftcard within one Store session.
-	if speedyUA != buyUA || buyUA != giftUA || !strings.HasPrefix(buyUA, "Configurator/2.21 ") {
+	if speedyUA != buyUA || buyUA != giftUA || !strings.HasPrefix(buyUA, "Configurator/2.18 ") {
 		t.Fatalf("Store session UA drifted: speedy=%q buy=%q gift=%q", speedyUA, buyUA, giftUA)
 	}
 }
@@ -532,8 +532,8 @@ func TestStoreBag_UsesUnifiedConfigurator221UA(t *testing.T) {
 	if _, err := LoadStoreSAPBag(context.Background(), httpClient, "001122334455"); err != nil {
 		t.Fatalf("LoadStoreSAPBag failed: %v", err)
 	}
-	if !strings.HasPrefix(seenUA, "Configurator/2.21 ") {
-		t.Fatalf("store_bag User-Agent=%q, want Configurator/2.21", seenUA)
+	if !strings.HasPrefix(seenUA, "Configurator/2.18 ") {
+		t.Fatalf("store_bag User-Agent=%q, want Configurator/2.18", seenUA)
 	}
 	if seenApp != "Configurator" {
 		t.Fatalf("store_bag X-Apple-Client-Application=%q, want Configurator", seenApp)
@@ -883,6 +883,144 @@ func TestOSBuildNumForVersion_NumericComparison(t *testing.T) {
 	} {
 		if got := osBuildNumForVersion(tc.ver); got != tc.want {
 			t.Errorf("osBuildNumForVersion(%q) = %d, want %d", tc.ver, got, tc.want)
+		}
+	}
+}
+
+func TestStoreFrameworkState_DiscardsLegacyConfigurator221AndAuthHost(t *testing.T) {
+	guid := "001122334455"
+	t.Run("drops_legacy_configurator_2_21_snapshot", func(t *testing.T) {
+		c := NewStoreClient(nil, time.Second)
+		c.RestoreFrameworkState(StoreFrameworkState{
+			GUID:                guid,
+			BagAuthEndpoint:     "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate",
+			SetupURL:            "https://buy.itunes.apple.com/setup",
+			CertificateURL:      "https://buy.itunes.apple.com/cert",
+			SAPVersion:          200,
+			LastAuthHost:        "auth.itunes.apple.com",
+			ConfiguratorProfile: "Configurator/2.21",
+		})
+		if c.sapBag != nil || c.Configurator221 || c.lastAuthHost != "" {
+			t.Fatalf("legacy Configurator/2.21 state must be discarded: sapBag=%+v c221=%v host=%q", c.sapBag, c.Configurator221, c.lastAuthHost)
+		}
+	})
+
+	t.Run("drops_auth_itunes_bag_endpoint", func(t *testing.T) {
+		c := NewStoreClient(nil, time.Second)
+		c.RestoreFrameworkState(StoreFrameworkState{
+			GUID:                guid,
+			BagAuthEndpoint:     "https://auth.itunes.apple.com/auth/v1/native",
+			SetupURL:            "https://buy.itunes.apple.com/setup",
+			CertificateURL:      "https://buy.itunes.apple.com/cert",
+			SAPVersion:          200,
+			ConfiguratorProfile: "Configurator/2.18",
+		})
+		if c.sapBag != nil {
+			t.Fatalf("auth.itunes.apple.com bag endpoint must be discarded, got %+v", c.sapBag)
+		}
+		if !c.Configurator221 {
+			t.Fatal("Configurator/2.18 profile should remain active")
+		}
+	})
+
+	t.Run("keeps_buy_itunes_configurator_2_18_snapshot", func(t *testing.T) {
+		c := NewStoreClient(nil, time.Second)
+		c.RestoreFrameworkState(StoreFrameworkState{
+			GUID:                guid,
+			BagAuthEndpoint:     "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate",
+			SetupURL:            "https://buy.itunes.apple.com/setup",
+			CertificateURL:      "https://buy.itunes.apple.com/cert",
+			SAPVersion:          200,
+			LastAuthHost:        "p25-buy.itunes.apple.com",
+			ConfiguratorProfile: "Configurator/2.18",
+		})
+		if c.sapBag == nil || c.sapBag.AuthEndpoint != "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate" || !c.Configurator221 || c.lastAuthHost != "p25-buy.itunes.apple.com" {
+			t.Fatalf("valid Configurator/2.18 buy host snapshot was not preserved: sapBag=%+v c221=%v host=%q", c.sapBag, c.Configurator221, c.lastAuthHost)
+		}
+	})
+}
+
+func TestStoreSession_BuyHostTwoFactorWithConfigurator218(t *testing.T) {
+	guid := "001122334455"
+	var seenPasswords []string
+	var seenHosts []string
+	var seenUAs []string
+
+	client := NewStoreClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "init.itunes.apple.com" && r.URL.Path == "/bag.xml" {
+			seenUAs = append(seenUAs, r.Header.Get("User-Agent"))
+			out, _ := plist.Marshal(map[string]any{
+				"authenticateAccount": "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate",
+				"sign-sap-setup":      "https://buy.itunes.apple.com/setup",
+				"sign-sap-setup-cert": "https://buy.itunes.apple.com/cert",
+				"sign-sap-version":    "200",
+			}, plist.XMLFormat)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/xml"}},
+				Body:       io.NopCloser(bytes.NewReader(out)),
+				Request:    r,
+			}, nil
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var doc map[string]any
+		_, _ = plist.Unmarshal(raw, &doc)
+		pwd := plusText(doc["password"])
+		seenPasswords = append(seenPasswords, pwd)
+		seenHosts = append(seenHosts, r.URL.Host)
+		seenUAs = append(seenUAs, r.Header.Get("User-Agent"))
+
+		if pwd == "secret" {
+			out, _ := plist.Marshal(map[string]any{
+				"failureType":     "",
+				"customerMessage": "MZFinance.BadLogin.Configurator_message",
+				"m-allowed":       false,
+			}, plist.XMLFormat)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Apple-Originating-System": {"MZFinance"}},
+				Body:       io.NopCloser(bytes.NewReader(out)),
+				Request:    r,
+			}, nil
+		}
+		if pwd != "secret123456" {
+			t.Fatalf("unexpected password+code payload: %q", pwd)
+		}
+		out, _ := plist.Marshal(map[string]any{
+			"dsPersonId":    "100001",
+			"passwordToken": "store-tok-2fa",
+		}, plist.XMLFormat)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header: http.Header{
+				"Apple-Originating-System": {"MZFinance"},
+				"X-Set-Apple-Store-Front":  {"143441-1,29"},
+				"Pod":                      {"25"},
+			},
+			Body:    io.NopCloser(bytes.NewReader(out)),
+			Request: r,
+		}, nil
+	}), 5*time.Second)
+	client.SAPSigner = func(context.Context, string, StoreSAPBag, []byte) (string, error) {
+		return base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")), nil
+	}
+
+	if _, err := client.Authenticate(context.Background(), "u@example.com", guid, []byte("secret"), nil); !errors.Is(err, ErrStoreTwoFactor) {
+		t.Fatalf("first step expected ErrStoreTwoFactor, got %v", err)
+	}
+	id, err := client.Authenticate(context.Background(), "u@example.com", guid, []byte("secret"), []byte("123456"))
+	if err != nil {
+		t.Fatalf("second step with 2FA code failed: %v", err)
+	}
+	if id.Pod != "25" || id.Secrets.PasswordToken != "store-tok-2fa" {
+		t.Fatalf("unexpected authenticated identity: %+v", id)
+	}
+	if len(seenHosts) != 2 || seenHosts[0] != "buy.itunes.apple.com" || seenHosts[1] != "buy.itunes.apple.com" {
+		t.Fatalf("expected both auth calls on buy.itunes.apple.com, got %v", seenHosts)
+	}
+	for i, ua := range seenUAs {
+		if !strings.HasPrefix(ua, "Configurator/2.18 ") {
+			t.Fatalf("call %d UA=%q want Configurator/2.18", i, ua)
 		}
 	}
 }

@@ -95,6 +95,7 @@ type nativeChallenge struct {
 	generationKnown        bool
 	id                     string
 	adminID                int64
+	region                 string
 	account                domain.Account
 	client                 *applenative.GSAClient
 	state                  *applenative.GSALogin
@@ -399,6 +400,7 @@ func (s *Service) startNativeLoginWithID(ctx context.Context, accountID, adminID
 			return err
 		}
 		region := s.resolveAccountNativeRegion(ctx, accountID)
+		ch.region = region
 		// Keep the push identity stable while anisette OTP headers are refreshed.
 		ch.pushToken, err = s.apsPushToken(ctx, accountID, identity.APSTokenB64)
 		if err != nil {

@@ -28,7 +28,7 @@ func nacMissingGuidanceMessage(nacReason string) string {
 		if reasonText == "" {
 			reasonText = "nac_unavailable"
 		}
-		return "当前侧车未提供有效 NAC 硬件证明（原因码：" + reasonText + "）；请通过 bash scripts/stage-and-build-sidecar.sh --fetch --build 构建纯 Go NAC 引擎，并导入真机 Mac-Hardware-Info（OABS）导出码"
+		return "当前侧车未提供有效 NAC 硬件证明（原因码：" + reasonText + "）；若账号需激活设备资格，请通过 bash scripts/stage-and-build-sidecar.sh --fetch --build 构建纯 Go NAC 引擎，并导入真机 Mac-Hardware-Info（OABS）导出码；若账号已激活 iCloud/iCloud+，请确认账号区域（国区/外区）、最新 iCloud 条款及 @icloud.com 主邮箱已就绪后重试"
 	}
 }
 
@@ -60,7 +60,7 @@ func nativeDelegateRejectionMessage(err error) (string, gin.H) {
 	}
 	switch {
 	case applenative.IsNACRefreshFailedDelegateError(err):
-		if nacReason == applenative.NACReasonOABSAccountMismatch || nacReason == applenative.NACReasonOABSSharedDisabled {
+		if applenative.IsOABSConfigNACReason(nacReason) {
 			msg = "条款确认后重新签发 NAC 硬件证明失败，已终止后续无证明请求（诊断码：" + code + "）；" + nacMissingGuidanceMessage(nacReason)
 		} else {
 			reasonText := nacReason
@@ -88,7 +88,7 @@ func nativeDelegateRejectionMessage(err error) (string, gin.H) {
 		} else {
 			msg = "Apple 返回设备不受支持（诊断码：" + code + "），可能与硬件资格、设备激活配额或未提供有效真机 OABS 有关"
 		}
-	case hasNAC != nil && !*hasNAC && (nacReason == applenative.NACReasonOABSAccountMismatch || nacReason == applenative.NACReasonOABSSharedDisabled):
+	case hasNAC != nil && !*hasNAC && applenative.IsOABSConfigNACReason(nacReason):
 		msg += "；" + nacMissingGuidanceMessage(nacReason)
 	}
 	return msg, details
@@ -946,7 +946,11 @@ func (s *Server) writeAppleOperationError(c *gin.Context, scope string, err erro
 		writeAdminAPIError(c, http.StatusServiceUnavailable, "EGRESS_CIRCUIT_OPEN", "当前出口暂缓请求，请稍后重试")
 	case errors.Is(err, applefamily.ErrAnisetteNotConfigured):
 		s.logAdminUpstreamError(c, scope, http.StatusServiceUnavailable, "ANISETTE_NOT_CONFIGURED", err)
-		writeAdminAPIError(c, http.StatusServiceUnavailable, "ANISETTE_NOT_CONFIGURED", "请先配置 Apple 原生认证服务")
+		msg := "未启用 Apple 原生认证服务（device-sidecar）：请先执行 bash scripts/stage-and-build-sidecar.sh --fetch --build，在 .env 配置 ICLOUD_API_DEVICE_SIDECAR_TOKEN 后使用 docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait 启动（升级时也需保留 -f compose.sidecar.yaml）；若暂不部署边车，可切换至「高级兼容接入」完成网页登录"
+		if s.familyService != nil && s.familyService.NativeProviderConfigured() {
+			msg = "该账号历史绑定的远端 Anisette 认证服务已不可用：请重新发起一次 Apple 原生登录以自动迁移至 device-sidecar，或在 .env 中补回对应的 ICLOUD_API_ANISETTE_SERVERS 配置后重试"
+		}
+		writeAdminAPIError(c, http.StatusServiceUnavailable, "ANISETTE_NOT_CONFIGURED", msg)
 	case errors.Is(err, applefamily.ErrSavedPasswordUnavailable):
 		writeAdminAPIError(c, http.StatusConflict, "SAVED_PASSWORD_UNAVAILABLE", "当前主号未保存登录密码，请手动输入一次 Apple ID 密码")
 	case errors.Is(err, applefamily.ErrAuthRequired):

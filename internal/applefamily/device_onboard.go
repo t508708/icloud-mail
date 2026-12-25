@@ -139,6 +139,9 @@ func (s *Service) StartDeviceOnboard(ctx context.Context, adminID int64, input D
 	if input.Region != "global" && input.Region != "cn" {
 		return result, store.ErrDeviceFirstInput
 	}
+	if !s.nativeProviderConfigured() || (s.headers == nil && s.sidecar == nil) {
+		return result, ErrAnisetteNotConfigured
+	}
 	if existing, err := repo.GetAccountByEmail(ctx, input.AppleLoginID); err == nil {
 		return s.resumeDeviceOnboard(ctx, adminID, existing, input)
 	} else if !errors.Is(err, store.ErrNotFound) {

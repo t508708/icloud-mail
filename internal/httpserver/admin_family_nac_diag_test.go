@@ -9,7 +9,9 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"icloud-api/internal/applefamily"
 	"icloud-api/internal/applenative"
+	"icloud-api/internal/config"
 )
 
 func TestNativeDelegateRejectionNACMessages(t *testing.T) {
@@ -20,7 +22,7 @@ func TestNativeDelegateRejectionNACMessages(t *testing.T) {
 		want   []string
 		absent []string
 	}{
-		{"missing", &applenative.DelegateError{Code: "DELEGATE_STATUS_3005", HasNAC: &missing, NACReason: "nac_hardware_enc_unavailable"}, []string{"未提供有效 NAC 硬件证明", "nac_hardware_enc_unavailable", "bash scripts/stage-and-build-sidecar.sh --fetch --build", "纯 Go NAC 引擎", "Mac-Hardware-Info（OABS）"}, []string{"已携带 NAC"}},
+		{"missing", &applenative.DelegateError{Code: "DELEGATE_STATUS_3005", HasNAC: &missing, NACReason: "nac_hardware_enc_unavailable"}, []string{"未提供有效 NAC 硬件证明", "nac_hardware_enc_unavailable", "bash scripts/stage-and-build-sidecar.sh --fetch --build", "纯 Go NAC 引擎", "Mac-Hardware-Info（OABS）", "已激活 iCloud/iCloud+", "@icloud.com"}, []string{"已携带 NAC"}},
 		{"attached", &applenative.DelegateError{Code: "DELEGATE_HTTP_409_STATUS_3005", HasNAC: &attached, NACSource: "oabs_export"}, []string{"已携带 NAC 证明", "nac_source=oabs_export", "完整性或有效性"}, []string{"构建纯 Go"}},
 		{"reason_only", &applenative.DelegateError{Code: "DELEGATE_HTTP_403", Detail: "reason=invalid_mac_identity", HasNAC: &missing, NACReason: "nac_asset_not_mounted"}, []string{"invalid_mac_identity", "nac_asset_not_mounted"}, nil},
 		{"unknown", &applenative.DelegateError{Code: "DELEGATE_STATUS_3005"}, []string{"携带状态未知", "DELEGATE_STATUS_3005"}, []string{"未提供有效 NAC", "构建纯 Go"}},
@@ -82,5 +84,53 @@ func TestNativeDelegateRejectionNACMessages(t *testing.T) {
 	refreshErr := fmt.Errorf("wrapped: %w", &applenative.DelegateError{Code: applenative.DelegateCodeNACRefreshFailed})
 	if got := classifyAdminUpstreamErrorCategory(refreshErr); got != "native_delegate_nac_refresh_failed" {
 		t.Fatalf("classifyAdminUpstreamErrorCategory(nac_refresh_failed) = %q, want native_delegate_nac_refresh_failed", got)
+	}
+}
+
+func TestAnisetteNotConfiguredMessages(t *testing.T) {
+	cases := []struct {
+		name      string
+		familySvc *applefamily.Service
+		wants     []string
+		absents   []string
+	}{
+		{
+			name:      "no_native_provider_configured",
+			familySvc: nil,
+			wants:     []string{"未启用 Apple 原生认证服务", "stage-and-build-sidecar.sh --fetch --build", "ICLOUD_API_DEVICE_SIDECAR_TOKEN", "compose.sidecar.yaml", "高级兼容接入"},
+			absents:   []string{"历史绑定的远端 Anisette"},
+		},
+		{
+			name: "sidecar_configured_but_legacy_remote_v3_unavailable",
+			familySvc: applefamily.New(nil, nil, config.Config{
+				DeviceSidecarURL:   "http://device-sidecar:7979",
+				DeviceSidecarToken: "test-token",
+			}, nil),
+			wants:   []string{"历史绑定的远端 Anisette", "自动迁移至 device-sidecar", "ICLOUD_API_ANISETTE_SERVERS"},
+			absents: []string{"未启用 Apple 原生认证服务"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/admin/accounts/device-onboard", nil)
+			s := &Server{familyService: tc.familySvc}
+			s.writeAppleOperationError(c, "device_onboard", applefamily.ErrAnisetteNotConfigured)
+			if w.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status=%d want 503 body=%s", w.Code, w.Body.String())
+			}
+			body := w.Body.String()
+			for _, want := range tc.wants {
+				if !strings.Contains(body, want) {
+					t.Errorf("body %q missing %q", body, want)
+				}
+			}
+			for _, absent := range tc.absents {
+				if strings.Contains(body, absent) {
+					t.Errorf("body %q unexpectedly contains %q", body, absent)
+				}
+			}
+		})
 	}
 }

@@ -451,12 +451,15 @@ func PrepareNativeAccountTerms(ctx context.Context, input NativeAccountTermsInpu
 			return nil, readErr
 		}
 
+		hasRedirect := false
 		if next := delegateRedirectOrigin(respHeader.Get("X-Apple-MMe-Host")); next != "" && !tried[next] {
 			origins = slices.Insert(origins, idx+1, next)
+			hasRedirect = true
 		} else if statusCode == http.StatusMovedPermanently || statusCode == http.StatusFound || statusCode == http.StatusSeeOther || statusCode == http.StatusTemporaryRedirect || statusCode == 330 {
 			if loc := strings.TrimSpace(respHeader.Get("Location")); loc != "" {
 				if nextOrigin := nativeOriginFromEndpoint(loc); nextOrigin != "" && !tried[nextOrigin] {
 					origins = slices.Insert(origins, idx+1, nextOrigin)
+					hasRedirect = true
 				}
 			}
 		}
@@ -466,9 +469,20 @@ func PrepareNativeAccountTerms(ctx context.Context, input NativeAccountTermsInpu
 			continue
 		}
 		if statusCode != http.StatusOK {
+			probeErr := &DelegateError{
+				Code:   delegateFailureCodeWithHeader(statusCode, respHeader, body),
+				Detail: summarizeDelegateBodyDetail(statusCode, body),
+			}
 			clear(body)
 			lastErr = fmt.Errorf("%w: prepare_http_%d", ErrNativeTermsPrepareFailed, statusCode)
-			if statusCode == http.StatusUnauthorized || statusCode == 330 || statusCode == http.StatusFound || statusCode == http.StatusMovedPermanently || statusCode == http.StatusTemporaryRedirect {
+			if isTerminalNonPartitionDelegateError(probeErr) {
+				return nil, lastErr
+			}
+			ambiguousPartitionStatus := idx == 0 && len(origins) > 1 &&
+				(statusCode == http.StatusForbidden || statusCode == http.StatusConflict) &&
+				delegateErrorPriority(probeErr) <= 2 &&
+				DelegateUpstreamReason(probeErr) == ""
+			if hasRedirect || ambiguousPartitionStatus || statusCode == http.StatusUnauthorized || statusCode == 330 || statusCode == http.StatusFound || statusCode == http.StatusMovedPermanently || statusCode == http.StatusTemporaryRedirect {
 				continue
 			}
 			return nil, lastErr

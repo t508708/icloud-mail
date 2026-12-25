@@ -25,7 +25,10 @@ import (
 const (
 	storeLoginURL               = "https://auth.itunes.apple.com/auth/v1/native/fast/"
 	storeMaxRetryAttempts       = 4
-	storeConfigurator221Product = "Configurator/2.21"
+	// Configurator/2.21 causes Apple bag.xml?ix=6 to return auth.itunes.apple.com/auth/v1/native,
+	// which rejects legacy password+6-digit auto-2FA submissions with AMD-Action:authenticate:SP.
+	// Configurator/2.18 aligns with device_persona.go and routes through buy.itunes.apple.com.
+	storeConfigurator221Product = "Configurator/2.18"
 )
 
 var (
@@ -51,7 +54,7 @@ type StoreFrameworkState struct {
 	UpdatedAt           time.Time `json:"updated_at,omitempty"`
 }
 
-// StoreConfigurator221UserAgent builds a Configurator/2.21 Store User-Agent aligned to persona.
+// StoreConfigurator221UserAgent builds the unified Configurator Store User-Agent aligned to persona.
 func StoreConfigurator221UserAgent(persona domain.DevicePersona) string {
 	return personaStoreUserAgent(persona, storeConfigurator221Product)
 }
@@ -243,12 +246,13 @@ func (c *StoreClient) ExportFrameworkState(guid string) StoreFrameworkState {
 // RestoreFrameworkState restores previously persisted Store framework metadata
 // after re-validating every URL against the Store allowlist.
 func (c *StoreClient) RestoreFrameworkState(state StoreFrameworkState) {
-	if validStoreGUID(state.GUID) && validStoreSAPURL(state.SetupURL) && validStoreSAPURL(state.CertificateURL) {
-		authEndpoint := state.BagAuthEndpoint
-		if authEndpoint == "" {
-			authEndpoint = storeLoginURL
-		}
-		if validStoreAuthURL(authEndpoint) {
+	legacyConfigurator221 := strings.EqualFold(strings.TrimSpace(state.ConfiguratorProfile), "Configurator/2.21")
+	if !legacyConfigurator221 && validStoreGUID(state.GUID) && validStoreSAPURL(state.SetupURL) && validStoreSAPURL(state.CertificateURL) {
+		authEndpoint := strings.TrimSpace(state.BagAuthEndpoint)
+		parsedAuth, parseErr := url.Parse(authEndpoint)
+		// Drop stale auth.itunes.apple.com bag snapshots so Store login re-fetches
+		// buy.itunes.apple.com via bag.xml under Configurator/2.18.
+		if parseErr == nil && parsedAuth != nil && validStoreAuthURL(authEndpoint) && storeBuyHost(strings.ToLower(parsedAuth.Hostname())) {
 			version := state.SAPVersion
 			if version == 0 {
 				version = 200
@@ -267,10 +271,13 @@ func (c *StoreClient) RestoreFrameworkState(state StoreFrameworkState) {
 	if _, ok := validGiftCardBagURL(state.RedeemLandingPage); ok {
 		c.redeemLandingPage = state.RedeemLandingPage
 	}
-	if state.LastAuthHost != "" && (strings.EqualFold(state.LastAuthHost, "auth.itunes.apple.com") || storeBuyHost(strings.ToLower(state.LastAuthHost))) {
-		c.lastAuthHost = strings.ToLower(state.LastAuthHost)
+	if state.LastAuthHost != "" {
+		host := strings.ToLower(strings.TrimSpace(state.LastAuthHost))
+		if storeBuyHost(host) || (!legacyConfigurator221 && strings.EqualFold(host, "auth.itunes.apple.com")) {
+			c.lastAuthHost = host
+		}
 	}
-	if state.ConfiguratorProfile == storeConfigurator221Product {
+	if !legacyConfigurator221 && state.ConfiguratorProfile == storeConfigurator221Product {
 		c.Configurator221 = true
 	}
 }

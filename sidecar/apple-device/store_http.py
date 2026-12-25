@@ -11,6 +11,7 @@ import base64
 from collections import OrderedDict
 import hashlib
 import http.client
+import ipaddress
 import os
 import re
 import select
@@ -205,7 +206,9 @@ def _tunnel_http_connect(
     password: str,
     deadline: float | None = None,
 ) -> bytes:
-    authority = f"{target_host}:{target_port}"
+    cleaned_host = target_host.strip("[]")
+    host_hdr = f"[{cleaned_host}]" if ":" in cleaned_host else cleaned_host
+    authority = f"{host_hdr}:{target_port}"
     lines = [
         f"CONNECT {authority} HTTP/1.1",
         f"Host: {authority}",
@@ -254,9 +257,27 @@ def _tunnel_socks5(
     password: str,
     deadline: float | None = None,
 ) -> None:
-    host_bytes = target_host.encode("idna")
-    if len(host_bytes) > 255:
-        raise StoreRequestRejectedError("unsupported_store_endpoint")
+    cleaned_host = target_host.strip("[]")
+    try:
+        parsed_ip = ipaddress.ip_address(cleaned_host)
+    except ValueError:
+        parsed_ip = None
+    if parsed_ip is None:
+        if not cleaned_host:
+            raise StoreRequestRejectedError("unsupported_store_endpoint")
+        try:
+            host_bytes = cleaned_host.encode("idna")
+        except UnicodeError as exc:
+            raise StoreRequestRejectedError("unsupported_store_endpoint") from exc
+        if len(host_bytes) > 255:
+            raise StoreRequestRejectedError("unsupported_store_endpoint")
+        addr_part = bytes([0x03, len(host_bytes)]) + host_bytes
+    elif isinstance(parsed_ip, ipaddress.IPv4Address):
+        addr_part = bytes([0x01]) + parsed_ip.packed
+    elif parsed_ip.ipv4_mapped is not None:
+        addr_part = bytes([0x01]) + parsed_ip.ipv4_mapped.packed
+    else:
+        addr_part = bytes([0x04]) + parsed_ip.packed
     has_auth = bool(username or password)
     if deadline is not None:
         sock.settimeout(_remaining_seconds(deadline, 45.0))
@@ -284,11 +305,7 @@ def _tunnel_socks5(
     elif method != 0x00:
         raise StoreTransportError("socks5_unsupported_method")
 
-    req = (
-        bytes([0x05, 0x01, 0x00, 0x03, len(host_bytes)])
-        + host_bytes
-        + target_port.to_bytes(2, "big")
-    )
+    req = bytes([0x05, 0x01, 0x00]) + addr_part + target_port.to_bytes(2, "big")
     if deadline is not None:
         sock.settimeout(_remaining_seconds(deadline, 45.0))
     sock.sendall(req)
@@ -1059,11 +1076,57 @@ class _SocksBridgeTCPServer(socketserver.ThreadingTCPServer):
     request_queue_size = 32
 
 
+class _SocksBridgeIPv6TCPServer(socketserver.ThreadingTCPServer):
+    address_family = socket.AF_INET6
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 32
+
+    def server_bind(self) -> None:
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        super().server_bind()
+
+
+_APPLE_APNS_IPV4_NET = ipaddress.ip_network("17.0.0.0/8")
+_APPLE_APNS_IPV6_NETS = (
+    ipaddress.ip_network("2620:149::/32"),
+    ipaddress.ip_network("2403:300::/32"),
+)
+
+
+def _is_apple_apns_connect_target(host: str) -> bool:
+    cleaned = (host or "").strip().strip("[]")
+    if not cleaned or len(cleaned) > 253 or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        return False
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        domain = cleaned.lower().rstrip(".")
+        return domain == "push.apple.com" or domain.endswith(".push.apple.com")
+    if isinstance(ip, ipaddress.IPv4Address):
+        return ip in _APPLE_APNS_IPV4_NET
+    if ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped in _APPLE_APNS_IPV4_NET
+    return any(ip in net for net in _APPLE_APNS_IPV6_NETS)
+
+
 class _SocksBridgeEntry:
-    def __init__(self, key: str, server: _SocksBridgeTCPServer, local_url: str) -> None:
+    def __init__(
+        self,
+        key: str,
+        server: _SocksBridgeTCPServer,
+        local_url: str,
+        *,
+        v4_port: int = 0,
+        v6_server: _SocksBridgeIPv6TCPServer | None = None,
+        v6_port: int = 0,
+    ) -> None:
         self.key = key
         self.server = server
         self.local_url = local_url
+        self.v4_port = int(v4_port)
+        self.v6_server = v6_server
+        self.v6_port = int(v6_port)
         self.ref_count = 0
         self.active_conns = 0
         self.last_used = time.monotonic()
@@ -1071,7 +1134,7 @@ class _SocksBridgeEntry:
 
 
 class SocksBridgeLease:
-    """Reference-counted ownership handle for a loopback HTTP->SOCKS5 bridge."""
+    """Reference-counted ownership handle for a loopback HTTP->SOCKS5/HTTP proxy bridge."""
 
     def __init__(
         self,
@@ -1080,11 +1143,15 @@ class SocksBridgeLease:
         proxy_url: str,
         *,
         bridged: bool,
+        tunnel_port: int = 0,
+        tunnel_v6_port: int = 0,
     ) -> None:
         self._pool = pool
         self._key = key
         self.proxy_url = proxy_url
         self.bridged = bridged
+        self.tunnel_port = int(tunnel_port)
+        self.tunnel_v6_port = int(tunnel_v6_port)
         self._released = False
         self._lock = threading.Lock()
 
@@ -1097,12 +1164,14 @@ class SocksBridgeLease:
             self._pool._release_key(self._key)
 
 
-def _start_proxy_http_bridge(
+def _start_proxy_http_bridge_pair(
     proxy_specs: list[ProxySpec],
     idle_timeout: float = 75.0,
     on_conn_delta: Callable[[int], None] | None = None,
     proxy_tls_context_factory: Callable[[], ssl.SSLContext] = _default_proxy_tls_context,
-) -> tuple[_SocksBridgeTCPServer, str]:
+    *,
+    allow_5223: bool = False,
+) -> tuple[_SocksBridgeTCPServer, str, int, _SocksBridgeIPv6TCPServer | None, int]:
     effective_idle = max(30.0, float(idle_timeout or 75.0))
     chain = list(proxy_specs)
 
@@ -1113,6 +1182,7 @@ def _start_proxy_http_bridge(
             client = self.request
             client.settimeout(effective_idle)
             upstream: socket.socket | None = None
+            tunnel_established = False
             try:
                 head = bytearray()
                 while b"\r\n\r\n" not in head:
@@ -1137,11 +1207,48 @@ def _start_proxy_http_bridge(
                     if len(host_port) != 2 or not host_port[1].isdigit():
                         client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
                         return
-                    target_host = host_port[0].strip("[]")
+                    raw_host = host_port[0]
+                    if raw_host.startswith("["):
+                        if not raw_host.endswith("]"):
+                            client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                            return
+                        target_host = raw_host[1:-1]
+                    else:
+                        if "[" in raw_host or "]" in raw_host or ":" in raw_host:
+                            client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                            return
+                        target_host = raw_host
+                    if (
+                        not target_host
+                        or len(target_host) > 253
+                        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in target_host)
+                    ):
+                        client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                        return
                     target_port = int(host_port[1])
-                    if target_port == 5223 or not (1 <= target_port <= 65535):
+                    if not (1 <= target_port <= 65535):
                         client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
                         return
+                    if target_port == 5223 and (not allow_5223 or not _is_apple_apns_connect_target(target_host)):
+                        client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                        return
+                    nonblock_tunnel = (
+                        target_port == 5223
+                        and allow_5223
+                        and any(
+                            hline.lower().split(b":", 1)[0].strip() == b"x-sidecar-fence-nonblock"
+                            and hline.split(b":", 1)[1].strip() == b"1"
+                            for hline in lines[1:]
+                            if b":" in hline
+                        )
+                    )
+                    if nonblock_tunnel:
+                        # Release non-blocking connect() callers immediately after
+                        # allowlist validation so remote upstream proxy dialing runs
+                        # on this dedicated bridge handler thread instead of blocking
+                        # the caller's event loop.
+                        client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        tunnel_established = True
                     upstream = _dial_tcp_via_proxies(
                         target_host,
                         target_port,
@@ -1152,7 +1259,9 @@ def _start_proxy_http_bridge(
                         relay_idle_timeout=effective_idle,
                     )
                     upstream.settimeout(effective_idle)
-                    client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    if not tunnel_established:
+                        client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        tunnel_established = True
                     if leftover:
                         upstream.sendall(leftover)
                     _pump_bidirectional(client, upstream, idle_timeout=effective_idle)
@@ -1192,10 +1301,11 @@ def _start_proxy_http_bridge(
                 upstream.sendall(b"\r\n".join(out_lines) + b"\r\n\r\n" + leftover)
                 _pump_bidirectional(client, upstream, idle_timeout=effective_idle)
             except Exception:
-                try:
-                    client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                except Exception:
-                    pass
+                if not tunnel_established:
+                    try:
+                        client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    except Exception:
+                        pass
             finally:
                 if upstream is not None:
                     try:
@@ -1206,14 +1316,80 @@ def _start_proxy_http_bridge(
                     on_conn_delta(-1)
 
     srv = _SocksBridgeTCPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(
-        target=srv.serve_forever,
-        kwargs={"poll_interval": 0.1},
-        name="socks-http-bridge",
-        daemon=True,
+    v4_thread: threading.Thread | None = None
+    v4_started = False
+    v6_srv: _SocksBridgeIPv6TCPServer | None = None
+    v6_port = 0
+    try:
+        v4_thread = threading.Thread(
+            target=srv.serve_forever,
+            kwargs={"poll_interval": 0.1},
+            name="socks-http-bridge",
+            daemon=True,
+        )
+        v4_thread.start()
+        v4_started = True
+        v4_port = int(srv.server_address[1])
+        local_url = f"http://127.0.0.1:{v4_port}"
+
+        if allow_5223:
+            try:
+                v6_srv = _SocksBridgeIPv6TCPServer(("::1", 0), Handler)
+            except OSError:
+                v6_srv = None
+                v6_port = 0
+            if v6_srv is not None:
+                v6_thread = threading.Thread(
+                    target=v6_srv.serve_forever,
+                    kwargs={"poll_interval": 0.1},
+                    name="socks-http-bridge-v6",
+                    daemon=True,
+                )
+                v6_thread.start()
+                v6_port = int(v6_srv.server_address[1])
+    except BaseException:
+        if v6_srv is not None:
+            try:
+                v6_srv.server_close()
+            except Exception:
+                pass
+        if v4_started:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+        try:
+            srv.server_close()
+        except Exception:
+            pass
+        if v4_started and v4_thread is not None:
+            v4_thread.join(timeout=1.0)
+        raise
+
+    return srv, local_url, v4_port, v6_srv, v6_port
+
+
+def _start_proxy_http_bridge(
+    proxy_specs: list[ProxySpec],
+    idle_timeout: float = 75.0,
+    on_conn_delta: Callable[[int], None] | None = None,
+    proxy_tls_context_factory: Callable[[], ssl.SSLContext] = _default_proxy_tls_context,
+    *,
+    allow_5223: bool = False,
+) -> tuple[_SocksBridgeTCPServer, str]:
+    srv, local_url, _v4_port, v6_srv, _v6_port = _start_proxy_http_bridge_pair(
+        proxy_specs,
+        idle_timeout=idle_timeout,
+        on_conn_delta=on_conn_delta,
+        proxy_tls_context_factory=proxy_tls_context_factory,
+        allow_5223=allow_5223,
     )
-    thread.start()
-    local_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    if v6_srv is not None:
+        try:
+            v6_srv.shutdown()
+            v6_srv.server_close()
+        except Exception:
+            pass
     return srv, local_url
 
 
@@ -1274,14 +1450,17 @@ class SocksBridgePool:
         if not entries:
             return
         for entry in entries:
-            try:
-                entry.server.shutdown()
-            except Exception:
-                pass
-            try:
-                entry.server.server_close()
-            except Exception:
-                pass
+            for srv in (entry.server, entry.v6_server):
+                if srv is None:
+                    continue
+                try:
+                    srv.shutdown()
+                except Exception:
+                    pass
+                try:
+                    srv.server_close()
+                except Exception:
+                    pass
             with self._cond:
                 self._closing_count = max(0, self._closing_count - 1)
                 self._cond.notify_all()
@@ -1316,6 +1495,8 @@ class SocksBridgePool:
         *,
         upstream_proxy_url: str | None = None,
         proxy_tls_context_factory: Callable[[], ssl.SSLContext] = _default_proxy_tls_context,
+        allow_5223: bool = False,
+        force_bridge: bool = False,
     ) -> SocksBridgeLease | None:
         candidate = (raw_proxy or "").strip()
         upstream_candidate = (upstream_proxy_url or "").strip()
@@ -1325,12 +1506,17 @@ class SocksBridgePool:
             return None
 
         proxy_specs: list[ProxySpec] = [s for s in (parsed_upstream, parsed_exit) if s is not None]
-        if len(proxy_specs) == 1 and proxy_specs[0][0] not in {"socks5", "socks5h"}:
+        if (
+            not force_bridge
+            and not allow_5223
+            and len(proxy_specs) == 1
+            and proxy_specs[0][0] not in {"socks5", "socks5h"}
+        ):
             direct_url = candidate if parsed_exit is not None else upstream_candidate
             return SocksBridgeLease(None, "", direct_url, bridged=False)
 
         eff_idle = int(max(30.0, float(idle_timeout or 75.0)))
-        cache_key = f"chain:{_proxy_spec_digest(proxy_specs)}|idle={eff_idle}"
+        cache_key = f"chain:{_proxy_spec_digest(proxy_specs)}|idle={eff_idle}|apns5223={1 if allow_5223 else 0}"
 
         wait_deadline = time.monotonic() + 5.0
         while True:
@@ -1343,7 +1529,14 @@ class SocksBridgePool:
                     existing.ref_count += 1
                     existing.last_used = now
                     self._entries.move_to_end(cache_key)
-                    lease = SocksBridgeLease(self, cache_key, existing.local_url, bridged=True)
+                    lease = SocksBridgeLease(
+                        self,
+                        cache_key,
+                        existing.local_url,
+                        bridged=True,
+                        tunnel_port=existing.v4_port,
+                        tunnel_v6_port=existing.v6_port,
+                    )
                 else:
                     lease = None
                     if not to_close:
@@ -1386,11 +1579,12 @@ class SocksBridgePool:
                         self._cond.notify_all()
 
         try:
-            srv, local_url = _start_proxy_http_bridge(
+            srv, local_url, v4_port, v6_srv, v6_port = _start_proxy_http_bridge_pair(
                 proxy_specs,
                 idle_timeout=idle_timeout,
                 on_conn_delta=on_conn_delta,
                 proxy_tls_context_factory=proxy_tls_context_factory,
+                allow_5223=allow_5223,
             )
         except Exception:
             with self._cond:
@@ -1398,7 +1592,14 @@ class SocksBridgePool:
                 self._cond.notify_all()
             raise
 
-        new_entry = _SocksBridgeEntry(cache_key, srv, local_url)
+        new_entry = _SocksBridgeEntry(
+            cache_key,
+            srv,
+            local_url,
+            v4_port=v4_port,
+            v6_server=v6_srv,
+            v6_port=v6_port,
+        )
         new_entry.ref_count = 1
         entry_box.append(new_entry)
 
@@ -1414,16 +1615,27 @@ class SocksBridgePool:
                 self._closing_count += 1
                 duplicate_to_close.append(new_entry)
                 chosen_url = raced.local_url
+                chosen_v4_port = raced.v4_port
+                chosen_v6_port = raced.v6_port
             else:
                 self._entries[cache_key] = new_entry
                 self._ensure_reaper_locked()
                 chosen_url = local_url
+                chosen_v4_port = v4_port
+                chosen_v6_port = v6_port
             self._cond.notify_all()
 
         if duplicate_to_close:
             self._shutdown_entries(duplicate_to_close)
 
-        return SocksBridgeLease(self, cache_key, chosen_url, bridged=True)
+        return SocksBridgeLease(
+            self,
+            cache_key,
+            chosen_url,
+            bridged=True,
+            tunnel_port=chosen_v4_port,
+            tunnel_v6_port=chosen_v6_port,
+        )
 
     def _release_key(self, key: str) -> None:
         to_close: list[_SocksBridgeEntry] = []

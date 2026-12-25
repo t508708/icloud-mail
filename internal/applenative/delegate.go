@@ -172,12 +172,86 @@ func validDelegateCode(code string) bool {
 	return true
 }
 
+func IsOABSConfigNACReason(reason string) bool {
+	return reason == NACReasonOABSAccountMismatch || reason == NACReasonOABSSharedDisabled
+}
+
+func IsUnprovenInvalidMacIdentityDelegateError(err error) bool {
+	if !IsInvalidMacIdentityDelegateError(err) {
+		return false
+	}
+	hasNAC, _, _ := DelegateNACDiagnostics(err)
+	return hasNAC != nil && !*hasNAC
+}
+
+func isTerminalNonPartitionDelegateError(err error) bool {
+	code := DelegateDiagnosticCode(err)
+	if code == "DELEGATE_HTTP_409_ICLOUD_UNSUPPORTED_DEVICE" ||
+		code == "DELEGATE_ERR_ICLOUD_UNSUPPORTED_DEVICE" ||
+		code == "DELEGATE_HTTP_409_NOT_ACTIVATED" ||
+		code == "DELEGATE_ERR_NOT_ACTIVATED" ||
+		IsInvalidMacIdentityDelegateError(err) ||
+		IsNACRefreshFailedDelegateError(err) ||
+		IsDelegateActivationTermsError(err) {
+		return true
+	}
+	for _, suffix := range []string{
+		"_DEVICE_ACCOUNT_LIMIT",
+		"_NOT_ICLOUD_ACCOUNT",
+		"_ACCOUNT_LOCKED",
+		"_ACCOUNT_DISABLED",
+		"_TERMS_REQUIRED",
+		"_ICLOUD_UNSUPPORTED_DEVICE",
+		"_UNSUPPORTED_DEVICE",
+	} {
+		if strings.HasSuffix(code, suffix) {
+			return true
+		}
+	}
+	switch DelegateUpstreamReason(err) {
+	case "device_account_limit", "not_icloud_account", "account_locked", "terms_required", "unsupported_device", "invalid_mac_identity":
+		return true
+	default:
+		return false
+	}
+}
+
+func shouldRetryDelegateCrossPartition(idx, originsLen, statusCode int, hasRedirect, preferChina, china, needNAC bool, err error) bool {
+	if isTerminalNonPartitionDelegateError(err) {
+		return false
+	}
+	if hasRedirect || statusCode == http.StatusUnauthorized || statusCode == 330 || statusCode == http.StatusFound || statusCode == http.StatusMovedPermanently {
+		return true
+	}
+	if idx != 0 || originsLen <= 1 {
+		return false
+	}
+	// If the first hop intentionally tried an opposite preferredOrigin against
+	// preferChina, always allow falling back to the preferChina partition unless
+	// upstream returned a terminal non-partition rejection above.
+	if (preferChina && !china) || (!preferChina && china) {
+		return true
+	}
+	// Never burn a second single-use NAC proof on ambiguous 400/403/409 responses
+	// when the first hop already matched preferChina without a redirect header.
+	if needNAC {
+		return false
+	}
+	return statusCode == http.StatusBadRequest || statusCode == http.StatusForbidden || statusCode == http.StatusConflict
+}
+
 func delegateErrorPriority(err error) int {
 	switch code := DelegateDiagnosticCode(err); {
 	case code == "":
 		return 0
 	case code == "DELEGATE_HTTP_409_ICLOUD_UNSUPPORTED_DEVICE" || code == "DELEGATE_ERR_ICLOUD_UNSUPPORTED_DEVICE":
 		return 6
+	case IsUnprovenInvalidMacIdentityDelegateError(err):
+		_, nacReason, _ := DelegateNACDiagnostics(err)
+		if IsOABSConfigNACReason(nacReason) {
+			return 5
+		}
+		return 2
 	case IsInvalidMacIdentityDelegateError(err):
 		return 5
 	case strings.HasPrefix(code, "DELEGATE_HTTP_401"):
@@ -202,7 +276,25 @@ func PreferDelegateError(previous, next error) error {
 	if errors.Is(next, ErrRateLimited) || errors.Is(next, context.Canceled) || errors.Is(next, context.DeadlineExceeded) {
 		return next
 	}
-	if priority := delegateErrorPriority(previous); priority > 0 && priority >= delegateErrorPriority(next) {
+	prevPrio := delegateErrorPriority(previous)
+	nextPrio := delegateErrorPriority(next)
+	if prevPrio > 0 && prevPrio >= nextPrio {
+		if prevPrio == nextPrio {
+			prevUnproven := IsUnprovenInvalidMacIdentityDelegateError(previous)
+			nextUnproven := IsUnprovenInvalidMacIdentityDelegateError(next)
+			if !prevUnproven && nextUnproven {
+				return next
+			}
+			if prevUnproven && nextUnproven {
+				_, prevReason, _ := DelegateNACDiagnostics(previous)
+				_, nextReason, _ := DelegateNACDiagnostics(next)
+				prevGeneric := prevReason == "" || prevReason == "nac_unavailable"
+				nextSpecific := nextReason != "" && nextReason != "nac_unavailable"
+				if prevGeneric && nextSpecific {
+					return next
+				}
+			}
+		}
 		return previous
 	}
 	return next
@@ -216,6 +308,10 @@ type DelegateTokens struct {
 }
 
 func LoginDelegates(ctx context.Context, transport http.RoundTripper, timeout time.Duration, headers map[string]string, email, altDSID, pet string) (DelegateTokens, error) {
+	return LoginDelegatesWithRegion(ctx, transport, timeout, "", headers, email, altDSID, pet)
+}
+
+func LoginDelegatesWithRegion(ctx context.Context, transport http.RoundTripper, timeout time.Duration, region string, headers map[string]string, email, altDSID, pet string) (DelegateTokens, error) {
 	if email == "" || altDSID == "" || pet == "" {
 		return DelegateTokens{}, &DelegateError{Code: "DELEGATE_CREDENTIALS_MISSING"}
 	}
@@ -229,7 +325,10 @@ func LoginDelegates(ctx context.Context, transport http.RoundTripper, timeout ti
 	defer clear(payload)
 
 	country := lookupFamilyHeader(headers, "X-Apple-I-Country")
-	preferChina := preferChinaSetup("", headers)
+	if country == "" {
+		country = lookupFamilyHeader(headers, "X-MMe-Country")
+	}
+	preferChina := preferChinaSetup(region, headers)
 	origins := []string{"https://setup.icloud.com", "https://setup.icloud.com.cn"}
 	if preferChina {
 		origins = []string{"https://setup.icloud.com.cn", "https://setup.icloud.com"}
@@ -350,9 +449,9 @@ func LoginDelegates(ctx context.Context, transport http.RoundTripper, timeout ti
 				origins = append(origins, next)
 				hasRedirect = true
 			}
-			lastErr = PreferDelegateError(lastErr, &DelegateError{Code: code, Detail: detail})
-			crossPartitionFirstHop := idx == 0 && len(origins) > 1 && ((preferChina && !china) || (!preferChina && china))
-			if hasRedirect || crossPartitionFirstHop || statusCode == http.StatusUnauthorized || statusCode == 330 || statusCode == http.StatusFound || statusCode == http.StatusMovedPermanently {
+			curErr := AttachDelegateNACDiagnostics(&DelegateError{Code: code, Detail: detail}, false, "", "")
+			lastErr = PreferDelegateError(lastErr, curErr)
+			if shouldRetryDelegateCrossPartition(idx, len(origins), statusCode, hasRedirect, preferChina, china, false, curErr) {
 				continue
 			}
 			return DelegateTokens{}, lastErr
@@ -366,7 +465,11 @@ func LoginDelegates(ctx context.Context, transport http.RoundTripper, timeout ti
 		result, dErr := delegateTokens(doc)
 		if dErr != nil {
 			if errors.Is(dErr, ErrDelegateRejected) {
-				lastErr = PreferDelegateError(lastErr, dErr)
+				curErr := AttachDelegateNACDiagnostics(dErr, false, "", "")
+				lastErr = PreferDelegateError(lastErr, curErr)
+				if isTerminalNonPartitionDelegateError(curErr) || idx+1 >= len(origins) {
+					return DelegateTokens{}, lastErr
+				}
 				continue
 			}
 			return DelegateTokens{}, dErr
@@ -573,9 +676,9 @@ func LoginDelegatesPrefpane(ctx context.Context, input DelegateV2Input) (Delegat
 				origins = append(origins, next)
 				hasRedirect = true
 			}
-			lastErr = PreferDelegateError(lastErr, AttachDelegateNACDiagnostics(&DelegateError{Code: code, Detail: detail}, len(activeNAC) > 0, input.NACReason, activeSource))
-			crossPartitionFirstHop := idx == 0 && len(origins) > 1 && ((preferChina && !china) || (!preferChina && china))
-			if hasRedirect || crossPartitionFirstHop || statusCode == http.StatusUnauthorized || statusCode == 330 || statusCode == http.StatusFound || statusCode == http.StatusMovedPermanently {
+			curErr := AttachDelegateNACDiagnostics(&DelegateError{Code: code, Detail: detail}, len(activeNAC) > 0, input.NACReason, activeSource)
+			lastErr = PreferDelegateError(lastErr, curErr)
+			if shouldRetryDelegateCrossPartition(idx, len(origins), statusCode, hasRedirect, preferChina, china, needNAC, curErr) {
 				continue
 			}
 			return DelegateTokens{}, lastErr
@@ -589,7 +692,11 @@ func LoginDelegatesPrefpane(ctx context.Context, input DelegateV2Input) (Delegat
 		result, dErr := delegateTokens(doc)
 		if dErr != nil {
 			if errors.Is(dErr, ErrDelegateRejected) {
-				lastErr = PreferDelegateError(lastErr, AttachDelegateNACDiagnostics(dErr, len(activeNAC) > 0, input.NACReason, activeSource))
+				curErr := AttachDelegateNACDiagnostics(dErr, len(activeNAC) > 0, input.NACReason, activeSource)
+				lastErr = PreferDelegateError(lastErr, curErr)
+				if isTerminalNonPartitionDelegateError(curErr) || (needNAC && preferChina == china) || idx+1 >= len(origins) {
+					return DelegateTokens{}, lastErr
+				}
 				continue
 			}
 			return DelegateTokens{}, dErr
@@ -775,9 +882,9 @@ func LoginDelegatesV2(ctx context.Context, input DelegateV2Input) (DelegateToken
 				origins = append(origins, next)
 				hasRedirect = true
 			}
-			lastErr = PreferDelegateError(lastErr, AttachDelegateNACDiagnostics(&DelegateError{Code: code, Detail: detail}, len(activeNAC) > 0, input.NACReason, activeSource))
-			crossPartitionFirstHop := idx == 0 && len(origins) > 1 && ((preferChina && !china) || (!preferChina && china))
-			if hasRedirect || crossPartitionFirstHop || statusCode == http.StatusUnauthorized || statusCode == 330 || statusCode == http.StatusFound || statusCode == http.StatusMovedPermanently {
+			curErr := AttachDelegateNACDiagnostics(&DelegateError{Code: code, Detail: detail}, len(activeNAC) > 0, input.NACReason, activeSource)
+			lastErr = PreferDelegateError(lastErr, curErr)
+			if shouldRetryDelegateCrossPartition(idx, len(origins), statusCode, hasRedirect, preferChina, china, needNAC, curErr) {
 				continue
 			}
 			return DelegateTokens{}, lastErr
@@ -791,7 +898,11 @@ func LoginDelegatesV2(ctx context.Context, input DelegateV2Input) (DelegateToken
 		result, dErr := delegateTokens(doc)
 		if dErr != nil {
 			if errors.Is(dErr, ErrDelegateRejected) {
-				lastErr = PreferDelegateError(lastErr, AttachDelegateNACDiagnostics(dErr, len(activeNAC) > 0, input.NACReason, activeSource))
+				curErr := AttachDelegateNACDiagnostics(dErr, len(activeNAC) > 0, input.NACReason, activeSource)
+				lastErr = PreferDelegateError(lastErr, curErr)
+				if isTerminalNonPartitionDelegateError(curErr) || (needNAC && preferChina == china) || idx+1 >= len(origins) {
+					return DelegateTokens{}, lastErr
+				}
 				continue
 			}
 			return DelegateTokens{}, dErr

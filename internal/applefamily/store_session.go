@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -288,6 +289,26 @@ func (s *Service) StartStoreSessionWithOptions(ctx context.Context, accountID, a
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		var upstream *applenative.StoreUpstreamError
+		if errors.As(submitErr, &upstream) && upstream != nil {
+			slog.WarnContext(ctx, "STORE_AUTO_LOCAL_CODE_FALLBACK",
+				"account_id", accountID,
+				"challenge_id", challenge.ID,
+				"stage", upstream.Stage,
+				"upstream_status", upstream.HTTPStatus,
+				"originating_system", upstream.OriginatingSystem,
+				"route_summary", upstream.RouteSummary,
+				"failure_type", upstream.FailureType,
+				"message_kind", upstream.MessageKind,
+				"error", submitErr.Error(),
+			)
+		} else if submitErr != nil {
+			slog.WarnContext(ctx, "STORE_AUTO_LOCAL_CODE_FALLBACK",
+				"account_id", accountID,
+				"challenge_id", challenge.ID,
+				"error", submitErr.Error(),
+			)
 		}
 		// Code-provider failures keep the published challenge available for manual input.
 		challengeExists := false

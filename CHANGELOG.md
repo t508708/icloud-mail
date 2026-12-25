@@ -2,6 +2,16 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.7 - 2026-12-25
+
+- **修复已激活 iCloud+（如 50G 付费账号）在无真机 NAC 证明部署下原生登录误报 `invalid_mac_identity / 3005`**：
+  - **无证明 `3005` 优先级降权与精准保底**：区分“侧车未配置真机硬件加密（`HasNAC=false` 且非 OABS 配置错）”与“已携带硬件证明仍被 Apple 拒绝（`HasNAC=true`） / OABS 配置错误（`nac_oabs_account_mismatch`、`nac_oabs_shared_disabled`）”；标准开源部署无真机 OABS 时，`/setup/signin/v2/login` 探测返回的无证明 `3005` 不再覆盖 `v1 LoginDelegates` 返回的真实业务状态（如 `NOT_ACTIVATED`、`MOBILEME_STATUS_1`、`STATUS_3001`），仅在无具体业务错误码时保留诊断信息。
+  - **打通无证明场景网页条款与首枚 `@icloud.com` 邮箱兜底链路**：允许普通无证明 `3005` 触发 `BridgeAcceptTermsPre2FA` 网页条款确认，并在条款确认后重登成功时统一执行原生首邮检查与单次受保护（`didRunWebMailboxBootstrap`）的网页首邮建箱兜底，避免双倍 Web 2FA 与无限重试；同时严格拦截 OABS 配置错与有证明 `3005` 走降级，防止误掩硬件配置问题。
+  - **跨区分区保真与精准跨区重试**：在 `nativeChallenge` 中持久化用户所选区域（`global`/`cn`），2FA 回调执行 `finishNativeLogin` 时自动恢复分区上下文；新增 `LoginDelegatesWithRegion` 并统一 `LoginDelegatesWithRegion` / `LoginDelegatesPrefpane` / `LoginDelegatesV2` 与 `PrepareNativeAccountTerms` 的跨区重试判定——仅在非终态模糊拒绝（且带 NAC 时绝不白耗二次 `RefreshNAC`）时尝试跨区或重定向，遇到明确业务拒绝立刻停步；同步优化默认 `3005` 中文排障提示并补齐完整竞态与端到端回归单测。
+- **修复一键连接 App Store 无法自动通过本机 2FA 回归**：将 Store 统一 User-Agent 从 `Configurator/2.21` 回调至与 `device_persona.go` 对齐的 `Configurator/2.18`，避免 Apple `bag.xml?ix=6` 切往拒收 `password+6位码` 的 `auth.itunes.apple.com/auth/v1/native` 端点；在 `RestoreFrameworkState` 中自动清理历史 `Configurator/2.21` 与 `auth.itunes.apple.com` 陈旧缓存以强制重拉 `buy.itunes.apple.com` 路由；为自动本机 2FA 回落手动输入补充脱敏结构化告警日志 `STORE_AUTO_LOCAL_CODE_FALLBACK`。
+- **修复 `ANISETTE_NOT_CONFIGURED` 升级死锁与未配置边车排障体验**：在 `inspectSidecarDeviceBootstrap` 与 `ensureDevice` 中解除“历史 `remote_v3` 账号在旧 Anisette 下线后即使已启用 `device-sidecar` 仍拒绝迁移”的死锁，保留原硬件标识平滑迁移至 `sidecar_adi`；在 `StartDeviceOnboard` 建号前前置拦截未配置原生服务避免白建删账号；优化 503 `ANISETTE_NOT_CONFIGURED` 中文提示，明确区分“未启用边车（附构建与 `compose.sidecar.yaml` 启动命令及高级兼容接入指引）”与“历史远端 Anisette 不可用”。
+- **修复 Sidecar 代理围栏阻断 Apple APNs `5223` 导致代理账号添号报 `502 DEVICE_SIDECAR_FAILED`（零公网直连泄露架构重构）**：重构 `sidecar/apple-device/fence.c`、`store_http.py` 与 `server.py`，由本地回环 HTTP CONNECT 代理桥（IPv4 `127.0.0.1` + IPv6 `[::1]` 双监听，带 `apns5223` 桥缓存隔离与 Apple APNs 目标白名单）承接 `provision-aps` 流量，`fence.c` 在 `connect()` 拦截到 Apple APNs（`17.0.0.0/8`、`::ffff:17.0.0.0/104`、`2620:149::/32`、`2403:300::/32`）的 `SOCK_STREAM` TCP `5223` 时透明改道本地代理桥并发起无多读 `HTTP CONNECT` 隧道（支持 HTTP/HTTPS/SOCKS5 及两跳链式代理，超时或拒绝时 fail-closed 且绝不降级直连），所有非隧道 `5223` 与其他公网/UDP 目标一律返回 `EACCES`；同步修复 `store_http.py` 的 RFC 9110 裸 IPv6 `CONNECT` 方括号格式与 RFC 1928 SOCKS5 IP 字面量 `ATYP` 编码缺陷，以及 `server.py` 在 `worker_provision.py` 非零退出且 `stderr` 为空时的安全 JSON `error` 提取与敏感信息脱敏保护。
+
 ## v0.3.0-rc.6 - 2026-12-24
 
 - **纯 Go 开源 NAC 引擎、OABS 账号隔离与原生激活/条款协议加固**：基于 Apache-2.0 [`fenleon/open-madrid`](https://github.com/fenleon/open-madrid) 纯净室移植纯 Go `nac-signer`（默认 `SIDECAR_NAC_MODE=pure`，零闭源 NAC 二进制依赖），无缝融入 `scripts/stage-and-build-sidecar.sh --fetch --build` 一键离线构建与 `compose.sidecar.yaml` 只读 OABS 文件挂载；新增 `SIDECAR_NAC_OABS_ACCOUNT_KEY` 进程级账号绑定与首号自动隔离机制，防止跨号串用硬件证明；修复 `apple_native_nac_platform_uuid_mismatch` 假告警与 Apple `3005` / `invalid_mac_identity` 报错定位，强化原生账号未激活态（`statusCode=4` / `accountStatusCode=4`）识别、防误清 HME 不可用标记及多 Host 条款回执 Cookie 合并隔离，补齐端到端回归单测。

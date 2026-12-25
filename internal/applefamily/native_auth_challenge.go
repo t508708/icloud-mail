@@ -394,6 +394,19 @@ func (s *Service) hasActiveNativeChallenge(accountID int64) bool {
 	return active
 }
 
+func (s *Service) remoteV3AnisetteAvailable(identity domain.NativeDeviceSecrets) bool {
+	if s.headers == nil || len(s.cfg.AnisetteServers) == 0 {
+		return false
+	}
+	endpoint := strings.TrimRight(strings.TrimSpace(identity.AnisetteServer), "/")
+	if endpoint == "" {
+		return true
+	}
+	return slices.ContainsFunc(s.cfg.AnisetteServers, func(server string) bool {
+		return strings.TrimRight(strings.TrimSpace(server), "/") == endpoint
+	})
+}
+
 func (s *Service) inspectSidecarDeviceBootstrap(ctx context.Context, account domain.Account) (sidecarBootstrapAction, domain.NativeDevice, domain.NativeDeviceSecrets, string, error) {
 	var zeroRec domain.NativeDevice
 	var zeroIdentity domain.NativeDeviceSecrets
@@ -430,7 +443,7 @@ func (s *Service) inspectSidecarDeviceBootstrap(ctx context.Context, account dom
 	if tokErr != nil && !errors.Is(tokErr, applenative.ErrAPSCredential) {
 		return sidecarBootstrapNone, zeroRec, zeroIdentity, "", tokErr
 	}
-	if !missingDevice && rec.Provider == "remote_v3" {
+	if !missingDevice && rec.Provider == "remote_v3" && s.remoteV3AnisetteAvailable(identity) {
 		if rec.Provisioned {
 			return sidecarBootstrapNone, rec, identity, tokenB64, nil
 		}
@@ -553,7 +566,7 @@ func (s *Service) ensureDevice(ctx context.Context, account domain.Account, tran
 			return identity, nil, err
 		}
 	}
-	if s.sidecar != nil && rec.Provider != "remote_v3" {
+	if s.sidecar != nil && (rec.Provider != "remote_v3" || !s.remoteV3AnisetteAvailable(identity)) {
 		pushToken, tokenErr := s.apsPushToken(ctx, account.ID, identity.APSTokenB64)
 		defer clear(pushToken)
 		if tokenErr != nil {
