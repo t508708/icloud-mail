@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -458,29 +457,20 @@ func (s *Server) writeAppleTransportError(c *gin.Context, scope string, err erro
 	}
 	switch {
 	case errors.Is(err, hmesync.ErrHMEConnectionRetryWait):
-		delay := hmesync.ConnectionRetryAfter(err, s.now())
-		message := "Apple 通道自动重登冷却中，请稍后重试"
-		if delay > 0 {
-			seconds := int64((delay + time.Second - 1) / time.Second)
-			c.Header("Retry-After", strconv.FormatInt(seconds, 10))
-			message = "Apple 通道自动重登冷却中，请约 " + strconv.FormatInt(seconds, 10) + " 秒后重试"
+		seconds := s.writeRetryAfterHeader(c, err)
+		message := "本地自动连接冷却中，将在稍后自动重试"
+		if seconds > 0 {
+			message = "本地自动连接冷却中，将在约 " + strconv.FormatInt(seconds, 10) + " 秒后自动重试"
 		}
 		writeAdminAPIError(c, http.StatusTooManyRequests, hmesync.CodeConnectionRetryWait, message)
 	case errors.Is(err, applenative.ErrCodeCooldown), errors.Is(err, applenative.ErrRateLimited),
 		errors.Is(err, hmesync.ErrRateLimited), errors.Is(err, apple.ErrRateLimited), apple.IsRateLimited(err),
 		upstreamStatus == http.StatusTooManyRequests:
-		delay := apple.RetryDelay(err)
-		var retry *applenative.RetryError
-		if errors.As(err, &retry) && retry != nil {
-			delay = max(delay, retry.After)
-		}
-		if delay > 0 {
-			c.Header("Retry-After", strconv.FormatInt(int64((delay-1)/time.Second+1), 10))
-		}
+		s.writeRetryAfterHeader(c, err)
 		if errors.Is(err, applenative.ErrCodeCooldown) {
 			writeAdminAPIError(c, http.StatusTooManyRequests, "APPLE_CODE_COOLDOWN", "验证码请求处于冷却期，请稍后再试")
 		} else {
-			writeAdminAPIError(c, http.StatusTooManyRequests, "APPLE_RATE_LIMITED", "Apple 当前请求较多，请稍后重试")
+			writeAdminAPIError(c, http.StatusTooManyRequests, "APPLE_RATE_LIMITED", "Apple 上游触发频率限制，请稍后再试")
 		}
 	case errors.Is(err, context.DeadlineExceeded), upstreamStatus == http.StatusGatewayTimeout, upstreamStatus == http.StatusRequestTimeout:
 		s.logAdminUpstreamError(c, scope, http.StatusGatewayTimeout, hmesync.CodeUpstreamError, err)
@@ -515,29 +505,22 @@ func (s *Server) writeICloudMailSetupError(c *gin.Context, _ int64, scope string
 		return
 	case isICloudMailWriteUnconfirmed(err):
 		if errors.Is(err, hmesync.ErrHMEConnectionRetryWait) {
-			if delay := hmesync.ConnectionRetryAfter(err, s.now()); delay > 0 {
-				c.Header("Retry-After", strconv.FormatInt(int64((delay+time.Second-1)/time.Second), 10))
-			}
-			writeAdminAPIError(c, http.StatusTooManyRequests, hmesync.CodeConnectionRetryWait, "Apple 通道自动重登冷却中，尚未确认 @icloud.com 邮箱激活结果；请稍后先刷新状态确认是否已生效，避免重复提交")
+			s.writeRetryAfterHeader(c, err)
+			writeAdminAPIError(c, http.StatusTooManyRequests, hmesync.CodeConnectionRetryWait, "本地自动连接冷却中，将在稍后自动重试；尚未确认 @icloud.com 邮箱激活结果，请稍后先刷新状态确认是否已生效，避免重复提交")
 			return
 		}
 		var upstream *apple.Error
 		upstream429 := errors.As(err, &upstream) && upstream != nil && upstream.StatusCode == http.StatusTooManyRequests
 		if errors.Is(err, applenative.ErrCodeCooldown) || errors.Is(err, applenative.ErrRateLimited) ||
 			errors.Is(err, hmesync.ErrRateLimited) || errors.Is(err, apple.ErrRateLimited) || apple.IsRateLimited(err) || upstream429 {
-			delay := apple.RetryDelay(err)
-			var retry *applenative.RetryError
-			if errors.As(err, &retry) && retry != nil {
-				delay = max(delay, retry.After)
-			}
-			if delay > 0 {
-				c.Header("Retry-After", strconv.FormatInt(int64((delay-1)/time.Second+1), 10))
-			}
+			s.writeRetryAfterHeader(c, err)
 			code := "APPLE_RATE_LIMITED"
+			message := "Apple 上游触发频率限制，尚未确认 @icloud.com 邮箱激活结果；请稍后先刷新状态确认是否已生效，避免重复提交"
 			if errors.Is(err, applenative.ErrCodeCooldown) {
 				code = "APPLE_CODE_COOLDOWN"
+				message = "验证码请求处于冷却期，尚未确认 @icloud.com 邮箱激活结果；请稍后先刷新状态确认是否已生效，避免重复提交"
 			}
-			writeAdminAPIError(c, http.StatusTooManyRequests, code, "Apple 当前请求较多，尚未确认 @icloud.com 邮箱激活结果；请稍后先刷新状态确认是否已生效，避免重复提交")
+			writeAdminAPIError(c, http.StatusTooManyRequests, code, message)
 			return
 		}
 		s.logAdminUpstreamError(c, scope, http.StatusBadGateway, "ICLOUD_MAIL_WRITE_UNCONFIRMED", err)
@@ -575,12 +558,12 @@ func (s *Server) writeAppleWebOperationError(c *gin.Context, scope string, err e
 		writeAdminAPIError(c, http.StatusConflict, hmesync.CodeHMEUnavailable, "该账号当前未启用隐藏邮箱服务，请检查 iCloud+ 订阅或家庭共享状态")
 		return true
 	}
-	apiErr := classifyAdminAPIAppleError(err)
+	apiErr := s.classifyAdminAPIAppleError(err)
 	if apiErr.Status == http.StatusInternalServerError {
 		if upstream == nil && !errors.Is(err, apple.ErrService) && !errors.Is(err, apple.ErrInvalidResponse) && !errors.Is(err, apple.ErrResponseTooLarge) {
 			return false
 		}
-		apiErr = classifyAdminAPIAppleError(hmesync.ErrUpstream)
+		apiErr = s.classifyAdminAPIAppleError(hmesync.ErrUpstream)
 	}
 	if upstream != nil && apiErr.Code == hmesync.CodeUpstreamError {
 		serviceCode := adminAppleServiceCode(upstream.ServiceCode)
@@ -594,6 +577,11 @@ func (s *Server) writeAppleWebOperationError(c *gin.Context, scope string, err e
 			writeAdminAPIErrorDetails(c, http.StatusUnprocessableEntity, hmesync.CodeUpstreamError,
 				"Apple 未接受此次操作，请检查账号状态", details)
 			return true
+		}
+	}
+	if apiErr.Status == http.StatusTooManyRequests {
+		if s.writeRetryAfterHeader(c, err) == 0 && apiErr.RetryAfterSeconds > 0 {
+			writeRetryAfterSecondsHeader(c, apiErr.RetryAfterSeconds)
 		}
 	}
 	s.logAdminUpstreamError(c, scope, apiErr.Status, apiErr.Code, err)

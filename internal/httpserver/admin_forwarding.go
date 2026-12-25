@@ -25,7 +25,6 @@ func (s *Server) forwardingAccountID(c *gin.Context, permission string) (int64, 
 	if !ok || !s.adminAPIRequireAccountPermission(c, id, permission) {
 		return 0, false
 	}
-	s.markExplicitManagementDemand(id)
 	return id, true
 }
 
@@ -69,6 +68,7 @@ func (s *Server) adminBeginReachableEmail(c *gin.Context) {
 	} else if (ready || len(password) == 0) && !s.adminAPIRequireAccountPermission(c, id, adminPermissionApproveSignin) {
 		return
 	}
+	s.markExplicitManagementDemand(id)
 	result, err := s.familyService.BeginReachableEmail(c.Request.Context(), id, mustSession(c).AdminID, applefamily.ReachableBeginInput{TargetEmail: input.TargetEmail, Password: password, ReceiverID: input.ReceiverID})
 	if err != nil {
 		s.auditICloudPlus(c, id, "reachable_email_begin", "failed")
@@ -100,6 +100,7 @@ func (s *Server) adminVerifyReachableEmail(c *gin.Context) {
 		writeAdminAPIError(c, 400, "VALIDATION_FAILED", "请选择转发记录")
 		return
 	}
+	s.markExplicitManagementDemand(id)
 	result, err := s.familyService.VerifyReachableEmail(c.Request.Context(), id, mustSession(c).AdminID, input.RouteID, input.Code)
 	if err != nil {
 		s.auditICloudPlus(c, id, "reachable_email_verify", "failed")
@@ -228,7 +229,12 @@ func (s *Server) writeForwardingError(c *gin.Context, err error) {
 	case errors.Is(err, applefamily.ErrAuthRequired), errors.Is(err, applefamily.ErrAccountUnavailable):
 		s.adminFamilyRefreshError(c, err)
 	default:
-		apiErr := classifyAdminAPIAppleError(err)
+		apiErr := s.classifyAdminAPIAppleError(err)
+		if apiErr.Status == http.StatusTooManyRequests {
+			if s.writeRetryAfterHeader(c, err) == 0 && apiErr.RetryAfterSeconds > 0 {
+				writeRetryAfterSecondsHeader(c, apiErr.RetryAfterSeconds)
+			}
+		}
 		s.logAdminUpstreamError(c, "forwarding", apiErr.Status, apiErr.Code, err)
 		writeAdminAPIError(c, apiErr.Status, apiErr.Code, apiErr.Message)
 	}

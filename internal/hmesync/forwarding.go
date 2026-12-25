@@ -245,7 +245,6 @@ func confirmedForwardingTarget(list apple.ListResult) string {
 }
 
 func (s *Service) LoadForwardingTargets(ctx context.Context, id int64) (forward string, targets []string, err error) {
-	s.MarkExplicitManagementDemand(id)
 	if native, nativeErr := s.nativeHMEForOperation(ctx, id); nativeErr != nil {
 		return "", nil, nativeErr
 	} else if native {
@@ -456,7 +455,6 @@ func (s *Service) selectInitialForwardingTarget(ctx context.Context, account dom
 
 // UpdateAccountForwardTo never replays a potentially accepted write.
 func (s *Service) UpdateAccountForwardTo(ctx context.Context, id int64, target string) error {
-	s.MarkExplicitManagementDemand(id)
 	target = domain.NormalizeEmail(target)
 	if target == "" || !strings.Contains(target, "@") {
 		return errors.New("forwarding target is invalid")

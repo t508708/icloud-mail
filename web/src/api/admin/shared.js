@@ -383,6 +383,32 @@ export function normalizeNativeTrustedPhone(raw = {}) {
   };
 }
 
+export function extractMailboxBootstrapWarning(raw = {}) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "";
+  const verificationRaw = firstDefined(raw, "verification", "Verification");
+  const verification =
+    verificationRaw && typeof verificationRaw === "object" && !Array.isArray(verificationRaw)
+      ? verificationRaw
+      : null;
+  return String(
+    firstDefined(
+      raw,
+      "mailbox_bootstrap_warning",
+      "mailboxBootstrapWarning",
+      "MailboxBootstrapWarning",
+    ) ||
+      (verification
+        ? firstDefined(
+            verification,
+            "mailbox_bootstrap_warning",
+            "mailboxBootstrapWarning",
+            "MailboxBootstrapWarning",
+          )
+        : "") ||
+      "",
+  ).trim();
+}
+
 export function normalizeNativeAuthActionResult(raw = {}) {
   const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
   const sessionRaw = firstDefined(source, "session", "Session");
@@ -464,6 +490,7 @@ export function normalizeNativeAuthActionResult(raw = {}) {
         "DeviceSyncWarning",
       ) || "",
     ),
+    mailboxBootstrapWarning: extractMailboxBootstrapWarning(source),
     trustedDeviceNames,
   };
 }
@@ -519,6 +546,7 @@ export function normalizeUnifiedVerificationMeta(source = {}) {
         "PhoneDiscoveryDegraded",
       ),
     ),
+    mailboxBootstrapWarning: extractMailboxBootstrapWarning(src),
     trustedDeviceNames,
   };
 }

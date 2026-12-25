@@ -218,3 +218,57 @@ func TestRequestAccountAutoLoginDemandAdvancesDemandedAtAfterAuthentication(t *t
 		})
 	}
 }
+
+func TestSaveAccountAutoLoginStateClearsSatisfiedDemandSQL(t *testing.T) {
+	now := time.Date(2026, 12, 25, 16, 0, 0, 0, time.UTC)
+	var capturedSQL string
+	var capturedArgs []driver.NamedValue
+	s := newStubStore(&stubConn{
+		queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+			switch {
+			case strings.Contains(q, "SELECT updated_at FROM accounts"):
+				return &stubRows{cols: []string{"updated_at"}, data: [][]driver.Value{{timestamp(now)}}}, nil
+			case strings.Contains(q, "SELECT EXISTS(SELECT 1 FROM account_auto_login_configs"):
+				return &stubRows{cols: []string{"eligible"}, data: [][]driver.Value{{true}}}, nil
+			default:
+				return &stubRows{}, nil
+			}
+		},
+		execFn: func(q string, args []driver.NamedValue) (driver.Result, error) {
+			if strings.Contains(q, "INSERT INTO account_auto_login_states") {
+				capturedSQL = q
+				capturedArgs = append([]driver.NamedValue(nil), args...)
+			}
+			return driver.RowsAffected(1), nil
+		},
+	}, now)
+	defer s.db.Close()
+
+	err := s.SaveAccountAutoLoginState(context.Background(), domain.AccountAutoLoginState{
+		AccountID:      80,
+		Channel:        domain.AutoLoginChannelAppleAccount,
+		ConfigRevision: 1,
+		Status:         "authenticated",
+		LastSuccessAt:  &now,
+		DemandedAt:     nil,
+	})
+	if err != nil {
+		t.Fatalf("SaveAccountAutoLoginState: %v", err)
+	}
+	for _, want := range []string{
+		"WHEN excluded.demanded_at IS NULL AND excluded.status = 'authenticated'",
+		"AND excluded.last_success_at IS NOT NULL",
+		"account_auto_login_states.demanded_at <= excluded.last_success_at",
+		"THEN NULL",
+	} {
+		if !strings.Contains(capturedSQL, want) {
+			t.Fatalf("expected atomic demand clear clause %q in SQL:\n%s", want, capturedSQL)
+		}
+	}
+	if len(capturedArgs) != 10 {
+		t.Fatalf("capturedArgs len = %d, want 10", len(capturedArgs))
+	}
+	if capturedArgs[9].Value != nil {
+		t.Fatalf("demanded_at arg = %v, want nil", capturedArgs[9].Value)
+	}
+}

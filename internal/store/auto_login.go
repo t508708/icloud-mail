@@ -367,6 +367,10 @@ func (s *Store) SaveAccountAutoLoginState(ctx context.Context, state domain.Acco
 		demanded_at = CASE
 			WHEN excluded.demanded_at IS NOT NULL AND (account_auto_login_states.demanded_at IS NULL OR account_auto_login_states.demanded_at < excluded.demanded_at)
 			THEN excluded.demanded_at
+			WHEN excluded.demanded_at IS NULL AND excluded.status = 'authenticated'
+				AND excluded.last_success_at IS NOT NULL
+				AND (account_auto_login_states.demanded_at IS NULL OR account_auto_login_states.demanded_at <= excluded.last_success_at)
+			THEN NULL
 			ELSE account_auto_login_states.demanded_at
 		END`,
 		state.AccountID, state.Channel, state.ConfigRevision, state.Status, state.Failures, state.LastErrorCode,

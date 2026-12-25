@@ -1191,6 +1191,7 @@ func (s *Service) bootstrapRecoveredNativeMailboxBestEffort(mailCtx context.Cont
 	}
 
 	setupClient := applenative.NewICloudMailSetupClient(s.familyHTTPTransport(conn.transport), s.cfg.NativeTimeout, conn.secrets, conn.creds.AnisetteHeaders)
+	s.attachFreshSetupHeaders(mailCtx, accountID, conn.transport, conn.creds.AnisetteHeaders, setupClient)
 	defer func() { closeConn(setupClient) }()
 
 	persistStrictSetup := func(claimedEmail string, termsClean, mailDisabled bool) error {

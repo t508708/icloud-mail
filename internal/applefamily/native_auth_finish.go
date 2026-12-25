@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"icloud-api/internal/apple"
 	"icloud-api/internal/applenative"
 	"icloud-api/internal/domain"
+	"icloud-api/internal/hmesync"
 	"icloud-api/internal/secure"
 	"icloud-api/internal/store"
 )
@@ -157,7 +160,115 @@ func (s *Service) checkpointVerifiedNativeRoot(ctx context.Context, ch *nativeCh
 	})
 }
 
+func existingNativeICloudMailbox(account domain.Account, urls map[string]string) string {
+	if strings.EqualFold(strings.TrimSpace(urls["mailAvailable"]), "false") {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(urls["nativeTermsUpdateNeeded"]), "true") ||
+		strings.EqualFold(strings.TrimSpace(urls["nativeTermsNeeded"]), "true") ||
+		strings.EqualFold(strings.TrimSpace(urls["nativeAccountActivated"]), "false") {
+		return ""
+	}
+	for _, candidate := range []string{
+		urls["nativeICloudAlias"],
+		urls["mailPrimaryEmail"],
+		account.Email,
+	} {
+		if isAppleICloudMailboxAddress(candidate) {
+			return strings.ToLower(strings.TrimSpace(candidate))
+		}
+	}
+	return ""
+}
+
+func isDeferrableNativeMailboxBootstrapError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var appleErr *apple.Error
+	hasAccountAction := errors.As(err, &appleErr) && appleErr != nil && appleErr.AccountAction != nil
+	if hasAccountAction ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, applenative.ErrICloudTermsStillPending) ||
+		errors.Is(err, ErrICloudTermsStillPending) ||
+		errors.Is(err, apple.ErrTermsRequired) ||
+		errors.Is(err, hmesync.ErrAccountActionRequired) ||
+		errors.Is(err, applenative.ErrAccountLocked) ||
+		errors.Is(err, apple.ErrAccountLocked) ||
+		errors.Is(err, applenative.ErrSignInRestricted) ||
+		errors.Is(err, apple.ErrSignInRestricted) ||
+		errors.Is(err, applenative.ErrRiskBlocked) ||
+		errors.Is(err, applenative.ErrNativeSessionExpired) ||
+		errors.Is(err, applenative.ErrInvalidCredentials) ||
+		errors.Is(err, applenative.ErrAccountRepairRequired) ||
+		errors.Is(err, applenative.ErrNativeTermsMismatch) ||
+		applenative.IsNACRefreshFailedDelegateError(err) ||
+		isHardwareQualificationUnsupportedError(err) ||
+		(applenative.IsInvalidMacIdentityDelegateError(err) && !applenative.IsUnprovenInvalidMacIdentityDelegateError(err)) ||
+		isFatalSetupAccountIdentityError(err) ||
+		errors.Is(err, store.ErrNativeAccountChanged) ||
+		errors.Is(err, ErrAccountUnavailable) {
+		return false
+	}
+	if isSetupRateLimitedError(err) ||
+		errors.Is(err, applenative.ErrRateLimited) ||
+		errors.Is(err, apple.ErrRateLimited) ||
+		errors.Is(err, applenative.ErrICloudMailUnavailable) ||
+		errors.Is(err, applenative.ErrICloudMailUnconfirmed) ||
+		errors.Is(err, applenative.ErrICloudMailFailedBeforeWrite) ||
+		errors.Is(err, applenative.ErrICloudMailContradictoryResponse) ||
+		errors.Is(err, applenative.ErrUpstreamService) ||
+		errors.Is(err, apple.ErrService) ||
+		errors.Is(err, apple.ErrMailActivationUnconfirmed) ||
+		errors.Is(err, applenative.ErrNativeSetupBridgeRequired) ||
+		errors.Is(err, ErrICloudMailBridgeRequired) {
+		return true
+	}
+	if stopDelegateActivation(err) {
+		return false
+	}
+	return false
+}
+
+func mailboxBootstrapRetryAfterSeconds(err error, now time.Time) int {
+	if err == nil {
+		return 0
+	}
+	var maxDelay time.Duration
+	var nativeRetry *applenative.RetryError
+	if errors.As(err, &nativeRetry) && nativeRetry != nil && nativeRetry.After > maxDelay {
+		maxDelay = nativeRetry.After
+	}
+	if d := apple.RetryDelay(err); d > maxDelay {
+		maxDelay = d
+	}
+	if d := hmesync.ConnectionRetryAfter(err, now); d > maxDelay {
+		maxDelay = d
+	}
+	if maxDelay <= 0 {
+		return 0
+	}
+	return int(math.Ceil(maxDelay.Seconds()))
+}
+
+func formatDeferrableMailboxBootstrapWarning(err error, now time.Time) string {
+	retrySec := mailboxBootstrapRetryAfterSeconds(err, now)
+	switch {
+	case isSetupRateLimitedError(err) || errors.Is(err, applenative.ErrRateLimited) || errors.Is(err, apple.ErrRateLimited):
+		if retrySec > 0 {
+			return fmt.Sprintf("原生设备登录已完成，首个 @icloud.com 邮箱因 Apple 频率限制暂未自动开通（建议约 %d 秒后再试），请稍后在邮箱开通页一键完成", retrySec)
+		}
+		return "原生设备登录已完成，首个 @icloud.com 邮箱因 Apple 频率限制暂未自动开通，请稍后在邮箱开通页一键完成"
+	case errors.Is(err, applenative.ErrNativeSetupBridgeRequired) || errors.Is(err, ErrICloudMailBridgeRequired):
+		return "原生设备登录已完成，首个 @icloud.com 邮箱需补充网页桥接开通，请稍后在邮箱开通页一键完成"
+	default:
+		return "原生设备登录已完成，首个 @icloud.com 邮箱暂未自动开通，请稍后在邮箱开通页一键完成"
+	}
+}
+
 func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (NativeAuthResult, error) {
+	ch.deferredRiskErr = nil
 	if existingRegion, _ := ctx.Value(nativeRegionContextKey{}).(string); strings.TrimSpace(existingRegion) == "" && strings.TrimSpace(ch.region) != "" {
 		ctx = context.WithValue(ctx, nativeRegionContextKey{}, strings.TrimSpace(ch.region))
 	}
@@ -326,14 +437,39 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 	appleID := accountAppleLoginID(account)
 	delegate, err := s.loginNativeDelegates(ctx, account, state, ch.transport, headers, ch.client)
 	var bootstrappedMailbox string
+	var mailboxBootstrapWarning string
 	nativeMailboxNeedsBridge := false
 	didRunWebMailboxBootstrap := false
+	hasValidDelegate := func() bool {
+		return strings.TrimSpace(delegate.DSID) != "" && strings.TrimSpace(delegate.MMEAuthToken) != ""
+	}
+	deferNativeMailboxBootstrap := func(stage string, mailErr error) {
+		retrySec := mailboxBootstrapRetryAfterSeconds(mailErr, s.now())
+		slog.WarnContext(ctx, "apple_native_first_mailbox_bootstrap_deferred",
+			"account_id", account.ID,
+			"stage", stage,
+			"error", mailErr.Error(),
+			"deferred", true,
+			"retry_after_seconds", retrySec)
+		if isSetupRateLimitedError(mailErr) ||
+			errors.Is(mailErr, applenative.ErrRateLimited) ||
+			errors.Is(mailErr, apple.ErrRateLimited) ||
+			applenative.AccountRiskEvidence(mailErr) != nil {
+			ch.deferredRiskErr = mailErr
+		}
+		bootstrappedMailbox = ""
+		mailboxBootstrapWarning = formatDeferrableMailboxBootstrapWarning(mailErr, s.now())
+	}
 	runNativeMailboxBootstrap := func(activeHeaders map[string]string) error {
 		nativeMailboxNeedsBridge = false
+		if existing := existingNativeICloudMailbox(account, delegate.ServiceDataURLs); existing != "" {
+			bootstrappedMailbox = existing
+			return nil
+		}
 		if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
 			return paceErr
 		}
-		claimedMail, nativeMailErr := s.bootstrapFirstICloudMailboxNatively(ctx, account, state, ch.transport, activeHeaders, &delegate)
+		claimedMail, nativeMailErr := s.bootstrapFirstICloudMailboxNatively(ctx, account, state, ch.transport, activeHeaders, ch.client.Headers, &delegate)
 		if nativeMailErr == nil {
 			bootstrappedMailbox = claimedMail
 			return nil
@@ -342,13 +478,24 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 			nativeMailboxNeedsBridge = true
 			return nil
 		}
+		if hasValidDelegate() && isDeferrableNativeMailboxBootstrapError(nativeMailErr) {
+			deferNativeMailboxBootstrap("native_setup", nativeMailErr)
+			return nil
+		}
 		slog.WarnContext(ctx, "apple_native_first_mailbox_native_failed",
 			"account_id", account.ID, "error", nativeMailErr.Error())
 		err = nativeMailErr
 		return nil
 	}
 	runWebMailboxBootstrap := func(activeHeaders map[string]string) error {
-		if didRunWebMailboxBootstrap || s.icloudMailBridge() == nil {
+		if didRunWebMailboxBootstrap {
+			return nil
+		}
+		if s.icloudMailBridge() == nil {
+			if nativeMailboxNeedsBridge && err == nil && hasValidDelegate() {
+				nativeMailboxNeedsBridge = false
+				deferNativeMailboxBootstrap("native_bridge_unavailable", applenative.ErrNativeSetupBridgeRequired)
+			}
 			return nil
 		}
 		didRunWebMailboxBootstrap = true
@@ -367,7 +514,29 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 			delegate = bootDelegate
 			bootstrappedMailbox = claimedMail
 			nativeMailboxNeedsBridge = false
+			mailboxBootstrapWarning = ""
+			ch.deferredRiskErr = nil
 			err = nil
+		} else if hasValidDelegate() && err == nil && nativeMailboxNeedsBridge && isDeferrableNativeMailboxBootstrapError(bootErr) {
+			nativeMailboxNeedsBridge = false
+			deferNativeMailboxBootstrap("web_bridge", bootErr)
+		} else if hasValidDelegate() && err == nil && nativeMailboxNeedsBridge {
+			nativeMailboxNeedsBridge = false
+			var appleOp, appleServiceCode string
+			var appleStatus int
+			var appleErr *apple.Error
+			if errors.As(bootErr, &appleErr) && appleErr != nil {
+				appleOp = appleErr.Op
+				appleStatus = appleErr.StatusCode
+				appleServiceCode = appleErr.ServiceCode
+			}
+			slog.WarnContext(ctx, "apple_native_first_mailbox_bootstrap_failed",
+				"account_id", account.ID,
+				"error", bootErr.Error(),
+				"apple_op", appleOp,
+				"apple_status", appleStatus,
+				"apple_service_code", appleServiceCode)
+			err = bootErr
 		} else if stopDelegateActivation(bootErr) || isHardwareQualificationUnsupportedError(bootErr) ||
 			(applenative.IsInvalidMacIdentityDelegateError(bootErr) && !applenative.IsUnprovenInvalidMacIdentityDelegateError(bootErr)) {
 			err = bootErr
@@ -494,6 +663,7 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 	result := ch.result()
 	result.Status, result.Session = "authenticated", &status
 	result.ChallengeID, result.ExpiresAt = "", nil
+	result.MailboxBootstrapWarning = mailboxBootstrapWarning
 	return result, nil
 }
 

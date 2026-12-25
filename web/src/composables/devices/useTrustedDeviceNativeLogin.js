@@ -32,6 +32,11 @@ export function useTrustedDeviceNativeLogin({
       ElMessage.info(message);
     }
   },
+  notifyWarning = (message) => {
+    if (typeof document !== "undefined") {
+      ElMessage.warning({ message, duration: 8000, showClose: true });
+    }
+  },
 }) {
   const loginDialogVisible = ref(false);
   const loginMode = ref("login");
@@ -56,8 +61,37 @@ export function useTrustedDeviceNativeLogin({
   const selectedPhoneId = ref(null);
   const requestAfter = ref(null);
   const verifyCode = ref("");
+  const mailboxBootstrapWarning = ref("");
   const sessionAccountId = ref(0);
   let loginSessionGen = 0;
+
+  function resolveMailboxBootstrapWarning(res) {
+    return String(
+      res?.mailboxBootstrapWarning ||
+        res?.mailbox_bootstrap_warning ||
+        res?.verification?.mailboxBootstrapWarning ||
+        res?.verification?.mailbox_bootstrap_warning ||
+        "",
+    ).trim();
+  }
+
+  function handleMailboxBootstrapWarning(res) {
+    const warning = resolveMailboxBootstrapWarning(res);
+    mailboxBootstrapWarning.value = warning;
+    if (!warning) return;
+    const hasGuidance =
+      warning.includes("无需重") ||
+      warning.includes("不需要重") ||
+      warning.includes("邮箱开通");
+    notifyWarning(
+      hasGuidance
+        ? warning
+        : tt(
+            `原生设备认证已成功保存，无需重新登录；首个 @icloud.com 邮箱可稍后在邮箱开通页一键完成（${warning}）。`,
+            `Native device sign-in saved (no re-login needed). You can finish activating the first @icloud.com mailbox later in Mail Setup (${warning}).`,
+          ),
+    );
+  }
 
   function clearLoadingFlags() {
     loginLoading.value = false;
@@ -128,6 +162,7 @@ export function useTrustedDeviceNativeLogin({
     trustedPhones.value = [];
     selectedPhoneId.value = null;
     requestAfter.value = null;
+    mailboxBootstrapWarning.value = "";
     loginError.value = null;
     loginStep.value = "login";
   }
@@ -300,6 +335,7 @@ export function useTrustedDeviceNativeLogin({
             : tt("登录状态已恢复", "Session restored"),
         );
       }
+      handleMailboxBootstrapWarning(res);
       await onAuthenticated?.();
       emitApprovalChanged({ source: "trusted-device-native-login", accountId: targetAccountId });
     } catch (err) {
@@ -397,7 +433,8 @@ export function useTrustedDeviceNativeLogin({
       if (isSessionCurrent(sessionGen, targetAccountId)) {
         if (
           err?.code === "APPLE_CODE_COOLDOWN" ||
-          err?.code === "APPLE_RATE_LIMITED"
+          err?.code === "APPLE_RATE_LIMITED" ||
+          err?.code === "HME_CONNECTION_RETRY_WAIT"
         ) {
           const waitSeconds =
             Number(err?.retryAfterSeconds) > 0
@@ -535,6 +572,7 @@ export function useTrustedDeviceNativeLogin({
           ),
         );
       }
+      handleMailboxBootstrapWarning(res);
       await onAuthenticated?.();
       emitApprovalChanged({ source: "trusted-device-native-verify", accountId: targetAccountId });
     } catch (err) {
@@ -577,6 +615,7 @@ export function useTrustedDeviceNativeLogin({
     selectedPhoneId,
     requestAfter,
     verifyCode,
+    mailboxBootstrapWarning,
     verificationOwnerBanner,
     verifyHint,
     smsUnavailableNote,

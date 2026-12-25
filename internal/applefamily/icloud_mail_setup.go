@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"maps"
+	"net/http"
 	"strings"
 	"time"
 
@@ -310,6 +311,74 @@ func isAppleICloudMailboxAddress(raw string) bool {
 	return strings.HasSuffix(trimmed, "@icloud.com") ||
 		strings.HasSuffix(trimmed, "@me.com") ||
 		strings.HasSuffix(trimmed, "@mac.com")
+}
+
+// attachFreshSetupHeaders wires a dynamic per-hop Anisette OTP header provider onto
+// setupClient whenever a real provider and persisted device identity are available,
+// falling back smoothly to static fallbackHeaders in unit tests without sidecar/providers.
+func (s *Service) attachFreshSetupHeaders(
+	ctx context.Context,
+	accountID int64,
+	transport http.RoundTripper,
+	fallbackHeaders map[string]string,
+	setupClient *applenative.ICloudMailSetupClient,
+) {
+	_ = fallbackHeaders
+	if s == nil || setupClient == nil || accountID <= 0 || s.repo == nil || s.cipher == nil {
+		return
+	}
+	if s.headers == nil && s.sidecar == nil {
+		return
+	}
+	account, accErr := s.repo.GetAccount(ctx, accountID)
+	if accErr != nil {
+		return
+	}
+	device, devErr := s.repo.GetNativeDevice(ctx, accountID)
+	if devErr != nil || device.DeviceCiphertext == "" {
+		return
+	}
+	identity, idErr := s.cipher.DecryptNativeDevice(accountID, device.DeviceCiphertext, accountAppleLoginID(account))
+	if idErr != nil {
+		return
+	}
+	useSidecar := device.Provider == "sidecar_adi"
+	if useSidecar {
+		if s.sidecar == nil || identity.IdentifierB64 == "" || identity.SerialNumber == "" {
+			return
+		}
+		pt, ptErr := s.apsPushToken(ctx, accountID, identity.APSTokenB64)
+		if ptErr != nil || len(pt) != 32 {
+			clear(pt)
+			return
+		}
+		clear(pt)
+	} else if s.headers == nil || len(s.cfg.AnisetteServers) == 0 {
+		return
+	}
+	nativeRegion, _ := ctx.Value(nativeRegionContextKey{}).(string)
+	nativeRegion = strings.TrimSpace(nativeRegion)
+	if nativeRegion == "" {
+		nativeRegion = strings.TrimSpace(s.resolveAccountNativeRegion(ctx, accountID))
+	}
+	preserveRemotePersona := device.Provider == "remote_v3" || identity.AdiPBB64 != ""
+	setupClient.SetHeaderSource(func(callCtx context.Context) (map[string]string, error) {
+		if nativeRegion != "" {
+			if existing, _ := callCtx.Value(nativeRegionContextKey{}).(string); strings.TrimSpace(existing) == "" {
+				callCtx = context.WithValue(callCtx, nativeRegionContextKey{}, nativeRegion)
+			}
+		}
+		pt, ptErr := s.apsPushToken(callCtx, accountID, identity.APSTokenB64)
+		if ptErr != nil {
+			return nil, ptErr
+		}
+		defer clear(pt)
+		fresh, hErr := s.resolveAnisetteHeaders(callCtx, accountID, identity, pt, transport)
+		if hErr != nil {
+			return nil, hErr
+		}
+		return s.accountDeviceHeadersMode(callCtx, accountID, identity, maps.Clone(fresh), preserveRemotePersona), nil
+	})
 }
 
 func normalizeSetupRegion(raw string) string {
@@ -1533,6 +1602,7 @@ func (s *Service) GetICloudMailSetup(ctx context.Context, accountID int64, refre
 		}
 		inspectStartedAt = s.now().UTC()
 		sc := applenative.NewICloudMailSetupClient(s.familyHTTPTransport(c.transport), s.cfg.NativeTimeout, c.secrets, c.creds.AnisetteHeaders)
+		s.attachFreshSetupHeaders(ctx, accountID, c.transport, c.creds.AnisetteHeaders, sc)
 		ns, iErr := sc.Inspect(ctx)
 		if iErr == nil {
 			inspectConfirmedAt = s.now().UTC()
@@ -1905,6 +1975,7 @@ func (s *Service) persistConfirmedNativeSetup(
 			return applenative.NativeICloudSetupStatus{}, nil, store.ErrNativeAccountChanged
 		}
 		freshClient := applenative.NewICloudMailSetupClient(s.familyHTTPTransport(freshConn.transport), s.cfg.NativeTimeout, freshConn.secrets, freshConn.creds.AnisetteHeaders)
+		s.attachFreshSetupHeaders(ctx, accountID, freshConn.transport, freshConn.creds.AnisetteHeaders, freshClient)
 		freshStatus, inspectErr := freshClient.Inspect(ctx)
 		if inspectErr != nil {
 			freshClient.Close()
@@ -2147,6 +2218,7 @@ func (s *Service) ActivateICloudMailSetup(ctx context.Context, accountID, adminI
 			return err
 		}
 		sc := applenative.NewICloudMailSetupClient(s.familyHTTPTransport(c.transport), s.cfg.NativeTimeout, c.secrets, c.creds.AnisetteHeaders)
+		s.attachFreshSetupHeaders(ctx, accountID, c.transport, c.creds.AnisetteHeaders, sc)
 		ns, iErr := sc.Inspect(ctx)
 		if errors.Is(iErr, applenative.ErrNativeSessionExpired) && !isNativeRecoveryStopLossError(iErr) {
 			sc.Close()
@@ -2193,6 +2265,7 @@ func (s *Service) ActivateICloudMailSetup(ctx context.Context, accountID, adminI
 				if conn.secrets.DSID != preDSID || conn.secrets.MMEAuthToken != preMME || conn.secrets.CloudKitToken != preCK || !maps.Equal(preURLs, conn.secrets.ServiceDataURLs) {
 					setupClient.Close()
 					setupClient = applenative.NewICloudMailSetupClient(s.familyHTTPTransport(conn.transport), s.cfg.NativeTimeout, conn.secrets, conn.creds.AnisetteHeaders)
+					s.attachFreshSetupHeaders(ctx, accountID, conn.transport, conn.creds.AnisetteHeaders, setupClient)
 					if nativeStatus.MailExplicitlyDisabled {
 						setupClient.MarkMailExplicitlyDisabled()
 					} else if prevConfirmedMailbox != "" {
@@ -2343,9 +2416,9 @@ func (s *Service) ActivateICloudMailSetup(ctx context.Context, accountID, adminI
 	// 2. Seamless internal Setup/MCCGateway bridge only when native explicitly requires WebAuth Setup cookies.
 	bridge := s.icloudMailBridge()
 	if nativeTermsSubmitted || nativeTermsConfirmed {
-		// Once native terms were accepted (or already confirmed accepted), NEVER invoke
-		// BridgeAcceptICloudTermsAndSuggestions to submit terms a second time; only allow
-		// read-only inspection and suggestion retrieval.
+		// Once native terms were accepted (or already confirmed accepted), try read-only
+		// web session inspection/suggestions first so an active web session never repeats
+		// sign-in or terms submission.
 		if bridge == nil {
 			if nativeTermsConfirmed {
 				return s.finalizeNativeActivatedSetupState(ctx, account, state, nativeStatus, nil)
@@ -2356,16 +2429,26 @@ func (s *Service) ActivateICloudMailSetup(ctx context.Context, accountID, adminI
 		if bErr != nil {
 			return ICloudMailSetupState{}, bErr
 		}
-		if !ok {
+		if ok {
+			if res.TermsUpdateNeeded || !res.TermsAccepted {
+				return ICloudMailSetupState{}, ErrICloudTermsStillPending
+			}
+			if res.HasICloudMail || len(res.Suggestions) > 0 {
+				return s.stateFromBridgeResult(ctx, account, state, res), nil
+			}
+		}
+		// If no authenticated web session is available yet (or the cached web session
+		// lacked mail cookies/suggestions), fall through to BridgeAcceptICloudTermsAndSuggestions
+		// when credentials/saved login are available so MCCGateway can supply official
+		// suggestions (runWebTermsFlow skips terms acceptance when Apple already reports
+		// termsUpdateNeeded=false).
+		hasBridgeCreds := strings.TrimSpace(string(input.Password)) != "" || input.UseSavedCredentials
+		if !hasBridgeCreds {
 			if nativeTermsConfirmed {
 				return s.finalizeNativeActivatedSetupState(ctx, account, state, nativeStatus, nil)
 			}
 			return ICloudMailSetupState{}, applenative.ErrUpstreamService
 		}
-		if res.TermsUpdateNeeded || !res.TermsAccepted {
-			return ICloudMailSetupState{}, ErrICloudTermsStillPending
-		}
-		return s.stateFromBridgeResult(ctx, account, state, res), nil
 	}
 	if bridge == nil {
 		return ICloudMailSetupState{}, ErrICloudMailBridgeRequired
@@ -2385,6 +2468,9 @@ func (s *Service) ActivateICloudMailSetup(ctx context.Context, accountID, adminI
 	)
 	if err != nil {
 		if errors.Is(err, hmesync.ErrSavedCredentialsRequired) {
+			if nativeTermsSubmitted && nativeTermsConfirmed {
+				return s.finalizeNativeActivatedSetupState(ctx, account, state, nativeStatus, nil)
+			}
 			return ICloudMailSetupState{}, ErrSavedPasswordUnavailable
 		}
 		return ICloudMailSetupState{}, err
@@ -2568,7 +2654,14 @@ func (s *Service) CheckICloudMailAvailability(ctx context.Context, accountID int
 			return err
 		}
 		defer conn.close()
+		if s.icloudMailBridge() != nil &&
+			strings.TrimSpace(conn.secrets.ServiceDataURLs["nativeSetupConfirmedAt"]) != "" &&
+			strings.TrimSpace(conn.secrets.ServiceDataURLs["nativeMCCGatewayURL"]) == "" {
+			checkErr = applenative.ErrNativeSetupBridgeRequired
+			return nil
+		}
 		setupClient := applenative.NewICloudMailSetupClient(s.familyHTTPTransport(conn.transport), s.cfg.NativeTimeout, conn.secrets, conn.creds.AnisetteHeaders)
+		s.attachFreshSetupHeaders(ctx, accountID, conn.transport, conn.creds.AnisetteHeaders, setupClient)
 		defer setupClient.Close()
 		var cErr error
 		avail, cErr = setupClient.CheckEmailAvailability(ctx, normalized)
@@ -2825,51 +2918,60 @@ func (s *Service) CreateICloudMailAddress(ctx context.Context, accountID int64, 
 	}()
 	actErr := applenative.ErrNativeSetupBridgeRequired
 	if conn != nil {
-		setupClient := applenative.NewICloudMailSetupClient(s.familyHTTPTransport(conn.transport), s.cfg.NativeTimeout, conn.secrets, conn.creds.AnisetteHeaders)
-		var activated string
-		activated, actErr = setupClient.ActivateEmail(ctx, normalized, strings.TrimSpace(input.PatternID))
-		if setupClient.ActivationFailedBeforeWrite() && errors.Is(actErr, applenative.ErrNativeSessionExpired) && !isNativeRecoveryStopLossError(actErr) {
-			setupClient.Close()
-			if recErr := s.refreshNativeDelegateSession(ctx, conn); recErr == nil && sameNativeAccount(account, conn.account) {
-				setupClient = applenative.NewICloudMailSetupClient(s.familyHTTPTransport(conn.transport), s.cfg.NativeTimeout, conn.secrets, conn.creds.AnisetteHeaders)
-				activated, actErr = setupClient.ActivateEmail(ctx, normalized, strings.TrimSpace(input.PatternID))
-			} else if recErr != nil {
-				next = "missing"
-				conn.close()
-				return ICloudMailSetupState{}, &applenative.NativeSessionRecoveryError{Cause: recErr}
-			} else {
-				next = "missing"
-				conn.close()
-				return ICloudMailSetupState{}, store.ErrNativeAccountChanged
-			}
-		}
-		if setupClient.ActivationFailedBeforeWrite() || errors.Is(actErr, ErrICloudMailInvalidFormat) || errors.Is(actErr, ErrICloudMailUnavailable) {
+		if s.icloudMailBridge() != nil &&
+			strings.TrimSpace(conn.secrets.ServiceDataURLs["nativeSetupConfirmedAt"]) != "" &&
+			strings.TrimSpace(conn.secrets.ServiceDataURLs["nativeMCCGatewayURL"]) == "" {
 			next = "missing"
-		}
-		if actErr == nil || errors.Is(actErr, applenative.ErrICloudTermsStillPending) {
-			readbackTS := s.now().UTC()
-			claimConfirmedAt = readbackTS
-			persistErr := s.persistCreateReadbackNativeSetup(
-				ctx,
-				accountID,
-				conn,
-				setupClient.ServiceDataURLs(),
-				readbackTS,
-				errors.Is(actErr, applenative.ErrICloudTermsStillPending),
-				actErr == nil || setupClient.PostActivateMailConfirmed(),
-			)
-			if persistErr != nil {
+			conn.close()
+		} else {
+			setupClient := applenative.NewICloudMailSetupClient(s.familyHTTPTransport(conn.transport), s.cfg.NativeTimeout, conn.secrets, conn.creds.AnisetteHeaders)
+			s.attachFreshSetupHeaders(ctx, accountID, conn.transport, conn.creds.AnisetteHeaders, setupClient)
+			var activated string
+			activated, actErr = setupClient.ActivateEmail(ctx, normalized, strings.TrimSpace(input.PatternID))
+			if setupClient.ActivationFailedBeforeWrite() && errors.Is(actErr, applenative.ErrNativeSessionExpired) && !isNativeRecoveryStopLossError(actErr) {
 				setupClient.Close()
-				conn.close()
-				return ICloudMailSetupState{}, persistErr
+				if recErr := s.refreshNativeDelegateSession(ctx, conn); recErr == nil && sameNativeAccount(account, conn.account) {
+					setupClient = applenative.NewICloudMailSetupClient(s.familyHTTPTransport(conn.transport), s.cfg.NativeTimeout, conn.secrets, conn.creds.AnisetteHeaders)
+					s.attachFreshSetupHeaders(ctx, accountID, conn.transport, conn.creds.AnisetteHeaders, setupClient)
+					activated, actErr = setupClient.ActivateEmail(ctx, normalized, strings.TrimSpace(input.PatternID))
+				} else if recErr != nil {
+					next = "missing"
+					conn.close()
+					return ICloudMailSetupState{}, &applenative.NativeSessionRecoveryError{Cause: recErr}
+				} else {
+					next = "missing"
+					conn.close()
+					return ICloudMailSetupState{}, store.ErrNativeAccountChanged
+				}
 			}
+			if setupClient.ActivationFailedBeforeWrite() || errors.Is(actErr, ErrICloudMailInvalidFormat) || errors.Is(actErr, ErrICloudMailUnavailable) {
+				next = "missing"
+			}
+			if actErr == nil || errors.Is(actErr, applenative.ErrICloudTermsStillPending) {
+				readbackTS := s.now().UTC()
+				claimConfirmedAt = readbackTS
+				persistErr := s.persistCreateReadbackNativeSetup(
+					ctx,
+					accountID,
+					conn,
+					setupClient.ServiceDataURLs(),
+					readbackTS,
+					errors.Is(actErr, applenative.ErrICloudTermsStillPending),
+					actErr == nil || setupClient.PostActivateMailConfirmed(),
+				)
+				if persistErr != nil {
+					setupClient.Close()
+					conn.close()
+					return ICloudMailSetupState{}, persistErr
+				}
+			}
+			if actErr == nil {
+				claimedEmail = strings.ToLower(strings.TrimSpace(activated))
+				transport = "native"
+			}
+			setupClient.Close()
+			conn.close()
 		}
-		if actErr == nil {
-			claimedEmail = strings.ToLower(strings.TrimSpace(activated))
-			transport = "native"
-		}
-		setupClient.Close()
-		conn.close()
 	}
 	if errors.Is(actErr, applenative.ErrICloudTermsStillPending) {
 		return ICloudMailSetupState{}, ErrICloudTermsStillPending

@@ -2,6 +2,17 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.9 - 2026-12-25
+
+- **彻底根治高频 Apple HTTP 429 限流与后台 13~15 分钟自动重登风暴（5 项底层协议与调度根因修复，零人为睡眠/本地排队补丁）**：
+  - **消除一次性 Anisette OTP (`X-Apple-I-MD`) 静态复用**：在 `applenative.ICloudMailSetupClient` 新增 `SetHeaderSource` 动态头源，`doRequestSpec` 每跳现取新鲜一次性 `X-Apple-I-MD` 并剔除易过期 Anisette 静态头；写后 `303` 重定向取头失败时返回安全未确认错误防止双写；`applefamily` 全链路首邮设置与尾部 `LoginDelegatesWithRegion` 均接入动态 OTP（无 sidecar 时平滑回退）；已有合法 `@icloud.com` 且无需条款时跳过冗余探测，原生与 Web 桥接可用性探测统一封顶最多 3 个候选；429 诊断日志对邮箱和动态 ID 路径段做自动脱敏。
+  - **原生登录落盘与首邮自动开通彻底解耦**：原生会话认证成功后若首邮自动开通遇到可降级错误（如 429 或上游服务暂不可用），不再回滚丢弃已认证原生会话（保留 `authenticated` 并在 `DeviceOnboardResult` 与 `Verification` 双写透传 `mailbox_bootstrap_warning`）；存在首邮降级告警时禁止误切 `ReceiveModeNative`，对条款挂起、账号动作、锁号、身份冲突等不可降级错误严格透传不吞错；将 `verifyNativeCode` 的 `guardEgress` 绑定至挑战派生前的操作上下文，消除并发取消竞态并确保单次精准风控记账。
+  - **修复 `demanded_at` SQL 永不清零与 13m/15m 后台自动重登永动机**：修正 `store.SaveAccountAutoLoginState` 的 `ON CONFLICT` 原子清零已满足的 `demanded_at`（保护并发写入的更新需求不丢失）；统一 `hasUnsatisfiedChannelDemand`、`channelDemandPending`（纳入 `lastAppleAccountConfirmation`）与 `automaticLoginDormant`，彻底停止 Native-First 与静默 `on_demand` 账号的 13m 提前密码续登及 15m 过期自动重登循环，同时无损保留 Webmail 保活、Cookie 静默周期刷新与纯 Web 30 分钟显式管理恢复。
+  - **消除只读转发查询与原生健康态误唤醒双 Web 通道（消除 `-900007` 碰撞）**：从 `hmesync.LoadForwardingTargets`、`UpdateAccountForwardTo` 与 `httpserver` 的 `GET /forward-routes` / 切换路由摘除无条件 `MarkExplicitManagementDemand`，仅在 `BeginReachableEmail` / `VerifyReachableEmail` 显式唤醒；`explicitConnectWebSupplement` 在原生通道已认证且非 Webmail 时不再滥拉冗余双 Web 通道。
+  - **全 HTTP 429 出口统一 `Retry-After` 与前端精准提示**：统一管理端全量 429 响应写入真实 `Retry-After` 响应头，中英文错误码与前端文案清晰区分 `HME_CONNECTION_RETRY_WAIT`（本地自动连接冷却）与 `APPLE_RATE_LIMITED`（Apple 上游限流），并在前端设备接入全部 4 条完成态路径以非阻断提示展示 `mailbox_bootstrap_warning`。
+  - **根治 iCloud 首邮「获取推荐邮箱为空」与「检查可用性 / 开通首邮」必吃 HTTP 429，并消除「一键连通全部通道」冗余/并发撞车**：基于实证日志确认旧原生 Basic Auth 回退端点 `setup.icloud.com/setup/web/{check_availability,activate_email}` 已被 Apple 无条件 429 拒收，且 `setup/web/email_suggestions` 返回空 `suggestions:[]` + `usernameErrorCode:-1` 时须交由已建 WebAuth MCCGateway 通道承接；彻底移除 `applenative.CheckEmailAvailability` 与 `ActivateEmail` 的废弃老端点回退，完善 `setupWebEmailSuggestions` 空建议桥接判定与 `ActivateEmail` 写前 400 / 写后 `explicitReject` 的 `activationPreWrite` 状态收敛（杜绝误锁 `mail_setup_progress="unconfirmed"` 30 分钟）；在 `applefamily.ActivateICloudMailSetup` 优先复用现有 Web 会话查推荐、`CheckICloudMailAvailability` / `CreateICloudMailAddress` 零多余原生探测直通 Web MCCGateway；同时优化前端「一键连通全部通道」（`AccountDetailView.vue` / `AccountReadinessCard.vue`），跳过已就绪家庭与 HME 通道、同步 `connecting` 状态防止并发抢跑 Store 登录并复用就绪度快照消除结尾重复 `GET /readiness`。
+  - **补齐 6 组专项回归测试**：新增 `internal/applenative/icloud_mail_setup_header_source_test.go`、`internal/applefamily/icloud_mail_setup_bridge_fallback_test.go`、`internal/applefamily/native_mailbox_bootstrap_429_test.go`、`internal/hmesync/auto_login_rootcause_test.go`、`internal/httpserver/admin_429_and_forwarding_test.go` 与 `web/src/utils/twoFactorCopy.test.js`，同步扩充 `internal/store/auto_login_test.go`。
+
 ## v0.3.0-rc.8 - 2026-12-25
 
 - **修复启用全局默认兜底代理或单账号独立代理时新账号接入必报 `DEVICE_SIDECAR_NODE_UNKNOWN` / 502 的根因**：

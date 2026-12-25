@@ -223,6 +223,11 @@ func (s *Server) writeDeviceOnboard(c *gin.Context, result applefamily.DeviceOnb
 	if result.Readiness != nil {
 		data["readiness"] = result.Readiness
 	}
+	if warning := strings.TrimSpace(result.MailboxBootstrapWarning); warning != "" {
+		data["mailbox_bootstrap_warning"] = warning
+	} else if result.Verification != nil && strings.TrimSpace(result.Verification.MailboxBootstrapWarning) != "" {
+		data["mailbox_bootstrap_warning"] = strings.TrimSpace(result.Verification.MailboxBootstrapWarning)
+	}
 	writeAdminAPIData(c, status, data)
 }
 
@@ -503,10 +508,16 @@ func (s *Server) writeDeviceFirstError(c *gin.Context, err error) {
 	var webUpstream *apple.Error
 	if hmesync.Code(err) != "" || errors.As(err, &webUpstream) ||
 		errors.Is(err, hmesync.ErrVerificationInvalid) || errors.Is(err, hmesync.ErrFlowExpired) ||
-		errors.Is(err, hmesync.ErrRateLimited) || errors.Is(err, hmesync.ErrAccountActionRequired) ||
+		errors.Is(err, hmesync.ErrRateLimited) || errors.Is(err, hmesync.ErrHMEConnectionRetryWait) ||
+		errors.Is(err, hmesync.ErrAccountActionRequired) ||
 		errors.Is(err, hmesync.ErrSessionExpired) || errors.Is(err, hmesync.ErrCredentialsInvalid) ||
 		errors.Is(err, hmesync.ErrUpstream) {
-		apiErr := classifyAdminAPIAppleError(err)
+		apiErr := s.classifyAdminAPIAppleError(err)
+		if apiErr.Status == http.StatusTooManyRequests {
+			if s.writeRetryAfterHeader(c, err) == 0 && apiErr.RetryAfterSeconds > 0 {
+				writeRetryAfterSecondsHeader(c, apiErr.RetryAfterSeconds)
+			}
+		}
 		s.logAdminUpstreamError(c, "device_first", apiErr.Status, apiErr.Code, err)
 		if apiErr.AccountActionDiagnostics != nil {
 			writeErrorEnvelopeEx(c, apiErr.Status, apiErr.Code, apiErr.Message, errorEnvelopeOptions{ErrorExtra: gin.H{"account_action": apiErr.AccountActionDiagnostics}})

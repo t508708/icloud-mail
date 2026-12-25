@@ -678,6 +678,18 @@ export function normalizeNativeAuthError(
     );
   }
 
+  if (code === "HME_CONNECTION_RETRY_WAIT") {
+    const waitZh = retrySec > 0 ? `，约 ${retrySec} 秒后自动重试` : "，将在稍后自动重试";
+    const waitEn = retrySec > 0 ? `, retrying automatically in ~${retrySec}s` : "; retrying automatically soon";
+    return wrapActionableError(
+      error,
+      tt(
+        `本地自动连接冷却中${waitZh}。`,
+        `Local auto-connection cooldown${waitEn}.`,
+      ),
+    );
+  }
+
   if (code === "APPLE_RATE_LIMITED") {
     const waitZh = retrySec > 0 ? `（约 ${retrySec} 秒后重试）` : "";
     const waitEn = retrySec > 0 ? ` (wait ~${retrySec}s)` : "";

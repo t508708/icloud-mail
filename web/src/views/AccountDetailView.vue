@@ -527,7 +527,7 @@ async function connectAllAppleServices(readinessSnapshot = null) {
 
     if (!current()) return;
     const familyStatus = caps.family?.status || "";
-    if (!["not_applicable", "refreshing", "connecting"].includes(familyStatus)) {
+    if (!["ready", "not_applicable", "refreshing", "connecting"].includes(familyStatus)) {
       try {
         await refreshAccountFamilyStatus(accountId, auth.state.csrfToken);
         readyNotes.push(tt("家庭共享已同步", "Family sharing synced"));
@@ -563,32 +563,48 @@ async function connectAllAppleServices(readinessSnapshot = null) {
           ["expired", "not_configured", "failed", "action_required", "revoked"].includes(webStatus)))
         ? "webmail"
         : "connect";
-    try {
-      const info = await requestAccountHMEConnection(accountId, webIntent, auth.state.csrfToken);
-      if (!current()) return;
-      hmeConnection.value = info;
-      const reqCode = String(info?.requiredAction?.code || "");
-      if (info?.state === "connecting") {
-        inProgressNotes.push(tt("已发起本机设备自动连接", "Initiated auto-connect via local device"));
-      } else if (info?.state === "ready" || (webIntent === "webmail" && info?.operations?.webmail)) {
-        readyNotes.push(tt("隐私邮箱目录通道已就绪", "Hide My Email & web session ready"));
-      } else if (reqCode === "hme_unavailable" && (usesNativeMail || usesDeviceOnlyMode || nativeGsaReady)) {
-        // Free-tier native accounts without iCloud+ legitimately lack Hide My Email directory
-      } else if (info?.requiredAction?.message && !(isEn.value && /[\u4e00-\u9fff]/.test(info.requiredAction.message))) {
-        warnings.push(info.requiredAction.message);
-      } else {
-        inProgressNotes.push(tt("已提交隐私邮箱连接请求", "Submitted Hide My Email connection request"));
-      }
-    } catch (err) {
-      if (!(err?.code === "APPLE_HME_UNAVAILABLE" && (usesNativeMail || usesDeviceOnlyMode || nativeGsaReady))) {
-        warnings.push(`${tt("隐私邮箱：", "Aliases: ")}${err?.message || tt("连接失败", "connection failed")}`);
+    const snapshotHme = snapshot?.hmeConnection || hmeConnection.value;
+    const hmeAlreadyReady = webIntent === "webmail"
+      ? webStatus === "ready" && Boolean(snapshotHme?.operations?.webmail)
+      : snapshotHme?.state === "ready" &&
+        !snapshotHme?.requiredAction &&
+        Boolean(snapshotHme?.operations?.sync && snapshotHme?.operations?.create);
+    if (hmeAlreadyReady) {
+      readyNotes.push(tt("隐私邮箱目录通道已就绪", "Hide My Email & web session ready"));
+    } else if (snapshotHme?.state === "connecting") {
+      if (snapshot?.hmeConnection) hmeConnection.value = snapshot.hmeConnection;
+      inProgressNotes.push(tt("本机设备自动连接进行中", "Auto-connect via local device in progress"));
+    } else {
+      try {
+        const info = await requestAccountHMEConnection(accountId, webIntent, auth.state.csrfToken);
+        if (!current()) return;
+        hmeConnection.value = info;
+        const reqCode = String(info?.requiredAction?.code || "");
+        if (info?.state === "connecting") {
+          inProgressNotes.push(tt("已发起本机设备自动连接", "Initiated auto-connect via local device"));
+        } else if (info?.state === "ready" || (webIntent === "webmail" && info?.operations?.webmail)) {
+          readyNotes.push(tt("隐私邮箱目录通道已就绪", "Hide My Email & web session ready"));
+        } else if (reqCode === "hme_unavailable" && (usesNativeMail || usesDeviceOnlyMode || nativeGsaReady)) {
+          // Free-tier native accounts without iCloud+ legitimately lack Hide My Email directory
+        } else if (info?.requiredAction?.message && !(isEn.value && /[\u4e00-\u9fff]/.test(info.requiredAction.message))) {
+          warnings.push(info.requiredAction.message);
+        } else {
+          inProgressNotes.push(tt("已提交隐私邮箱连接请求", "Submitted Hide My Email connection request"));
+        }
+      } catch (err) {
+        if (!(err?.code === "APPLE_HME_UNAVAILABLE" && (usesNativeMail || usesDeviceOnlyMode || nativeGsaReady))) {
+          warnings.push(`${tt("隐私邮箱：", "Aliases: ")}${err?.message || tt("连接失败", "connection failed")}`);
+        }
       }
     }
 
     if (!current()) return;
     const storeStatus = caps.store?.status || "";
+    const hmeConnectingNow = hmeConnection.value?.state === "connecting" || snapshotHme?.state === "connecting";
     if (["expired", "failed", "action_required", "revoked"].includes(storeStatus)) {
-      if (hmeConnection.value?.autoConnectCapable && hmeConnection.value?.localDeviceReady) {
+      if (hmeConnectingNow) {
+        inProgressNotes.push(tt("等待隐私邮箱登录完成后再按需连接商店会话", "Store sign-in deferred until HME login settles"));
+      } else if (hmeConnection.value?.autoConnectCapable && hmeConnection.value?.localDeviceReady) {
         try {
           const storeRes = await loginAccountStoreSession(
             accountId,
@@ -610,7 +626,7 @@ async function connectAllAppleServices(readinessSnapshot = null) {
     if (!current()) return;
     const latestReadiness = await getAccountReadiness(accountId, { bypassCache: true });
     if (!current() || !matchesAccount(latestReadiness)) return;
-    await readinessCardRef.value?.reload?.();
+    await readinessCardRef.value?.reload?.(latestReadiness);
     if (!current()) return;
     emitApprovalChanged({ source: "account-detail-connect-all", accountId });
     if (refreshed === false) warnings.push(tt("账号详情未刷新", "Account details not refreshed"));

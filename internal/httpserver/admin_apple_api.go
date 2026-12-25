@@ -168,7 +168,7 @@ func (s *Server) adminAPIStartAppleAuth(c *gin.Context) {
 	}
 	input.Password = ""
 	if err != nil {
-		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "apple_auth_start", classifyAdminAPIAppleError(err))
+		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "apple_auth_start", s.classifyAdminAPIAppleError(err))
 		return
 	}
 	status, valid := adminAPIAppleAuthHTTPStatus(result)
@@ -228,7 +228,7 @@ func (s *Server) adminAPIVerifyAppleAuth(c *gin.Context) {
 	}
 	input.Code = ""
 	if err != nil {
-		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "apple_auth_verify", classifyAdminAPIAppleError(err))
+		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "apple_auth_verify", s.classifyAdminAPIAppleError(err))
 		return
 	}
 	status, valid := adminAPIAppleAuthHTTPStatus(result)
@@ -252,7 +252,7 @@ func (s *Server) adminAPIClearAppleAuth(c *gin.Context) {
 		return
 	}
 	if err := hme.ClearAuth(c.Request.Context(), accountID); err != nil {
-		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "apple_session_clear", classifyAdminAPIAppleError(err))
+		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "apple_session_clear", s.classifyAdminAPIAppleError(err))
 		return
 	}
 	s.audit(c, &adminSession.AdminID, adminSession.Username, "apple_session_clear", "account", strconv.FormatInt(accountID, 10), "success", "")
@@ -275,12 +275,12 @@ func (s *Server) adminAPISyncAppleAliases(c *gin.Context) {
 	fallbackPublication := cloneAdminContextForIsolatedPublication(c)
 	detail, err := s.adminAPIAccountDetail(c.Request.Context(), accountID, fallbackPublication)
 	if err != nil {
-		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "sync_hme_aliases", classifyAdminAPIAppleError(err))
+		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "sync_hme_aliases", s.classifyAdminAPIAppleError(err))
 		return
 	}
 	result, err := hme.SyncAliases(c.Request.Context(), accountID)
 	if err != nil {
-		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "sync_hme_aliases", classifyAdminAPIAppleError(err))
+		s.adminAPIFinishAppleFailure(c, adminSession, accountID, "sync_hme_aliases", s.classifyAdminAPIAppleError(err))
 		return
 	}
 	created, err := s.adminAPIAppleCreatedAliases(result.Created, c)
@@ -341,7 +341,7 @@ func cloneAdminContextForIsolatedPublication(c *gin.Context) *gin.Context {
 }
 
 func (s *Server) adminAPIAppleAccountExists(c *gin.Context, accountID int64) bool {
-	account, err := s.store.GetAccount(c.Request.Context(), accountID)
+	account, err := s.adminLookupAccount(c, accountID)
 	if err != nil {
 		s.writeAdminAPIStoreReadError(c, err)
 		return false
@@ -474,12 +474,68 @@ type adminAPIAppleError struct {
 	Status                    int
 	Code                      string
 	Message                   string
+	RetryAfterSeconds         int64
 	UpstreamOperation         string
 	UpstreamStatus            int
 	UpstreamServiceCode       string
 	AccountFailureDiagnostics *apple.AccountFailureDiagnostics
 	WebSessionDiagnostics     *apple.WebSessionDiagnostics
 	AccountActionDiagnostics  *apple.AccountActionDiagnostics
+}
+
+func (s *Server) currentTime() time.Time {
+	if s != nil && s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func retryAfterSecondsFromDuration(delay time.Duration) int64 {
+	if delay <= 0 {
+		return 0
+	}
+	seconds := int64((delay + time.Second - 1) / time.Second)
+	if seconds < 1 {
+		return 1
+	}
+	return seconds
+}
+
+func retryAfterDuration(err error, now time.Time) time.Duration {
+	if err == nil {
+		return 0
+	}
+	delay := apple.RetryDelay(err)
+	var nativeRetry *applenative.RetryError
+	if errors.As(err, &nativeRetry) && nativeRetry != nil && nativeRetry.After > delay {
+		delay = nativeRetry.After
+	}
+	if connDelay := hmesync.ConnectionRetryAfter(err, now); connDelay > delay {
+		delay = connDelay
+	}
+	var budgetErr *store.AppleCreationBudgetError
+	if errors.As(err, &budgetErr) && budgetErr != nil {
+		if budgetDelay := budgetErr.RetryDelay(); budgetDelay > delay {
+			delay = budgetDelay
+		}
+	}
+	return delay
+}
+
+func writeRetryAfterSecondsHeader(c *gin.Context, seconds int64) {
+	if c != nil && seconds > 0 {
+		c.Header("Retry-After", strconv.FormatInt(seconds, 10))
+	}
+}
+
+func (s *Server) writeRetryAfterHeader(c *gin.Context, err error) int64 {
+	seconds := retryAfterSecondsFromDuration(retryAfterDuration(err, s.currentTime()))
+	writeRetryAfterSecondsHeader(c, seconds)
+	return seconds
+}
+
+func (s *Server) classifyAdminAPIAppleError(err error) adminAPIAppleError {
+	return classifyAdminAPIAppleErrorAt(err, s.currentTime())
 }
 
 func adminAPIAppleServiceUnavailable() adminAPIAppleError {
@@ -490,7 +546,11 @@ func adminAPIAppleServiceUnavailable() adminAPIAppleError {
 	}
 }
 
-func classifyAdminAPIAppleError(err error) (result adminAPIAppleError) {
+func classifyAdminAPIAppleError(err error) adminAPIAppleError {
+	return classifyAdminAPIAppleErrorAt(err, time.Now())
+}
+
+func classifyAdminAPIAppleErrorAt(err error, now time.Time) (result adminAPIAppleError) {
 	defer func() {
 		var upstream *apple.Error
 		if errors.As(err, &upstream) {
@@ -509,6 +569,9 @@ func classifyAdminAPIAppleError(err error) (result adminAPIAppleError) {
 				}
 			}
 		}
+		if result.Status == http.StatusTooManyRequests && result.RetryAfterSeconds == 0 {
+			result.RetryAfterSeconds = retryAfterSecondsFromDuration(retryAfterDuration(err, now))
+		}
 	}()
 	if errors.Is(err, context.DeadlineExceeded) {
 		return adminAPIAppleError{Status: http.StatusGatewayTimeout, Code: hmesync.CodeUpstreamError, Message: "Apple 服务响应超时，请稍后再试"}
@@ -518,18 +581,22 @@ func classifyAdminAPIAppleError(err error) (result adminAPIAppleError) {
 	}
 	var budgetErr *store.AppleCreationBudgetError
 	if errors.As(err, &budgetErr) {
-		secs := int64((budgetErr.RetryDelay() + time.Second - 1) / time.Second)
+		secs := retryAfterSecondsFromDuration(budgetErr.RetryDelay())
 		if secs < 1 {
 			secs = 1
 		}
 		return adminAPIAppleError{
-			Status:  http.StatusTooManyRequests,
-			Code:    "APPLE_CREATION_BUDGET_WAIT",
-			Message: "创建间隔冷却中，请约 " + strconv.FormatInt(secs, 10) + " 秒后再试",
+			Status:            http.StatusTooManyRequests,
+			Code:              "APPLE_CREATION_BUDGET_WAIT",
+			Message:           "创建间隔冷却中，请约 " + strconv.FormatInt(secs, 10) + " 秒后再试",
+			RetryAfterSeconds: secs,
 		}
 	}
+	if errors.Is(err, applenative.ErrCodeCooldown) {
+		return adminAPIAppleError{Status: http.StatusTooManyRequests, Code: "APPLE_CODE_COOLDOWN", Message: "验证码请求处于冷却期，请稍后再试"}
+	}
 	if errors.Is(err, applenative.ErrRateLimited) {
-		return adminAPIAppleError{Status: http.StatusTooManyRequests, Code: hmesync.CodeRateLimited, Message: "Apple 请求过于频繁，请稍后再试"}
+		return adminAPIAppleError{Status: http.StatusTooManyRequests, Code: hmesync.CodeRateLimited, Message: "Apple 上游触发频率限制，请稍后再试"}
 	}
 	if errors.Is(err, applenative.ErrNativeSessionExpired) {
 		return adminAPIAppleError{Status: http.StatusConflict, Code: hmesync.CodeSessionExpired, Message: "Apple 原生会话已过期，请刷新或重新登录"}
@@ -562,7 +629,7 @@ func classifyAdminAPIAppleError(err error) (result adminAPIAppleError) {
 			code = hmesync.CodeAccountActionRequired
 		case errors.Is(err, hmesync.ErrHMEConnectionRetryWait):
 			code = hmesync.CodeConnectionRetryWait
-		case errors.Is(err, hmesync.ErrRateLimited):
+		case errors.Is(err, hmesync.ErrRateLimited), errors.Is(err, apple.ErrRateLimited), apple.IsRateLimited(err):
 			code = hmesync.CodeRateLimited
 		case errors.Is(err, hmesync.ErrAliasCapacity):
 			code = hmesync.CodeAliasCapacity
@@ -617,9 +684,9 @@ func classifyAdminAPIAppleError(err error) (result adminAPIAppleError) {
 	case hmesync.CodeAccountActionRequired:
 		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "Apple 账户需要完成条款确认或其他账户操作，请前往 Apple 官网处理后重试"}
 	case hmesync.CodeConnectionRetryWait:
-		return adminAPIAppleError{Status: http.StatusTooManyRequests, Code: code, Message: "Apple 通道自动重登冷却中，请稍后重试"}
+		return adminAPIAppleError{Status: http.StatusTooManyRequests, Code: code, Message: "本地自动连接冷却中，将在稍后自动重试"}
 	case hmesync.CodeRateLimited:
-		return adminAPIAppleError{Status: http.StatusTooManyRequests, Code: code, Message: "Apple 请求过于频繁，请稍后再试"}
+		return adminAPIAppleError{Status: http.StatusTooManyRequests, Code: code, Message: "Apple 上游触发频率限制，请稍后再试"}
 	case hmesync.CodeAliasCapacity:
 		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "Apple 已明确返回隐藏邮箱数量达到上限，请先在 Apple 端整理不再使用的地址后再试；重新登录不会增加容量"}
 	case hmesync.CodeCreationNotAllowed:
@@ -677,19 +744,24 @@ func (s *Server) adminAPIFinishAppleFailure(
 	if apiErr.WebSessionDiagnostics != nil {
 		diagnostics = *apiErr.WebSessionDiagnostics
 	}
-	s.logger.Warn("Apple 管理操作失败",
-		"account_id", accountID,
-		"action", action,
-		"code", apiErr.Code,
-		"upstream_operation", apiErr.UpstreamOperation,
-		"upstream_status", apiErr.UpstreamStatus,
-		"upstream_service_code", apiErr.UpstreamServiceCode,
-		"account_failure_diagnostics", apiErr.AccountFailureDiagnostics,
-		"account_action_diagnostics", apiErr.AccountActionDiagnostics,
-		"hme_request_diagnostics", diagnostics,
-		"request_id", requestID(c),
-	)
+	if s.logger != nil {
+		s.logger.Warn("Apple 管理操作失败",
+			"account_id", accountID,
+			"action", action,
+			"code", apiErr.Code,
+			"upstream_operation", apiErr.UpstreamOperation,
+			"upstream_status", apiErr.UpstreamStatus,
+			"upstream_service_code", apiErr.UpstreamServiceCode,
+			"account_failure_diagnostics", apiErr.AccountFailureDiagnostics,
+			"account_action_diagnostics", apiErr.AccountActionDiagnostics,
+			"hme_request_diagnostics", diagnostics,
+			"request_id", requestID(c),
+		)
+	}
 	s.audit(c, &adminSession.AdminID, adminSession.Username, action, "account", strconv.FormatInt(accountID, 10), "failed", apiErr.Code)
+	if apiErr.Status == http.StatusTooManyRequests && apiErr.RetryAfterSeconds > 0 && c != nil && c.Writer.Header().Get("Retry-After") == "" {
+		writeRetryAfterSecondsHeader(c, apiErr.RetryAfterSeconds)
+	}
 	if apiErr.AccountActionDiagnostics != nil {
 		writeErrorEnvelopeEx(c, apiErr.Status, apiErr.Code, apiErr.Message, errorEnvelopeOptions{ErrorExtra: gin.H{"account_action": apiErr.AccountActionDiagnostics}})
 		return
@@ -720,6 +792,9 @@ func (s *Server) adminAPIFinishAppleAliasDeleteFailure(
 ) {
 	apiErr = adminAPIAppleAliasDeleteFailure(apiErr)
 	s.auditAppleAliasDeleteFailure(c, adminSession, aliasID, apiErr)
+	if apiErr.Status == http.StatusTooManyRequests && apiErr.RetryAfterSeconds > 0 && c != nil && c.Writer.Header().Get("Retry-After") == "" {
+		writeRetryAfterSecondsHeader(c, apiErr.RetryAfterSeconds)
+	}
 	writeAdminAPIError(c, apiErr.Status, apiErr.Code, apiErr.Message)
 }
 

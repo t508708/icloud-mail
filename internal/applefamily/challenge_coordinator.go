@@ -1036,7 +1036,7 @@ func (s *Service) submitChallengeWithCodePermit(ctx context.Context, id string, 
 			}
 			result, err = authRes, verifyErr
 			if err == nil && row.Purpose == "device_onboard" {
-				result, err = s.finishDeviceOnboard(ctx, row.AccountID, row.InitiatorAdminID, summary.DeviceName, row.DeviceGeneration)
+				result, err = s.finishDeviceOnboardWithWarning(ctx, row.AccountID, row.InitiatorAdminID, summary.DeviceName, authRes.MailboxBootstrapWarning, row.DeviceGeneration)
 			}
 		case "store_login":
 			var method *string

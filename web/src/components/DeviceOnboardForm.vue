@@ -300,6 +300,15 @@
     </div>
 
     <div v-else class="device-onboard-form__body">
+      <el-alert
+        v-if="mailboxBootstrapWarning"
+        type="warning"
+        :closable="false"
+        show-icon
+        class="device-onboard-form__bootstrap-warning"
+        :title="tt('原生设备认证已成功保存，无需重新登录', 'Native device authentication saved — no re-login needed')"
+        :description="mailboxBootstrapWarningDescription"
+      />
       <el-result
         icon="success"
         :title="tt('账号已接入并完成设备绑定', 'Account Connected & Device Bound')"
@@ -519,6 +528,37 @@ const verifyCode = ref("");
 const circleId = ref("");
 const pairingCode = ref("");
 const requestAfter = ref(null);
+const mailboxBootstrapWarning = ref("");
+
+function extractOnboardMailboxWarning(res) {
+  return String(
+    res?.mailboxBootstrapWarning ||
+      res?.mailbox_bootstrap_warning ||
+      res?.verification?.mailboxBootstrapWarning ||
+      res?.verification?.mailbox_bootstrap_warning ||
+      "",
+  ).trim();
+}
+
+const mailboxBootstrapWarningDescription = computed(() => {
+  const warning = mailboxBootstrapWarning.value;
+  if (!warning) return "";
+  const normalized = warning.replace(/[。！!]+$/, "");
+  const hasGuidance =
+    warning.includes("无需重") ||
+    warning.includes("不需要重") ||
+    warning.includes("邮箱开通");
+  if (hasGuidance) {
+    return tt(
+      warning,
+      `First @icloud.com mailbox activation was deferred (${normalized}). You can complete it with one click later on the Mail Setup page without signing in again.`,
+    );
+  }
+  return tt(
+    `${normalized}。首个 @icloud.com 邮箱可稍后在账号详情的邮箱开通页一键完成，不需要重新登录。`,
+    `First @icloud.com mailbox activation was deferred (${normalized}). You can complete it with one click later on the Mail Setup page without signing in again.`,
+  );
+});
 
 onBeforeUnmount(() => {
   unmounted = true;
@@ -565,6 +605,7 @@ function syncVerificationMeta(nextVerification) {
 async function startOnboard() {
   if (unmounted || submitting.value) return;
   error.value = null;
+  mailboxBootstrapWarning.value = "";
   if (!appleLoginId.value.trim() || !password.value) {
     error.value = new Error(tt("请填写 Apple ID 账号和密码", "Enter your Apple ID and password"));
     return;
@@ -603,6 +644,7 @@ async function startOnboard() {
       syncVerificationMeta(res.verification);
       stage.value = "verify";
     } else {
+      mailboxBootstrapWarning.value = extractOnboardMailboxWarning(res);
       stage.value = "done";
       ElMessage.success(t("accountsSec.form.onboardDoneToast", {}, "Apple 账号接入成功"));
       emit("completed", res.account);
@@ -718,6 +760,7 @@ async function submitVerify() {
       ElMessage.info(tt("已完成设备信任，请继续输入用于自动签署 Apple 隐私协议与条款的 6 位验证码", "Device trust established; enter the new 6-digit code to complete Apple privacy & terms repair"));
       return;
     }
+    mailboxBootstrapWarning.value = extractOnboardMailboxWarning(res);
     verifyCode.value = "";
     stage.value = "done";
     ElMessage.success(tt("验证通过，设备已绑定上线", "Verified and trusted device activated"));
@@ -772,6 +815,7 @@ function pollCircleCompletion(accountId, targetCircleId, remaining = 20) {
       const st = String(circleRes?.status || "");
       if (st === "authenticated" || st === "completed") {
         circleWaitingApproval.value = false;
+        mailboxBootstrapWarning.value = extractOnboardMailboxWarning(circleRes);
         pairingCode.value = "";
         stage.value = "done";
         ElMessage.success(tt("跨设备配对与设备绑定已完成", "Cross-device pairing completed"));
@@ -826,6 +870,7 @@ async function submitCircle() {
     }
     stopCirclePoll();
     circleWaitingApproval.value = false;
+    mailboxBootstrapWarning.value = extractOnboardMailboxWarning(res);
     pairingCode.value = "";
     stage.value = "done";
     ElMessage.success(tt("跨设备配对与设备绑定已完成", "Cross-device pairing completed"));
@@ -850,6 +895,7 @@ function goDetail() {
 <style scoped>
 .device-onboard-form__steps { margin-bottom: 12px; padding: 8px 14px; border-radius: 12px; }
 .device-onboard-form__body { display: flex; flex-direction: column; gap: 10px; }
+.device-onboard-form__bootstrap-warning { max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; }
 .device-onboard-form__pipeline { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
 .switch-field--compact { padding: 12px 16px; border-radius: 12px; }
 .auto-device-banner {

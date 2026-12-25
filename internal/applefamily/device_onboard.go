@@ -73,13 +73,30 @@ type OnboardStep struct {
 }
 
 type DeviceOnboardResult struct {
-	Account            domain.Account    `json:"-"`
-	AutoLoginActivated bool              `json:"-"`
-	Status             string            `json:"status"`
-	ChallengeID        string            `json:"challenge_id,omitempty"`
-	Verification       *NativeAuthResult `json:"verification,omitempty"`
-	Readiness          *AccountReadiness `json:"readiness,omitempty"`
-	Steps              []OnboardStep     `json:"steps"`
+	Account                 domain.Account    `json:"-"`
+	AutoLoginActivated      bool              `json:"-"`
+	Status                  string            `json:"status"`
+	ChallengeID             string            `json:"challenge_id,omitempty"`
+	Verification            *NativeAuthResult `json:"verification,omitempty"`
+	Readiness               *AccountReadiness `json:"readiness,omitempty"`
+	Steps                   []OnboardStep     `json:"steps"`
+	MailboxBootstrapWarning string            `json:"mailbox_bootstrap_warning,omitempty"`
+}
+
+func applyOnboardMailboxBootstrapWarning(result *DeviceOnboardResult, warning string) {
+	warning = strings.TrimSpace(warning)
+	if result == nil || warning == "" {
+		return
+	}
+	result.MailboxBootstrapWarning = warning
+	if result.Verification == nil {
+		result.Verification = &NativeAuthResult{
+			Status:                  "authenticated",
+			MailboxBootstrapWarning: warning,
+		}
+		return
+	}
+	result.Verification.MailboxBootstrapWarning = warning
 }
 
 type deviceGenerationBundle struct {
@@ -238,7 +255,8 @@ func (s *Service) StartDeviceOnboard(ctx context.Context, adminID int64, input D
 		keepAccount = true
 		return result, nil
 	}
-	finished, err := s.finishDeviceOnboard(ctx, account.ID, adminID, input.DeviceName)
+	finished, err := s.finishDeviceOnboardWithWarning(ctx, account.ID, adminID, input.DeviceName, auth.MailboxBootstrapWarning)
+	applyOnboardMailboxBootstrapWarning(&finished, auth.MailboxBootstrapWarning)
 	finished.Steps = append(result.Steps, finished.Steps...)
 	keepAccount = err == nil
 	return finished, err
@@ -314,7 +332,8 @@ func (s *Service) resumeDeviceOnboard(ctx context.Context, adminID int64, accoun
 			result.Status, result.ChallengeID, result.Verification = "two_factor_required", auth.ChallengeID, &auth
 			return nil
 		}
-		result, err = s.finishDeviceOnboard(ctx, account.ID, adminID, input.DeviceName, generation.GenerationNo)
+		result, err = s.finishDeviceOnboardWithWarning(ctx, account.ID, adminID, input.DeviceName, auth.MailboxBootstrapWarning, generation.GenerationNo)
+		applyOnboardMailboxBootstrapWarning(&result, auth.MailboxBootstrapWarning)
 		return err
 	})
 	return result, err
@@ -350,10 +369,11 @@ func (s *Service) VerifyDeviceOnboard(ctx context.Context, accountID, adminID in
 			result.Verification = &authRes
 			return nil
 		}
-		result, err = s.finishDeviceOnboard(ctx, accountID, adminID, summary.DeviceName, row.DeviceGeneration)
+		result, err = s.finishDeviceOnboardWithWarning(ctx, accountID, adminID, summary.DeviceName, authRes.MailboxBootstrapWarning, row.DeviceGeneration)
 		if err != nil {
 			return err
 		}
+		applyOnboardMailboxBootstrapWarning(&result, authRes.MailboxBootstrapWarning)
 		if err := s.ResolveSystemChallenge(ctx, accountID, id, "consumed"); err != nil {
 			return err
 		}
@@ -380,7 +400,13 @@ func (s *Service) tryOnboardLocalCode(ctx context.Context, accountID, adminID in
 		}
 		auth.Status, auth.ChallengeID, auth.AutoVerified = "authenticated", "", true
 		auth.VerificationOwner = "local_virtual_device"
+		warning := result.MailboxBootstrapWarning
+		if warning == "" && result.Verification != nil {
+			warning = result.Verification.MailboxBootstrapWarning
+		}
+		auth.MailboxBootstrapWarning = warning
 		result.Verification = &auth
+		applyOnboardMailboxBootstrapWarning(&result, warning)
 		return result, true, nil
 	}
 	if ctx.Err() != nil {
@@ -396,6 +422,10 @@ func (s *Service) tryOnboardLocalCode(ctx context.Context, accountID, adminID in
 }
 
 func (s *Service) finishDeviceOnboard(ctx context.Context, accountID, adminID int64, deviceName string, expectedGeneration ...int) (DeviceOnboardResult, error) {
+	return s.finishDeviceOnboardWithWarning(ctx, accountID, adminID, deviceName, "", expectedGeneration...)
+}
+
+func (s *Service) finishDeviceOnboardWithWarning(ctx context.Context, accountID, adminID int64, deviceName, mailboxBootstrapWarning string, expectedGeneration ...int) (DeviceOnboardResult, error) {
 	defer s.beginForegroundAuth()()
 	ctx = context.WithValue(ctx, inDeviceOnboardContextKey{}, true)
 	var result DeviceOnboardResult
@@ -408,6 +438,14 @@ func (s *Service) finishDeviceOnboard(ctx context.Context, accountID, adminID in
 		return result, err
 	}
 	result.Account = account
+	completedWarning := strings.TrimSpace(mailboxBootstrapWarning)
+	if completedWarning == "" {
+		s.challengeMu.Lock()
+		if ch := s.challenges[accountID]; ch != nil && ch.authCompleted != nil {
+			completedWarning = strings.TrimSpace(ch.authCompleted.MailboxBootstrapWarning)
+		}
+		s.challengeMu.Unlock()
+	}
 	generation, err := repo.GetLatestDeviceGeneration(ctx, accountID)
 	if err != nil {
 		return result, err
@@ -509,6 +547,7 @@ func (s *Service) finishDeviceOnboard(ctx context.Context, accountID, adminID in
 		}
 		if domain.NormalizeMailboxType(current.MailboxType) == domain.MailboxTypeICloud &&
 			current.ReceiverID == nil && current.ReceiveMode == domain.ReceiveModeNone &&
+			completedWarning == "" &&
 			(isAppleManagedMailboxDomain(current.Email) || s.accountHasNativeICloudMailbox(ctx, accountID)) {
 			if err := setter.SetAccountMailTransport(ctx, accountID, domain.ReceiveModeNative); err != nil {
 				return result, err
@@ -531,6 +570,7 @@ func (s *Service) finishDeviceOnboard(ctx context.Context, accountID, adminID in
 		return result, err
 	}
 	result.AutoLoginActivated = activated
+	applyOnboardMailboxBootstrapWarning(&result, completedWarning)
 	return result, nil
 }
 

@@ -230,12 +230,6 @@ func (s *Service) nextAutomaticLogin(ctx context.Context, id int64) (domain.Acco
 	}
 	now := s.now()
 	interactive := s.automaticInteractiveDeadline(id)
-	nativeStandbyPaced := false
-	if domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeWebmail {
-		if nativeHealthy, err := s.hasHealthyNativeSession(ctx, id); err == nil && nativeHealthy {
-			nativeStandbyPaced = true
-		}
-	}
 	var next time.Time
 	var readinessErr error
 	for _, channel := range []string{domain.AutoLoginChannelAppleAccount, domain.AutoLoginChannelICloudWeb} {
@@ -271,10 +265,9 @@ func (s *Service) nextAutomaticLogin(ctx context.Context, id int64) (domain.Acco
 			if stateErr == nil && (state.ConfigRevision != config.Revision || state.Status == "needs_action" && state.LastErrorCode != codeAutoLoginNoProvider) {
 				continue
 			}
-			// Standby self-healing for healthy native accounts is rate-limited
-			// and staggered by the renewal loop, which publishes demanded_at
-			// for 1-2 accounts per pass to prevent startup thundering herds.
-			if nativeStandbyPaced && (stateErr != nil || state.ConfigRevision != config.Revision || state.DemandedAt == nil) {
+			if dormant, err := s.automaticLoginDormant(ctx, account, config, channel, state, nil); err != nil {
+				return config, time.Time{}, err
+			} else if dormant {
 				continue
 			}
 			if domain.NormalizeAutoLoginCodeSource(config.CodeSource) == domain.AutoLoginCodeSourceTrustedDeviceLocal {

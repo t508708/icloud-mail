@@ -1,6 +1,7 @@
 package httpserver
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -102,12 +103,24 @@ func (s *Server) adminNativeDeviceAccount(c *gin.Context) (int64, bool) {
 	return s.adminICloudAccount(c, true)
 }
 
+func (s *Server) adminLookupAccount(c *gin.Context, id int64) (domain.Account, error) {
+	if s.store != nil {
+		return s.store.GetAccount(c.Request.Context(), id)
+	}
+	if value, exists := c.Get("test_account_lookup"); exists {
+		if lookup, ok := value.(func(context.Context, int64) (domain.Account, error)); ok && lookup != nil {
+			return lookup(c.Request.Context(), id)
+		}
+	}
+	return domain.Account{}, store.ErrNotFound
+}
+
 func (s *Server) adminICloudAccount(c *gin.Context, allowDisabledWrite bool) (int64, bool) {
 	id, ok := adminAPIParseID(c)
 	if !ok {
 		return 0, false
 	}
-	account, err := s.store.GetAccount(c.Request.Context(), id)
+	account, err := s.adminLookupAccount(c, id)
 	if err != nil {
 		s.writeAdminAPIStoreReadError(c, err)
 		return 0, false
@@ -401,6 +414,16 @@ func (s *Server) writeGSAAuthDiagnosticError(c *gin.Context, action string, err 
 		writeAdminAPIErrorDetails(c, http.StatusBadGateway, "APPLE_APP_TOKEN_MISSING",
 			"Apple 未返回所需的原生服务令牌", details)
 		return true
+	}
+	if errors.Is(err, applenative.ErrCodeCooldown) || errors.Is(err, applenative.ErrRateLimited) ||
+		(diagnostic != nil && diagnostic.HTTPStatus == http.StatusTooManyRequests) {
+		upstreamStatus := 0
+		if diagnostic != nil {
+			upstreamStatus = diagnostic.HTTPStatus
+		}
+		if s.writeAppleTransportError(c, action, err, upstreamStatus) {
+			return true
+		}
 	}
 	if errors.Is(err, applenative.ErrUpstreamService) && (details != nil || default502Message != "") {
 		upstreamStatus := 0
@@ -869,6 +892,9 @@ func (s *Server) writeAppleAntiBanError(c *gin.Context, scope string, err error)
 	if !ok {
 		return false
 	}
+	if apiErr.Status == http.StatusTooManyRequests {
+		s.writeRetryAfterHeader(c, err)
+	}
 	if apiErr.Status == http.StatusServiceUnavailable {
 		s.logAdminUpstreamError(c, scope, apiErr.Status, apiErr.Code, err)
 	}
@@ -904,6 +930,8 @@ func (s *Server) writeAppleOperationError(c *gin.Context, scope string, err erro
 		upstreamStatus = famUp.HTTPStatus
 	} else if errors.As(err, &webUp) && webUp != nil {
 		upstreamStatus = webUp.StatusCode
+	} else if errors.As(err, &diagnostic) && diagnostic != nil {
+		upstreamStatus = diagnostic.HTTPStatus
 	}
 
 	switch {

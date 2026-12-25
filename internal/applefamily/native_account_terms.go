@@ -1226,6 +1226,11 @@ func (s *Service) acceptNativeTermsAndActivateDelegates(ctx context.Context, inp
 		}
 		if input.AllowGenericFallback && input.Session != nil && strings.TrimSpace(input.Session.DSID) != "" && strings.TrimSpace(input.Session.MMEAuthToken) != "" {
 			setupClient := applenative.NewICloudMailSetupClient(input.Transport, s.cfg.NativeTimeout, *input.Session, headers)
+			if input.RefreshHeaders != nil {
+				setupClient.SetHeaderSource(input.RefreshHeaders)
+			} else {
+				s.attachFreshSetupHeaders(ctx, input.AccountID, input.Transport, headers, setupClient)
+			}
 			fallbackErr := setupClient.AcceptTerms(ctx, input.Locale)
 			if fallbackErr == nil {
 				if hdr := strings.TrimSpace(setupClient.AcceptedTermsHeader()); hdr != "" {
@@ -1636,6 +1641,7 @@ func (s *Service) tryNativeDualTermsForConnection(ctx context.Context, conn *fam
 		}
 		if !res.TermsAccepted {
 			client := applenative.NewICloudMailSetupClient(transport, s.cfg.NativeTimeout, conn.secrets, conn.creds.AnisetteHeaders)
+			s.attachFreshSetupHeaders(ctx, conn.account.ID, transport, conn.creds.AnisetteHeaders, client)
 			defer client.Close()
 			status, inspectErr := client.Inspect(ctx)
 			if inspectErr != nil {
@@ -1781,6 +1787,8 @@ func (s *Service) ensureBootstrapAPSDeviceRegisteredAndConnected(
 	return readyErr == nil && ready
 }
 
+const maxAutoMailboxAvailabilityProbes = 3
+
 // bootstrapFirstICloudMailboxNatively provisions the first mailbox with the
 // delegate session that was just established. It deliberately only mutates
 // the returned delegate URLs; the caller persists the complete native session
@@ -1791,6 +1799,7 @@ func (s *Service) bootstrapFirstICloudMailboxNatively(
 	state *applenative.GSALogin,
 	transport http.RoundTripper,
 	headers map[string]string,
+	headerSource func(context.Context) (map[string]string, error),
 	delegate *applenative.DelegateTokens,
 ) (string, error) {
 	if state == nil || delegate == nil || strings.TrimSpace(delegate.MMEAuthToken) == "" || strings.TrimSpace(delegate.DSID) == "" {
@@ -1814,6 +1823,11 @@ func (s *Service) bootstrapFirstICloudMailboxNatively(
 		ServiceDataURLs: maps.Clone(delegate.ServiceDataURLs),
 	}
 	setupClient := applenative.NewICloudMailSetupClient(transport, s.cfg.NativeTimeout, secrets, headers)
+	if headerSource != nil {
+		setupClient.SetHeaderSource(headerSource)
+	} else {
+		s.attachFreshSetupHeaders(ctx, account.ID, transport, headers, setupClient)
+	}
 	defer setupClient.Close()
 
 	status, err := setupClient.Inspect(ctx)
@@ -1864,6 +1878,9 @@ func (s *Service) bootstrapFirstICloudMailboxNatively(
 	for _, candidate := range fallbackICloudMailboxCandidates(appleID, account.ID) {
 		addCandidate(candidate, "")
 	}
+	if len(candidates) > maxAutoMailboxAvailabilityProbes {
+		candidates = candidates[:maxAutoMailboxAvailabilityProbes]
+	}
 	for _, candidate := range candidates {
 		available, checkErr := setupClient.CheckEmailAvailability(ctx, candidate.email)
 		if checkErr != nil {
@@ -1879,22 +1896,38 @@ func (s *Service) bootstrapFirstICloudMailboxNatively(
 		if isAppleICloudMailboxAddress(activated) {
 			delegate.ServiceDataURLs = setupClient.ServiceDataURLs()
 			// The mailbox write can rotate the service URLs used by the delegate
-			// exchange. Refresh the v1 delegate snapshot before the caller persists
-			// the native session, while retaining the confirmed mailbox fields.
-			refreshRegion := strings.TrimSpace(delegate.ServiceDataURLs["nativeSetupRegion"])
-			if refreshRegion == "" {
-				refreshRegion = s.resolveAccountNativeRegion(ctx, account.ID)
-			}
-			refreshed, refreshErr := applenative.LoginDelegatesWithRegion(ctx, transport, s.cfg.NativeTimeout, refreshRegion, headers, appleID, secrets.ADSID, pet)
-			if refreshErr == nil && refreshed.DSID != "" && refreshed.MMEAuthToken != "" {
-				mailURLs := delegate.ServiceDataURLs
-				*delegate = refreshed
-				if delegate.ServiceDataURLs == nil {
-					delegate.ServiceDataURLs = make(map[string]string)
+			// exchange. Refresh the v1 delegate snapshot with fresh Anisette OTP headers
+			// before the caller persists the native session, retaining confirmed mailbox fields.
+			refreshHeaders := headers
+			canRefresh := true
+			if headerSource != nil {
+				fresh, hErr := headerSource(ctx)
+				if hErr != nil {
+					slog.WarnContext(ctx, "apple_native_first_mailbox_delegate_refresh_headers_failed",
+						"account_id", account.ID, "error", hErr.Error())
+					canRefresh = false
+				} else if len(fresh) > 0 {
+					refreshHeaders = fresh
+				} else {
+					canRefresh = false
 				}
-				for key, value := range mailURLs {
-					if strings.TrimSpace(value) != "" {
-						delegate.ServiceDataURLs[key] = value
+			}
+			if canRefresh {
+				refreshRegion := strings.TrimSpace(delegate.ServiceDataURLs["nativeSetupRegion"])
+				if refreshRegion == "" {
+					refreshRegion = s.resolveAccountNativeRegion(ctx, account.ID)
+				}
+				refreshed, refreshErr := applenative.LoginDelegatesWithRegion(ctx, transport, s.cfg.NativeTimeout, refreshRegion, refreshHeaders, appleID, secrets.ADSID, pet)
+				if refreshErr == nil && refreshed.DSID != "" && refreshed.MMEAuthToken != "" {
+					mailURLs := delegate.ServiceDataURLs
+					*delegate = refreshed
+					if delegate.ServiceDataURLs == nil {
+						delegate.ServiceDataURLs = make(map[string]string)
+					}
+					for key, value := range mailURLs {
+						if strings.TrimSpace(value) != "" {
+							delegate.ServiceDataURLs[key] = value
+						}
 					}
 				}
 			}
@@ -1980,6 +2013,9 @@ func (s *Service) bootstrapFirstICloudMailboxForNativeLogin(
 		}
 		if len(candidates) == 0 {
 			generated := fallbackICloudMailboxCandidates(appleID, account.ID)
+			if len(generated) > maxAutoMailboxAvailabilityProbes {
+				generated = generated[:maxAutoMailboxAvailabilityProbes]
+			}
 			for _, cand := range generated {
 				avail, availErr := bridge.BridgeCheckICloudEmailAvailability(bridgeCtx, account.ID, cand)
 				if availErr == nil && avail.Available {

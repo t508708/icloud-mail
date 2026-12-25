@@ -202,7 +202,13 @@ func (s *Service) readHMEConnection(ctx context.Context, accountID int64) (hmeCo
 			}
 			continue
 		}
-		if state.DemandedAt != nil || state.Status == "logging_in" || state.Status == "waiting_code" {
+		var pending bool
+		if channel == domain.AutoLoginChannelICloudWeb {
+			pending = hasUnsatisfiedChannelDemand(state, x.config.Revision, latestTimePtr(row.LastValidatedAt, web.AuthenticatedAt))
+		} else {
+			pending = s.channelDemandPending(ctx, x.config, channel, state, &managed)
+		}
+		if pending || state.Status == "logging_in" || state.Status == "waiting_code" {
 			connecting = true
 			if channel == domain.AutoLoginChannelAppleAccount {
 				x.info.Channels.AppleAccount.Status = "connecting"

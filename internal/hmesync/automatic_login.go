@@ -112,10 +112,13 @@ func (s *Service) automaticChannelDue(ctx context.Context, config domain.Account
 		return !next.IsZero() && !next.After(s.now())
 	}
 	state, err := s.repo.(automaticLoginRepository).GetAccountAutoLoginState(ctx, config.AccountID, channel)
-	if err != nil {
-		return errors.Is(err, store.ErrNotFound)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return false
 	}
-	return state.ConfigRevision == config.Revision && state.Status != "needs_action" &&
+	if dormant, checkErr := s.automaticLoginDormant(ctx, account, config, channel, state, nil); checkErr != nil || dormant {
+		return false
+	}
+	return errors.Is(err, store.ErrNotFound) || state.ConfigRevision == config.Revision && state.Status != "needs_action" &&
 		(state.NextAttemptAt == nil || !state.NextAttemptAt.After(s.now()))
 }
 

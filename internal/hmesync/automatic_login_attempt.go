@@ -789,6 +789,7 @@ func (s *Service) finishAutomaticLogin(ctx context.Context, attempt *automaticLo
 	if result == nil {
 		now := s.now()
 		state.Status, state.Failures, state.LastErrorCode, state.LastSuccessAt, state.NextAttemptAt = "authenticated", 0, "", &now, nil
+		state.DemandedAt = nil
 	} else {
 		var rateErr *apple.Error
 		if errors.As(result, &rateErr) && rateErr.StatusCode == 429 {

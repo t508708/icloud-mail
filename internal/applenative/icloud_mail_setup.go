@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/cookiejar"
@@ -110,6 +111,7 @@ type ICloudMailSetupClient struct {
 	http                      *http.Client
 	session                   domain.NativeSessionSecrets
 	headers                   map[string]string
+	headerSource              func(context.Context) (map[string]string, error)
 	cache                     map[string]string
 	mccGatewayURL             string
 	setupOrigin               string
@@ -152,6 +154,108 @@ func (c *ICloudMailSetupClient) Close() {
 	if c != nil && c.http != nil {
 		c.http.CloseIdleConnections()
 	}
+}
+
+// SetHeaderSource configures a per-request provider that mints fresh single-use
+// Anisette OTP headers before every HTTP hop.
+func (c *ICloudMailSetupClient) SetHeaderSource(source func(context.Context) (map[string]string, error)) *ICloudMailSetupClient {
+	if c != nil {
+		c.headerSource = source
+	}
+	return c
+}
+
+func isVolatileAnisetteHeader(key string) bool {
+	switch http.CanonicalHeaderKey(strings.TrimSpace(key)) {
+	case http.CanonicalHeaderKey("X-Apple-I-MD"),
+		http.CanonicalHeaderKey("X-Apple-I-MD-M"),
+		http.CanonicalHeaderKey("X-Apple-I-MD-RINFO"),
+		http.CanonicalHeaderKey("X-Apple-I-MD-LU"),
+		http.CanonicalHeaderKey("X-Apple-I-SRL-NO"),
+		http.CanonicalHeaderKey("X-Apple-I-Client-Time"),
+		http.CanonicalHeaderKey("X-Apple-I-TimeZone"),
+		http.CanonicalHeaderKey("X-Apple-MD"),
+		http.CanonicalHeaderKey("X-Apple-MD-M"),
+		http.CanonicalHeaderKey("X-Apple-MD-RINFO"):
+		return true
+	default:
+		return false
+	}
+}
+
+func mergeFreshSetupHeaders(staticHeaders, freshHeaders map[string]string) map[string]string {
+	merged := make(map[string]string, len(staticHeaders)+len(freshHeaders))
+	present := make(map[string]struct{}, len(freshHeaders))
+	for k, v := range freshHeaders {
+		if strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
+			continue
+		}
+		merged[k] = v
+		present[http.CanonicalHeaderKey(strings.TrimSpace(k))] = struct{}{}
+	}
+	for k, v := range staticHeaders {
+		if strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
+			continue
+		}
+		if isVolatileAnisetteHeader(k) {
+			continue
+		}
+		canon := http.CanonicalHeaderKey(strings.TrimSpace(k))
+		if _, exists := present[canon]; exists {
+			continue
+		}
+		merged[k] = v
+		present[canon] = struct{}{}
+	}
+	return merged
+}
+
+func sanitizeRateLimitEndpointPath(rawPath string) string {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.HasPrefix(lower, "/setup/web/check_availability/"):
+		return "/setup/web/check_availability/:email"
+	case strings.HasPrefix(lower, "/setup/web/activate_email/"):
+		return "/setup/web/activate_email/:email"
+	}
+	parts := strings.Split(trimmed, "/")
+	for i, seg := range parts {
+		if seg == "" {
+			continue
+		}
+		segLower := strings.ToLower(seg)
+		if strings.Contains(segLower, "@") || strings.Contains(segLower, "%40") {
+			parts[i] = ":email"
+			continue
+		}
+		if len(seg) >= 24 && strings.ContainsAny(seg, "0123456789") {
+			parts[i] = ":id"
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+func logNativeMailSetupRateLimited(ctx context.Context, currentURL *url.URL, method string, status int, rateErr error) {
+	retryAfterSeconds := 0
+	var retry *RetryError
+	if errors.As(rateErr, &retry) && retry != nil && retry.After > 0 {
+		retryAfterSeconds = int(math.Ceil(retry.After.Seconds()))
+	}
+	host, path := "", ""
+	if currentURL != nil {
+		host = currentURL.Hostname()
+		path = sanitizeRateLimitEndpointPath(currentURL.Path)
+	}
+	slog.WarnContext(ctx, "apple_native_mail_setup_rate_limited",
+		"endpoint_host", host,
+		"endpoint_path", path,
+		"method", method,
+		"http_status", status,
+		"retry_after_seconds", retryAfterSeconds)
 }
 
 func (c *ICloudMailSetupClient) ServiceDataURLs() map[string]string {
@@ -507,11 +611,22 @@ func (c *ICloudMailSetupClient) doRequestSpec(ctx context.Context, method, endpo
 		if len(activePayload) > 0 {
 			bodyReader = bytes.NewReader(activePayload)
 		}
+		reqHeaders := c.headers
+		if c.headerSource != nil {
+			fresh, hErr := c.headerSource(ctx)
+			if hErr != nil {
+				if postWriteRedirect {
+					return nil, nil, 0, currentURL.String(), ErrUpstreamService
+				}
+				return nil, nil, 0, currentURL.String(), hErr
+			}
+			reqHeaders = mergeFreshSetupHeaders(c.headers, fresh)
+		}
 		req, err := http.NewRequestWithContext(ctx, currentMethod, currentURL.String(), bodyReader)
 		if err != nil {
 			return nil, nil, 0, "", ErrUpstreamService
 		}
-		nativeMailHeaders(req, c.session, c.headers)
+		nativeMailHeaders(req, c.session, reqHeaders)
 		req.Header.Set("Accept", accept)
 		if bodyReader != nil {
 			req.Header.Set("Content-Type", contentType)
@@ -576,7 +691,9 @@ func (c *ICloudMailSetupClient) doRequestSpec(ctx context.Context, method, endpo
 		if readErr != nil {
 			clear(body)
 			if status == http.StatusTooManyRequests {
-				return nil, respHeader, status, currentURL.String(), retryError(ErrRateLimited, respHeader)
+				rateErr := retryError(ErrRateLimited, respHeader)
+				logNativeMailSetupRateLimited(ctx, currentURL, currentMethod, status, rateErr)
+				return nil, respHeader, status, currentURL.String(), rateErr
 			}
 			if postWriteRedirect {
 				return nil, respHeader, 0, currentURL.String(), ErrUpstreamService
@@ -678,7 +795,9 @@ func (c *ICloudMailSetupClient) doRequestSpec(ctx context.Context, method, endpo
 
 		if status == http.StatusTooManyRequests {
 			clear(body)
-			return nil, respHeader, status, currentURL.String(), retryError(ErrRateLimited, respHeader)
+			rateErr := retryError(ErrRateLimited, respHeader)
+			logNativeMailSetupRateLimited(ctx, currentURL, currentMethod, status, rateErr)
+			return nil, respHeader, status, currentURL.String(), rateErr
 		}
 
 		if postWriteRedirect && (status < http.StatusOK || status >= http.StatusMultipleChoices) {
@@ -2206,11 +2325,17 @@ func (c *ICloudMailSetupClient) setupWebEmailSuggestions(ctx context.Context) ([
 	}
 	if doc, ok := plusDocument(body); ok && doc != nil {
 		if list, hasSuggestions := doc["suggestions"].([]any); hasSuggestions && len(list) == 0 {
+			// Legacy /setup/web/activate_email/_ rejects native Basic Auth with
+			// {"success":false,"usernameErrorCode":-1,"suggestions":[]} (with or without
+			// extra error text) instead of returning official recommendations. Signal
+			// ErrNativeSetupBridgeRequired unless Apple explicitly reported terms/session/rate-limit.
 			code, hasCode := familyNumericStatus(doc["usernameErrorCode"])
-			_, hasAvail := doc["available"]
-			_, hasIsAvail := doc["isAvailable"]
-			if hasCode && code == -1 && !hasAvail && !hasIsAvail && nativeSettingText(doc, "error", "errorCode", "error_code", "reason") == "" {
-				return []NativeEmailSuggestion{}, nil
+			success, hasSuccess := doc["success"].(bool)
+			if (hasCode && code == -1) || (hasSuccess && !success) {
+				if mErr := mailboxResponseError(doc, status); errors.Is(mErr, ErrICloudTermsStillPending) || errors.Is(mErr, ErrRateLimited) || errors.Is(mErr, ErrNativeSessionExpired) {
+					return nil, mErr
+				}
+				return nil, ErrNativeSetupBridgeRequired
 			}
 		}
 	}
@@ -2260,17 +2385,6 @@ func evaluateMailboxAvailabilityDoc(doc map[string]any, status int, allowSuccess
 	return false, false, ErrNativeSetupBridgeRequired
 }
 
-func (c *ICloudMailSetupClient) setupWebCheckEmailAvailability(ctx context.Context, normalizedEmail string) (bool, error) {
-	body, status, err := c.doSetupWebFormPOST(ctx, "/setup/web/check_availability/"+normalizedEmail, url.Values{"appleId": {normalizedEmail}}, false)
-	defer clear(body)
-	if err != nil {
-		return false, err
-	}
-	doc, _ := plusDocument(body)
-	avail, _, evalErr := evaluateMailboxAvailabilityDoc(doc, status, true)
-	return avail, evalErr
-}
-
 func (c *ICloudMailSetupClient) EmailSuggestions(ctx context.Context) ([]NativeEmailSuggestion, error) {
 	base, err := c.resolveMCCGatewayURL(ctx)
 	if err != nil {
@@ -2308,11 +2422,11 @@ func (c *ICloudMailSetupClient) CheckEmailAvailability(ctx context.Context, emai
 	if !ok {
 		return false, errors.New(reason)
 	}
+	// Do not fall back to legacy POST /setup/web/check_availability/<email> with
+	// native Basic Auth: Apple's edge unconditionally returns HTTP 429 for that
+	// endpoint without WebAuth cookies. Hand off cleanly to WebAuth MCCGateway.
 	base, err := c.resolveMCCGatewayURL(ctx)
 	if err != nil {
-		if errors.Is(err, ErrNativeSetupBridgeRequired) {
-			return c.setupWebCheckEmailAvailability(ctx, normalizedEmail)
-		}
 		return false, err
 	}
 	payload, err := json.Marshal(map[string]string{"email": normalizedEmail})
@@ -2322,17 +2436,11 @@ func (c *ICloudMailSetupClient) CheckEmailAvailability(ctx context.Context, emai
 	body, _, status, _, err := c.doRequest(ctx, http.MethodPost, base+"/mailacct/v1/web/emailAvailability", payload, true)
 	defer clear(body)
 	if err != nil {
-		if errors.Is(err, ErrNativeSetupBridgeRequired) {
-			return c.setupWebCheckEmailAvailability(ctx, normalizedEmail)
-		}
 		return false, err
 	}
 	doc, _ := plusDocument(body)
-	avail, contradictory, evalErr := evaluateMailboxAvailabilityDoc(doc, status, false)
+	avail, _, evalErr := evaluateMailboxAvailabilityDoc(doc, status, false)
 	if evalErr != nil {
-		if !contradictory && errors.Is(evalErr, ErrNativeSetupBridgeRequired) {
-			return c.setupWebCheckEmailAvailability(ctx, normalizedEmail)
-		}
 		return false, evalErr
 	}
 	return avail, nil
@@ -2467,44 +2575,38 @@ func (c *ICloudMailSetupClient) ActivateEmail(ctx context.Context, email, patter
 		err             error
 		writeRedirected bool
 	)
+	// Do not fall back to legacy POST /setup/web/activate_email/<email> with
+	// native Basic Auth when MCCGateway is absent or rejects Basic Auth pre-write;
+	// keep activationPreWrite=true and delegate cleanly to WebAuth MCCGateway.
 	base, mccErr := c.resolveMCCGatewayURL(ctx)
-	useSetupWeb := false
 	if mccErr != nil {
-		if !errors.Is(mccErr, ErrNativeSetupBridgeRequired) {
-			return "", mccErr
-		}
-		useSetupWeb = true
-	} else {
-		reqMap := map[string]string{
-			"email":      normalizedEmail,
-			"entryPoint": "USER_LAUNCH",
-		}
-		if pid := strings.TrimSpace(patternID); pid != "" {
-			reqMap["patternId"] = pid
-		}
-		payload, mErr := json.Marshal(reqMap)
-		if mErr != nil {
-			return "", ErrUpstreamService
-		}
-		body, _, status, _, err = c.doRequestSpec(ctx, http.MethodPost, base+"/mailacct/v1/web/activateEmail", payload, nativeSetupRequestSpec{
-			bridgeOnWebAuth:     true,
-			isWrite:             true,
-			postWriteRedirected: &writeRedirected,
-		})
-		// Never treat 500/408/409/network errors or any post-303 GET response as pre-write rejections;
-		// only definite pre-write auth/routing rejections may fall back.
-		isPreWriteReject := !writeRedirected && isDefinitePreWriteStatus(status) && (err == nil || errors.Is(err, ErrNativeSetupBridgeRequired))
-		if isPreWriteReject {
-			clear(body)
-			body = nil
-			err = nil
-			useSetupWeb = true
-		}
+		return "", mccErr
 	}
-	if useSetupWeb {
-		body, status, writeRedirected, err = c.doSetupWebFormPOSTWithRedirect(ctx, "/setup/web/activate_email/"+normalizedEmail, url.Values{"meEmail": {normalizedEmail}}, true)
+	reqMap := map[string]string{
+		"email":      normalizedEmail,
+		"entryPoint": "USER_LAUNCH",
 	}
+	if pid := strings.TrimSpace(patternID); pid != "" {
+		reqMap["patternId"] = pid
+	}
+	payload, mErr := json.Marshal(reqMap)
+	if mErr != nil {
+		return "", ErrUpstreamService
+	}
+	body, _, status, _, err = c.doRequestSpec(ctx, http.MethodPost, base+"/mailacct/v1/web/activateEmail", payload, nativeSetupRequestSpec{
+		bridgeOnWebAuth:     true,
+		isWrite:             true,
+		postWriteRedirected: &writeRedirected,
+	})
 	defer clear(body)
+	// Never treat 500/408/409/network errors or any post-303 GET response as pre-write rejections;
+	// only definite pre-write auth/routing rejections may hand off to WebAuth MCCGateway.
+	if !writeRedirected && isDefinitePreWriteStatus(status) && (err == nil || errors.Is(err, ErrNativeSetupBridgeRequired)) {
+		if c != nil {
+			c.activationPreWrite = true
+		}
+		return "", ErrNativeSetupBridgeRequired
+	}
 
 	ambiguousWrite := writeRedirected || status == http.StatusRequestTimeout || status == http.StatusConflict || status >= http.StatusInternalServerError
 	if err != nil {
@@ -2533,7 +2635,10 @@ func (c *ICloudMailSetupClient) ActivateEmail(ctx context.Context, email, patter
 		doc, parsedOK = plusDocument(body)
 		responseErr = mailboxResponseError(doc, status)
 		positiveSignal := status >= http.StatusOK && status < http.StatusMultipleChoices && hasPositiveMailboxWriteSignal(doc)
-		if responseErr != nil && !positiveSignal && (!errors.Is(responseErr, ErrNativeSetupBridgeRequired) || isDefinitePreWriteStatus(status)) {
+		if responseErr != nil && !positiveSignal && (!errors.Is(responseErr, ErrNativeSetupBridgeRequired) || isDefinitePreWriteStatus(status) || status == http.StatusBadRequest) {
+			if c != nil && (isDefinitePreWriteStatus(status) || status == http.StatusBadRequest) {
+				c.activationPreWrite = true
+			}
 			return "", responseErr
 		}
 		rawAddr = nativeSettingText(doc, "email", "name", "address")
@@ -2571,36 +2676,19 @@ func (c *ICloudMailSetupClient) ActivateEmail(ctx context.Context, email, patter
 			}
 		}
 	}
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			timer := time.NewTimer(600 * time.Millisecond)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return "", ctx.Err()
-			case <-timer.C:
-			}
-		}
-		probe = *c
-		probe.acceptedTermsHeader = ""
-		probe.termsCookieJar = nil
-		probe.termsCookieURLs = nil
-		probe.termsCookies = nil
-		probe.cache = c.ServiceDataURLs()
-		for _, key := range []string{"mailPrimaryEmail", "mailUsername", "nativeICloudAlias"} {
-			delete(probe.cache, key)
-		}
-		if !priorExplicitlyDisabled {
-			delete(probe.cache, "mailAvailable")
-		}
-		inspected, inspectErr = probe.Inspect(ctx)
-		if inspectErr != nil {
-			break
-		}
-		if !useSetupWeb || (!explicitSuccess && !ambiguousWrite) || inspected.HasICloudMailbox || inspected.TermsUpdateNeeded || !inspected.AccountActivated {
-			break
-		}
+	probe = *c
+	probe.acceptedTermsHeader = ""
+	probe.termsCookieJar = nil
+	probe.termsCookieURLs = nil
+	probe.termsCookies = nil
+	probe.cache = c.ServiceDataURLs()
+	for _, key := range []string{"mailPrimaryEmail", "mailUsername", "nativeICloudAlias"} {
+		delete(probe.cache, key)
 	}
+	if !priorExplicitlyDisabled {
+		delete(probe.cache, "mailAvailable")
+	}
+	inspected, inspectErr = probe.Inspect(ctx)
 	if inspectErr != nil {
 		if ambiguousWrite || explicitSuccess {
 			if errors.Is(inspectErr, ErrRateLimited) || errors.Is(inspectErr, ErrNativeSessionExpired) || ctx.Err() != nil {
@@ -2637,6 +2725,9 @@ func (c *ICloudMailSetupClient) ActivateEmail(ctx context.Context, email, patter
 			return "", errors.Join(ErrUpstreamService, ErrICloudMailUnconfirmed)
 		}
 		if explicitReject {
+			if c != nil {
+				c.activationPreWrite = true
+			}
 			return "", ErrNativeSetupBridgeRequired
 		}
 		return "", errors.Join(ErrUpstreamService, ErrICloudMailUnconfirmed)

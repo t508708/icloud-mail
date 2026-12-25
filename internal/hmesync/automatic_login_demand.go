@@ -422,11 +422,8 @@ func (s *Service) isSilentOnDemandWebOnlyAccount(ctx context.Context, account do
 			if isTerminalAutoLoginAction(state) {
 				return false
 			}
-			if state.DemandedAt != nil {
-				lastConfirmed := s.lastAppleAccountConfirmation(ctx, account.ID)
-				if lastConfirmed == nil || state.DemandedAt.After(*lastConfirmed) {
-					return false
-				}
+			if s.channelDemandPending(ctx, config, domain.AutoLoginChannelAppleAccount, state, nil) {
+				return false
 			}
 		}
 	}
@@ -463,7 +460,7 @@ func (s *Service) automaticWebChannelEnabled(ctx context.Context, account domain
 	}
 	if superseded, err := s.nativeAccountSupersedesWebSession(ctx, account.ID); err != nil {
 		return false, err
-	} else if superseded && receiveMode != domain.ReceiveModeWebmail {
+	} else if superseded && !webmailReceiveChannel(account, channel) {
 		demanded, err := s.automaticChannelDemanded(ctx, config, channel)
 		if err != nil || demanded {
 			return demanded, err
@@ -507,22 +504,14 @@ func (s *Service) automaticWebChannelEnabled(ctx context.Context, account domain
 	if !onDemand {
 		return true, nil
 	}
-	if channel == domain.AutoLoginChannelAppleAccount {
-		if s.HasExplicitManagementDemand(account.ID) {
-			return true, nil
-		}
-		if s.isSilentOnDemandWebOnlyAccount(ctx, account, config) {
-			return false, nil
-		}
+	if channel == domain.AutoLoginChannelAppleAccount && s.HasExplicitManagementDemand(account.ID) {
+		return true, nil
 	}
-	if repo, ok := s.repo.(automaticLoginRepository); ok {
-		state, err := repo.GetAccountAutoLoginState(ctx, account.ID, channel)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return false, err
-		}
-		if err == nil && state.ConfigRevision == config.Revision && state.DemandedAt != nil {
-			return true, nil
-		}
+	if demanded, err := s.automaticChannelDemanded(ctx, config, channel); err != nil || demanded {
+		return demanded, err
+	}
+	if !webmailReceiveChannel(account, channel) && s.isSilentOnDemandWebOnlyAccount(ctx, account, config) {
+		return false, nil
 	}
 	if succeeded, err := s.automaticChannelHasLoginHistory(ctx, account.ID, channel); err != nil || succeeded {
 		return succeeded, err
@@ -542,6 +531,39 @@ func (s *Service) automaticWebChannelEnabled(ctx context.Context, account domain
 	return false, nil
 }
 
+func webmailReceiveChannel(account domain.Account, channel string) bool {
+	return channel == domain.AutoLoginChannelICloudWeb && domain.NormalizeReceiveMode(account.ReceiveMode) == domain.ReceiveModeWebmail
+}
+
+func hasUnsatisfiedChannelDemand(state domain.AccountAutoLoginState, configRevision int64, lastConfirmed *time.Time) bool {
+	return state.ConfigRevision == configRevision && state.DemandedAt != nil &&
+		(state.LastSuccessAt == nil || state.DemandedAt.After(*state.LastSuccessAt)) &&
+		(lastConfirmed == nil || state.DemandedAt.After(*lastConfirmed))
+}
+
+// Manual sign-ins and session refreshes can satisfy demand without updating the auto-login state.
+func (s *Service) channelDemandPending(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, state domain.AccountAutoLoginState, info *SessionInfo) bool {
+	if !hasUnsatisfiedChannelDemand(state, config.Revision, nil) {
+		return false
+	}
+	if info == nil {
+		current, _ := s.automaticChannelSession(ctx, config.AccountID, channel)
+		info = &current
+	}
+	var validated *time.Time
+	if channel == domain.AutoLoginChannelAppleAccount {
+		validated = s.lastAppleAccountConfirmation(ctx, config.AccountID)
+		if repo, ok := s.repo.(accountSessionRepository); ok {
+			if row, err := repo.GetAppleAccountSession(ctx, config.AccountID); err == nil {
+				validated = latestTimePtr(validated, row.LastValidatedAt)
+			}
+		}
+	} else if row, err := s.repo.GetAppleWebSession(ctx, config.AccountID); err == nil {
+		validated = row.LastValidatedAt
+	}
+	return hasUnsatisfiedChannelDemand(state, config.Revision, latestTimePtr(validated, info.AuthenticatedAt, info.LastRefreshedAt))
+}
+
 func (s *Service) automaticChannelDemanded(ctx context.Context, config domain.AccountAutoLoginConfig, channel string) (bool, error) {
 	repo, ok := s.repo.(automaticLoginRepository)
 	if !ok || !config.Enabled {
@@ -551,7 +573,7 @@ func (s *Service) automaticChannelDemanded(ctx context.Context, config domain.Ac
 	if errors.Is(err, store.ErrNotFound) {
 		return false, nil
 	}
-	return err == nil && state.ConfigRevision == config.Revision && state.DemandedAt != nil, err
+	return err == nil && s.channelDemandPending(ctx, config, channel, state, nil), err
 }
 
 func (s *Service) accountChannelDemanded(ctx context.Context, accountID int64) (bool, error) {
@@ -566,7 +588,11 @@ func (s *Service) accountChannelDemanded(ctx context.Context, accountID int64) (
 	if err != nil {
 		return false, err
 	}
-	return s.automaticChannelDemanded(ctx, config, domain.AutoLoginChannelAppleAccount)
+	state, err := repo.GetAccountAutoLoginState(ctx, accountID, domain.AutoLoginChannelAppleAccount)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil && state.ConfigRevision == config.Revision && state.DemandedAt != nil, err
 }
 
 // The caller holds the account operation lock, including during alias creation.
@@ -589,7 +615,7 @@ func (s *Service) saveAutomaticChannelDemand(ctx context.Context, config domain.
 	} else if err != nil {
 		return false
 	}
-	if state.ConfigRevision == config.Revision && state.DemandedAt != nil &&
+	if s.channelDemandPending(ctx, config, channel, state, nil) &&
 		(!manualForce || state.Status == "logging_in" || state.Status == "waiting_code" || state.Status == "needs_action") {
 		return false
 	}
@@ -618,7 +644,7 @@ func (s *Service) idleUnusedAutomaticChannel(ctx context.Context, config domain.
 		if err != nil {
 			return err
 		}
-		staleInactiveError := (state.Status == "needs_action" || state.Status == "retry_wait") && state.DemandedAt == nil
+		staleInactiveError := (state.Status == "needs_action" || state.Status == "retry_wait") && !s.channelDemandPending(ctx, current, channel, state, nil)
 		if state.ConfigRevision != current.Revision || (state.LastSuccessAt != nil && state.Status != "idle" && !staleInactiveError) ||
 			state.Status == "idle" && state.NextAttemptAt == nil && state.LastErrorCode == "" && state.Failures == 0 {
 			return nil

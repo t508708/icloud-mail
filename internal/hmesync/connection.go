@@ -89,6 +89,7 @@ func (s *Service) requestHMEConnection(ctx context.Context, adminID, accountID i
 		explicitConnectWebSupplement := mode == hmeExplicitReconnect &&
 			intent == domain.HMEIntentConnect &&
 			requiredChannel == "" &&
+			(result.Channels.AppleNative.Status != StatusAuthenticated || domain.NormalizeReceiveMode(x.account.ReceiveMode) == domain.ReceiveModeWebmail) &&
 			(result.Channels.AppleAccount.Status != StatusAuthenticated || result.Channels.ICloudWeb.Status != StatusAuthenticated)
 		if s.hmeConnectionSatisfies(result, intent, requiredChannel) {
 			if !explicitConnectWebSupplement {
@@ -310,8 +311,12 @@ func (s *Service) waitForExplicitHMEConnection(
 				retryAt = earliestConnectionTime(retryAt, state.NextAttemptAt)
 				continue
 			}
+			lastConfirmed := latest.Channels.ICloudWeb.AuthenticatedAt
+			if ch == domain.AutoLoginChannelAppleAccount {
+				lastConfirmed = latest.Channels.AppleAccount.LastRefreshedAt
+			}
 			if state.Status == "" || state.Status == "idle" || state.Status == "logging_in" || state.Status == "waiting_code" ||
-				(state.DemandedAt != nil && state.NextAttemptAt == nil) {
+				hasUnsatisfiedChannelDemand(state, x.config.Revision, lastConfirmed) {
 				inProgress = true
 			}
 		}

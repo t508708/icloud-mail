@@ -612,9 +612,20 @@ const primaryActionLabel = computed(() => {
   return backendTitle || tt("立即处理", "Resolve Now");
 });
 
-async function load() {
+async function load(prefetched = null) {
   if (!props.accountId) return;
   const seq = ++loadSeq;
+  if (
+    prefetched &&
+    typeof prefetched === "object" &&
+    prefetched.capabilities &&
+    (prefetched.accountId == null || String(prefetched.accountId) === String(props.accountId))
+  ) {
+    loading.value = false;
+    error.value = null;
+    readiness.value = prefetched;
+    return;
+  }
   loading.value = true;
   error.value = null;
   try {

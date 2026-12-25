@@ -70,6 +70,7 @@ type NativeAuthResult struct {
 	PhoneDiscoveryDegraded  bool                       `json:"phone_discovery_degraded,omitempty"`
 	DeviceCredentialsSynced bool                       `json:"device_credentials_synced"`
 	DeviceSyncWarning       string                     `json:"device_sync_warning,omitempty"`
+	MailboxBootstrapWarning string                     `json:"mailbox_bootstrap_warning,omitempty"`
 }
 
 type NativeLoginOptions struct {
@@ -125,6 +126,7 @@ type nativeChallenge struct {
 	webRepairTermsPending  bool
 	webRepairPreGSA        bool
 	webSessionTrusted      bool
+	deferredRiskErr        error
 }
 
 type nativeRegionContextKey struct{}
@@ -333,11 +335,25 @@ func (s *Service) startNativeLoginWithID(ctx context.Context, accountID, adminID
 		if !sameNativeAccount(account, account) {
 			return ErrAccountUnavailable
 		}
+		var (
+			ch              *nativeChallenge
+			deferredRiskErr error
+		)
 		finish, err := s.guardEgress(ctx, account)
 		if err != nil {
 			return err
 		}
-		defer func() { finish(operationErr) }()
+		defer func() {
+			egressErr := operationErr
+			if egressErr == nil {
+				if deferredRiskErr != nil {
+					egressErr = deferredRiskErr
+				} else if ch != nil && ch.deferredRiskErr != nil {
+					egressErr = ch.deferredRiskErr
+				}
+			}
+			finish(egressErr)
+		}()
 		if err := s.ensureSidecarDeviceProvisioned(ctx, account, adminID, true); err != nil {
 			return err
 		}
@@ -352,7 +368,7 @@ func (s *Service) startNativeLoginWithID(ctx context.Context, accountID, adminID
 		if !s.isPooledFamilyTransport(transport) {
 			stopTransport = transport.CloseIdleConnections
 		}
-		ch := &nativeChallenge{id: challengeID, adminID: adminID, account: account,
+		ch = &nativeChallenge{id: challengeID, adminID: adminID, account: account,
 			transport: observeEgressTransport(s.familyHTTPTransport(transport), true), stopTransport: stopTransport, onboarding: purpose == "device_onboard",
 			initializing: true, expiresAt: s.now().Add(challengeTTL)}
 		keepCalled := false
@@ -369,6 +385,11 @@ func (s *Service) startNativeLoginWithID(ctx context.Context, accountID, adminID
 			return err
 		}
 		defer s.releaseNativeChallenge(ch)
+		defer func() {
+			if ch != nil && ch.deferredRiskErr != nil {
+				deferredRiskErr = ch.deferredRiskErr
+			}
+		}()
 		retained := false
 		defer func() {
 			if !retained {
@@ -966,7 +987,7 @@ func (s *Service) VerifyNativeCode(ctx context.Context, accountID, adminID int64
 			if lookupErr != nil {
 				return lookupErr
 			}
-			_, err = s.finishDeviceOnboard(ctx, accountID, adminID, onboard.DeviceName, row.DeviceGeneration)
+			_, err = s.finishDeviceOnboardWithWarning(ctx, accountID, adminID, onboard.DeviceName, result.MailboxBootstrapWarning, row.DeviceGeneration)
 		}
 		if err == nil {
 			err = s.consumePublishedChallenge(ctx, accountID, id)
@@ -990,13 +1011,13 @@ func (s *Service) verifyNativeCode(ctx context.Context, accountID, adminID int64
 	ctx = withEgressObservation(ctx)
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	err := s.withNativeAuthOperation(ctx, accountID, func(ctx context.Context) (operationErr error) {
-		ch, err := s.checkedChallenge(ctx, accountID, adminID, id)
+	err := s.withNativeAuthOperation(ctx, accountID, func(opCtx context.Context) (operationErr error) {
+		ch, err := s.checkedChallenge(opCtx, accountID, adminID, id)
 		if err != nil {
 			return err
 		}
 		defer s.releaseNativeChallenge(ch)
-		ctx, cancelChallenge := ch.operationContext(ctx)
+		ctx, cancelChallenge := ch.operationContext(opCtx)
 		defer cancelChallenge()
 		if ch.authCompleted != nil {
 			session, err := s.repo.GetNativeSession(ctx, accountID)
@@ -1023,11 +1044,17 @@ func (s *Service) verifyNativeCode(ctx context.Context, accountID, adminID int64
 		if err := ch.validateMethod(method, phoneID); err != nil {
 			return err
 		}
-		finish, err := s.guardEgress(ctx, ch.account)
+		finish, err := s.guardEgress(opCtx, ch.account)
 		if err != nil {
 			return err
 		}
-		defer func() { finish(operationErr) }()
+		defer func() {
+			egressErr := operationErr
+			if egressErr == nil && ch != nil && ch.deferredRiskErr != nil {
+				egressErr = ch.deferredRiskErr
+			}
+			finish(egressErr)
+		}()
 		if err := s.RecordSubmittedCode(ctx, accountID, code); err != nil {
 			return err
 		}

@@ -1,6 +1,6 @@
 # 安装与交付
 
-官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.8**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
+官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.9**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
 ## 1. 标准镜像安装（GHCR / 私有镜像仓库）
 
@@ -82,8 +82,8 @@ docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-unzip icloud-mail-v0.3.0-rc.8-linux-amd64.zip
-cd icloud-mail-v0.3.0-rc.8
+unzip icloud-mail-v0.3.0-rc.9-linux-amd64.zip
+cd icloud-mail-v0.3.0-rc.9
 cp -n .env.example .env
 chmod 600 .env
 docker load -i images/linux-amd64.tar.gz
@@ -91,6 +91,10 @@ docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull n
 ```
 
 ## 发布记录
+
+### v0.3.0-rc.9（2026-12-25 · 预发布候选版）
+
+- **彻底根治高频 Apple HTTP 429 限流与后台 13~15 分钟自动重登风暴**：在 `applenative.ICloudMailSetupClient` 与 `applefamily` 全链路切为每跳现取新鲜一次性 `X-Apple-I-MD` OTP，消除静态复用、写后 303 双写与日志邮箱泄露，已有合法 `@icloud.com` 跳过冗余探测并封顶候选探测至 3 个；解耦原生登录落盘与首邮自动开通，可降级错保留已认证原生会话并双写透传 `mailbox_bootstrap_warning`（防误切 `ReceiveModeNative` 且不吞不可降级错）；修复 `store.SaveAccountAutoLoginState` 原子清零已满足 `demanded_at` 与 `hmesync` 休眠判定，停掉 Native-First 及静默 `on_demand` 13m/15m 自动重登永动机；移除只读转发查询与原生健康态无条件唤醒双 Web 通道消除 `-900007` 碰撞；全 HTTP 429 出口补齐 `Retry-After` 并清晰区分本地冷却与 Apple 限流。
 
 ### v0.3.0-rc.8（2026-12-25 · 预发布候选版）
 

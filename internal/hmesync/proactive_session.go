@@ -16,11 +16,34 @@ func (s *Service) automaticChannelSession(ctx context.Context, id int64, channel
 	return s.GetSession(ctx, id)
 }
 
+// A standby session's TTL is not a request to sign in. Only an expired
+// native standby may use the existing self-heal policy without a demand.
+func (s *Service) automaticLoginDormant(ctx context.Context, account domain.Account, config domain.AccountAutoLoginConfig, channel string, state domain.AccountAutoLoginState, info *SessionInfo) (bool, error) {
+	if webmailReceiveChannel(account, channel) || s.channelDemandPending(ctx, config, channel, state, info) {
+		return false, nil
+	}
+	native, err := s.nativeAccountSupersedesWebSession(ctx, account.ID)
+	if err != nil {
+		return true, err
+	}
+	if !native {
+		return s.isSilentOnDemandWebOnlyAccount(ctx, account, config), nil
+	}
+	if info != nil {
+		return true, nil
+	}
+	allowed, err := s.standbyWebAutoHealAllowed(ctx, account, config, channel)
+	return !allowed, err
+}
+
 func (s *Service) nextAutomaticLoginWake(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, info SessionInfo) time.Time {
-	if channel == domain.AutoLoginChannelAppleAccount {
-		if account, err := s.repo.GetAccount(ctx, config.AccountID); err == nil && s.isSilentOnDemandWebOnlyAccount(ctx, account, config) {
-			return time.Time{}
-		}
+	account, err := s.repo.GetAccount(ctx, config.AccountID)
+	if err != nil {
+		return time.Time{}
+	}
+	state, err := s.repo.(automaticLoginRepository).GetAccountAutoLoginState(ctx, config.AccountID, channel)
+	if dormant, checkErr := s.automaticLoginDormant(ctx, account, config, channel, state, &info); checkErr != nil || dormant {
+		return time.Time{}
 	}
 	var next time.Time
 	if info.ExpiresAt != nil && info.ExpiresAt.After(s.now()) {
@@ -31,7 +54,6 @@ func (s *Service) nextAutomaticLoginWake(ctx context.Context, config domain.Acco
 		s.requireLocalDeviceReady(ctx, config.AccountID) != nil {
 		return next
 	}
-	state, err := s.repo.(automaticLoginRepository).GetAccountAutoLoginState(ctx, config.AccountID, channel)
 	// Only a newer completed login may clear a failed proactive attempt.
 	if err == nil && state.ConfigRevision == config.Revision && state.Status != "authenticated" &&
 		state.LastAttemptAt != nil && info.AuthenticatedAt.After(*state.LastAttemptAt) &&

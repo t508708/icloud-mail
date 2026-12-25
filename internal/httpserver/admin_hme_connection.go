@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"icloud-api/internal/domain"
@@ -88,12 +87,18 @@ func (s *Server) adminAPIRequestHMEConnection(c *gin.Context) {
 			message = info.RequiredAction.Message
 		}
 	case errors.Is(err, hmesync.ErrHMEConnectionRetryWait):
-		status, code, message = http.StatusTooManyRequests, "HME_CONNECTION_RETRY_WAIT", "HME 连接将在稍后自动重试"
-		retry := 1
+		status, code, message = http.StatusTooManyRequests, "HME_CONNECTION_RETRY_WAIT", "本地自动连接冷却中，将在稍后自动重试"
+		retry := int64(0)
 		if info.NextRetryAt != nil {
-			retry = max(1, int((info.NextRetryAt.Sub(s.now())+time.Second-1)/time.Second))
+			retry = retryAfterSecondsFromDuration(info.NextRetryAt.Sub(s.currentTime()))
 		}
-		c.Header("Retry-After", strconv.Itoa(retry))
+		if retry == 0 {
+			retry = retryAfterSecondsFromDuration(retryAfterDuration(err, s.currentTime()))
+		}
+		if retry < 1 {
+			retry = 1
+		}
+		writeRetryAfterSecondsHeader(c, retry)
 	case errors.Is(err, hmesync.ErrHMEConnectionIntentInvalid):
 		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "HME 连接用途无效")
 		return
@@ -128,7 +133,14 @@ func (s *Server) adminHMEReconnectContext(c *gin.Context, accountID int64) (cont
 			_, _ = s.familyService.PromotePendingAutoLogin(ctx, accountID)
 		}
 	}
-	config, err := s.store.GetAccountAutoLoginConfig(ctx, accountID)
+	var (
+		config domain.AccountAutoLoginConfig
+	)
+	if s.store != nil {
+		config, err = s.store.GetAccountAutoLoginConfig(ctx, accountID)
+	} else {
+		err = store.ErrNotFound
+	}
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		s.writeAdminAPIInternalError(c, err)
 		return nil, false

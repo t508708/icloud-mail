@@ -6,11 +6,11 @@
 
 **自托管的多账号 Apple 隐藏邮箱管理、自动收验证码与家庭共享平台**
 
-简体中文 · [English](README.en.md) · **v0.3.0-rc.8**
+简体中文 · [English](README.en.md) · **v0.3.0-rc.9**
 
 [快速部署](#快速部署) · [可选虚拟设备](#可选增强虚拟设备边车sidecar) · [API 示例](#常用接口示例) · [进阶文档](#进阶文档) · [更新日志](CHANGELOG.md)
 
-[![Releases](https://img.shields.io/badge/Release-v0.3.0--rc.8-0ea5e9?style=flat-square)](https://github.com/t508708/icloud-mail/releases)
+[![Releases](https://img.shields.io/badge/Release-v0.3.0--rc.9-0ea5e9?style=flat-square)](https://github.com/t508708/icloud-mail/releases)
 [![QQ 交流群](https://img.shields.io/badge/QQ%20群-1105888476-2563eb?style=flat-square)](https://qm.qq.com/q/6KWBNKKDEk)
 [![Telegram](https://img.shields.io/badge/Telegram-官方交流群-0284c7?style=flat-square)](https://t.me/+gvFwlbwqkCo2YWI1)
 
