@@ -217,6 +217,7 @@ func (s *Service) ImportAPS(ctx context.Context, accountID, adminID int64, value
 	if err != nil {
 		return APSStatus{}, err
 	}
+	s.notifyRuntimePlanChanged(accountID)
 	if s.runtimeManaged() {
 		_ = s.EnsureRuntimeOwner(ctx, accountID)
 	}

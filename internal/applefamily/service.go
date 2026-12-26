@@ -1270,6 +1270,7 @@ func (s *Service) saveFamilySnapshot(ctx context.Context, account domain.Account
 	if err != nil {
 		return FamilyStatus{}, err
 	}
+	s.notifyRuntimePlanChanged(account.ID)
 	if snapshot.StorageKnown && !snapshot.Organizer {
 		synced := store.FamilyStorageSourcePersonal
 		if snapshot.Member && snapshot.StorageParticipating && snapshot.StorageEnabled {

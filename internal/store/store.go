@@ -101,13 +101,24 @@ type Store struct {
 	slowQueryLogger          atomic.Pointer[slog.Logger]
 	mailboxChangesMu         sync.Mutex
 	mailboxChanges           map[int64]chan struct{}
-	mailJourneyMu            sync.Mutex
-	mailJourneyQueue         chan func(context.Context)
-	mailJourneyDone          chan struct{}
-	mailJourneyCancel        context.CancelFunc
-	mailJourneyClosed        bool
-	analyzeCancel            context.CancelFunc
-	analyzeDone              chan struct{}
+	mailJourneyMu              sync.Mutex
+	mailJourneyQueue           chan func(context.Context)
+	mailJourneyDone            chan struct{}
+	mailJourneyCancel          context.CancelFunc
+	mailJourneyClosed          bool
+	poolEnrollDirty            atomic.Bool
+	poolEnrollLastFullAt       atomic.Int64
+	poolWakeMu                 sync.Mutex
+	poolWake                   chan struct{}
+	archiveCleanupMu           sync.Mutex
+	archiveCleanupWake         chan struct{}
+	archiveCleanupClose        chan struct{}
+	archiveCleanupCancel       context.CancelFunc
+	archiveCleanupDone         chan struct{}
+	archiveCleanupClosed       bool
+	archiveCleanupPendingBytes atomic.Int64
+	analyzeCancel              context.CancelFunc
+	analyzeDone                chan struct{}
 }
 
 // Open opens a PostgreSQL database and applies all migrations.
@@ -269,7 +280,137 @@ func newStore(db *sql.DB) *Store {
 	policy := domain.DefaultMailArchivePolicy(0, 0)
 	s.mailArchiveDefaults.Store(&policy)
 	s.mailArchivePolicy.Store(&policy)
+	s.poolEnrollDirty.Store(true)
 	return s
+}
+
+func (s *Store) markPoolEnrollDirty() {
+	if s == nil {
+		return
+	}
+	s.poolEnrollDirty.Store(true)
+	s.NotifyPoolMaintenance()
+}
+
+// PoolMaintenanceWake returns a buffered-1 channel signaled when pool
+// auto-enrollment inputs or active leases change.
+func (s *Store) PoolMaintenanceWake() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	s.poolWakeMu.Lock()
+	if s.poolWake == nil {
+		s.poolWake = make(chan struct{}, 1)
+	}
+	ch := s.poolWake
+	s.poolWakeMu.Unlock()
+	return ch
+}
+
+// NotifyPoolMaintenance delivers a non-blocking coalesced wakeup signal to
+// the pool maintenance scheduler.
+func (s *Store) NotifyPoolMaintenance() {
+	if s == nil {
+		return
+	}
+	s.poolWakeMu.Lock()
+	if s.poolWake == nil {
+		s.poolWake = make(chan struct{}, 1)
+	}
+	ch := s.poolWake
+	s.poolWakeMu.Unlock()
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Store) triggerArchiveCleanupAsync(addedBytes int64) {
+	if s == nil || s.db == nil || addedBytes <= 0 {
+		return
+	}
+	s.archiveCleanupMu.Lock()
+	if s.archiveCleanupClosed {
+		s.archiveCleanupMu.Unlock()
+		return
+	}
+	if s.archiveCleanupWake == nil {
+		wake := make(chan struct{}, 1)
+		closeCh := make(chan struct{})
+		done := make(chan struct{})
+		runCtx, cancel := context.WithCancel(context.Background())
+		s.archiveCleanupWake = wake
+		s.archiveCleanupClose = closeCh
+		s.archiveCleanupCancel = cancel
+		s.archiveCleanupDone = done
+		go s.runArchiveCleanupWorker(runCtx, wake, closeCh, done)
+	}
+	wake := s.archiveCleanupWake
+	s.archiveCleanupPendingBytes.Add(addedBytes)
+	s.archiveCleanupMu.Unlock()
+
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Store) runArchiveCleanupWorker(runCtx context.Context, wake <-chan struct{}, closeCh <-chan struct{}, done chan struct{}) {
+	defer close(done)
+	for {
+		select {
+		case <-closeCh:
+			return
+		case <-wake:
+		}
+		select {
+		case <-closeCh:
+			return
+		default:
+		}
+		addedBytes := s.archiveCleanupPendingBytes.Swap(0)
+		if addedBytes <= 0 {
+			continue
+		}
+		cleanupCtx, cancel := context.WithTimeout(runCtx, 30*time.Second)
+		err := s.enforceMailArchiveLimitAfterSync(cleanupCtx, addedBytes)
+		cancel()
+		if err != nil && runCtx.Err() == nil {
+			if logger := s.slowQueryLogger.Load(); logger != nil {
+				logger.Warn("async mailbox archive limit enforcement failed", "event", "archive_cleanup_failed", "error", err)
+			}
+		}
+	}
+}
+
+func (s *Store) closeArchiveCleanupWorker() {
+	if s == nil {
+		return
+	}
+	s.archiveCleanupMu.Lock()
+	if s.archiveCleanupClosed {
+		done := s.archiveCleanupDone
+		s.archiveCleanupMu.Unlock()
+		if done != nil {
+			<-done
+		}
+		return
+	}
+	s.archiveCleanupClosed = true
+	closeCh := s.archiveCleanupClose
+	cancel := s.archiveCleanupCancel
+	done := s.archiveCleanupDone
+	s.archiveCleanupMu.Unlock()
+
+	if closeCh != nil {
+		close(closeCh)
+	}
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
 }
 
 func (s *Store) mailArchiveDefaultSnapshot() domain.MailArchivePolicy {
@@ -590,6 +731,7 @@ func (s *Store) Close() error {
 	if s.stopRuntime != nil {
 		stopErr = s.stopRuntime()
 	}
+	s.closeArchiveCleanupWorker()
 	s.closeMailJourneyRecorder()
 	s.mailboxCache.close()
 	return errors.Join(stopErr, s.db.Close())

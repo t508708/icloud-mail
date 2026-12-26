@@ -24,6 +24,7 @@ func (s *Store) CreateAccount(ctx context.Context, account domain.Account) (doma
 	if err := tx.Commit(); err != nil {
 		return domain.Account{}, fmt.Errorf("commit account creation: %w", err)
 	}
+	s.markPoolEnrollDirty()
 	s.invalidateAccountCache(id)
 	return s.getAccountAfterWrite(id)
 }
@@ -57,6 +58,7 @@ func (s *Store) CreateAccountsAtomic(ctx context.Context, accounts []domain.Acco
 	if err := tx.Commit(); err != nil {
 		return nil, -1, fmt.Errorf("commit atomic batch account creation: %w", err)
 	}
+	s.markPoolEnrollDirty()
 	for _, acc := range created {
 		s.invalidateAccountCache(acc.ID)
 	}
@@ -559,6 +561,7 @@ func (s *Store) updateAccountWithReceiver(ctx context.Context, account domain.Ac
 		}
 		return domain.Account{}, fmt.Errorf("commit account update: %w", err)
 	}
+	s.markPoolEnrollDirty()
 	s.invalidateAccountCache(account.ID)
 	quarantine.discard()
 	if challengesExpired > 0 {

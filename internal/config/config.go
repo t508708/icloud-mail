@@ -57,6 +57,7 @@ type Config struct {
 	SessionTTL                 time.Duration
 	PollInterval               time.Duration
 	IMAPIdleEnabled            bool
+	CNIMAPDirect               bool
 	MailOnDemandOnly           bool
 	IMAPFallbackInterval       time.Duration
 	IMAPTimeout                time.Duration
@@ -203,6 +204,10 @@ func Load() (Config, error) {
 	netproxy.SetEnvDefaultEgress(defaultEgress)
 
 	var err error
+	if cfg.CNIMAPDirect, err = envBool(netproxy.EnvCNIMAPDirect, false); err != nil {
+		return Config{}, err
+	}
+	netproxy.SetCNIMAPDirect(cfg.CNIMAPDirect)
 	if cfg.StrictSecretPerms, err = envBool("ICLOUD_API_STRICT_SECRET_PERMS", false); err != nil {
 		return Config{}, err
 	}

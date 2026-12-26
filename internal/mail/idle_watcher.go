@@ -53,6 +53,7 @@ func (f *Fetcher) watchMailboxResolved(ctx context.Context, account domain.Accou
 	if err != nil {
 		return err
 	}
+	settings.forIdleWatch = true
 	lease, err := acquireArchiveLease(ctx, account.ID, address, host, username, password, settings)
 	if err != nil {
 		return err
@@ -120,6 +121,20 @@ func (f *Fetcher) watchMailboxResolved(ctx context.Context, account domain.Accou
 		defer tick.Stop()
 		guardCheck = tick.C
 	}
+	var resumeTimer *time.Timer
+	var resumeCh <-chan time.Time
+	defer func() {
+		if resumeTimer != nil {
+			resumeTimer.Stop()
+		}
+	}()
+	scheduleResume := func() {
+		if resumeTimer != nil {
+			resumeTimer.Stop()
+		}
+		resumeTimer = time.NewTimer(idlePreemptResumeDelay)
+		resumeCh = resumeTimer.C
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -131,6 +146,23 @@ func (f *Fetcher) watchMailboxResolved(ctx context.Context, account domain.Accou
 		case <-session.events:
 			if notify != nil && ctx.Err() == nil {
 				notify()
+			}
+		case <-session.preemptIdle:
+			preempted, err := session.preemptIdleNow(ctx, settings.timeout)
+			if err != nil {
+				return err
+			}
+			if preempted {
+				scheduleResume()
+			}
+		case <-resumeCh:
+			resumeCh = nil
+			needRetry, err := session.resumeIdleIfUnclaimed(ctx, guardAccountID, settings)
+			if err != nil {
+				return err
+			}
+			if needRetry {
+				scheduleResume()
 			}
 		case <-guardCheck:
 			if settings.egressGuard != nil {
@@ -146,19 +178,158 @@ func (f *Fetcher) watchMailboxResolved(ctx context.Context, account domain.Accou
 					return err
 				}
 			}
-			if err := session.renewIdle(ctx, guardAccountID, settings); err != nil {
+			preempted, err := session.renewIdleWithPreempt(ctx, guardAccountID, settings)
+			if err != nil {
 				return err
+			}
+			if preempted {
+				scheduleResume()
 			}
 		}
 	}
 }
 
+// preemptIdleNow sends DONE and immediately releases session.slot when a demand
+// fetch requests preemption while this watcher holds an idle session.
+func (s *activeConnection) preemptIdleNow(ctx context.Context, timeout time.Duration) (bool, error) {
+	select {
+	case s.slot <- struct{}{}:
+		defer func() { <-s.slot }()
+	default:
+		// Another caller already holds session.slot and manages IDLE transitions.
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	watching := s.watching
+	idling := s.idle != nil
+	client := s.client
+	s.mu.Unlock()
+	if !watching || client == nil {
+		return false, nil
+	}
+	if !idling {
+		return true, nil
+	}
+	commandCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	done := make(chan struct{})
+	stop := context.AfterFunc(commandCtx, func() { _ = client.Close(); close(done) })
+	err := s.stopIdleWithin(timeout)
+	if !stop() {
+		<-done
+		err = commandCtx.Err()
+	}
+	if err != nil {
+		_ = client.Close()
+		s.forgetClient(client)
+		return false, err
+	}
+	return true, nil
+}
+
+// resumeIdleIfUnclaimed restores IDLE if a preempting demand fetch was canceled
+// before acquiring session.slot and left the watcher out of IDLE.
+func (s *activeConnection) resumeIdleIfUnclaimed(ctx context.Context, guardAccountID int64, settings fetchSettings) (bool, error) {
+	if settings.egressGuard != nil {
+		if err := settings.egressGuard(ctx, guardAccountID); err != nil {
+			s.close()
+			return false, err
+		}
+	}
+	select {
+	case s.slot <- struct{}{}:
+		defer func() { <-s.slot }()
+	default:
+		// A demand fetch owns the slot and will re-enter IDLE on release.
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if s.hasPreemptIdle() {
+		return true, nil
+	}
+	s.mu.Lock()
+	watching := s.watching
+	idling := s.idle != nil
+	client := s.client
+	s.mu.Unlock()
+	if !watching || idling || client == nil {
+		return false, nil
+	}
+	if err := s.startIdle(client, settings.timeout); err != nil {
+		_ = client.Close()
+		s.forgetClient(client)
+		return false, err
+	}
+	return false, nil
+}
+
+// renewIdleWithPreempt renews IDLE under RFC 2177 cadence while immediately
+// yielding session.slot without restarting IDLE if a demand fetch is waiting.
+func (s *activeConnection) renewIdleWithPreempt(ctx context.Context, guardAccountID int64, settings fetchSettings) (bool, error) {
+	if settings.egressGuard != nil {
+		if err := settings.egressGuard(ctx, guardAccountID); err != nil {
+			s.close()
+			return false, err
+		}
+	}
+	select {
+	case s.slot <- struct{}{}:
+		defer func() { <-s.slot }()
+	default:
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	watching := s.watching
+	client := s.client
+	s.mu.Unlock()
+	if !watching || client == nil {
+		return false, nil
+	}
+	commandCtx, cancel := context.WithTimeout(ctx, settings.timeout)
+	defer cancel()
+	done := make(chan struct{})
+	stop := context.AfterFunc(commandCtx, func() { _ = client.Close(); close(done) })
+	err := s.stopIdleWithin(settings.timeout)
+	preempted := false
+	if err == nil {
+		if s.hasPreemptIdle() {
+			preempted = true
+		} else {
+			err = s.startIdle(client, settings.timeout)
+		}
+	}
+	if !stop() {
+		<-done
+		err = commandCtx.Err()
+	}
+	if err != nil {
+		_ = client.Close()
+		s.forgetClient(client)
+		return false, err
+	}
+	if !preempted && settings.pool != nil {
+		settings.pool.hit()
+	}
+	return preempted, nil
+}
+
 const (
 	idleKeepaliveReadHorizon = 29 * time.Minute
-	activeIdleRenewInterval  = 24 * time.Second
 )
 
-var idleGuardCheckInterval = 10 * time.Second
+var (
+	activeIdleRenewInterval = 4 * time.Minute
+	idleGuardCheckInterval  = 10 * time.Second
+	idlePreemptResumeDelay  = time.Second
+)
 
 type idleDeadlineConn struct {
 	net.Conn

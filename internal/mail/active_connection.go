@@ -13,6 +13,7 @@ import (
 	imapclient "github.com/emersion/go-imap/v2/imapclient"
 
 	"icloud-api/internal/domain"
+	"icloud-api/internal/netproxy"
 )
 
 const (
@@ -73,9 +74,11 @@ type activeConnection struct {
 	accountID   int64
 	pinned      atomic.Int32
 	slot        chan struct{}
+	preemptIdle chan struct{}
 	mu          sync.Mutex
 	client      *imapclient.Client
 	identity    [32]byte
+	tlsCache    *netproxy.AppleUTLSSessionCache
 	closed      bool
 	conn        *idleDeadlineConn
 	idle        *imapclient.IdleCommand
@@ -84,6 +87,36 @@ type activeConnection struct {
 	watching    bool
 	listening   bool
 	lastUsed    time.Time
+}
+
+func (s *activeConnection) notifyPreemptIdle() {
+	if s == nil || s.preemptIdle == nil {
+		return
+	}
+	select {
+	case s.preemptIdle <- struct{}{}:
+	default:
+	}
+}
+
+func (s *activeConnection) hasPreemptIdle() bool {
+	if s == nil || s.preemptIdle == nil {
+		return false
+	}
+	return len(s.preemptIdle) > 0
+}
+
+func (s *activeConnection) drainPreemptIdle() {
+	if s == nil || s.preemptIdle == nil {
+		return
+	}
+	for {
+		select {
+		case <-s.preemptIdle:
+		default:
+			return
+		}
+	}
 }
 
 func (f *Fetcher) OpenActiveAccount(ctx context.Context, accountID int64) (context.Context, func()) {
@@ -107,6 +140,7 @@ func (s *activeConnection) close() {
 	s.listening = false
 	client := s.client
 	s.client = nil
+	s.tlsCache = nil
 	s.mu.Unlock()
 	if client != nil {
 		_ = client.Close()
@@ -160,8 +194,8 @@ func leaseArchiveConnectionWithDial(ctx context.Context, accountID int64, addres
 	unlock := func() {}
 	var client *imapclient.Client
 	proxyIdentity := ""
-	if settings.proxy != nil {
-		proxyIdentity = settings.proxy.Endpoint + "\x00" + settings.proxy.Upstream
+	if proxy := settings.effectiveProxy(host); proxy != nil {
+		proxyIdentity = proxy.Endpoint + "\x00" + proxy.Upstream
 	}
 	identity := sha256.Sum256([]byte(fmt.Sprintf("%q", []string{address, host, username, password, proxyIdentity})))
 	if settings.nativeAuth != nil {
@@ -171,10 +205,20 @@ func leaseArchiveConnectionWithDial(ctx context.Context, accountID int64, addres
 	if session != nil {
 		select {
 		case session.slot <- struct{}{}:
-		case <-ctx.Done():
-			return nil, false, nil, ctx.Err()
-		case <-session.ctx.Done():
-			return nil, false, nil, session.ctx.Err()
+		default:
+			if !settings.forIdleWatch {
+				session.notifyPreemptIdle()
+			}
+			select {
+			case session.slot <- struct{}{}:
+			case <-ctx.Done():
+				return nil, false, nil, ctx.Err()
+			case <-session.ctx.Done():
+				return nil, false, nil, session.ctx.Err()
+			}
+		}
+		if !settings.forIdleWatch {
+			session.drainPreemptIdle()
 		}
 		unlock = func() { <-session.slot }
 		session.mu.Lock()
@@ -196,16 +240,26 @@ func leaseArchiveConnectionWithDial(ctx context.Context, accountID int64, addres
 		}
 		if session.identity != identity {
 			session.client = nil
+			session.tlsCache = nil
 			if client != nil {
 				discarded = client
 				client = nil
 			}
+		}
+		if client == nil {
+			if session.tlsCache == nil {
+				session.tlsCache = netproxy.NewAppleUTLSSessionCache(4)
+			}
+			settings.tlsSessionCache = session.tlsCache
 		}
 		session.mu.Unlock()
 		if discarded != nil {
 			_ = discarded.Close()
 			_ = session.stopIdle()
 		}
+	}
+	if settings.onSlotAcquired != nil {
+		settings.onSlotAcquired()
 	}
 	reused := client != nil
 	var attestedNativeAuth NativeIMAPAuth
@@ -236,7 +290,7 @@ func leaseArchiveConnectionWithDial(ctx context.Context, accountID int64, addres
 			session.mu.Lock()
 			watching := session.watching
 			session.mu.Unlock()
-			if healthy && watching {
+			if healthy && watching && !session.hasPreemptIdle() {
 				healthy = session.startIdle(client, settings.timeout) == nil
 			}
 			session.mu.Lock()

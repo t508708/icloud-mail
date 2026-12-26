@@ -297,6 +297,7 @@ func (s *Store) ensureAliasCredentialsTx(ctx context.Context, aliasID, accountID
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.markPoolEnrollDirty()
 	s.invalidateAllMailboxCache()
 	return nil
 }
@@ -416,6 +417,7 @@ func (s *Store) RotateAliasCredentials(ctx context.Context, id int64) (domain.Al
 	if err := tx.Commit(); err != nil {
 		return domain.Alias{}, fmt.Errorf("commit alias credential rotation: %w", err)
 	}
+	s.markPoolEnrollDirty()
 	s.invalidateAllMailboxCache()
 	return rotated, nil
 }
@@ -715,6 +717,7 @@ func (s *Store) rotateAllAliasCredentials(
 	if err := tx.Commit(); err != nil {
 		return RotateAllAliasCredentialsResult{}, fmt.Errorf("commit all alias credential rotation: %w", err)
 	}
+	s.markPoolEnrollDirty()
 	s.invalidateAllMailboxCache()
 	if audit != nil {
 		s.publishAuditEvent(*audit)
@@ -866,6 +869,7 @@ func (s *Store) rotateAliasAPIKey(
 	if err := tx.Commit(); err != nil {
 		return domain.Alias{}, fmt.Errorf("commit alias API key rotation: %w", err)
 	}
+	s.markPoolEnrollDirty()
 	s.invalidateAllMailboxCache()
 	return rotated, nil
 }

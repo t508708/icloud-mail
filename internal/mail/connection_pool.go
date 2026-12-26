@@ -108,7 +108,15 @@ func (p *connectionPool) acquire(id int64, pin bool) (*activeConnection, error) 
 		retired = append(retired, oldest)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &activeConnection{ctx: ctx, cancel: cancel, accountID: id, slot: make(chan struct{}, 1), events: make(chan struct{}, 1), lastUsed: time.Now()}
+	s := &activeConnection{
+		ctx:         ctx,
+		cancel:      cancel,
+		accountID:   id,
+		slot:        make(chan struct{}, 1),
+		preemptIdle: make(chan struct{}, 1),
+		events:      make(chan struct{}, 1),
+		lastUsed:    time.Now(),
+	}
 	if pin {
 		s.pinned.Add(1)
 	}
@@ -321,13 +329,38 @@ func acquireArchiveLease(ctx context.Context, accountID int64, address, host, us
 		// Leave room for both TLS attempts and the remaining setup work.
 		setupBudget += settings.timeout + retry
 	}
-	// Bound waiting for a lease, IDLE DONE, TLS and authentication together.
-	timedOut := make(chan struct{})
-	timer := time.AfterFunc(setupBudget, func() { cancel(context.DeadlineExceeded); close(timedOut) })
-	client, reused, release, err := leaseArchiveConnection(leaseCtx, accountID, address, host, username, password, settings)
-	if !timer.Stop() {
-		<-timedOut
+	// Start setupBudget only after session.slot is acquired so queueing behind
+	// an active lease or IDLE preemption never burns the dial/auth budget.
+	var timerMu sync.Mutex
+	var timer *time.Timer
+	var timedOut chan struct{}
+	timerStopped := false
+	startSetupBudget := sync.OnceFunc(func() {
+		timerMu.Lock()
+		defer timerMu.Unlock()
+		if timerStopped || leaseCtx.Err() != nil {
+			return
+		}
+		ch := make(chan struct{})
+		timedOut = ch
+		timer = time.AfterFunc(setupBudget, func() {
+			cancel(context.DeadlineExceeded)
+			close(ch)
+		})
+	})
+	stopSetupBudget := func() {
+		timerMu.Lock()
+		timerStopped = true
+		t := timer
+		ch := timedOut
+		timerMu.Unlock()
+		if t != nil && !t.Stop() {
+			<-ch
+		}
 	}
+	settings.onSlotAcquired = startSetupBudget
+	client, reused, release, err := leaseArchiveConnection(leaseCtx, accountID, address, host, username, password, settings)
+	stopSetupBudget()
 	cleanup := sync.OnceFunc(func() { unpin(); stopOwner(); cancel(context.Canceled) })
 	if cause := context.Cause(leaseCtx); cause != nil {
 		if err == nil {

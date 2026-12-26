@@ -151,6 +151,8 @@ func SelfHealErrorCode(message string) string {
 		{"rate_limited", []string{"429", "rate limit", "throttl", "限流"}},
 		{"risk_control", []string{"risk control", "risk_control", "account locked", "风控"}},
 		{"auth_required", []string{"authentication", "authenticate", "auth failed", "invalid credentials", "session expired", "session_expired", "auth_required", "401", "403", "认证"}},
+		{"network_timeout", []string{"i/o timeout", "context deadline exceeded", "deadline exceeded", "connection timed out", "operation timed out"}},
+		{"network_error", []string{"unexpected eof", "connection reset by peer", "broken pipe", "imap: connection closed", "connection refused"}},
 	} {
 		for _, term := range rule.terms {
 			if strings.Contains(m, term) {
@@ -158,7 +160,26 @@ func SelfHealErrorCode(message string) string {
 			}
 		}
 	}
+	if isSelfHealEOFMessage(m) {
+		return "network_error"
+	}
 	return ""
+}
+
+func isSelfHealEOFMessage(lowerMessage string) bool {
+	trimmed := strings.TrimSpace(lowerMessage)
+	if trimmed == "eof" {
+		return true
+	}
+	for _, sep := range []string{": eof", " eof"} {
+		if strings.HasSuffix(trimmed, sep) ||
+			strings.Contains(trimmed, sep+":") ||
+			strings.Contains(trimmed, sep+" ") ||
+			strings.Contains(trimmed, sep+")") {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) lockSelfHeal(ctx context.Context, tx *sql.Tx, id int64, at time.Time) (AccountSelfHeal, error) {
@@ -291,12 +312,12 @@ func (s *Store) BeginSelfHealProbe(ctx context.Context, id int64, manual bool, a
 }
 
 func selfHealProbeErrorCode(message string) string {
-	if code := SelfHealErrorCode(message); code != "" {
-		return code
-	}
 	m := strings.ToLower(strings.TrimSpace(message))
 	if m == "probe_timeout" || strings.Contains(m, "deadline exceeded") {
 		return "probe_timeout"
+	}
+	if code := SelfHealErrorCode(message); code != "" {
+		return code
 	}
 	return "probe_failed"
 }

@@ -114,3 +114,86 @@ func TestActiveReceiverIMAPSourceChangeWaitsForClose(t *testing.T) {
 		})
 	}
 }
+
+func TestActiveReceiverHealthyAndColdStartOrdering(t *testing.T) {
+	repo := &g2bActiveRepository{account: domain.Account{
+		ID:                 1,
+		Enabled:            true,
+		ReceiveMode:        domain.ReceiveModeIMAP,
+		PasswordCiphertext: "unused",
+	}}
+	manager := New(repo, nil, nil, nil, time.Minute, 1)
+	manager.DecryptAccountPassword = func(int64, string) (string, error) { return "secret", nil }
+
+	var syncCalls int
+	var syncMu sync.Mutex
+	var syncErr error
+	watchStarted := make(chan int, 4)
+	dropWatch := make(chan struct{})
+
+	var receiver *ActiveReceiver
+	receiver = NewActiveReceiver(context.Background(), manager, func(ctx context.Context, _ domain.Account, _ string, notify func()) error {
+		syncMu.Lock()
+		seenSyncCalls := syncCalls
+		syncMu.Unlock()
+		watchStarted <- seenSyncCalls
+		notify()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-dropWatch:
+			return errors.New("watch disconnected")
+		}
+	})
+	receiver.syncAccount = func(context.Context, int64) error {
+		syncMu.Lock()
+		defer syncMu.Unlock()
+		syncCalls++
+		return syncErr
+	}
+	defer receiver.Close()
+
+	if receiver.Healthy(1) {
+		t.Fatal("expected Healthy(1)=false before any worker starts")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := receiver.SyncAlias(ctx, 2); err != nil {
+		t.Fatalf("initial SyncAlias: %v", err)
+	}
+
+	// watchAccount must wait until initial syncAccount committed at least once.
+	select {
+	case seen := <-watchStarted:
+		if seen < 1 {
+			t.Fatalf("watch started before initial sync committed: syncCalls=%d", seen)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watchAccount to start after initial sync")
+	}
+
+	// Once IDLE notifies and the initial sync succeeded cleanly, Healthy(1) must be true.
+	deadline := time.Now().Add(2 * time.Second)
+	for !receiver.Healthy(1) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !receiver.Healthy(1) {
+		t.Fatal("expected Healthy(1)=true while IDLE is connected and clean sync committed")
+	}
+
+	// Disconnecting IDLE must flip Healthy(1) to false.
+	close(dropWatch)
+	deadline = time.Now().Add(2 * time.Second)
+	for receiver.Healthy(1) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if receiver.Healthy(1) {
+		t.Fatal("expected Healthy(1)=false after watch disconnect")
+	}
+
+	receiver.Close()
+	if receiver.Healthy(1) {
+		t.Fatal("expected Healthy(1)=false after Close()")
+	}
+}

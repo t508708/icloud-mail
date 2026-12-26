@@ -13,7 +13,10 @@ import (
 	"icloud-api/internal/store"
 )
 
-const recentMailWindow = time.Hour
+const (
+	recentMailWindow           = time.Hour
+	minDegradedFreshnessWindow = 5 * time.Minute
+)
 
 type recentMailResponse struct {
 	Data recentMailData `json:"data"`
@@ -26,14 +29,40 @@ type recentMailData struct {
 	SentAt  string `json:"sent_at"`
 }
 
+// effectiveLastSyncedAt reconciles alias freshness with W1-A empty-sync
+// advancement: account.LastSyncedAt may advance alias freshness ONLY when the
+// account completed a full catch-up (status == ok); pending pagination backlog
+// must never advance freshness.
+func effectiveLastSyncedAt(binding domain.MailboxBinding) *time.Time {
+	effective := binding.Alias.LastSyncedAt
+	if binding.Account.LastSyncStatus == domain.SyncStatusOK && binding.Account.LastSyncedAt != nil {
+		if effective == nil || binding.Account.LastSyncedAt.After(*effective) {
+			effective = binding.Account.LastSyncedAt
+		}
+	}
+	return effective
+}
+
+func aliasSnapshotFreshlySynced(binding domain.MailboxBinding) bool {
+	if binding.Alias.LastSyncStatus == domain.SyncStatusError {
+		return false
+	}
+	if binding.Alias.LastSyncStatus == domain.SyncStatusOK {
+		return true
+	}
+	return binding.Account.LastSyncStatus == domain.SyncStatusOK && binding.Account.LastSyncedAt != nil
+}
+
 // availableMailboxSnapshot preserves the v1 freshness contract while using
 // the durable legacy latest_messages row loaded after the demand refresh.
-func (s *Server) availableMailboxSnapshot(c *gin.Context) (domain.MailboxBinding, time.Time, bool) {
-	binding := mustBinding(c)
+func (s *Server) availableMailboxSnapshot(c *gin.Context, allowDegraded bool) (domain.MailboxBinding, time.Time, bool) {
+	initialBinding := mustBinding(c)
+	binding := initialBinding
+	var syncErr error
 	if !publicSilentRateLimited(c) {
-		var ok bool
-		binding, ok = s.refreshDemandMailbox(c, binding)
-		if !ok {
+		var handled bool
+		binding, syncErr, handled = s.refreshDemandMailboxForSnapshot(c, initialBinding)
+		if handled {
 			return domain.MailboxBinding{}, time.Time{}, false
 		}
 	} else if binding.Account.ReceiveMode == domain.ReceiveModeNone {
@@ -41,7 +70,7 @@ func (s *Server) availableMailboxSnapshot(c *gin.Context) (domain.MailboxBinding
 		return domain.MailboxBinding{}, time.Time{}, false
 	}
 	binding.Message = nil
-	message, err := s.store.GetLatestMessage(c.Request.Context(), binding.Alias.ID)
+	message, err := s.legacyStore().GetLatestMessage(c.Request.Context(), binding.Alias.ID)
 	if err == nil {
 		binding.Message = &message
 	} else if !errors.Is(err, store.ErrNotFound) {
@@ -53,7 +82,7 @@ func (s *Server) availableMailboxSnapshot(c *gin.Context) (domain.MailboxBinding
 	if s.now != nil {
 		now = s.now().UTC()
 	}
-	if err := s.store.TouchAliasAccess(c.Request.Context(), binding.Alias.ID, now); err != nil {
+	if err := s.legacyStore().TouchAliasAccess(c.Request.Context(), binding.Alias.ID, now); err != nil {
 		s.logger.Warn("更新 API 最近访问时间失败", "alias_id", binding.Alias.ID, "error", err, "request_id", requestID(c))
 	}
 	staleAfter := 3 * s.cfg.PollInterval
@@ -61,9 +90,34 @@ func (s *Server) availableMailboxSnapshot(c *gin.Context) (domain.MailboxBinding
 	if minimumFreshness > staleAfter {
 		staleAfter = minimumFreshness
 	}
+	if syncErr != nil {
+		degradedWindow := max(staleAfter, minDegradedFreshnessWindow)
+		var degradedSyncedAt *time.Time
+		if aliasSnapshotFreshlySynced(binding) {
+			degradedSyncedAt = effectiveLastSyncedAt(binding)
+		} else if aliasSnapshotFreshlySynced(initialBinding) {
+			degradedSyncedAt = effectiveLastSyncedAt(initialBinding)
+		}
+		authFailed := domain.IsIMAPAuthenticationFailure(syncErr.Error()) ||
+			domain.IsIMAPAuthenticationFailure(binding.Account.LastSyncError) ||
+			domain.IsIMAPAuthenticationFailure(binding.Alias.LastSyncError)
+		if allowDegraded &&
+			binding.Message != nil &&
+			degradedSyncedAt != nil &&
+			!degradedSyncedAt.After(now) &&
+			now.Sub(*degradedSyncedAt) <= degradedWindow &&
+			!authFailed {
+			c.Header("X-Mail-Sync-Degraded", "true")
+			return binding, now, true
+		}
+		c.Header("Retry-After", "2")
+		s.writeAPIError(c, http.StatusServiceUnavailable, "SYNC_UNAVAILABLE", "本次按需取件尚未完成，请稍后刷新取件地址")
+		return domain.MailboxBinding{}, time.Time{}, false
+	}
+	syncedAt := effectiveLastSyncedAt(binding)
 	watchHealthy := s.mailboxWatchHealthy != nil && s.mailboxWatchHealthy(binding.Account.ID)
-	if binding.Alias.LastSyncStatus != domain.SyncStatusOK || binding.Alias.LastSyncedAt == nil ||
-		binding.Alias.LastSyncedAt.After(now) || (!publicSilentRateLimited(c) && !watchHealthy && now.Sub(*binding.Alias.LastSyncedAt) > staleAfter) {
+	if !aliasSnapshotFreshlySynced(binding) || syncedAt == nil ||
+		syncedAt.After(now) || (!publicSilentRateLimited(c) && !watchHealthy && now.Sub(*syncedAt) > staleAfter) {
 		s.writeAPIError(c, http.StatusServiceUnavailable, "SYNC_UNAVAILABLE", "邮箱同步暂不可用")
 		return domain.MailboxBinding{}, time.Time{}, false
 	}
@@ -77,7 +131,7 @@ func (s *Server) latestMail(c *gin.Context) {
 		return
 	}
 	defer release()
-	binding, now, ok := s.availableMailboxSnapshot(c)
+	binding, now, ok := s.availableMailboxSnapshot(c, true)
 	if !ok {
 		return
 	}
@@ -86,7 +140,7 @@ func (s *Server) latestMail(c *gin.Context) {
 		return
 	}
 	message := binding.Message
-	s.store.RecordMailJourneyLatestPicked(binding.Alias.ID, *message, now)
+	s.legacyStore().RecordMailJourneyLatestPicked(binding.Alias.ID, *message, now)
 	c.JSON(http.StatusOK, gin.H{
 		"data": gin.H{
 			"alias": binding.Alias.Address,
@@ -118,7 +172,7 @@ func (s *Server) recentMail(c *gin.Context) {
 		return
 	}
 	defer release()
-	binding, now, ok := s.availableMailboxSnapshot(c)
+	binding, now, ok := s.availableMailboxSnapshot(c, false)
 	if !ok {
 		return
 	}
@@ -143,13 +197,15 @@ func (s *Server) recentMail(c *gin.Context) {
 		sentAt = *message.HeaderDate
 	}
 	lastSyncedAt := time.Time{}
-	if binding.Alias.LastSyncedAt != nil {
+	if syncedAt := effectiveLastSyncedAt(binding); syncedAt != nil {
+		lastSyncedAt = *syncedAt
+	} else if binding.Alias.LastSyncedAt != nil {
 		lastSyncedAt = *binding.Alias.LastSyncedAt
 	}
 	if _, ok := s.acquireCredentialPublication(c, false); !ok {
 		return
 	}
-	consumed, err := s.store.ConsumeLatestMessage(c.Request.Context(), binding.Alias.ID,
+	consumed, err := s.legacyStore().ConsumeLatestMessage(c.Request.Context(), binding.Alias.ID,
 		binding.Alias.APIKeyHash, lastSyncedAt, message.SyncedAt,
 		message.UIDValidity, message.UID, now)
 	if err != nil {
@@ -168,7 +224,7 @@ func (s *Server) recentMail(c *gin.Context) {
 	if s.seenNotify != nil {
 		s.seenNotify()
 	}
-	s.store.RecordMailJourneyLatestPicked(binding.Alias.ID, *message, now)
+	s.legacyStore().RecordMailJourneyLatestPicked(binding.Alias.ID, *message, now)
 	c.JSON(http.StatusOK, recentMailResponse{Data: recentMailData{
 		Address: binding.Alias.Address,
 		Subject: message.Subject,

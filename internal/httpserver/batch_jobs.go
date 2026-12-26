@@ -372,6 +372,10 @@ func (s *Server) ProcessBatchJobsOnce(ctx context.Context) error {
 	ctx = netproxy.WithoutManualEgress(ctx)
 	s.batchMu.Lock()
 	defer s.batchMu.Unlock()
+	active, err := s.store.HasActiveBatchJobs(ctx)
+	if err != nil || !active {
+		return err
+	}
 	limit := 1
 	for n := 0; n < limit; n++ {
 		items, err := s.store.ClaimBatchJobItems(ctx)
@@ -420,6 +424,8 @@ func (s *Server) ProcessBatchJobsOnce(ctx context.Context) error {
 			return err
 		}
 	}
+	// A full shard may leave more runnable items. Coalesce with concurrent submissions.
+	s.notifyBatchJobs()
 	return nil
 }
 func (s *Server) executeBatchItem(ctx context.Context, job store.BatchJob, item store.BatchJobItem) (string, error) {
@@ -540,14 +546,14 @@ func (s *Server) StartBatchJobWorker(ctx context.Context) {
 	recoverItems(s.now().UTC())
 	nextRecovery := s.now().Add(time.Minute)
 	s.notifyBatchJobs()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-s.batchWake:
-		case <-ticker.C:
+		case <-timer.C:
 		}
 		if !s.now().Before(nextRecovery) {
 			recoverItems(s.now().Add(-15 * time.Minute))
@@ -556,5 +562,6 @@ func (s *Server) StartBatchJobWorker(ctx context.Context) {
 		if err := s.ProcessBatchJobsOnce(ctx); err != nil && ctx.Err() == nil {
 			s.logger.Error("批量任务处理失败")
 		}
+		timer.Reset(min(30*time.Second, max(time.Second, nextRecovery.Sub(s.now()))))
 	}
 }

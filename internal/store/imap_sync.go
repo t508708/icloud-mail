@@ -174,10 +174,8 @@ func (s *Store) applyMailboxSync(ctx context.Context, accountID int64, expectedA
 	if applyErr != nil {
 		return applyErr
 	}
-	if published {
-		if err := s.enforceMailArchiveLimitAfterSync(ctx, addedBytes); err != nil {
-			return fmt.Errorf("enforce mailbox archive limit: %w", err)
-		}
+	if published && addedBytes > 0 {
+		s.triggerArchiveCleanupAsync(addedBytes)
 	}
 	return nil
 }
@@ -368,12 +366,36 @@ func (s *Store) applyMailboxSyncOnce(
 		for i, alias := range enabledAliases {
 			ids[i] = alias.ID
 		}
-		if _, err := s.txExecContext(ctx, tx, `
-		UPDATE aliases
-		SET last_sync_status = $1, last_sync_error = '', last_synced_at = $2, updated_at = $3
-		WHERE account_id = $4 AND enabled = TRUE AND id = ANY($5::bigint[])`,
-			syncStatus, timestamp(syncedAt), timestamp(syncedAt), accountID, ids); err != nil {
-			return 0, false, fmt.Errorf("mark mailbox aliases synced: %w", err)
+		isEmptyFinalSync := len(result.ArchivedMessages) == 0 && len(result.LegacySnapshotUpdates) == 0 && !result.HasMore
+		if isEmptyFinalSync {
+			var needsAliasUpdate bool
+			if err := s.txQueryRowContext(ctx, tx, `
+				SELECT EXISTS(
+					SELECT 1 FROM aliases
+					WHERE account_id = $1 AND enabled = TRUE AND id = ANY($2::bigint[])
+					  AND (last_sync_status <> $3 OR COALESCE(last_sync_error, '') <> '' OR last_synced_at IS NULL)
+				)`, accountID, ids, syncStatus,
+			).Scan(&needsAliasUpdate); err != nil {
+				return 0, false, fmt.Errorf("check mailbox aliases sync status: %w", err)
+			}
+			if needsAliasUpdate {
+				if _, err := s.txExecContext(ctx, tx, `
+				UPDATE aliases
+				SET last_sync_status = $1, last_sync_error = '', last_synced_at = $2, updated_at = $3
+				WHERE account_id = $4 AND enabled = TRUE AND id = ANY($5::bigint[])
+				  AND (last_sync_status <> $1 OR COALESCE(last_sync_error, '') <> '' OR last_synced_at IS NULL)`,
+					syncStatus, timestamp(syncedAt), timestamp(syncedAt), accountID, ids); err != nil {
+					return 0, false, fmt.Errorf("mark mailbox aliases synced: %w", err)
+				}
+			}
+		} else {
+			if _, err := s.txExecContext(ctx, tx, `
+			UPDATE aliases
+			SET last_sync_status = $1, last_sync_error = '', last_synced_at = $2, updated_at = $3
+			WHERE account_id = $4 AND enabled = TRUE AND id = ANY($5::bigint[])`,
+				syncStatus, timestamp(syncedAt), timestamp(syncedAt), accountID, ids); err != nil {
+				return 0, false, fmt.Errorf("mark mailbox aliases synced: %w", err)
+			}
 		}
 	}
 	nextAccountVersion, err := s.nextAccountVersion(accountVersion)
@@ -639,13 +661,27 @@ func (s *Store) recordMailboxSyncFailure(ctx context.Context, accountID int64, e
 	}
 
 	atTimestamp := timestamp(at)
-	if _, err := s.txExecContext(ctx, tx, `
-		UPDATE aliases
-		SET last_sync_status = ?, last_sync_error = ?, last_synced_at = ?, updated_at = ?
-		WHERE account_id = ? AND enabled = TRUE`,
-		domain.SyncStatusError, message, atTimestamp, atTimestamp, accountID,
-	); err != nil {
-		return fmt.Errorf("mark mailbox aliases failed: %w", err)
+	var needsAliasErrorUpdate bool
+	if err := s.txQueryRowContext(ctx, tx, `
+		SELECT EXISTS(
+			SELECT 1 FROM aliases
+			WHERE account_id = ? AND enabled = TRUE
+			  AND (last_sync_status <> ? OR COALESCE(last_sync_error, '') <> ? OR last_synced_at IS NULL)
+		)`, accountID, domain.SyncStatusError, message,
+	).Scan(&needsAliasErrorUpdate); err != nil {
+		return fmt.Errorf("check mailbox aliases failure status: %w", err)
+	}
+	if needsAliasErrorUpdate {
+		if _, err := s.txExecContext(ctx, tx, `
+			UPDATE aliases
+			SET last_sync_status = ?, last_sync_error = ?, last_synced_at = ?, updated_at = ?
+			WHERE account_id = ? AND enabled = TRUE
+			  AND (last_sync_status <> ? OR COALESCE(last_sync_error, '') <> ? OR last_synced_at IS NULL)`,
+			domain.SyncStatusError, message, atTimestamp, atTimestamp,
+			accountID, domain.SyncStatusError, message,
+		); err != nil {
+			return fmt.Errorf("mark mailbox aliases failed: %w", err)
+		}
 	}
 	nextAccountVersion, err := s.nextAccountVersion(accountVersion)
 	if err != nil {

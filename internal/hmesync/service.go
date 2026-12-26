@@ -168,8 +168,10 @@ func (s *Service) checkAntiBanGuard(ctx context.Context, account domain.Account,
 	if err := guard.CheckAntiBanGuard(ctx, account, writeOp); err != nil {
 		return err
 	}
-	if egressGuard, ok := guard.(interface{ IsAccountEgressOpen(domain.Account) bool }); ok && egressGuard.IsAccountEgressOpen(account) {
-		return wrapError(CodeEgressCircuitOpen, ErrEgressCircuitOpen, nil)
+	if !netproxy.ManualEgress(ctx) {
+		if egressGuard, ok := guard.(interface{ IsAccountEgressOpen(domain.Account) bool }); ok && egressGuard.IsAccountEgressOpen(account) {
+			return wrapError(CodeEgressCircuitOpen, ErrEgressCircuitOpen, nil)
+		}
 	}
 	return nil
 }
@@ -268,6 +270,8 @@ type Service struct {
 	bgAutoLoginLastAt            time.Time
 	bgAutoLoginRouteCooldowns    map[string]time.Time
 	bgAutoLoginMinSpacing        time.Duration
+	manualAutoLoginPriority      map[keepAliveRecoveryKey]time.Time
+	manualAutoLoginWake          map[int64]*bgAutoLoginWake
 	antiBanMu                    sync.RWMutex
 	antiBanGuard                 AntiBanGuard
 	explicitManageDemandMu       sync.Mutex
@@ -277,6 +281,11 @@ type Service struct {
 type keepAliveRecoveryKey struct {
 	accountID int64
 	channel   string
+}
+
+type bgAutoLoginWake struct {
+	ch   chan struct{}
+	refs int
 }
 
 func New(repo Repository, cipher SessionCipher, client AppleClient, locker AccountLocker, options ...Option) (*Service, error) {
@@ -370,7 +379,10 @@ func (s *Service) beginForegroundAuth() func() {
 	}
 }
 
-const maxBgAutoLoginRouteCooldowns = 1024
+const (
+	maxBgAutoLoginRouteCooldowns = 1024
+	manualAutoLoginPriorityTTL   = 3 * time.Minute
+)
 
 func normalizeBgAutoLoginRouteKey(routeKey string) string {
 	routeKey = strings.TrimSpace(routeKey)
@@ -453,24 +465,172 @@ func (s *Service) backgroundAutoLoginWaitLocked(routeKey string, now time.Time) 
 	return 0
 }
 
+func (s *Service) pruneManualAutoLoginPriorityLocked(now time.Time) {
+	for k, until := range s.manualAutoLoginPriority {
+		if !until.After(now) {
+			delete(s.manualAutoLoginPriority, k)
+		}
+	}
+}
+
+func (s *Service) markManualAutoLoginPriority(accountID int64, channels []string) {
+	if s == nil || accountID <= 0 || len(channels) == 0 {
+		return
+	}
+	now := s.currentTime()
+	until := now.Add(manualAutoLoginPriorityTTL)
+	s.bgAutoLoginGateMu.Lock()
+	defer s.bgAutoLoginGateMu.Unlock()
+	if s.manualAutoLoginPriority == nil {
+		s.manualAutoLoginPriority = make(map[keepAliveRecoveryKey]time.Time)
+	}
+	s.pruneManualAutoLoginPriorityLocked(now)
+	added := false
+	for _, ch := range channels {
+		ch = strings.TrimSpace(ch)
+		if ch == "" {
+			continue
+		}
+		key := keepAliveRecoveryKey{accountID: accountID, channel: ch}
+		if existing, ok := s.manualAutoLoginPriority[key]; ok {
+			if until.After(existing) {
+				s.manualAutoLoginPriority[key] = until
+			}
+			added = true
+			continue
+		}
+		for len(s.manualAutoLoginPriority) >= maxBgAutoLoginRouteCooldowns {
+			var (
+				evictKey   keepAliveRecoveryKey
+				evictUntil time.Time
+				hasEvict   bool
+			)
+			for k, u := range s.manualAutoLoginPriority {
+				if !hasEvict || u.Before(evictUntil) || (u.Equal(evictUntil) && (k.accountID < evictKey.accountID || (k.accountID == evictKey.accountID && k.channel < evictKey.channel))) {
+					evictKey = k
+					evictUntil = u
+					hasEvict = true
+				}
+			}
+			if !hasEvict {
+				break
+			}
+			delete(s.manualAutoLoginPriority, evictKey)
+		}
+		s.manualAutoLoginPriority[key] = until
+		added = true
+	}
+	if added {
+		if wake := s.manualAutoLoginWake[accountID]; wake != nil {
+			close(wake.ch)
+			delete(s.manualAutoLoginWake, accountID)
+		}
+	}
+}
+
+func (s *Service) consumeManualAutoLoginPriorityLocked(accountID int64, channel string, now time.Time) bool {
+	if accountID <= 0 || strings.TrimSpace(channel) == "" || len(s.manualAutoLoginPriority) == 0 {
+		return false
+	}
+	s.pruneManualAutoLoginPriorityLocked(now)
+	key := keepAliveRecoveryKey{accountID: accountID, channel: strings.TrimSpace(channel)}
+	if until, ok := s.manualAutoLoginPriority[key]; ok && until.After(now) {
+		delete(s.manualAutoLoginPriority, key)
+		return true
+	}
+	return false
+}
+
+func (s *Service) consumeManualAutoLoginPriority(accountID int64, channel string) bool {
+	if s == nil || accountID <= 0 || strings.TrimSpace(channel) == "" {
+		return false
+	}
+	now := s.currentTime()
+	s.bgAutoLoginGateMu.Lock()
+	defer s.bgAutoLoginGateMu.Unlock()
+	return s.consumeManualAutoLoginPriorityLocked(accountID, channel, now)
+}
+
+func (s *Service) hasOtherManualAutoLoginPriorityLocked(accountID int64, channel string, now time.Time) bool {
+	if accountID <= 0 || len(s.manualAutoLoginPriority) == 0 {
+		return false
+	}
+	s.pruneManualAutoLoginPriorityLocked(now)
+	channel = strings.TrimSpace(channel)
+	for k, until := range s.manualAutoLoginPriority {
+		if k.accountID == accountID && k.channel != channel && until.After(now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) orderedAutomaticLoginChannels(accountID int64) []string {
+	defaultOrder := []string{domain.AutoLoginChannelAppleAccount, domain.AutoLoginChannelICloudWeb}
+	if s == nil || accountID <= 0 {
+		return defaultOrder
+	}
+	now := s.currentTime()
+	s.bgAutoLoginGateMu.Lock()
+	defer s.bgAutoLoginGateMu.Unlock()
+	s.pruneManualAutoLoginPriorityLocked(now)
+	webUntil := s.manualAutoLoginPriority[keepAliveRecoveryKey{accountID: accountID, channel: domain.AutoLoginChannelICloudWeb}]
+	accUntil := s.manualAutoLoginPriority[keepAliveRecoveryKey{accountID: accountID, channel: domain.AutoLoginChannelAppleAccount}]
+	if webUntil.After(now) && !accUntil.After(now) {
+		return []string{domain.AutoLoginChannelICloudWeb, domain.AutoLoginChannelAppleAccount}
+	}
+	return defaultOrder
+}
+
+var errBackgroundAutoLoginYielded = errors.New("background auto-login yielded to manual priority channel")
+
 func (s *Service) waitBackgroundSleep(ctx context.Context, d time.Duration) error {
+	_, err := s.waitBackgroundSleepOrWake(ctx, d, nil)
+	return err
+}
+
+func (s *Service) waitBackgroundSleepOrWake(ctx context.Context, d time.Duration, wake <-chan struct{}) (bool, error) {
 	if d <= 0 {
-		return nil
+		return false, nil
+	}
+	if wake != nil {
+		select {
+		case <-wake:
+			return true, nil
+		default:
+		}
 	}
 	if s.autoLoginWait != nil {
-		return s.autoLoginWait(ctx, d)
+		if err := s.autoLoginWait(ctx, d); err != nil {
+			return false, err
+		}
+		if wake != nil {
+			select {
+			case <-wake:
+				return true, nil
+			default:
+			}
+		}
+		return false, nil
 	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return false, ctx.Err()
+	case <-wake:
+		return true, nil
 	case <-timer.C:
-		return nil
+		return false, nil
 	}
 }
 
 func (s *Service) acquireBackgroundAutoLoginPermit(ctx context.Context, routeKey string) (func(), error) {
+	release, _, err := s.acquireBackgroundAutoLoginPermitForChannel(ctx, 0, "", routeKey)
+	return release, err
+}
+
+func (s *Service) acquireBackgroundAutoLoginPermitForChannel(ctx context.Context, accountID int64, channel, routeKey string) (func(), bool, error) {
 	routeKey = normalizeBgAutoLoginRouteKey(routeKey)
 	s.bgAutoLoginGateMu.Lock()
 	if s.bgAutoLoginSem == nil {
@@ -479,26 +639,83 @@ func (s *Service) acquireBackgroundAutoLoginPermit(ctx context.Context, routeKey
 	sem := s.bgAutoLoginSem
 	s.bgAutoLoginGateMu.Unlock()
 
+	var wakeEntry *bgAutoLoginWake
+	releaseWakeLocked := func() {
+		if wakeEntry == nil {
+			return
+		}
+		wakeEntry.refs--
+		if wakeEntry.refs == 0 && s.manualAutoLoginWake[accountID] == wakeEntry {
+			delete(s.manualAutoLoginWake, accountID)
+		}
+		wakeEntry = nil
+	}
+	defer func() {
+		s.bgAutoLoginGateMu.Lock()
+		releaseWakeLocked()
+		s.bgAutoLoginGateMu.Unlock()
+	}()
+
+	checkPriorityAndWake := func(now time.Time) (promoted bool, yielded bool, wakeCh <-chan struct{}, wait time.Duration) {
+		s.bgAutoLoginGateMu.Lock()
+		defer s.bgAutoLoginGateMu.Unlock()
+		if s.consumeManualAutoLoginPriorityLocked(accountID, channel, now) {
+			releaseWakeLocked()
+			return true, false, nil, 0
+		}
+		if s.hasOtherManualAutoLoginPriorityLocked(accountID, channel, now) {
+			releaseWakeLocked()
+			return false, true, nil, 0
+		}
+		if accountID > 0 {
+			if wakeEntry != nil && s.manualAutoLoginWake[accountID] != wakeEntry {
+				wakeEntry.refs--
+				wakeEntry = nil
+			}
+			if wakeEntry == nil {
+				if s.manualAutoLoginWake == nil {
+					s.manualAutoLoginWake = make(map[int64]*bgAutoLoginWake)
+				}
+				entry := s.manualAutoLoginWake[accountID]
+				if entry == nil {
+					entry = &bgAutoLoginWake{ch: make(chan struct{})}
+					s.manualAutoLoginWake[accountID] = entry
+				}
+				entry.refs++
+				wakeEntry = entry
+			}
+			wakeCh = wakeEntry.ch
+		}
+		wait = s.backgroundAutoLoginWaitLocked(routeKey, now)
+		return false, false, wakeCh, wait
+	}
+
 	for {
+		var wakeCh <-chan struct{}
 		// Wait for foreground auth and per-route cooldown/spacing before acquiring
 		// sem so one rate-limited egress route never holds the slot while sleeping.
 		for {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, false, err
 			}
+			now := s.currentTime()
+			promoted, yielded, currentWake, wait := checkPriorityAndWake(now)
+			if promoted {
+				return nil, true, nil
+			}
+			if yielded {
+				return nil, false, errBackgroundAutoLoginYielded
+			}
+			wakeCh = currentWake
 			if s.fgAuthActive.Load() > 0 {
-				if err := s.waitBackgroundSleep(ctx, 1500*time.Millisecond); err != nil {
-					return nil, err
+				if _, err := s.waitBackgroundSleepOrWake(ctx, 1500*time.Millisecond, wakeCh); err != nil {
+					return nil, false, err
 				}
 				continue
 			}
-			now := s.currentTime()
-			s.bgAutoLoginGateMu.Lock()
-			wait := s.backgroundAutoLoginWaitLocked(routeKey, now)
-			s.bgAutoLoginGateMu.Unlock()
 			if wait > 0 {
-				if err := s.waitBackgroundSleep(ctx, wait); err != nil {
-					return nil, err
+				if _, err := s.waitBackgroundSleepOrWake(ctx, wait, wakeCh); err != nil {
+					return nil, false, err
 				}
 				continue
 			}
@@ -506,31 +723,42 @@ func (s *Service) acquireBackgroundAutoLoginPermit(ctx context.Context, routeKey
 		}
 
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		select {
 		case sem <- struct{}{}:
+		case <-wakeCh:
+			continue
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
 
-		// Re-check after acquiring sem; if foreground auth started or cooldown was
-		// recorded while waiting on sem, release sem immediately before sleeping.
+		// Re-check after acquiring sem; if promoted to manual priority, yielded
+		// to another manually requested channel on the same account, or if
+		// foreground auth started or cooldown was recorded while waiting on sem,
+		// release sem immediately before sleeping or bypassing.
+		now := s.currentTime()
+		promoted, yielded, currentWake, wait := checkPriorityAndWake(now)
+		if promoted {
+			<-sem
+			return nil, true, nil
+		}
+		if yielded {
+			<-sem
+			return nil, false, errBackgroundAutoLoginYielded
+		}
+		wakeCh = currentWake
 		if s.fgAuthActive.Load() > 0 {
 			<-sem
-			if err := s.waitBackgroundSleep(ctx, 1500*time.Millisecond); err != nil {
-				return nil, err
+			if _, err := s.waitBackgroundSleepOrWake(ctx, 1500*time.Millisecond, wakeCh); err != nil {
+				return nil, false, err
 			}
 			continue
 		}
-		now := s.currentTime()
-		s.bgAutoLoginGateMu.Lock()
-		wait := s.backgroundAutoLoginWaitLocked(routeKey, now)
-		s.bgAutoLoginGateMu.Unlock()
 		if wait > 0 {
 			<-sem
-			if err := s.waitBackgroundSleep(ctx, wait); err != nil {
-				return nil, err
+			if _, err := s.waitBackgroundSleepOrWake(ctx, wait, wakeCh); err != nil {
+				return nil, false, err
 			}
 			continue
 		}
@@ -544,7 +772,7 @@ func (s *Service) acquireBackgroundAutoLoginPermit(ctx context.Context, routeKey
 				<-sem
 			})
 		}
-		return releaseSem, nil
+		return releaseSem, false, nil
 	}
 }
 

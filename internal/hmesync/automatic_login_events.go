@@ -123,7 +123,7 @@ func (s *Service) RunAutomaticLogin(ctx context.Context, logger *slog.Logger) {
 			defer finish()
 			callCtx, cancel := context.WithTimeout(flowCtx, 210*time.Second)
 			defer cancel()
-			for _, channel := range []string{domain.AutoLoginChannelAppleAccount, domain.AutoLoginChannelICloudWeb} {
+			for _, channel := range s.orderedAutomaticLoginChannels(config.AccountID) {
 				if callCtx.Err() != nil {
 					break
 				}

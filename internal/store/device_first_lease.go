@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -182,6 +183,66 @@ func (s *Store) AcquireAccountLease(ctx context.Context, accountID int64, owner 
 	return lease, nil
 }
 
+type AccountLeaseRenewal struct {
+	ID                int64  `json:"id"`
+	Epoch             int64  `json:"epoch"`
+	Updated           int64  `json:"updated"`
+	Enabled           bool   `json:"enabled"`
+	LoginRevision     int64  `json:"login_revision"`
+	LoginEnabled      bool   `json:"login_enabled"`
+	ProxyRevision     int64  `json:"proxy_revision"`
+	MailboxRevision   int64  `json:"mailbox_revision"`
+	TransportRevision int64  `json:"transport_revision"`
+	ReceiveMode       string `json:"receive_mode"`
+	Email             string `json:"email"`
+	AppleLoginID      string `json:"apple_login_id"`
+}
+
+// Health and alias writes also advance accounts.updated_at. On a version
+// change compare the source identity before stopping a healthy connection.
+func (s *Store) RenewAccountLeasesBatch(ctx context.Context, owner string, batch []AccountLeaseRenewal, ttl time.Duration) (map[int64]time.Time, error) {
+	if owner == "" || ttl < time.Millisecond {
+		return nil, ErrDeviceFirstInput
+	}
+	renewed := make(map[int64]time.Time, len(batch))
+	if len(batch) == 0 {
+		return renewed, nil
+	}
+	data, err := json.Marshal(batch)
+	if err != nil {
+		return nil, err
+	}
+	now := s.now()
+	rows, err := s.queryContext(ctx, `UPDATE account_runtime_leases l SET lease_until=$1, updated_at=$2
+		FROM jsonb_to_recordset($3::jsonb) AS b(id bigint,epoch bigint,updated bigint,enabled boolean,
+		 login_revision bigint,login_enabled boolean,proxy_revision bigint,mailbox_revision bigint,transport_revision bigint,
+		 receive_mode text,email text,apple_login_id text)
+		JOIN accounts a ON a.id=b.id AND a.enabled=b.enabled
+		LEFT JOIN account_auto_login_configs c ON c.account_id=a.id
+		LEFT JOIN account_proxy_configs p ON p.account_id=a.id
+		WHERE l.account_id=b.id AND l.owner_id=$4 AND l.owner_epoch=b.epoch
+		AND l.lease_until>$2 AND NOT l.draining AND l.closed_ack_at IS NULL
+		AND COALESCE(c.revision,0)=b.login_revision AND COALESCE(c.enabled,FALSE)=b.login_enabled
+		AND COALESCE(p.revision,0)=b.proxy_revision
+		AND (a.updated_at=b.updated OR (a.email=b.email AND a.apple_login_id=b.apple_login_id AND a.receive_mode=b.receive_mode
+		 AND COALESCE((SELECT updated_at FROM account_mailbox_settings WHERE account_id=a.id),0)=b.mailbox_revision
+		 AND COALESCE((SELECT updated_at FROM account_mail_transports WHERE account_id=a.id),0)=b.transport_revision))
+		AND (a.enabled OR (`+runtimeAPSAccountSQL+` AND d.cert_not_after>$5)))
+		RETURNING l.account_id,l.lease_until`, deviceFirstMillis(now.Add(ttl)), deviceFirstMillis(now), string(data), owner, timestamp(now))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, until int64
+		if err := rows.Scan(&id, &until); err != nil {
+			return nil, err
+		}
+		renewed[id] = deviceFirstTime(until)
+	}
+	return renewed, rows.Err()
+}
+
 func (s *Store) RenewAccountLease(ctx context.Context, lease AccountRuntimeLease, ttl time.Duration) (AccountRuntimeLease, error) {
 	if ttl < time.Millisecond {
 		return AccountRuntimeLease{}, ErrDeviceFirstInput
@@ -267,6 +328,11 @@ func (s *Store) AcknowledgeAccountLease(ctx context.Context, lease AccountRuntim
 func (s *Store) ReleaseAccountLease(ctx context.Context, lease AccountRuntimeLease) error {
 	return s.changeAccountLease(ctx, lease, "release")
 }
+
+// The caller supplies the nanosecond certificate deadline and closes EXISTS.
+const runtimeAPSAccountSQL = `EXISTS (SELECT 1 FROM apple_native_sessions ns
+	JOIN apple_aps_devices d ON d.account_id=ns.account_id AND d.enabled
+	WHERE ns.account_id=a.id AND ns.status='authenticated' AND ns.session_ciphertext<>''`
 
 const disabledNativeLoggedInSQL = `EXISTS (
 	SELECT 1 FROM apple_native_sessions ns

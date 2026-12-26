@@ -56,6 +56,10 @@ type Fetcher struct {
 	MaxParsedMessageBytes     int
 	ActiveRecentWindow        time.Duration
 	AllowWeakRecipientHeaders bool
+	// CNIMAPDirect allows mainland China IMAP hosts (*.icloud.com.cn and
+	// imap.mail.me.com.cn) to bypass the global default egress proxy when an
+	// account has no dedicated proxy configured. Defaults to false.
+	CNIMAPDirect bool
 	// ArchiveTempDir receives complete MIME literals before the store publishes
 	// them atomically into the archive tree.
 	ArchiveTempDir     string
@@ -161,12 +165,17 @@ type fetchSettings struct {
 	junkCache                 *junkMailboxCache
 	egressGuard               func(ctx context.Context, accountID int64) error
 	connection                *activeConnection
+	tlsSessionCache           *netproxy.AppleUTLSSessionCache
 	nativeObservers           *nativeIMAPObservers
 	nativeAuth                *NativeIMAPAuth
 	nativeRefresh             func(context.Context) (NativeIMAPAuth, error)
 	nativeDeny                func(context.Context) error
 	nativeSensitive           *nativeSensitiveSet
 	proxy                     *netproxy.Config
+	proxyFromDefault          bool
+	cnIMAPDirect              bool
+	forIdleWatch              bool
+	onSlotAcquired            func()
 	targetAliasAddress        string
 	targetAliasID             int64
 	timeout                   time.Duration
@@ -184,16 +193,43 @@ type fetchSettings struct {
 	activeRecentWindow        time.Duration
 }
 
+func (f *Fetcher) cnIMAPDirectEnabled() bool {
+	return (f != nil && f.CNIMAPDirect) || netproxy.CNIMAPDirect()
+}
+
+func (settings fetchSettings) effectiveProxy(hostOrAddr string) *netproxy.Config {
+	if settings.proxy == nil {
+		return nil
+	}
+	if settings.proxyFromDefault && settings.cnIMAPDirect && netproxy.IsCNIMAPHost(hostOrAddr) {
+		return nil
+	}
+	return settings.proxy
+}
+
 func (f *Fetcher) accountSettings(account domain.Account, settings fetchSettings) (fetchSettings, error) {
+	if !settings.cnIMAPDirect && f.cnIMAPDirectEnabled() {
+		settings.cnIMAPDirect = true
+	}
 	if account.Proxy == nil || !account.Proxy.Enabled {
+		if settings.cnIMAPDirect &&
+			domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative &&
+			netproxy.IsCNIMAPHost(account.IMAPHost) {
+			settings.proxy = nil
+			settings.proxyFromDefault = false
+			return settings, nil
+		}
 		fallback := netproxy.DefaultEgress()
 		if strings.TrimSpace(fallback.Endpoint) == "" {
+			settings.proxy = nil
+			settings.proxyFromDefault = false
 			return settings, nil
 		}
 		if err := fallback.Validate(); err != nil {
 			return settings, fmt.Errorf("invalid default proxy settings: %w", err)
 		}
 		settings.proxy = &fallback
+		settings.proxyFromDefault = true
 		return settings, nil
 	}
 	if f == nil || (f.ProxyAccountDecrypt == nil && f.ProxyDecrypt == nil) {
@@ -228,14 +264,15 @@ func (f *Fetcher) accountSettings(account domain.Account, settings fetchSettings
 		return settings, fmt.Errorf("invalid account proxy settings: %w", err)
 	}
 	settings.proxy = &proxy
+	settings.proxyFromDefault = false
 	return settings, nil
 }
 
 func (settings fetchSettings) dialContext(ctx context.Context, address string) (net.Conn, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, settings.timeout)
 	defer cancel()
-	if settings.proxy != nil {
-		return settings.proxy.DialContext(dialCtx, "tcp", address)
+	if proxy := settings.effectiveProxy(address); proxy != nil {
+		return proxy.DialContext(dialCtx, "tcp", address)
 	}
 	return netproxy.GuardedIMAPDirectDialContext(dialCtx, "tcp", address)
 }
@@ -289,6 +326,7 @@ func (f *Fetcher) settings() fetchSettings {
 		settings.maxParsedMessageBytes = parsedMessageBaseBytes
 	}
 	settings.allowWeakRecipientHeaders = f.AllowWeakRecipientHeaders
+	settings.cnIMAPDirect = f.cnIMAPDirectEnabled()
 	settings.archiveTempDir = strings.TrimSpace(f.ArchiveTempDir)
 	if f.ActiveRecentWindow > 0 {
 		settings.activeRecentWindow = f.ActiveRecentWindow

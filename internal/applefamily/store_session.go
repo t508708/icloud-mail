@@ -620,6 +620,7 @@ func (s *Service) saveStoreIdentity(ctx context.Context, account domain.Account,
 	if err := s.repo.SaveAppleStoreSession(ctx, row, proxyRevision(account)); err != nil {
 		return StoreSession{AuthAttempts: identity.Attempts}, err
 	}
+	s.notifyRuntimePlanChanged(account.ID)
 	s.storeAutoMu.Lock()
 	if attempt := s.storeAuto[account.ID]; attempt != nil && attempt.done == nil {
 		delete(s.storeAuto, account.ID)

@@ -410,7 +410,13 @@ func dialArchiveTLS(ctx context.Context, address, serverName string, settings fe
 		handshakeContext, cancel := context.WithTimeout(ctx, timeout)
 		var secured net.Conn
 		if netproxy.IsAppleIMAPHost(serverName) && netproxy.EffectiveAppleTLSProfile() != netproxy.AppleTLSProfileStdlib {
-			secured, err = netproxy.DialAppleUTLS(handshakeContext, connection, serverName, nil, tlsConfig)
+			utlsConfig := tlsConfig.Clone()
+			utlsCtx := handshakeContext
+			if settings.tlsSessionCache != nil {
+				utlsConfig.SessionTicketsDisabled = false
+				utlsCtx = netproxy.WithAppleUTLSSessionCache(handshakeContext, settings.tlsSessionCache)
+			}
+			secured, err = netproxy.DialAppleUTLS(utlsCtx, connection, serverName, nil, utlsConfig)
 		} else {
 			stdTLS := tls.Client(connection, tlsConfig)
 			err = stdTLS.HandshakeContext(handshakeContext)

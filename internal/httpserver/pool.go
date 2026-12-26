@@ -231,6 +231,7 @@ func (s *Server) poolClaim(c *gin.Context) {
 		}
 		result = append(result, v)
 	}
+	s.store.NotifyPoolMaintenance()
 	s.invalidateDashboardSummaryCache()
 	s.audit(c, nil, poolClient(c).Project, "pool_claim", "pool_request", input.RequestID, "success", "")
 	c.Set(publicationCommittedKey, true)
@@ -347,6 +348,7 @@ func (s *Server) poolLeaseAction(action string, admin bool) gin.HandlerFunc {
 		if action == "release" || action == "expire" {
 			c.Set(publicationCommittedKey, true)
 		}
+		s.store.NotifyPoolMaintenance()
 		auditAction := action
 		if admin && action == "release" && v.State == "retired" {
 			auditAction = "retire"
@@ -798,6 +800,36 @@ func (s *Server) adminDeletePoolClient(c *gin.Context) {
 	c.JSON(200, gin.H{"data": gin.H{"deleted": true, "client_id": clientID}})
 }
 
+const (
+	poolMaintenanceMinInterval    = 5 * time.Second
+	poolMaintenanceIdleInterval   = 60 * time.Second
+	poolIntermediateSweepInterval = 10 * time.Minute
+)
+
+func computePoolMaintenanceWait(now time.Time, nextExpiry time.Time, hasNextExpiry bool, lastSkipped int, lastErr error) time.Duration {
+	if lastErr != nil || lastSkipped > 0 {
+		return poolMaintenanceMinInterval
+	}
+	if !hasNextExpiry {
+		return poolMaintenanceIdleInterval
+	}
+	wait := nextExpiry.Sub(now)
+	if wait < poolMaintenanceMinInterval {
+		return poolMaintenanceMinInterval
+	}
+	if wait > poolMaintenanceIdleInterval {
+		return poolMaintenanceIdleInterval
+	}
+	return wait
+}
+
+func (s *Server) currentTimeUTC() time.Time {
+	if s != nil && s.now != nil {
+		return s.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
 func (s *Server) RunPoolMaintenance(ctx context.Context) {
 	archiveDone := make(chan struct{})
 	go func() {
@@ -819,21 +851,15 @@ func (s *Server) RunPoolMaintenance(ctx context.Context) {
 		}
 	}()
 	defer func() { <-backfillDone }()
-	ticker := time.NewTicker(15 * time.Second)
-	defer ticker.Stop()
-	tickCount := 0
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		func() {
-			round, cancel := context.WithTimeout(ctx, 30*time.Second)
-			defer cancel()
+	s.runPoolRefreshLoop(
+		ctx,
+		s.store.PoolMaintenanceWake(),
+		func(round context.Context) (int, error) {
 			if err := s.credentialRotationMu.RLockContext(round); err != nil {
 				if ctx.Err() == nil {
 					s.recordPoolRefresh(0, err)
 				}
-				return
+				return 0, err
 			}
 			defer s.credentialRotationMu.RUnlock()
 			skipped, err := s.store.RefreshPoolWithStats(round)
@@ -843,12 +869,13 @@ func (s *Server) RunPoolMaintenance(ctx context.Context) {
 					s.logger.Error("邮箱池回收失败", "reason", s.poolRefreshSnapshot().LastError)
 				}
 			}
-		}()
-		// Run intermediate-state sweep on startup (tick 0) and every 40 ticks (~10 minutes)
-		// alongside bounded archive maintenance so stale intents/auto-login rows heal promptly.
-		if tickCount == 0 || tickCount%40 == 39 {
-			gcCtx, cancelGC := context.WithTimeout(ctx, 15*time.Second)
-			if report, err := s.store.SweepIntermediateStates(gcCtx, time.Now()); err != nil && ctx.Err() == nil {
+			return skipped, err
+		},
+		func(round context.Context) (time.Time, bool, error) {
+			return s.store.NextPoolLeaseExpiry(round)
+		},
+		func(gcCtx context.Context, now time.Time) {
+			if report, err := s.store.SweepIntermediateStates(gcCtx, now); err != nil && ctx.Err() == nil {
 				s.logger.Warn("中间态清扫失败", "error", err)
 			} else if report != (store.IntermediateStateSweepReport{}) {
 				s.logger.Info("中间态清扫完成",
@@ -868,13 +895,71 @@ func (s *Server) RunPoolMaintenance(ctx context.Context) {
 					}
 				}
 			}
+		},
+	)
+}
+
+func (s *Server) runPoolRefreshLoop(
+	ctx context.Context,
+	wakeCh <-chan struct{},
+	refresh func(context.Context) (int, error),
+	nextExpiryFn func(context.Context) (time.Time, bool, error),
+	sweep func(context.Context, time.Time),
+) {
+	var lastIntermediateSweep time.Time
+	timer := time.NewTimer(poolMaintenanceIdleInterval)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		var (
+			roundSkipped int
+			roundErr     error
+			nextExpiry   time.Time
+			hasExpiry    bool
+		)
+		func() {
+			round, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			roundSkipped, roundErr = refresh(round)
+			if roundErr == nil && roundSkipped == 0 && ctx.Err() == nil && nextExpiryFn != nil {
+				expiry, ok, expiryErr := nextExpiryFn(round)
+				if expiryErr == nil {
+					nextExpiry, hasExpiry = expiry, ok
+				} else {
+					roundErr = expiryErr
+				}
+			}
+		}()
+		// Run intermediate-state sweep on startup and every 10 minutes
+		// alongside bounded archive maintenance so stale intents/auto-login rows heal promptly.
+		now := s.currentTimeUTC()
+		if sweep != nil && (lastIntermediateSweep.IsZero() || now.Sub(lastIntermediateSweep) >= poolIntermediateSweepInterval) {
+			lastIntermediateSweep = now
+			gcCtx, cancelGC := context.WithTimeout(ctx, 15*time.Second)
+			sweep(gcCtx, now)
 			cancelGC()
 		}
-		tickCount++
+		wait := computePoolMaintenanceWait(s.currentTimeUTC(), nextExpiry, hasExpiry, roundSkipped, roundErr)
+		timer.Reset(wait)
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-wakeCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-timer.C:
 		}
 	}
 }

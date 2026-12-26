@@ -564,6 +564,7 @@ func (s *Store) SetPoolAccountAndEnroll(ctx context.Context, id int64, autoEnrol
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	s.markPoolEnrollDirty()
 	return enrolled, nil
 }
 
@@ -609,6 +610,9 @@ func (s *Store) EnsurePoolAccountAutoEnroll(ctx context.Context, accountID int64
 	if err := tx.Commit(); err != nil {
 		return false, 0, err
 	}
+	if inserted == 1 {
+		s.markPoolEnrollDirty()
+	}
 	return inserted == 1, enrolled, nil
 }
 
@@ -642,6 +646,7 @@ func (s *Store) EnrollAccountUnenrolledPoolAliases(ctx context.Context, accountI
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	s.markPoolEnrollDirty()
 	return enrolled, nil
 }
 
@@ -695,6 +700,9 @@ func (s *Store) EnableAllPoolAccountsAutoEnroll(ctx context.Context) (accountsUp
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, 0, err
+	}
+	if accountsUpdated > 0 {
+		s.markPoolEnrollDirty()
 	}
 	return accountsUpdated, aliasesEnrolled, nil
 }
@@ -1054,23 +1062,62 @@ func (s *Store) RefreshPool(ctx context.Context) error {
 	return err
 }
 
+const poolEnrollReconcileInterval = 60 * time.Second
+
 func (s *Store) enrollNewPoolCandidates(ctx context.Context) error {
-	const candidates = ` FROM aliases al JOIN pool_accounts p ON p.account_id=al.account_id
+	nowNano := s.now().UTC().UnixNano()
+	dirty := s.poolEnrollDirty.Swap(false)
+	lastFull := s.poolEnrollLastFullAt.Load()
+	if !dirty && lastFull > 0 && nowNano >= lastFull && nowNano-lastFull < int64(poolEnrollReconcileInterval) {
+		return nil
+	}
+	restoreDirty := func() {
+		if dirty {
+			s.poolEnrollDirty.Store(true)
+		}
+	}
+
+	var hasAutoEnrollAccounts bool
+	if err := s.queryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM pool_accounts p
+		JOIN accounts a ON a.id = p.account_id
+		LEFT JOIN account_mailbox_settings ms ON ms.account_id = a.id
+		WHERE p.auto_enroll = TRUE
+		  AND a.enabled = TRUE
+		  AND COALESCE(ms.mailbox_type, 'icloud') = 'icloud'
+	)`).Scan(&hasAutoEnrollAccounts); err != nil {
+		restoreDirty()
+		return err
+	}
+	if !hasAutoEnrollAccounts {
+		s.poolEnrollLastFullAt.Store(nowNano)
+		return nil
+	}
+
+	const candidates = ` FROM aliases al
+	 JOIN pool_accounts p ON p.account_id=al.account_id
 	 JOIN accounts a ON a.id=al.account_id
 	 LEFT JOIN account_mailbox_settings ms ON ms.account_id=a.id
-	 WHERE p.auto_enroll=TRUE AND al.id>p.enroll_after
-	 AND NOT EXISTS (SELECT 1 FROM pool_members existing WHERE existing.alias_id=al.id)
-	 AND al.auto_enroll_eligible=TRUE
+	 WHERE p.auto_enroll=TRUE
+	 AND al.enabled=TRUE AND al.auto_enroll_eligible=TRUE AND al.credential_mode='v2' AND al.credential_version>0
+	 AND al.id>p.enroll_after
+	 AND a.enabled=TRUE
 	 AND COALESCE(ms.mailbox_type,'icloud')='icloud'
-	 AND al.enabled=TRUE AND a.enabled=TRUE AND al.credential_mode='v2' AND al.credential_version>0
 	 AND COALESCE(al.last_sync_error,'')<>'APPLE_ALIAS_CONFIRMATION_PENDING'
+	 AND NOT EXISTS (SELECT 1 FROM pool_members existing WHERE existing.alias_id=al.id)
 	 AND ` + poolUnconsumedAliasSQL + ` AND ` + poolUnsharedAliasSQL
 	var pending bool
-	if err := s.queryRowContext(ctx, `SELECT EXISTS(SELECT 1`+candidates+`)`).Scan(&pending); err != nil || !pending {
+	if err := s.queryRowContext(ctx, `SELECT EXISTS(SELECT 1`+candidates+`)`).Scan(&pending); err != nil {
+		restoreDirty()
 		return err
+	}
+	if !pending {
+		s.poolEnrollLastFullAt.Store(nowNano)
+		return nil
 	}
 	tx, err := s.poolTx(ctx)
 	if err != nil {
+		restoreDirty()
 		return err
 	}
 	defer tx.Rollback()
@@ -1079,9 +1126,28 @@ func (s *Store) enrollNewPoolCandidates(ctx context.Context) error {
 	 ORDER BY al.id FOR SHARE OF a,p SKIP LOCKED
 	 ON CONFLICT(alias_id) DO NOTHING`, timestamp(s.now()))
 	if err != nil {
+		restoreDirty()
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		restoreDirty()
+		return err
+	}
+	s.poolEnrollLastFullAt.Store(nowNano)
+	return nil
+}
+
+// NextPoolLeaseExpiry returns the earliest expiration timestamp among active
+// leased pool_leases using the pool_lease_expiry(state, expires_at) index.
+func (s *Store) NextPoolLeaseExpiry(ctx context.Context) (time.Time, bool, error) {
+	var next sql.NullInt64
+	if err := s.queryRowContext(ctx, `SELECT MIN(expires_at) FROM pool_leases WHERE state='leased'`).Scan(&next); err != nil {
+		return time.Time{}, false, err
+	}
+	if !next.Valid || next.Int64 <= 0 {
+		return time.Time{}, false, nil
+	}
+	return timeFromTimestamp(next.Int64), true, nil
 }
 
 // RefreshPoolWithStats reports busy leases deferred to the next pass.
@@ -1089,6 +1155,10 @@ func (s *Store) RefreshPoolWithStats(ctx context.Context) (int, error) {
 	if err := s.enrollNewPoolCandidates(ctx); err != nil {
 		return 0, err
 	}
+	return s.expireDuePoolLeases(ctx)
+}
+
+func (s *Store) expireDuePoolLeases(ctx context.Context) (int, error) {
 	rows, err := s.queryContext(ctx, `SELECT l.id FROM pool_leases l
 		WHERE l.state='leased' AND l.expires_at<=?
 		AND NOT EXISTS (

@@ -12,16 +12,66 @@ import (
 // The caller already holds the account row lock. Settings revisions also
 // detect disable/re-enable and source switches that return to their old values.
 func (s *Store) checkMailboxObservationTx(ctx context.Context, tx *sql.Tx, observed domain.Account) error {
-	current, err := scanAccount(s.txQueryRowContext(ctx, tx, `SELECT `+accountColumns+accountJoins+` WHERE a.id = ?`, observed.ID))
+	var (
+		enabled              bool
+		email                string
+		imapHost             string
+		imapPort             int
+		imapUsername         string
+		passwordCiphertext   string
+		mailboxType          string
+		emailSuffix          string
+		mailboxConfigVersion int64
+		mailTransportVersion int64
+	)
+	err := s.txQueryRowContext(ctx, tx, `
+		SELECT
+			a.enabled,
+			a.email,
+			a.imap_host,
+			a.imap_port,
+			a.imap_username,
+			a.password_ciphertext,
+			COALESCE(ams.mailbox_type, 'icloud'),
+			COALESCE(ams.email_suffix, ''),
+			COALESCE(ams.updated_at, 0),
+			COALESCE(amt.updated_at, 0)
+		FROM accounts a
+		LEFT JOIN account_mailbox_settings ams ON ams.account_id = a.id
+		LEFT JOIN account_mail_transports amt ON amt.account_id = a.id
+		WHERE a.id = ?`, observed.ID,
+	).Scan(
+		&enabled,
+		&email,
+		&imapHost,
+		&imapPort,
+		&imapUsername,
+		&passwordCiphertext,
+		&mailboxType,
+		&emailSuffix,
+		&mailboxConfigVersion,
+		&mailTransportVersion,
+	)
 	if err != nil {
-		return err
+		if err == sql.ErrNoRows {
+			return ErrNotFound
+		}
+		return fmt.Errorf("check mailbox observation: %w", err)
 	}
-	if !current.Enabled || current.MailboxConfigVersion != observed.MailboxConfigVersion ||
-		current.MailTransportVersion != observed.MailTransportVersion ||
-		current.Email != observed.Email || current.IMAPHost != observed.IMAPHost ||
-		current.IMAPPort != observed.IMAPPort || current.IMAPUsername != observed.IMAPUsername ||
-		current.PasswordCiphertext != observed.PasswordCiphertext ||
-		current.MailboxType != observed.MailboxType || current.EmailSuffix != observed.EmailSuffix {
+	mailboxType = domain.NormalizeMailboxType(mailboxType)
+	if mailboxType == domain.MailboxTypeCustom {
+		if suffix, suffixErr := domain.NormalizeEmailSuffix(emailSuffix); suffixErr == nil {
+			emailSuffix = suffix
+		}
+	} else {
+		emailSuffix = ""
+	}
+	if !enabled || mailboxConfigVersion != observed.MailboxConfigVersion ||
+		mailTransportVersion != observed.MailTransportVersion ||
+		email != observed.Email || imapHost != observed.IMAPHost ||
+		imapPort != observed.IMAPPort || imapUsername != observed.IMAPUsername ||
+		passwordCiphertext != observed.PasswordCiphertext ||
+		mailboxType != observed.MailboxType || emailSuffix != observed.EmailSuffix {
 		return ErrAliasMailboxSyncStale
 	}
 	return nil

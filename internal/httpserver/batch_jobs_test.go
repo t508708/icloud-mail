@@ -16,6 +16,21 @@ import (
 	"icloud-api/internal/store"
 )
 
+func TestBatchJobWakeCoalesces(t *testing.T) {
+	s := &Server{}
+	for range 100 {
+		s.notifyBatchJobs()
+	}
+	if len(s.batchWake) != 1 {
+		t.Fatal("expected a single pending wake")
+	}
+	<-s.batchWake
+	s.notifyBatchJobs()
+	if len(s.batchWake) != 1 {
+		t.Fatal("missed next wake")
+	}
+}
+
 func TestBatchItemTimeoutFitsInsideClaimLease(t *testing.T) {
 	for _, tc := range []struct {
 		kind string

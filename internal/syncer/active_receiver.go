@@ -81,6 +81,21 @@ func (r *ActiveReceiver) CancelAccount(accountID int64) {
 	r.mu.Unlock()
 }
 
+// Healthy reports whether an active on-demand receiver currently has a live
+// IMAP notification connection and has completed at least one clean sync.
+func (r *ActiveReceiver) Healthy(accountID int64) bool {
+	if r == nil || accountID < 1 {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || (r.ctx != nil && r.ctx.Err() != nil) {
+		return false
+	}
+	w := r.workers[accountID]
+	return w != nil && !w.closed && w.ctx.Err() == nil && w.connected && w.err == nil && !w.lastSync.IsZero()
+}
+
 func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 	repo, ok := r.manager.repo.(aliasDemandRepository)
 	if !ok {
@@ -244,24 +259,24 @@ func (r *ActiveReceiver) watchAccount(w *activeReceiverWorker) {
 		w.cancel()
 		return
 	}
-	if domain.NormalizeReceiveMode(w.account.ReceiveMode) == domain.ReceiveModeNative {
-		// Let the first receive discover ATOKEN support before opening IDLE.
-		r.mu.Lock()
-		for w.committed == 0 && !w.closed {
-			changed := w.changed
-			r.mu.Unlock()
-			select {
-			case <-w.ctx.Done():
-				return
-			case <-changed:
-			}
-			r.mu.Lock()
-		}
-		closed := w.closed
+	// Let the initial demand sync establish and reuse the hot IMAP session
+	// (and discover ATOKEN support for native accounts) before opening IDLE,
+	// preventing cold-start session.slot contention between watch and first sync.
+	r.mu.Lock()
+	for w.committed == 0 && !w.closed {
+		changed := w.changed
 		r.mu.Unlock()
-		if closed {
+		select {
+		case <-w.ctx.Done():
 			return
+		case <-changed:
 		}
+		r.mu.Lock()
+	}
+	closed := w.closed
+	r.mu.Unlock()
+	if closed {
+		return
 	}
 	retry := 30 * time.Second
 	for w.ctx.Err() == nil {

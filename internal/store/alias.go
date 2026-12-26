@@ -156,6 +156,7 @@ func (s *Store) CreateAlias(ctx context.Context, alias domain.Alias) (domain.Ali
 	if err := tx.Commit(); err != nil {
 		return domain.Alias{}, fmt.Errorf("commit alias creation: %w", err)
 	}
+	s.markPoolEnrollDirty()
 	s.invalidateAllMailboxCache()
 	s.PublishOperationalEvent("alias_create", "info", alias.AccountID, now)
 	return s.getAliasAfterWrite(id)
@@ -617,6 +618,7 @@ func (s *Store) updateAliasState(
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit transaction: %w", err)
 	}
+	s.markPoolEnrollDirty()
 	s.invalidateAllMailboxCache()
 	return nil
 }

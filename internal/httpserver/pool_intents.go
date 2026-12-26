@@ -8,7 +8,25 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"icloud-api/internal/domain"
 	"icloud-api/internal/store"
+)
+
+var (
+	poolIntentFallbackPollInterval   = 5 * time.Second
+	poolIntentAuthRevalidateInterval = 10 * time.Second
+	poolIntentAuthClientFunc         = func(s *Server, ctx context.Context, token string) (store.PoolClient, error) {
+		return s.store.AuthenticatePoolClient(ctx, token)
+	}
+	poolIntentGetLeaseFunc = func(s *Server, ctx context.Context, leaseID, clientID string) (store.PoolLease, error) {
+		return s.store.GetPoolLease(ctx, leaseID, clientID)
+	}
+	poolIntentGetAliasFunc = func(s *Server, ctx context.Context, aliasID int64) (domain.Alias, error) {
+		return s.store.GetAlias(ctx, aliasID)
+	}
+	poolIntentResolveFunc = func(s *Server, ctx context.Context, clientID, intentID string) (store.PoolIntent, error) {
+		return s.store.ResolvePoolIntent(ctx, clientID, intentID)
+	}
 )
 
 func (s *Server) mutatePoolIntent(c *gin.Context, operation func() error) bool {
@@ -106,13 +124,13 @@ func (s *Server) waitPoolIntent(c *gin.Context, intent store.PoolIntent, wait ti
 	}
 	var aliasID, accountID int64
 	if intent.Status == "waiting" {
-		lease, err := s.store.GetPoolLease(c.Request.Context(), intent.LeaseID, poolClient(c).ID)
+		lease, err := poolIntentGetLeaseFunc(s, c.Request.Context(), intent.LeaseID, poolClient(c).ID)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			s.poolError(c, err)
 			return
 		}
 		if err == nil && lease.AliasID > 0 {
-			alias, err := s.store.GetAlias(c.Request.Context(), lease.AliasID)
+			alias, err := poolIntentGetAliasFunc(s, c.Request.Context(), lease.AliasID)
 			if err != nil && !errors.Is(err, store.ErrNotFound) {
 				s.poolError(c, err)
 				return
@@ -152,37 +170,76 @@ func (s *Server) waitPoolIntent(c *gin.Context, intent store.PoolIntent, wait ti
 		waitCtx, cancel = context.WithTimeout(waitCtx, wait)
 		defer cancel()
 	}
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	token, _ := strictBearerToken(c.Request)
+	expectedClientID := poolClient(c).ID
+	authenticate := func() (store.PoolClient, bool) {
+		client, err := poolIntentAuthClientFunc(s, c.Request.Context(), token)
+		if errors.Is(err, store.ErrNotFound) || (err == nil && client.ID != expectedClientID) {
+			s.writeAPIError(c, http.StatusUnauthorized, "INVALID_POOL_KEY", "项目 Key 已更新或停用")
+			return store.PoolClient{}, false
+		}
+		if err != nil {
+			s.poolError(c, err)
+			return store.PoolClient{}, false
+		}
+		return client, true
+	}
+	if c.Request.Context().Err() != nil {
+		return
+	}
+	client, ok := authenticate()
+	if !ok {
+		return
+	}
+	lastAuthAt := s.currentTime()
+	initialAuthFresh := true
+	forceAuth := false
+	fallbackTimer := time.NewTimer(poolIntentFallbackPollInterval)
+	if !fallbackTimer.Stop() {
+		select {
+		case <-fallbackTimer.C:
+		default:
+		}
+	}
+	defer fallbackTimer.Stop()
 	for {
 		if c.Request.Context().Err() != nil {
 			return
 		}
-		token, _ := strictBearerToken(c.Request)
-		client, err := s.store.AuthenticatePoolClient(c.Request.Context(), token)
-		if errors.Is(err, store.ErrNotFound) || err == nil && client.ID != poolClient(c).ID {
-			s.writeAPIError(c, http.StatusUnauthorized, "INVALID_POOL_KEY", "项目 Key 已更新或停用")
-			return
-		}
-		if err != nil {
-			s.poolError(c, err)
-			return
+		authCheckedThisIter := initialAuthFresh
+		initialAuthFresh = false
+		if now := s.currentTime(); forceAuth || now.Sub(lastAuthAt) >= poolIntentAuthRevalidateInterval {
+			refreshed, authOK := authenticate()
+			if !authOK {
+				return
+			}
+			client = refreshed
+			lastAuthAt = now
+			forceAuth = false
+			authCheckedThisIter = true
 		}
 		// Subscribe before the read so an archive commit cannot be lost between them.
-		changed, _ := s.store.MailboxChanges(accountID)
+		var changed <-chan struct{}
 		if s.mailboxChanges != nil && accountID > 0 {
 			changed, _ = s.mailboxChanges(accountID)
+		} else if s.store != nil {
+			changed, _ = s.store.MailboxChanges(accountID)
 		}
 		if !s.mutatePoolIntent(c, func() (err error) {
-			intent, err = s.store.ResolvePoolIntent(c.Request.Context(), client.ID, intent.ID)
+			intent, err = poolIntentResolveFunc(s, c.Request.Context(), client.ID, intent.ID)
 			return err
 		}) {
 			return
 		}
 		if wait == 0 && intent.Status == "waiting" {
-			s.requestMailboxSync(accountID, s.now())
+			s.requestMailboxSync(accountID, s.currentTime())
 		}
 		if intent.Status != "waiting" || wait == 0 || waitCtx.Err() != nil {
+			if intent.Status != "waiting" && !authCheckedThisIter {
+				if _, authOK := authenticate(); !authOK {
+					return
+				}
+			}
 			c.JSON(http.StatusOK, intent)
 			return
 		}
@@ -198,12 +255,37 @@ func (s *Server) waitPoolIntent(c *gin.Context, intent store.PoolIntent, wait ti
 				return
 			}
 		} else {
-			s.requestMailboxSync(accountID, s.now())
+			s.requestMailboxSync(accountID, s.currentTime())
 		}
+		waitDelay := poolIntentFallbackPollInterval
+		if authRemaining := poolIntentAuthRevalidateInterval - s.currentTime().Sub(lastAuthAt); authRemaining < waitDelay {
+			if authRemaining < 0 {
+				authRemaining = 0
+			}
+			waitDelay = authRemaining
+		}
+		if waitDelay == 0 {
+			continue
+		}
+		fallbackTimer.Reset(waitDelay)
 		select {
 		case <-waitCtx.Done():
+			forceAuth = true
+			if !fallbackTimer.Stop() {
+				select {
+				case <-fallbackTimer.C:
+				default:
+				}
+			}
 		case <-changed:
-		case <-ticker.C:
+			forceAuth = true
+			if !fallbackTimer.Stop() {
+				select {
+				case <-fallbackTimer.C:
+				default:
+				}
+			}
+		case <-fallbackTimer.C:
 		}
 	}
 }

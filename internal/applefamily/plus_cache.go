@@ -287,6 +287,7 @@ func (s *Service) loadPlusOverview(ctx context.Context, id, adminID int64, refre
 				if err := repo.SaveApplePlusSnapshot(workCtx, row, native.SessionCiphertext, commerce.Ciphertext); err != nil {
 					return result, err
 				}
+				s.notifyRuntimePlanChanged(id)
 			}
 		}
 		return result, nil

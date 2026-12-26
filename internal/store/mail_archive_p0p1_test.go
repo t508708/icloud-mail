@@ -670,6 +670,7 @@ func TestApplyMailboxSyncUnlocksBeforeEnforceLimit(t *testing.T) {
 	expectedVersion := now.Add(-time.Minute)
 	var limitCalled atomic.Bool
 	var relockSucceeded atomic.Bool
+	limitDone := make(chan struct{}, 1)
 	var s *Store
 
 	conn := &archiveTestConn{
@@ -679,6 +680,8 @@ func TestApplyMailboxSyncUnlocksBeforeEnforceLimit(t *testing.T) {
 				return &stubRows{cols: []string{"receiver_id", "source_version"}, data: [][]driver.Value{{int64(0), int64(0)}}}, nil
 			case strings.Contains(query, "SELECT updated_at FROM accounts WHERE id ="):
 				return &stubRows{cols: []string{"updated_at"}, data: [][]driver.Value{{timestamp(expectedVersion)}}}, nil
+			case strings.Contains(query, "SELECT EXISTS(") && strings.Contains(query, "FROM aliases"):
+				return &stubRows{cols: []string{"exists"}, data: [][]driver.Value{{false}}}, nil
 			case strings.Contains(query, "FROM aliases") && strings.Contains(query, "enabled = TRUE"):
 				return &stubRows{cols: []string{"id"}, data: [][]driver.Value{{int64(11)}}}, nil
 			case strings.Contains(query, "FROM imap_sync_states st"):
@@ -686,12 +689,22 @@ func TestApplyMailboxSyncUnlocksBeforeEnforceLimit(t *testing.T) {
 					cols: []string{"uid_validity", "last_uid", "updated_at", "has_window"},
 					data: [][]driver.Value{{int64(1), int64(5), timestamp(expectedVersion), false}},
 				}, nil
+			case strings.Contains(query, "nextval('archive_content_revision_seq')"):
+				return &stubRows{cols: []string{"nextval"}, data: [][]driver.Value{{int64(256)}}}, nil
+			case strings.Contains(query, "FROM pool_clients"):
+				return &stubRows{cols: []string{"count"}, data: [][]driver.Value{{int64(0)}}}, nil
+			case strings.Contains(query, "INSERT INTO alias_messages"):
+				return &stubRows{cols: []string{"alias_id", "inserted", "may_exceed"}, data: [][]driver.Value{{int64(11), true, false}}}, nil
+			case strings.Contains(query, "INSERT INTO archived_messages"):
+				return &stubRows{cols: []string{"id"}, data: [][]driver.Value{{int64(101)}}}, nil
+			case strings.Contains(query, "FROM archived_messages"):
+				return &stubRows{}, nil
 			case strings.Contains(query, "FROM account_self_heal h"):
 				return &stubRows{
 					cols: []string{"account_id", "state", "c", "p", "np", "lp", "ec", "u", "pt", "ps", "em"},
 					data: [][]driver.Value{{int64(7), "healthy", int64(0), int64(0), int64(0), int64(0), "", timestamp(now.Add(time.Second)), "", int64(0), "a@icloud.com"}},
 				}, nil
-			case strings.Contains(query, "FROM archive_file_gc_intents"):
+			case strings.Contains(query, "FROM archive_file_gc_intents") && !strings.Contains(query, "FROM archived_messages"):
 				limitCalled.Store(true)
 				// Acquire the same account archive lock inside EnforceMailArchiveLimit.
 				// If applyMailboxSync failed to release unlockArchive() first, this would deadlock.
@@ -707,6 +720,10 @@ func TestApplyMailboxSyncUnlocksBeforeEnforceLimit(t *testing.T) {
 				case <-time.After(time.Second):
 					t.Error("deadlock detected: account archive lock was still held during EnforceMailArchiveLimit")
 				}
+				select {
+				case limitDone <- struct{}{}:
+				default:
+				}
 				return &stubRows{cols: []string{"id"}}, nil
 			case strings.Contains(query, "FROM archive_eviction_intents"):
 				return &stubRows{cols: []string{"message_id"}}, nil
@@ -721,13 +738,13 @@ func TestApplyMailboxSyncUnlocksBeforeEnforceLimit(t *testing.T) {
 		},
 	}
 	s = newArchiveTestStore(conn, now)
-	defer s.db.Close()
+	defer s.Close()
 	s.ConfigureMailArchive(t.TempDir(), 64<<20)
 	// Force EnforceMailArchiveLimit path by leaving archiveUsageKnown=false.
 	s.archiveUsageKnown.Store(false)
 
 	alias := domain.Alias{ID: 11, AccountID: 7, Address: "a@icloud.com", Enabled: true}
-	result := domain.MailboxSyncResult{
+	emptyResult := domain.MailboxSyncResult{
 		State: domain.IMAPSyncState{
 			AccountID:   7,
 			UIDValidity: 1,
@@ -735,8 +752,39 @@ func TestApplyMailboxSyncUnlocksBeforeEnforceLimit(t *testing.T) {
 			UpdatedAt:   now,
 		},
 	}
-	if err := s.ApplyMailboxSync(context.Background(), 7, expectedVersion, []domain.Alias{alias}, result, now); err != nil {
-		t.Fatalf("ApplyMailboxSync failed: %v", err)
+	// Empty sync (addedBytes == 0) must not even wake async archive cleanup.
+	if err := s.ApplyMailboxSync(context.Background(), 7, expectedVersion, []domain.Alias{alias}, emptyResult, now); err != nil {
+		t.Fatalf("empty ApplyMailboxSync failed: %v", err)
+	}
+	if limitCalled.Load() {
+		t.Fatalf("empty sync with addedBytes==0 must not trigger EnforceMailArchiveLimit")
+	}
+
+	// Sync with newly archived content (addedBytes > 0) triggers async cleanup after releasing account archive lock.
+	withMailResult := domain.MailboxSyncResult{
+		State: domain.IMAPSyncState{
+			AccountID:   7,
+			UIDValidity: 1,
+			LastUID:     7,
+			UpdatedAt:   now,
+		},
+		ArchivedMessages: []domain.ArchivedMessage{{
+			AccountID:    7,
+			AliasIDs:     []int64{11},
+			UIDValidity:  1,
+			UID:          7,
+			InternalDate: now,
+			Subject:      "hello",
+			RawMIME:      []byte("From: sender@example.com\r\nSubject: hello\r\n\r\nbody"),
+		}},
+	}
+	if err := s.ApplyMailboxSync(context.Background(), 7, expectedVersion, []domain.Alias{alias}, withMailResult, now); err != nil {
+		t.Fatalf("ApplyMailboxSync with archived message failed: %v", err)
+	}
+	select {
+	case <-limitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected async EnforceMailArchiveLimit to run after committed publish with addedBytes > 0")
 	}
 	if !limitCalled.Load() {
 		t.Fatalf("expected EnforceMailArchiveLimit to run after committed publish")

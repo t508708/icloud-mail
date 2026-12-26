@@ -50,7 +50,7 @@ func WithHMEConfigRevision(ctx context.Context, revision int64, canApprove bool)
 // RequestHMEConnection persists channel demand and wakes the existing account
 // scheduler. Password and verification work stays in its sequential login flow.
 func (s *Service) RequestHMEConnection(ctx context.Context, adminID, accountID int64, intent domain.HMEConnectionIntent) (domain.HMEConnectionInfo, error) {
-	return s.requestHMEConnection(ctx, adminID, accountID, intent, "", hmeExplicitReconnect)
+	return s.requestHMEConnection(netproxy.WithManualEgress(ctx), adminID, accountID, intent, "", hmeExplicitReconnect)
 }
 
 const (
@@ -75,6 +75,7 @@ func (s *Service) requestHMEConnection(ctx context.Context, adminID, accountID i
 	var result domain.HMEConnectionInfo
 	queued := false
 	var queuedChannels []string
+	highPriorityManual := mode == hmeExplicitReconnect || (mode == hmeOperationDemand && netproxy.ManualEgress(ctx))
 	err := s.WithAutoLoginSettingsLock(ctx, accountID, func() error {
 		x, err := s.readHMEConnection(ctx, accountID)
 		result = x.info
@@ -231,6 +232,9 @@ func (s *Service) requestHMEConnection(ctx context.Context, adminID, accountID i
 		return nil
 	})
 	if queued {
+		if highPriorityManual {
+			s.markManualAutoLoginPriority(accountID, queuedChannels)
+		}
 		s.NotifyAutomaticLogin(accountID)
 	}
 	if err == nil && queued && mode == hmeExplicitReconnect && len(queuedChannels) > 0 {

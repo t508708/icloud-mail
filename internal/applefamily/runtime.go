@@ -21,6 +21,8 @@ var (
 type runtimeAccount struct {
 	// lease 记录首次领取的归属，续约只更新 stopAt。
 	lease                 store.AccountRuntimeLease
+	renewal               store.AccountLeaseRenewal
+	stopTimer             *time.Timer
 	stopAt                time.Time
 	account               domain.Account
 	group                 string
@@ -30,6 +32,7 @@ type runtimeAccount struct {
 	done                  chan struct{}
 	draining              bool
 	restored              bool
+	planDirty             bool
 	seededPlanGeneration  uint64
 	seedingPlanGeneration uint64
 }
@@ -37,6 +40,7 @@ type runtimeAccount struct {
 type runtimeState struct {
 	service        *Service
 	repo           runtimeRepository
+	scheduler      scheduledRuntimeRepository
 	ownerID        string
 	ctx            context.Context
 	cancel         context.CancelFunc
@@ -54,6 +58,7 @@ type runtimeState struct {
 	accountWG      sync.WaitGroup
 	jobWG          sync.WaitGroup
 	slots          chan struct{}
+	jobWake        chan struct{}
 	nextAccount    int64
 	planGeneration uint64
 }
@@ -74,7 +79,7 @@ func (s *Service) StartRuntime(ctx context.Context) error {
 	if closed {
 		return ErrAccountUnavailable
 	}
-	repo, ok := s.repo.(runtimeRepository)
+	repo, ok := s.repo.(scheduledRuntimeRepository)
 	if !ok {
 		return ErrRuntimeNotConfigured
 	}
@@ -88,15 +93,48 @@ func (s *Service) StartRuntime(ctx context.Context) error {
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	r := &runtimeState{
-		service: s, repo: repo, ownerID: uuid.NewString(), ctx: runCtx, cancel: cancel,
+		service: s, repo: repo, scheduler: repo, ownerID: uuid.NewString(), ctx: runCtx, cancel: cancel,
 		done: make(chan struct{}), now: time.Now, budgets: newRuntimeBudgets(),
 		accounts: make(map[int64]*runtimeAccount), states: make(map[int64]string),
 		acquiring: make(map[int64]chan struct{}),
 		slots:     make(chan struct{}, runtimeWorkerCount),
+		jobWake:   make(chan struct{}, 1),
 	}
 	s.runtime = r
 	go r.run()
 	return nil
+}
+
+// notifyRuntimePlanChanged marks an account's runtime job plan dirty so newly
+// authenticated or newly entitled accounts promptly seed missing maintenance
+// jobs without waiting for a global generation bump or polling the database.
+func (s *Service) notifyRuntimePlanChanged(accountID int64) {
+	if s == nil || accountID <= 0 {
+		return
+	}
+	s.apsMu.Lock()
+	r := s.runtime
+	s.apsMu.Unlock()
+	if r == nil {
+		return
+	}
+	r.invalidateAccountSeed(accountID)
+}
+
+func (r *runtimeState) invalidateAccountSeed(accountID int64) {
+	if r == nil || accountID <= 0 {
+		return
+	}
+	r.mu.Lock()
+	a := r.accounts[accountID]
+	if a != nil && !a.draining && a.ctx.Err() == nil {
+		a.planDirty = true
+		a.seededPlanGeneration = 0
+	}
+	r.mu.Unlock()
+	if a != nil {
+		r.wakeJobs()
+	}
 }
 
 func (s *Service) runtimeManaged() bool {
@@ -127,6 +165,7 @@ func (s *Service) EnsureRuntimeOwner(ctx context.Context, accountID int64) error
 		return nil
 	}
 	r.acquire(ctx, accountID)
+	r.wakeJobs()
 	return r.fence(ctx, accountID)
 }
 
@@ -418,15 +457,74 @@ func (r *runtimeState) setStateLocked(id int64, state string) {
 	r.states[id], r.stateTimes[id] = state, now
 }
 
+func (r *runtimeState) wakeJobs() {
+	select {
+	case r.jobWake <- struct{}{}:
+	default:
+	}
+}
+
+const runtimeJobIdle = 30 * time.Second
+
+func (r *runtimeState) nextJobDelay() time.Duration {
+	if len(r.slots) == cap(r.slots) {
+		return runtimeJobIdle
+	}
+	r.mu.Lock()
+	ids := make([]int64, 0, len(r.accounts))
+	for id, a := range r.accounts {
+		if !a.draining && a.ctx.Err() == nil && r.now().Before(a.stopAt) && len(a.op) > 0 {
+			ids = append(ids, id)
+		}
+	}
+	r.mu.Unlock()
+	if len(ids) == 0 {
+		return runtimeJobIdle
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, runtimeStoreTimeout)
+	defer cancel()
+	next, err := r.scheduler.NextAccountJobAt(ctx, ids)
+	if err != nil || next.IsZero() {
+		return runtimeJobIdle
+	}
+	return max(0, min(runtimeJobIdle, next.Sub(r.now())))
+}
+
+type scheduledRuntimeRepository interface {
+	runtimeRepository
+	SubscribeAccountJobs(chan struct{}) func()
+	NextAccountJobAt(context.Context, []int64) (time.Time, error)
+	DueAccountJobIDs(context.Context, []int64) ([]int64, error)
+	RenewAccountLeasesBatch(context.Context, string, []store.AccountLeaseRenewal, time.Duration) (map[int64]time.Time, error)
+}
+
+var _ scheduledRuntimeRepository = (*store.Store)(nil)
+
 func (r *runtimeState) run() {
 	defer close(r.done)
+	unsubscribe := r.scheduler.SubscribeAccountJobs(r.jobWake)
+	defer unsubscribe()
+	renewDone := make(chan struct{})
+	go func() {
+		defer close(renewDone)
+		ticker := time.NewTicker(runtimeRenewInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-r.ctx.Done():
+				return
+			case <-ticker.C:
+				r.renewLeases()
+			}
+		}
+	}()
 	discovered := make(chan struct{})
 	go func() {
 		defer close(discovered)
 		r.discoveryLoop()
 	}()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	timer := time.NewTimer(runtimeJobIdle)
+	defer timer.Stop()
 	for {
 		select {
 		case <-r.ctx.Done():
@@ -434,13 +532,24 @@ func (r *runtimeState) run() {
 			r.stopping = true
 			r.mu.Unlock()
 			<-discovered
+			<-renewDone
 			r.acquireWG.Wait()
 			r.accountWG.Wait()
 			r.jobWG.Wait()
 			return
-		case <-ticker.C:
-			r.dispatchJobs()
+		case <-timer.C:
+		case <-r.jobWake:
 		}
+		r.reseedDirtyAccounts()
+		delay := r.nextJobDelay()
+		if delay == 0 {
+			r.dispatchJobs()
+			delay = r.nextJobDelay()
+			if delay == 0 {
+				delay = time.Second
+			} // A due row may be locked by another transaction.
+		}
+		timer.Reset(delay)
 	}
 }
 
@@ -601,6 +710,18 @@ func (r *runtimeState) acquireOnce(parent context.Context, id int64, explicit bo
 	if err != nil {
 		return err
 	}
+	renewal := store.AccountLeaseRenewal{ID: id, Updated: account.UpdatedAt.UnixNano(), Enabled: account.Enabled,
+		Email: account.Email, AppleLoginID: account.AppleLoginID, ReceiveMode: account.ReceiveMode,
+		ProxyRevision: proxyRevision(account), MailboxRevision: account.MailboxConfigVersion, TransportRevision: account.MailTransportVersion}
+	if reader, ok := r.service.repo.(interface {
+		GetAccountAutoLoginConfig(context.Context, int64) (domain.AccountAutoLoginConfig, error)
+	}); ok {
+		config, err := reader.GetAccountAutoLoginConfig(ctx, id)
+		if err != nil && !readinessMissing(err) {
+			return err
+		}
+		renewal.LoginRevision, renewal.LoginEnabled = config.Revision, config.Enabled
+	}
 	started := r.now()
 	lease, err := r.repo.AcquireAccountLease(ctx, id, r.ownerID, runtimeLeaseTTL)
 	if err != nil {
@@ -613,25 +734,35 @@ func (r *runtimeState) acquireOnce(parent context.Context, id int64, explicit bo
 		r.mu.Unlock()
 		return err
 	}
+	renewal.Epoch = lease.OwnerEpoch
 	aCtx, aCancel := context.WithCancel(r.ctx)
 	a := &runtimeAccount{
-		lease: lease, stopAt: runtimeStopAt(started, lease.LeaseUntil), account: account,
+		lease: lease, renewal: renewal, stopAt: runtimeStopAt(started, lease.LeaseUntil), account: account,
 		group: group, ctx: aCtx, cancel: aCancel, op: make(chan struct{}, 1), done: make(chan struct{}),
 	}
 	a.op <- struct{}{}
 	r.mu.Lock()
 	r.accounts[id] = a
+	// Local shutdown is independent of slow or unavailable database calls.
+	a.stopTimer = time.AfterFunc(a.stopAt.Sub(r.now()), func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if !r.now().Before(a.stopAt) {
+			a.cancel()
+		}
+	})
+	r.accountWG.Add(1)
+	context.AfterFunc(a.ctx, func() {
+		defer r.accountWG.Done()
+		defer close(a.done)
+		r.drain(a)
+	})
 	r.setStateLocked(id, "recovering")
 	if r.evicting[id] > 0 || r.stopping || r.ctx.Err() != nil {
 		aCancel()
 	}
 	r.mu.Unlock()
-	r.accountWG.Add(1)
-	go func() {
-		defer r.accountWG.Done()
-		defer close(a.done)
-		r.guardLease(a)
-	}()
+	r.wakeJobs()
 	if err := r.seedJobs(a); err != nil {
 		aCancel()
 		return err
@@ -711,89 +842,49 @@ func minRuntimeTime(a, b time.Time) time.Time {
 	return b
 }
 
-func (r *runtimeState) guardLease(a *runtimeAccount) {
-	defer r.drain(a)
-	ticker := time.NewTicker(runtimeRenewInterval)
-	defer ticker.Stop()
+func (r *runtimeState) renewLeases() {
 	r.mu.Lock()
-	stopAt := a.stopAt
-	r.mu.Unlock()
-	timer := time.NewTimer(time.Until(stopAt))
-	defer timer.Stop()
-	type renewal struct {
-		lease store.AccountRuntimeLease
-		start time.Time
-		err   error
-	}
-	var pending <-chan renewal
-	for {
-		select {
-		case <-a.ctx.Done():
-			return
-		case <-timer.C:
-			return
-		case <-ticker.C:
-			if pending == nil {
-				result := make(chan renewal, 1)
-				pending = result
-				go func() {
-					ctx, cancel := context.WithTimeout(a.ctx, runtimeStoreTimeout)
-					defer cancel()
-					started := r.now()
-					account, err := r.service.repo.GetAccount(ctx, a.lease.AccountID)
-					if err != nil {
-						result <- renewal{err: err}
-						return
-					}
-					if !sameNativeAccount(a.account, account) {
-						result <- renewal{err: store.ErrAccountLeaseLost}
-						return
-					}
-					eligible, err := r.renewableAccount(ctx, a.lease.AccountID)
-					if err != nil {
-						result <- renewal{err: err}
-						return
-					}
-					if !eligible {
-						result <- renewal{err: store.ErrAccountLeaseLost}
-						return
-					}
-					lease, err := r.repo.RenewAccountLease(ctx, a.lease, runtimeLeaseTTL)
-					result <- renewal{lease: lease, start: started, err: err}
-				}()
-			}
-		case result := <-pending:
-			pending = nil
-			if result.err != nil {
-				if errors.Is(result.err, store.ErrAccountLeaseLost) || errors.Is(result.err, store.ErrAwaitingHandover) {
-					return
-				}
-				continue
-			}
-			r.mu.Lock()
-			valid := r.now().Before(a.stopAt) && result.lease.OwnerID == r.ownerID &&
-				result.lease.OwnerEpoch == a.lease.OwnerEpoch && !result.lease.Draining && result.lease.ClosedAckAt.IsZero()
-			if valid {
-				a.stopAt = runtimeStopAt(result.start, result.lease.LeaseUntil)
-				stopAt = a.stopAt
-			}
-			r.mu.Unlock()
-			if !valid || !r.now().Before(stopAt) {
-				return
-			}
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			timer.Reset(time.Until(stopAt))
+	batch := make([]store.AccountLeaseRenewal, 0, len(r.accounts))
+	for _, a := range r.accounts {
+		if !a.draining && a.ctx.Err() == nil {
+			batch = append(batch, a.renewal)
 		}
+	}
+	r.mu.Unlock()
+	if len(batch) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, runtimeStoreTimeout)
+	defer cancel()
+	started := r.now()
+	renewed, err := r.scheduler.RenewAccountLeasesBatch(ctx, r.ownerID, batch, runtimeLeaseTTL)
+	if err != nil {
+		return
+	} // The local deadline remains armed during transient outages.
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, req := range batch {
+		a := r.accounts[req.ID]
+		if a == nil || a.lease.OwnerEpoch != req.Epoch || a.draining || a.ctx.Err() != nil {
+			continue
+		}
+		until, ok := renewed[req.ID]
+		next := runtimeStopAt(started, until)
+		now := r.now()
+		if !ok || !now.Before(a.stopAt) || !now.Before(next) {
+			a.cancel()
+			continue
+		}
+		a.stopAt = next
+		a.stopTimer.Reset(next.Sub(now))
 	}
 }
 
 func (r *runtimeState) drain(a *runtimeAccount) {
 	r.mu.Lock()
+	if a.stopTimer != nil {
+		a.stopTimer.Stop()
+	}
 	a.draining = true
 	r.setStateLocked(a.lease.AccountID, "draining")
 	r.mu.Unlock()

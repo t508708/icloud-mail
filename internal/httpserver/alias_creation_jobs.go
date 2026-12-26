@@ -33,6 +33,24 @@ const (
 	aliasCreationJobLifetime = 7 * 24 * time.Hour
 )
 
+var (
+	aliasCreationJobEnsureFunc = func(s *Server, ctx context.Context) error {
+		return s.store.EnsureAliasCreationJobs(ctx)
+	}
+	aliasCreationJobInterruptFunc = func(s *Server, ctx context.Context) error {
+		return s.store.InterruptAliasCreationJobs(ctx)
+	}
+	aliasCreationJobGetAccountFunc = func(s *Server, ctx context.Context, id int64) (domain.Account, error) {
+		return s.store.GetAccount(ctx, id)
+	}
+	aliasCreationJobCreateFunc = func(s *Server, ctx context.Context, j store.AliasCreationJob) error {
+		return s.store.CreateAliasCreationJob(ctx, j)
+	}
+	aliasCreationJobSaveFunc = func(s *Server, ctx context.Context, j store.AliasCreationJob) error {
+		return s.store.SaveAliasCreationJob(ctx, j)
+	}
+)
+
 type manualChannelAliasCreator interface {
 	ProbeAliasWithChannel(context.Context, int64, string) (domain.Alias, error)
 }
@@ -44,10 +62,10 @@ func (s *Server) StartAliasCreationJobs(ctx context.Context) error {
 	if r.ctx != nil {
 		return errors.New("alias creation jobs already started")
 	}
-	if err := s.store.EnsureAliasCreationJobs(ctx); err != nil {
+	if err := aliasCreationJobEnsureFunc(s, ctx); err != nil {
 		return err
 	}
-	if err := s.store.InterruptAliasCreationJobs(ctx); err != nil {
+	if err := aliasCreationJobInterruptFunc(s, ctx); err != nil {
 		return err
 	}
 	r.ctx = netproxy.WithoutManualEgress(ctx)
@@ -92,7 +110,7 @@ func (s *Server) adminAPIStartAliasCreationJob(c *gin.Context) {
 		writeAdminAPIError(c, 400, "VALIDATION_FAILED", "数量应为 1-100，且创建通道有效")
 		return
 	}
-	account, err := s.store.GetAccount(c.Request.Context(), id)
+	account, err := aliasCreationJobGetAccountFunc(s, c.Request.Context(), id)
 	if err != nil {
 		s.writeAdminAPIStoreReadError(c, err)
 		return
@@ -178,7 +196,7 @@ func (s *Server) adminAPIStartAliasCreationJob(c *gin.Context) {
 
 	now := time.Now().UTC()
 	j := store.AliasCreationJob{ID: hex.EncodeToString(token[:]), AccountID: id, Target: in.Count, Channel: in.Channel, Status: "running", Entries: []store.AliasCreationJobEntry{}, CreatedAt: now, UpdatedAt: now}
-	if err = s.store.CreateAliasCreationJob(c.Request.Context(), j); err != nil {
+	if err = aliasCreationJobCreateFunc(s, c.Request.Context(), j); err != nil {
 		if errors.Is(err, store.ErrAliasCreationJobConflict) {
 			writeAdminAPIError(c, 409, "ALIAS_CREATION_BUSY", "此主号已有创建任务")
 		} else {
@@ -187,7 +205,11 @@ func (s *Server) adminAPIStartAliasCreationJob(c *gin.Context) {
 		return
 	}
 
-	waitCtx, cancel := context.WithTimeout(netproxy.WithoutManualEgress(baseCtx), aliasCreationJobLifetime)
+	jobBaseCtx := netproxy.WithManualEgress(baseCtx)
+	if domain.ScheduledCreationChannel(c.Request.Context()) != "" {
+		jobBaseCtx = netproxy.WithoutManualEgress(baseCtx)
+	}
+	waitCtx, cancel := context.WithTimeout(jobBaseCtx, aliasCreationJobLifetime)
 	r.mu.Lock()
 	delete(r.pending, id)
 	stopEarly := r.stopping || r.ctx == nil || r.ctx.Err() != nil || r.stopRequested[id]
@@ -287,7 +309,9 @@ func (s *Server) adminAPIStopAliasCreationJob(c *gin.Context) {
 }
 
 func (s *Server) runAliasCreationJob(waitCtx context.Context, creator manualChannelAliasCreator, j store.AliasCreationJob) {
-	waitCtx = netproxy.WithoutManualEgress(waitCtx)
+	if !netproxy.ManualEgress(waitCtx) || domain.ScheduledCreationChannel(waitCtx) != "" {
+		waitCtx = netproxy.WithoutManualEgress(waitCtx)
+	}
 	r := &s.aliasCreationJobs
 	defer r.wg.Done()
 	defer func() {
@@ -304,7 +328,7 @@ func (s *Server) runAliasCreationJob(waitCtx context.Context, creator manualChan
 	checkpoint := func() bool {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := s.store.SaveAliasCreationJob(ctx, j); err != nil {
+		if err := aliasCreationJobSaveFunc(s, ctx, j); err != nil {
 			s.logger.Error("保存创建任务进度失败，停止后续创建", "job_id", j.ID, "account_id", j.AccountID)
 			return false
 		}

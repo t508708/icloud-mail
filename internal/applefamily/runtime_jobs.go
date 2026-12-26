@@ -3,6 +3,7 @@ package applefamily
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,11 +39,11 @@ type runtimeJobPlan struct {
 
 var runtimeJobPlans = [...]runtimeJobPlan{
 	{RuntimeJobSessionRestore, 100, time.Hour},
-	{RuntimeJobAPSHeartbeat, 50, time.Minute},
+	{RuntimeJobAPSHeartbeat, 50, 10 * time.Minute},
 	{RuntimeJobDeviceRegistration, 20, 12 * time.Hour},
-	{RuntimeJobBusinessSnapshot, 10, 15 * time.Minute},
+	{RuntimeJobBusinessSnapshot, 10, 2 * time.Hour},
 	{RuntimeJobAPSCertificate, 30, 24 * time.Hour},
-	{RuntimeJobNativeRenewal, 40, 30 * time.Minute},
+	{RuntimeJobNativeRenewal, 40, 30 * time.Minute}, // Lead time before token expiry.
 }
 
 const (
@@ -94,19 +95,75 @@ func (r *runtimeState) egressGroup(account domain.Account) (string, error) {
 	return identity.Fingerprint(), nil
 }
 
-func (r *runtimeState) seedJobs(a *runtimeAccount) error {
-	aps, err := r.apsEnabled(a.ctx, a.lease.AccountID)
-	if err != nil {
-		return err
+func (r *runtimeState) businessSnapshotNeeded(ctx context.Context, id int64) bool {
+	if family, err := r.service.repo.GetFamilySnapshot(ctx, id); err == nil && (family.Organizer || family.StorageEnabled || family.PurchaseSharingEnabled) {
+		return true
 	}
+	if commerce, err := r.service.repo.GetAppleStoreSession(ctx, id); err == nil && commerce.Status == "authenticated" {
+		return true
+	}
+	if reader, ok := r.service.repo.(interface {
+		GetApplePlusSnapshot(context.Context, int64) (store.ApplePlusSnapshot, error)
+	}); ok {
+		plus, err := reader.GetApplePlusSnapshot(ctx, id)
+		return err == nil && !plus.ObservedAt.IsZero()
+	}
+	return false
+}
+
+// An exp claim is only a scheduling hint. Opaque credentials use the normal cadence.
+func nativeRenewalDelay(now time.Time, lead time.Duration, tokens ...string) time.Duration {
+	delay := 6 * time.Hour
+	for _, token := range tokens {
+		_, rest, ok := strings.Cut(token, ".")
+		if !ok {
+			continue
+		}
+		payload, _, ok := strings.Cut(rest, ".")
+		if !ok || len(payload) > 16384 {
+			continue
+		}
+		data, err := base64.RawURLEncoding.DecodeString(payload)
+		if err != nil {
+			continue
+		}
+		var claim struct {
+			Exp int64 `json:"exp"`
+		}
+		err = json.Unmarshal(data, &claim)
+		clear(data)
+		if err == nil && claim.Exp > 0 {
+			delay = min(delay, max(0, time.Unix(claim.Exp, 0).Sub(now)-lead))
+		}
+	}
+	return delay
+}
+
+func (r *runtimeState) renewalDelay(account domain.Account, session domain.NativeSession, lead time.Duration) time.Duration {
+	if r.service.cipher == nil {
+		return 6 * time.Hour
+	}
+	secrets, err := r.service.cipher.DecryptNativeSession(account.ID, session.SessionCiphertext, accountAppleLoginID(account))
+	if err != nil {
+		return 6 * time.Hour
+	}
+	defer clear(secrets.GSTokens)
+	if secrets.GSAAppSession != nil {
+		defer secrets.GSAAppSession.Clear()
+	}
+	return nativeRenewalDelay(r.now(), lead, secrets.MMEAuthToken, secrets.GSTokens[applenative.TokenFamily], secrets.CloudKitToken)
+}
+
+func (r *runtimeState) seedJobs(a *runtimeAccount) error {
 	first := r.now().Add(runtimeJobTakeoverDelay())
 	r.mu.Lock()
 	generation := max(r.planGeneration, 1)
-	if a.seededPlanGeneration == generation || a.seedingPlanGeneration == generation {
+	if (a.seededPlanGeneration == generation && !a.planDirty) || a.seedingPlanGeneration == generation {
 		r.mu.Unlock()
 		return nil
 	}
 	a.seedingPlanGeneration = generation
+	a.planDirty = false
 	restored, lease, group := a.restored, a.lease, a.group
 	r.mu.Unlock()
 	seeded := false
@@ -115,19 +172,24 @@ func (r *runtimeState) seedJobs(a *runtimeAccount) error {
 		if a.seedingPlanGeneration == generation {
 			a.seedingPlanGeneration = 0
 		}
-		if seeded {
+		if seeded && !a.planDirty {
 			a.seededPlanGeneration = generation
 		}
 		r.mu.Unlock()
 	}()
+	aps, err := r.apsEnabled(a.ctx, lease.AccountID)
+	if err != nil {
+		return err
+	}
 	accountEnabled := a.account.Enabled
 	if current, accErr := r.service.repo.GetAccount(a.ctx, a.lease.AccountID); accErr == nil {
 		accountEnabled = current.Enabled
 	}
-	nativeAuthenticated := false
-	if sess, sessErr := r.service.repo.GetNativeSession(a.ctx, a.lease.AccountID); sessErr == nil {
-		nativeAuthenticated = sess.Status == "authenticated" && sess.SessionCiphertext != ""
+	sess, sessErr := r.service.repo.GetNativeSession(a.ctx, a.lease.AccountID)
+	if sessErr != nil && !readinessMissing(sessErr) {
+		return sessErr
 	}
+	nativeAuthenticated := sess.Status == "authenticated" && sess.SessionCiphertext != ""
 	jobs := make([]store.AccountJob, 0, len(runtimeJobPlans)+1)
 	if !accountEnabled {
 		if !nativeAuthenticated || !aps {
@@ -150,6 +212,16 @@ func (r *runtimeState) seedJobs(a *runtimeAccount) error {
 			})
 		}
 		for index, plan := range runtimeJobPlans {
+			next := first.Add(time.Duration(index) * time.Second)
+			if plan.kind == RuntimeJobBusinessSnapshot && !r.businessSnapshotNeeded(a.ctx, lease.AccountID) {
+				continue
+			}
+			if plan.kind == RuntimeJobNativeRenewal {
+				if !nativeAuthenticated {
+					continue
+				}
+				next = r.now().Add(r.renewalDelay(a.account, sess, plan.interval))
+			}
 			if !aps && (plan.kind == RuntimeJobAPSHeartbeat || plan.kind == RuntimeJobDeviceRegistration || plan.kind == RuntimeJobAPSCertificate) {
 				continue
 			}
@@ -157,9 +229,13 @@ func (r *runtimeState) seedJobs(a *runtimeAccount) error {
 				AccountID: lease.AccountID, JobType: plan.kind,
 				Status: "pending", DedupeKey: fmt.Sprintf("runtime:%d:%s", lease.AccountID, plan.kind),
 				Priority: plan.priority, EgressGroup: group, OwnerEpoch: lease.OwnerEpoch,
-				PayloadJSON: "{}", MaxAttempts: 8, NextRunAt: first.Add(time.Duration(index) * time.Second),
+				PayloadJSON: "{}", MaxAttempts: 8, NextRunAt: next,
 			})
 		}
+	}
+	if len(jobs) == 0 {
+		seeded = true
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, runtimeStoreTimeout)
 	defer cancel()
@@ -177,22 +253,55 @@ func (r *runtimeState) seedJobs(a *runtimeAccount) error {
 		}
 	}
 	seeded = true
+	r.wakeJobs()
 	return nil
 }
 
+func (r *runtimeState) reseedDirtyAccounts() {
+	r.mu.Lock()
+	var dirty []*runtimeAccount
+	for _, a := range r.accounts {
+		if !a.draining && a.ctx.Err() == nil && a.planDirty && a.seedingPlanGeneration == 0 && r.now().Before(a.stopAt) {
+			dirty = append(dirty, a)
+		}
+	}
+	r.mu.Unlock()
+	for _, a := range dirty {
+		_ = r.seedJobs(a)
+	}
+}
+
 func (r *runtimeState) dispatchJobs() {
+	r.reseedDirtyAccounts()
 	available := cap(r.slots) - len(r.slots)
 	if available == 0 {
 		return
 	}
 	r.mu.Lock()
+	ids := make([]int64, 0, len(r.accounts))
+	for id, a := range r.accounts {
+		if !a.draining && a.ctx.Err() == nil && len(a.op) > 0 && r.now().Before(a.stopAt) {
+			ids = append(ids, id)
+		}
+	}
+	r.mu.Unlock()
+	if len(ids) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, runtimeStoreTimeout)
+	due, err := r.scheduler.DueAccountJobIDs(ctx, ids)
+	cancel()
+	if err != nil {
+		return
+	}
 	type claimAccount struct {
 		owner *runtimeAccount
 		lease store.AccountRuntimeLease
 	}
-	accounts := make([]claimAccount, 0, len(r.accounts))
-	for _, a := range r.accounts {
-		if !a.draining && a.ctx.Err() == nil && r.now().Before(a.stopAt) {
+	accounts := make([]claimAccount, 0, len(due))
+	r.mu.Lock()
+	for _, id := range due {
+		if a := r.accounts[id]; a != nil && !a.draining && a.ctx.Err() == nil && r.now().Before(a.stopAt) {
 			accounts = append(accounts, claimAccount{owner: a, lease: a.lease})
 		}
 	}
@@ -231,6 +340,7 @@ func (r *runtimeState) dispatchJobs() {
 		r.jobWG.Add(1)
 		go func(a *runtimeAccount, job store.AccountJob) {
 			defer r.jobWG.Done()
+			defer r.wakeJobs()
 			defer func() { <-r.slots }()
 			defer func() { a.op <- struct{}{} }()
 			ctx, cancel := r.jobContext(a, job)
@@ -248,6 +358,7 @@ func (r *runtimeState) currentJobOwner(a *runtimeAccount, id, epoch int64) bool 
 }
 
 func (r *runtimeState) runJob(job store.AccountJob) {
+	defer r.wakeJobs()
 	r.mu.Lock()
 	a := r.accounts[job.AccountID]
 	valid := a != nil && !a.draining && job.OwnerEpoch == a.lease.OwnerEpoch && job.LockOwner == r.ownerID
@@ -323,6 +434,20 @@ func (r *runtimeState) runJobWithPermit(ctx context.Context, a *runtimeAccount, 
 			return
 		}
 	}
+	if job.JobType == RuntimeJobBusinessSnapshot && strings.HasPrefix(job.DedupeKey, "runtime:") && !r.businessSnapshotNeeded(ctx, job.AccountID) {
+		r.finishJob(a, job, ErrAccountUnavailable, 0)
+		return
+	}
+	if job.JobType == RuntimeJobNativeRenewal {
+		sess, e := r.service.repo.GetNativeSession(ctx, job.AccountID)
+		if readinessMissing(e) || (e == nil && (sess.Status != "authenticated" || sess.SessionCiphertext == "")) {
+			e = ErrAccountUnavailable
+		}
+		if e != nil {
+			r.finishJob(a, job, e, runtimeRetryDelay(int64(job.Attempts)))
+			return
+		}
+	}
 	// APS 的传输心跳由 Go 连接负责，这个任务只修复已经结束的连接。
 	if job.JobType != RuntimeJobAPSHeartbeat {
 		if delay := r.budgets.take(r.now(), a.group); delay > 0 {
@@ -332,6 +457,22 @@ func (r *runtimeState) runJobWithPermit(ctx context.Context, a *runtimeAccount, 
 	}
 	err = r.executeJob(ctx, a, job.JobType)
 	delay := runtimeJitter(plan.interval)
+	if job.JobType == RuntimeJobNativeRenewal && err == nil {
+		sess, e := r.service.repo.GetNativeSession(ctx, job.AccountID)
+		if readinessMissing(e) || (e == nil && (sess.Status != "authenticated" || sess.SessionCiphertext == "")) {
+			err = ErrAccountUnavailable
+		} else if e != nil {
+			err = e
+		} else {
+			delay = r.renewalDelay(account, sess, plan.interval)
+			if delay == 0 {
+				delay = plan.interval
+				job.ResultJSON = store.RuntimeJobNativeRenewalCooldownResult
+			} else {
+				job.ResultJSON = "{}"
+			} // An unchanged near-expiry token must not spin.
+		}
+	}
 	if errors.Is(err, errRuntimeRestorePending) {
 		delay = runtimeJitter(5 * time.Second)
 	} else if err != nil {
@@ -355,6 +496,9 @@ func (r *runtimeState) finishJob(a *runtimeAccount, job store.AccountJob, jobErr
 	job.Status = "pending"
 	job.NextRunAt = r.now().Add(delay)
 	job.LastErrorCode, job.LastErrorMessage = "", ""
+	if jobErr != nil || job.JobType != RuntimeJobNativeRenewal || job.ResultJSON != store.RuntimeJobNativeRenewalCooldownResult {
+		job.ResultJSON = "{}"
+	}
 	if jobErr != nil {
 		job.LastErrorCode = "APPLE_RUNTIME_JOB_RETRY"
 		job.LastErrorMessage = "设备维护任务等待重试"
@@ -404,6 +548,13 @@ func (r *runtimeState) finishJob(a *runtimeAccount, job store.AccountJob, jobErr
 func (r *runtimeState) executeJob(ctx context.Context, a *runtimeAccount, kind string) error {
 	id := a.lease.AccountID
 	if kind == RuntimeJobAPSHeartbeat {
+		r.service.apsMu.Lock()
+		worker := r.service.apsWorkers[id]
+		live := worker != nil && worker.ctx.Err() == nil && sameNativeAccount(worker.account, a.account)
+		r.service.apsMu.Unlock()
+		if live {
+			return nil
+		}
 		if repo, ok := r.service.repo.(interface {
 			CleanupAccountAuthChallenges(context.Context, int64) error
 		}); ok {
@@ -431,7 +582,15 @@ func (r *runtimeState) executeJob(ctx context.Context, a *runtimeAccount, kind s
 		if err := r.ensureAPS(ctx, a, true); err != nil {
 			return err
 		}
-		return r.checkSession(ctx, a)
+		if err := r.checkSession(ctx, a); err != nil {
+			return err
+		}
+		// Session restore can transition an account from unauthenticated to
+		// authenticated; re-seed its runtime plan immediately so renewal and
+		// business snapshot jobs are scheduled without waiting for a restart.
+		r.invalidateAccountSeed(id)
+		_ = r.seedJobs(a)
+		return nil
 	case RuntimeJobAPSHeartbeat:
 		return r.ensureAPS(ctx, a, false)
 	case RuntimeJobDeviceRegistration:

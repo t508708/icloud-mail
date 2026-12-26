@@ -156,28 +156,51 @@ func (s *Service) automaticAttemptRouteKey(ctx context.Context, attempt *automat
 }
 
 func (s *Service) executeLoginChannel(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, logger *slog.Logger, manual bool, ready func() bool) error {
+	if manual {
+		ctx = netproxy.WithManualEgress(ctx)
+	}
 	ctx, finish, flowErr := s.beginRuntimeFlow(ctx, config.AccountID)
 	if flowErr != nil {
 		return flowErr
 	}
 	defer finish()
 	routeKey := ""
+	manualPriority := manual || netproxy.ManualEgress(ctx)
 	if !manual {
 		if s.isPanicStopActive(ctx) || s.isAccountRiskFrozen(ctx, config.AccountID) || !s.automaticChannelDue(ctx, config, channel) {
 			return nil
 		}
-		routeKey = s.backgroundAutoLoginRouteKey(ctx, config.AccountID)
-		releaseBgPermit, permitErr := s.acquireBackgroundAutoLoginPermit(ctx, routeKey)
-		if permitErr != nil {
-			return permitErr
+		if !manualPriority && s.consumeManualAutoLoginPriority(config.AccountID, channel) {
+			manualPriority = true
 		}
-		defer releaseBgPermit()
-		if s.isPanicStopActive(ctx) || s.isAccountRiskFrozen(ctx, config.AccountID) || !s.automaticChannelDue(ctx, config, channel) {
-			return nil
+		if !manualPriority {
+			routeKey = s.backgroundAutoLoginRouteKey(ctx, config.AccountID)
+			releaseBgPermit, promotedToManual, permitErr := s.acquireBackgroundAutoLoginPermitForChannel(ctx, config.AccountID, channel, routeKey)
+			if errors.Is(permitErr, errBackgroundAutoLoginYielded) {
+				// Another channel on this same account now has manual priority;
+				// yield immediately so this worker loop moves to the target
+				// channel without waiting out background spacing/cooldown.
+				return nil
+			}
+			if permitErr != nil {
+				return permitErr
+			}
+			if releaseBgPermit != nil {
+				defer releaseBgPermit()
+			}
+			if promotedToManual {
+				manualPriority = true
+			}
+			if s.isPanicStopActive(ctx) || s.isAccountRiskFrozen(ctx, config.AccountID) || !s.automaticChannelDue(ctx, config, channel) {
+				return nil
+			}
 		}
 		if ready != nil && !ready() {
 			return nil
 		}
+	}
+	if manualPriority {
+		ctx = netproxy.WithManualEgress(ctx)
 	}
 	var attempt *automaticLoginAttempt
 	err := s.WithAutoLoginSettingsLock(ctx, config.AccountID, func() error {
@@ -197,6 +220,9 @@ func (s *Service) executeLoginChannel(ctx context.Context, config domain.Account
 	attempt.routeKey = routeKey
 	defer func() { attempt.credentials = secure.AccountAutoLoginCredentials{} }()
 	err = s.withCodePermit(ctx, attempt.account.ID, func(permitCtx context.Context) error {
+		if manualPriority && !netproxy.ManualEgress(permitCtx) {
+			permitCtx = netproxy.WithManualEgress(permitCtx)
+		}
 		if err := s.WithAutoLoginSettingsLock(permitCtx, attempt.account.ID, func() error {
 			if err := s.automaticAttemptCurrent(permitCtx, attempt); err != nil {
 				return err
@@ -279,6 +305,9 @@ func (s *Service) runExternalAutomaticLogin(ctx context.Context, attempt *automa
 }
 
 func (s *Service) prepareLogin(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, manual bool) (*automaticLoginAttempt, error) {
+	if manual && !netproxy.ManualEgress(ctx) {
+		ctx = netproxy.WithManualEgress(ctx)
+	}
 	repo := s.repo.(automaticLoginRepository)
 	current, err := repo.GetAccountAutoLoginConfig(ctx, config.AccountID)
 	if err != nil || !current.Enabled || current.Revision != config.Revision {
