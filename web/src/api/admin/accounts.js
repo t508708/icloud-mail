@@ -846,3 +846,234 @@ export async function clearAccountFamilyRiskObservation(accountId, csrfToken = "
   );
   return data?.data || data || {};
 }
+
+function normalizeBatchCreateResultItem(raw = {}, fallbackIndex = 0) {
+  const indexRaw = firstDefined(raw, "index", "Index");
+  const index = Number.isFinite(Number(indexRaw)) ? Number(indexRaw) : fallbackIndex;
+  const accountRaw = firstDefined(raw, "account", "Account");
+  const account = accountRaw && typeof accountRaw === "object" ? normalizeAccountWithKeepalive(accountRaw) : null;
+  const rawAccountId = firstDefined(raw, "account_id", "accountId", "AccountID");
+  const accountId = Number(rawAccountId || account?.id || 0) || 0;
+  const enabledRaw = firstDefined(raw, "enabled", "Enabled");
+  return {
+    ...raw,
+    index,
+    email: String(firstDefined(raw, "email", "Email") || account?.email || ""),
+    name: String(firstDefined(raw, "name", "Name") || account?.name || ""),
+    accountRole: normalizeAccountRole(
+      firstDefined(raw, "account_role", "accountRole", "AccountRole") || account?.accountRole,
+    ),
+    status: String(firstDefined(raw, "status", "Status") || "").trim().toLowerCase(),
+    code: String(firstDefined(raw, "code", "Code") || "").trim(),
+    message: String(firstDefined(raw, "message", "Message", "error") || "").trim(),
+    accountId,
+    account,
+    enabled: typeof enabledRaw === "boolean" ? enabledRaw : account ? Boolean(account.enabled) : null,
+  };
+}
+
+export async function batchCreateAccounts(payload, csrfToken, options = {}) {
+  const data = await apiRequest("/accounts/batch", {
+    method: "POST",
+    body: payload,
+    csrfToken,
+    signal: options.signal,
+    timeoutMs: options.timeoutMs ?? 120_000,
+  });
+  const res = data?.data || data || {};
+  const rawResults = Array.isArray(res.results) ? res.results : [];
+  const results = rawResults.map((item, idx) => normalizeBatchCreateResultItem(item, idx));
+  return {
+    ...res,
+    dryRun: Boolean(firstDefined(res, "dry_run", "dryRun")),
+    requested: Number(firstDefined(res, "requested", "Requested") ?? results.length) || 0,
+    created: Number(firstDefined(res, "created", "Created") || 0) || 0,
+    ready: Number(firstDefined(res, "ready", "Ready") || 0) || 0,
+    skipped: Number(firstDefined(res, "skipped", "Skipped") || 0) || 0,
+    failed: Number(firstDefined(res, "failed", "Failed") || 0) || 0,
+    results,
+  };
+}
+
+function normalizeBatchDeleteDetachedMember(raw = {}) {
+  return {
+    ...raw,
+    accountId: Number(firstDefined(raw, "account_id", "accountId", "AccountID", "id") || 0) || 0,
+    email: String(firstDefined(raw, "email", "Email") || ""),
+    name: String(firstDefined(raw, "name", "Name") || ""),
+    organizerAccountId:
+      Number(
+        firstDefined(
+          raw,
+          "organizer_account_id",
+          "organizerAccountId",
+          "family_organizer_account_id",
+          "familyOrganizerAccountId",
+        ) || 0,
+      ) || 0,
+    organizerEmail: String(
+      firstDefined(
+        raw,
+        "organizer_email",
+        "organizerEmail",
+        "family_organizer_email",
+        "familyOrganizerEmail",
+      ) || "",
+    ),
+    aliasCount: Number(firstDefined(raw, "alias_count", "aliasCount", "AliasCount") || 0) || 0,
+  };
+}
+
+function normalizeBatchDeleteResultItem(raw = {}) {
+  const deletableRaw = firstDefined(raw, "deletable", "Deletable");
+  const deletedRaw = firstDefined(raw, "deleted", "Deleted");
+  const code = String(firstDefined(raw, "code", "Code") || "").trim();
+  const status = String(firstDefined(raw, "status", "Status") || "").trim().toLowerCase();
+  return {
+    ...raw,
+    accountId: Number(firstDefined(raw, "account_id", "accountId", "AccountID", "id") || 0) || 0,
+    email: String(firstDefined(raw, "email", "Email") || ""),
+    name: String(firstDefined(raw, "name", "Name") || ""),
+    accountRole: normalizeAccountRole(firstDefined(raw, "account_role", "accountRole", "AccountRole")),
+    cascaded: Boolean(firstDefined(raw, "cascaded", "Cascaded", "is_cascaded", "isCascaded")),
+    aliasCount: Number(firstDefined(raw, "alias_count", "aliasCount", "AliasCount") || 0) || 0,
+    deletable: typeof deletableRaw === "boolean" ? deletableRaw : !code && status !== "failed" && status !== "forbidden",
+    deleted: Boolean(deletedRaw),
+    runtimeHandoverPending: Boolean(
+      firstDefined(raw, "runtime_handover_pending", "runtimeHandoverPending", "RuntimeHandoverPending"),
+    ),
+    status,
+    code,
+    message: String(firstDefined(raw, "message", "Message", "error") || "").trim(),
+  };
+}
+
+export async function batchDeleteAccounts(payload, csrfToken, options = {}) {
+  const data = await apiRequest("/accounts/batch-delete", {
+    method: "POST",
+    body: payload,
+    csrfToken,
+    signal: options.signal,
+    timeoutMs: options.timeoutMs ?? 120_000,
+  });
+  const res = data?.data || data || {};
+  const rawResults = Array.isArray(res.results) ? res.results : [];
+  const results = rawResults.map(normalizeBatchDeleteResultItem);
+  const rawDetached = firstDefined(res, "detached_members", "detachedMembers");
+  const detachedMembers = Array.isArray(rawDetached)
+    ? rawDetached.map(normalizeBatchDeleteDetachedMember)
+    : [];
+  const rawSummary = (res.summary && typeof res.summary === "object" ? res.summary : {}) || {};
+
+  const deletableResults = results.filter((item) => item.deletable || item.deleted);
+  const forbiddenResults = results.filter(
+    (item) =>
+      !item.deletable &&
+      !item.deleted &&
+      (item.code === "FORBIDDEN" || item.code === "FORBIDDEN_CASCADE_MEMBER" || item.status === "forbidden"),
+  );
+  const fallbackPrimary = deletableResults.filter((item) => item.accountRole !== "member").length;
+  const fallbackMember = deletableResults.filter((item) => item.accountRole === "member").length;
+  const fallbackAliases = deletableResults.reduce((acc, item) => acc + (Number(item.aliasCount) || 0), 0);
+  const fallbackHandover = results.filter((item) => item.runtimeHandoverPending).length;
+
+  const summary = {
+    totalTargets:
+      Number(
+        firstDefined(rawSummary, "total_targets", "totalTargets") ??
+          firstDefined(res, "total_targets", "totalTargets") ??
+          deletableResults.length,
+      ) || 0,
+    primaryCount:
+      Number(
+        firstDefined(rawSummary, "primary_count", "primaryCount") ??
+          firstDefined(res, "primary_count", "primaryCount") ??
+          fallbackPrimary,
+      ) || 0,
+    memberCount:
+      Number(
+        firstDefined(rawSummary, "member_count", "memberCount") ??
+          firstDefined(res, "member_count", "memberCount") ??
+          fallbackMember,
+      ) || 0,
+    aliasCount:
+      Number(
+        firstDefined(rawSummary, "total_aliases_affected", "totalAliasesAffected", "alias_count", "aliasCount", "total_alias_count", "totalAliasCount") ??
+          firstDefined(res, "total_aliases_affected", "totalAliasesAffected", "alias_count", "aliasCount", "total_alias_count", "totalAliasCount") ??
+          fallbackAliases,
+      ) || 0,
+    detachedMemberCount:
+      Number(
+        firstDefined(rawSummary, "detached_member_count", "detachedMemberCount") ??
+          firstDefined(res, "detached_member_count", "detachedMemberCount") ??
+          detachedMembers.length,
+      ) || 0,
+    cascadedMemberCount:
+      Number(
+        firstDefined(rawSummary, "cascaded_member_count", "cascadedMemberCount") ??
+          firstDefined(res, "cascaded_member_count", "cascadedMemberCount") ??
+          results.filter((item) => item.cascaded).length,
+      ) || 0,
+    unauthorizedAttachedMemberCount:
+      Number(
+        firstDefined(
+          rawSummary,
+          "unauthorized_attached_member_count",
+          "unauthorizedAttachedMemberCount",
+        ) ??
+          firstDefined(
+            res,
+            "unauthorized_attached_member_count",
+            "unauthorizedAttachedMemberCount",
+          ) ??
+          0,
+      ) || 0,
+    forbiddenCount:
+      Number(
+        firstDefined(rawSummary, "forbidden_count", "forbiddenCount") ??
+          firstDefined(res, "forbidden_count", "forbiddenCount") ??
+          forbiddenResults.length,
+      ) || 0,
+    deletableCount:
+      Number(
+        firstDefined(rawSummary, "deletable_count", "deletableCount") ??
+          firstDefined(res, "deletable_count", "deletableCount") ??
+          deletableResults.length,
+      ) || 0,
+    runtimeHandoverPendingCount:
+      Number(
+        firstDefined(
+          rawSummary,
+          "handover_pending_count",
+          "handoverPendingCount",
+          "runtime_handover_pending_count",
+          "runtimeHandoverPendingCount",
+        ) ??
+          firstDefined(
+            res,
+            "handover_pending_count",
+            "handoverPendingCount",
+            "runtime_handover_pending_count",
+            "runtimeHandoverPendingCount",
+          ) ??
+          fallbackHandover,
+      ) || 0,
+  };
+
+  return {
+    ...res,
+    dryRun: Boolean(firstDefined(res, "dry_run", "dryRun")),
+    cascadeMembers: Boolean(firstDefined(res, "cascade_members", "cascadeMembers")),
+    requested: Number(firstDefined(res, "requested", "Requested") ?? results.length) || 0,
+    deleted: Number(firstDefined(res, "deleted", "Deleted") ?? results.filter((r) => r.deleted).length) || 0,
+    failed:
+      Number(
+        firstDefined(res, "failed", "Failed") ??
+          results.filter((r) => !r.deleted && (r.code || r.status === "failed" || r.status === "forbidden")).length,
+      ) || 0,
+    skipped: Number(firstDefined(res, "skipped", "Skipped") || 0) || 0,
+    summary,
+    detachedMembers,
+    results,
+  };
+}

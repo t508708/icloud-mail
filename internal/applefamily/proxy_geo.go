@@ -192,6 +192,175 @@ func proxyGeoEligible(account domain.Account) bool {
 
 type backgroundProxyGeoProbeKey struct{}
 
+const (
+	proxyGeoBatchLimit    = 512
+	proxyGeoBatchGroupGap = 350 * time.Millisecond
+)
+
+type proxyGeoBatchItem struct {
+	id int64
+	gen uint64
+}
+
+type proxyGeoBatchQueue struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	pending []proxyGeoBatchItem
+	active  int
+}
+
+// Only live workers are registered. Queue removal and enqueue share a lock so
+// a submission racing the last drain cannot be left without a worker.
+var proxyGeoBatches = struct {
+	sync.Mutex
+	queues map[*Service]*proxyGeoBatchQueue
+}{queues: make(map[*Service]*proxyGeoBatchQueue)}
+
+func (s *Service) ScheduleProxyEgressProbes(accountIDs []int64) {
+	if s == nil || s.repo == nil || len(accountIDs) == 0 {
+		return
+	}
+	s.challengeMu.Lock()
+	closed := s.closed
+	s.challengeMu.Unlock()
+	if closed {
+		return
+	}
+	proxyGeoBatches.Lock()
+	defer proxyGeoBatches.Unlock()
+	s.challengeMu.Lock()
+	closed = s.closed
+	s.challengeMu.Unlock()
+	if closed {
+		return
+	}
+	q := proxyGeoBatches.queues[s]
+	if q != nil && q.ctx != nil && q.ctx.Err() != nil {
+		delete(proxyGeoBatches.queues, s)
+		q = nil
+	}
+	for _, id := range accountIDs {
+		if q != nil && q.active+len(q.pending) >= proxyGeoBatchLimit {
+			break
+		}
+		if id <= 0 {
+			continue
+		}
+		gen, ok := s.claimProxyGeoProbe(id)
+		if !ok {
+			continue
+		}
+		if q == nil {
+			ctx, cancel := context.WithCancel(context.Background())
+			q = &proxyGeoBatchQueue{ctx: ctx, cancel: cancel}
+			proxyGeoBatches.queues[s] = q
+			go s.runProxyGeoBatch(ctx, q)
+		}
+		q.pending = append(q.pending, proxyGeoBatchItem{id, gen})
+	}
+}
+
+func (s *Service) stopProxyGeoBatch() {
+	proxyGeoBatches.Lock()
+	defer proxyGeoBatches.Unlock()
+	if q := proxyGeoBatches.queues[s]; q != nil {
+		q.cancel()
+		delete(proxyGeoBatches.queues, s)
+	}
+}
+
+func (s *Service) runProxyGeoBatch(ctx context.Context, q *proxyGeoBatchQueue) {
+	defer q.cancel()
+	ctx = context.WithValue(ctx, backgroundProxyGeoProbeKey{}, true)
+	for {
+		proxyGeoBatches.Lock()
+		items := q.pending
+		if len(items) == 0 || ctx.Err() != nil {
+			if proxyGeoBatches.queues[s] == q {
+				delete(proxyGeoBatches.queues, s)
+			}
+			proxyGeoBatches.Unlock()
+			for _, item := range items {
+				s.releaseProxyGeoProbe(item.id, item.gen)
+			}
+			return
+		}
+		q.active, q.pending = len(items), nil
+		proxyGeoBatches.Unlock()
+		s.probeProxyGeoGroups(ctx, items)
+		for _, item := range items {
+			s.releaseProxyGeoProbe(item.id, item.gen)
+		}
+		proxyGeoBatches.Lock()
+		q.active = 0
+		proxyGeoBatches.Unlock()
+	}
+}
+
+func (s *Service) probeProxyGeoGroups(ctx context.Context, items []proxyGeoBatchItem) {
+	type member struct {
+		account domain.Account
+		gen uint64
+		revision string
+	}
+	type route struct{ endpoint, upstream string }
+	type group struct {
+		proxy netproxy.Config
+		members []member
+	}
+	groups := make(map[route]*group)
+	var ordered []*group
+	for _, item := range items {
+		if ctx.Err() != nil {
+			return
+		}
+		if s.proxyGeoGeneration(item.id) != item.gen {
+			continue
+		}
+		readCtx, cancel := context.WithTimeout(ctx, proxyGeoAccountTimeout)
+		account, err := s.repo.GetAccount(readCtx, item.id)
+		cancel()
+		if err != nil || account.ID != item.id || !proxyGeoEligible(account) {
+			continue
+		}
+		proxy, err := s.accountProxy(account)
+		if err != nil || strings.TrimSpace(proxy.Endpoint) == "" {
+			continue
+		}
+		key := route{strings.TrimSpace(proxy.Endpoint), strings.TrimSpace(proxy.Upstream)}
+		g := groups[key]
+		if g == nil {
+			g = &group{proxy: proxy}
+			ordered = append(ordered, g)
+			groups[key] = g
+		}
+		g.members = append(g.members, member{account, item.gen, proxyGeoConfigRevision(account, proxy)})
+	}
+	for _, g := range ordered {
+		if ctx.Err() != nil || s.IsPanicStopActive(ctx) {
+			return
+		}
+		profile, dns, err := s.probeProxyGeoRoute(ctx, g.proxy)
+		if err == nil {
+			for _, m := range g.members {
+				if ctx.Err() != nil {
+					return
+				}
+				if s.proxyGeoGeneration(m.account.ID) != m.gen {
+					continue
+				}
+				writeCtx, cancel := context.WithTimeout(ctx, proxyGeoAccountTimeout)
+				s.applyProxyGeoRoute(writeCtx, m.account, g.proxy, profile, dns, m.gen, m.revision, true)
+				cancel()
+			}
+		}
+		// Include the gap between consecutive drains of the same queue.
+		if !sleepWithContext(ctx, proxyGeoBatchGroupGap) {
+			return
+		}
+	}
+}
+
 func (s *Service) proxyGeoProfileStale(account domain.Account, profile domain.ProxyEgressProfile) bool {
 	return profile.ProbedAt.IsZero() || s.clock().Sub(profile.ProbedAt) > proxyGeoProfileMaxAge || !s.isProxyEgressProfileCurrent(account, profile)
 }
@@ -210,6 +379,7 @@ func (s *Service) RunProxyEgressProbeLoop(ctx context.Context, interval time.Dur
 	if s == nil || s.repo == nil {
 		return
 	}
+	defer s.stopProxyGeoBatch()
 	if interval <= 0 {
 		interval = proxyGeoSweepInterval
 	}
@@ -390,6 +560,14 @@ func (s *Service) ProbeProxyEgressProfile(ctx context.Context, account domain.Ac
 	}
 	startGen := s.proxyGeoGeneration(account.ID)
 	persistRevision, persistCandidate := s.proxyGeoPersistenceRevision(account, proxy)
+	profile, dns, err := s.probeProxyGeoRoute(ctx, proxy)
+	if err != nil {
+		return domain.ProxyEgressProfile{}, err
+	}
+	return s.applyProxyGeoRoute(ctx, account, proxy, profile, dns, startGen, persistRevision, persistCandidate), nil
+}
+
+func (s *Service) probeProxyGeoRoute(ctx context.Context, proxy netproxy.Config) (domain.ProxyEgressProfile, string, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, proxyGeoProbeTimeout)
 	defer cancel()
 
@@ -449,7 +627,7 @@ func (s *Service) ProbeProxyEgressProfile(ctx context.Context, account domain.Ac
 		if lastErr == nil {
 			lastErr = errors.New("proxy geo probe failed")
 		}
-		return domain.ProxyEgressProfile{}, lastErr
+		return domain.ProxyEgressProfile{}, "", lastErr
 	}
 
 	now := s.clock()
@@ -458,7 +636,6 @@ func (s *Service) ProbeProxyEgressProfile(ctx context.Context, account domain.Ac
 		routeFP = identity.Fingerprint()
 	}
 	profile := domain.ProxyEgressProfile{
-		AccountID:        account.ID,
 		RouteFingerprint: routeFP,
 		ExitIP:           parsed.ExitIP,
 		ExitSubnet24:     deriveIPv4Subnet24(parsed.ExitIP),
@@ -473,19 +650,24 @@ func (s *Service) ProbeProxyEgressProfile(ctx context.Context, account domain.Ac
 		UpdatedAt:        now,
 	}
 
+	return profile, <-dnsObservation, nil
+}
+
+func (s *Service) applyProxyGeoRoute(ctx context.Context, account domain.Account, proxy netproxy.Config, profile domain.ProxyEgressProfile, dns string, startGen uint64, persistRevision string, persistCandidate bool) domain.ProxyEgressProfile {
+	profile.AccountID = account.ID
 	var accountRegion, accountCountry string
 	if s != nil && account.ID > 0 {
 		accountRegion = s.resolveAccountNativeRegion(ctx, account.ID)
 		accountCountry = s.resolveAccountCountryCode(ctx, account.ID, accountRegion)
 	}
 	profile.MatchStatus, profile.MatchDetail = reconcileProxyEgressProfile(profile, accountRegion, accountCountry)
-	profile.MatchDetail = appendProxyDNSObservation(profile.MatchDetail, <-dnsObservation)
+	profile.MatchDetail = appendProxyDNSObservation(profile.MatchDetail, dns)
 
 	if s != nil && account.ID > 0 && persistCandidate && s.proxyGeoGeneration(account.ID) == startGen {
 		isBackground := ctx.Value(backgroundProxyGeoProbeKey{}) == true
 		current, err := s.repo.GetAccount(ctx, account.ID)
 		currentRevision, currentCandidate := s.proxyGeoPersistenceRevision(current, proxy)
-		shouldPersist := err == nil && currentCandidate && currentRevision == persistRevision &&
+		shouldPersist := err == nil && ctx.Err() == nil && currentCandidate && currentRevision == persistRevision &&
 			s.proxyGeoGeneration(account.ID) == startGen &&
 			s.isProxyEgressProfileCurrent(current, profile) && !s.IsPanicStopActive(ctx)
 		if isBackground {
@@ -514,7 +696,7 @@ func (s *Service) ProbeProxyEgressProfile(ctx context.Context, account domain.Ac
 			}
 		}
 	}
-	return profile, nil
+	return profile
 }
 
 func startProxyDNSObservation(ctx context.Context, proxy netproxy.Config, fetcher proxyGeoFetcher) (<-chan string, context.CancelFunc) {

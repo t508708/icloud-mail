@@ -295,18 +295,32 @@ func adminAPIParseID(c *gin.Context) (int64, bool) {
 }
 
 func decodeAdminAPIJSON(c *gin.Context, destination any) bool {
+	return decodeAdminAPIJSONWithLimit(c, destination, adminAPIMaxJSONBytes)
+}
+
+func adminAPIJSONLimitKiB(maxBytes int64) int64 {
+	if maxBytes <= 0 {
+		maxBytes = adminAPIMaxJSONBytes
+	}
+	return (maxBytes + 1023) / 1024
+}
+
+func decodeAdminAPIJSONWithLimit(c *gin.Context, destination any, maxBytes int64) bool {
+	if maxBytes <= 0 {
+		maxBytes = adminAPIMaxJSONBytes
+	}
 	mediaType, _, err := mime.ParseMediaType(c.GetHeader("Content-Type"))
 	if err != nil || !strings.EqualFold(mediaType, "application/json") {
 		writeAdminAPIError(c, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE", "请求必须使用 application/json")
 		return false
 	}
-	if c.Request.ContentLength > adminAPIMaxJSONBytes {
-		writeAdminAPIError(c, http.StatusRequestEntityTooLarge, "REQUEST_TOO_LARGE", "JSON 请求体不能超过 64 KiB")
+	if c.Request.ContentLength > maxBytes {
+		writeAdminAPIError(c, http.StatusRequestEntityTooLarge, "REQUEST_TOO_LARGE", fmt.Sprintf("JSON 请求体不能超过 %d KiB", adminAPIJSONLimitKiB(maxBytes)))
 		return false
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, adminAPIMaxJSONBytes))
+	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes))
 	if err != nil {
-		writeAdminAPIJSONDecodeError(c, err)
+		writeAdminAPIJSONDecodeErrorWithLimit(c, err, maxBytes)
 		return false
 	}
 	// Authorization middleware inspects raw JSON before this decoder runs.
@@ -322,11 +336,11 @@ func decodeAdminAPIJSON(c *gin.Context, destination any) bool {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(destination); err != nil {
-		writeAdminAPIJSONDecodeError(c, err)
+		writeAdminAPIJSONDecodeErrorWithLimit(c, err, maxBytes)
 		return false
 	}
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		writeAdminAPIJSONDecodeError(c, err)
+		writeAdminAPIJSONDecodeErrorWithLimit(c, err, maxBytes)
 		return false
 	}
 	return true
@@ -402,9 +416,13 @@ func adminAPIJSONObjectField(body []byte, name string) (json.RawMessage, bool, e
 }
 
 func writeAdminAPIJSONDecodeError(c *gin.Context, err error) {
+	writeAdminAPIJSONDecodeErrorWithLimit(c, err, adminAPIMaxJSONBytes)
+}
+
+func writeAdminAPIJSONDecodeErrorWithLimit(c *gin.Context, err error, maxBytes int64) {
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
-		writeAdminAPIError(c, http.StatusRequestEntityTooLarge, "REQUEST_TOO_LARGE", "JSON 请求体不能超过 64 KiB")
+		writeAdminAPIError(c, http.StatusRequestEntityTooLarge, "REQUEST_TOO_LARGE", fmt.Sprintf("JSON 请求体不能超过 %d KiB", adminAPIJSONLimitKiB(maxBytes)))
 		return
 	}
 	writeAdminAPIError(c, http.StatusBadRequest, "INVALID_JSON", "JSON 请求体格式错误或包含未知字段")

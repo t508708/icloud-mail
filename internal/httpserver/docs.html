@@ -232,6 +232,8 @@ POST /ADMIN_PATH/api/v1/system/version/update</pre>
         <tr><td><code>GET /ADMIN_PATH/api/v1/system/antiban/risk-graph</code></td><td><span data-lang="zh">拉取防连坐风险图谱（共享出口 / <code>/24</code> 网段、GeoIP 错配、异常重注册、家庭组波及半径）</span><span data-lang="en">Fetch the contagion risk graph (shared exits / <code>/24</code> subnets, GeoIP mismatches, abnormal reprovisions, family blast radius)</span></td></tr>
         <tr><td><code>POST /ADMIN_PATH/api/v1/accounts/:id/warmup/exempt</code></td><td><span data-lang="zh">为指定账号一键豁免或恢复新号冷启动预热限速</span><span data-lang="en">Exempt a specific account from warmup throttling or restore warmup</span></td></tr>
         <tr><td><code>POST /ADMIN_PATH/api/v1/accounts/proxy-test</code></td><td><span data-lang="zh">测试代理连通性并执行五维出口体检（国家、时区、ASN、网络类型）</span><span data-lang="en">Test proxy connectivity and run the 5D exit checkup (country, timezone, ASN, IP type)</span></td></tr>
+        <tr><td><code>POST /ADMIN_PATH/api/v1/accounts/batch</code></td><td><span data-lang="zh">批量添加主号/子号（最多 100 条，支持 <code>dry_run</code>、<code>on_duplicate</code> 与仅加密保存密码，零同步 Apple 请求）</span><span data-lang="en">Batch-create primary/member accounts (up to 100 items, with <code>dry_run</code>, <code>on_duplicate</code>, and password-only encryption; zero sync Apple requests)</span></td></tr>
+        <tr><td><code>POST /ADMIN_PATH/api/v1/accounts/batch-delete</code></td><td><span data-lang="zh">批量删除本地主号/子号（支持 <code>dry_run</code> 影响评估与 <code>cascade_members</code> 级联子号，绝不向 Apple 发起退组请求）</span><span data-lang="en">Batch-delete local primary/member accounts (supports <code>dry_run</code> impact preview and <code>cascade_members</code>; never sends Apple leave-family requests)</span></td></tr>
       </tbody>
     </table></div>
 

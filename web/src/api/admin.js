@@ -2,6 +2,7 @@ import { apiRequest } from "./client.js";
 
 export * from "./admin/normalizers.js";
 export * from "./admin/accounts.js";
+export { batchCreateAccounts, batchDeleteAccounts } from "./admin/accounts.js";
 export * from "./admin/adaptivePacing.js";
 export * from "./admin/aliases.js";
 export * from "./admin/family.js";

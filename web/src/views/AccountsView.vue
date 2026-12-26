@@ -1,5 +1,10 @@
 <template>
-  <section class="page-stack virtual-list-page" aria-labelledby="accounts-section-title">
+  <section
+    ref="accountSelectionContainer"
+    class="page-stack virtual-list-page"
+    aria-labelledby="accounts-section-title"
+    @pointerdown.capture="accountSelection.drag.pointerDown"
+  >
     <SectionHeader
       id="accounts-section-title"
       :title="tt('账号列表', 'Accounts')"
@@ -9,6 +14,7 @@
         <el-tooltip v-if="activeTab === 'list'" :content="t('accountsSec.list.refreshAria', {}, '刷新账号列表')" placement="bottom">
           <el-button :icon="Refresh" circle :loading="loading" :aria-label="t('accountsSec.list.refreshAria', {}, '刷新账号列表')" @click="loadAccounts({ refreshHealth: true })" />
         </el-tooltip>
+        <el-button v-if="canBatchCreate" plain :icon="Upload" @click="openBatchCreateDialog">{{ t("accountsSec.list.batchImportBtn", {}, "批量导入") }}</el-button>
         <el-button plain :icon="Operation" @click="openAccountBatchCenter">{{ t("accountsSec.list.batchBtn", {}, "批量任务") }}</el-button>
         <el-button plain :icon="Plus" @click="openNewMemberAccount">{{ t("accountsSec.list.addMemberBtn", {}, "添加子号") }}</el-button>
         <el-button type="primary" :icon="Plus" @click="openNewAccount">{{ t("accountsSec.list.addPrimaryBtn", {}, "添加主号") }}</el-button>
@@ -71,6 +77,106 @@
 
       <AccountPoolHealthBar v-model="healthFilter" :summary="localizedHealthSummary" @change="applyRoleFilter" />
 
+      <div
+        v-if="accounts.length > 0 || selectedCount > 0"
+        class="account-selection-toolbar lg-crystal-bar lg-conic-rim"
+        role="group"
+        :aria-label="t('accountsSec.selection.toolbarAria', {}, '账号批量操作栏')"
+      >
+        <el-checkbox
+          :model-value="isAllVisibleSelected"
+          :indeterminate="isIndeterminate"
+          :disabled="selectionBusy || displayedAccounts.length === 0"
+          :aria-label="t('accountsSec.list.selectAllAria', {}, '全选当前页账号')"
+          @change="toggleAllVisible"
+        >
+          {{ t("accountsSec.selection.selectPage", {}, "本页全选") }}
+        </el-checkbox>
+
+        <span v-if="selectedCount > 0" class="selection-count tabular-nums">
+          {{
+            t("accountsSec.selection.selectedSummary", {
+              total: formatNum(selectedCount),
+              primary: formatNum(selectedPrimaryCount),
+              member: formatNum(selectedMemberCount),
+            })
+          }}
+        </span>
+        <span v-else class="account-selection-toolbar__hint">
+          {{ t("accountsSec.selection.selectedCountZero", {}, "勾选账号可执行批量删除（支持按住复选框拖动连选）") }}
+        </span>
+
+        <el-tag
+          v-if="hiddenSelectedCount > 0"
+          size="small"
+          type="warning"
+          effect="plain"
+          disable-transitions
+        >
+          {{ t("accountsSec.selection.hiddenSelectedHint", { count: formatNum(hiddenSelectedCount) }) }}
+        </el-tag>
+
+        <div class="account-selection-toolbar__quick">
+          <el-button
+            text
+            size="small"
+            :disabled="selectionBusy || displayedAccounts.length === 0"
+            @click="handleSelectOnlyRole('primary')"
+          >
+            {{ t("accountsSec.selection.selectOnlyPrimary", {}, "仅选主号") }}
+          </el-button>
+          <el-button
+            text
+            size="small"
+            :disabled="selectionBusy || displayedAccounts.length === 0"
+            @click="handleSelectOnlyRole('member')"
+          >
+            {{ t("accountsSec.selection.selectOnlyMember", {}, "仅选子号") }}
+          </el-button>
+          <el-button
+            v-if="selectedPrimaryCount > 0"
+            text
+            size="small"
+            :type="attachedMemberCandidatesCount > 0 ? 'primary' : ''"
+            :disabled="selectionBusy || attachedMemberCandidatesCount <= 0"
+            @click="handleSelectAttachedMembers"
+          >
+            {{
+              attachedMemberCandidatesCount > 0
+                ? t("accountsSec.selection.selectAttachedMembersCount", { count: formatNum(attachedMemberCandidatesCount) })
+                : t("accountsSec.selection.selectAttachedMembers", {}, "选中旗下子号")
+            }}
+          </el-button>
+          <el-button
+            v-if="selectedCount > 0"
+            text
+            size="small"
+            :disabled="selectionBusy"
+            @click="clearSelection"
+          >
+            {{ t("accountsSec.selection.clearSelection", {}, "清空") }}
+          </el-button>
+        </div>
+
+        <span class="account-selection-toolbar__spacer" />
+
+        <el-button
+          v-if="canBatchDelete"
+          type="danger"
+          plain
+          size="small"
+          :icon="Delete"
+          :disabled="selectionBusy || selectedCount <= 0"
+          @click="openBatchDeleteDialog"
+        >
+          {{
+            selectedCount > 0
+              ? t("accountsSec.selection.batchDeleteCountBtn", { count: formatNum(selectedCount) })
+              : t("accountsSec.selection.batchDeleteBtn", {}, "批量删除")
+          }}
+        </el-button>
+      </div>
+
       <div v-if="loading && accounts.length === 0" class="data-panel loading-panel lg-crystal-panel lg-conic-rim">
         <GlassSkeleton variant="table" :rows="5" :label="t('accountsSec.list.loadingAria', {}, '正在加载账号列表')" />
       </div>
@@ -113,8 +219,38 @@
             :sort-order="sortOrder"
             @sort-change="handleSortChange"
           >
+            <template #header-cell="{ column }">
+              <el-checkbox
+                v-if="column.key === 'selection'"
+                :model-value="isAllVisibleSelected"
+                :indeterminate="isIndeterminate"
+                :disabled="selectionBusy || displayedAccounts.length === 0"
+                :aria-label="t('accountsSec.list.selectAllAria', {}, '全选当前页账号')"
+                @change="toggleAllVisible"
+              />
+              <SortableColumnHeader
+                v-else-if="column.sortableKey"
+                :label="column.title"
+                :sort-key="column.sortableKey"
+                :sort-by="sortBy"
+                :sort-order="sortOrder"
+                :align="column.align || 'left'"
+                @sort-change="handleSortChange"
+              />
+              <template v-else>{{ column.title }}</template>
+            </template>
             <template #cell="{ column, row }">
-              <template v-if="column.key === 'account'">
+              <template v-if="column.key === 'selection'">
+                <el-checkbox
+                  :model-value="isSelected(row.id)"
+                  :disabled="selectionBusy"
+                  :data-selection-id="row.id"
+                  :data-selection-disabled="selectionBusy"
+                  :aria-label="t('accountsSec.list.selectRowAria', { email: formatRowIdentity(row) })"
+                  @change="toggleRow(row, $event)"
+                />
+              </template>
+              <template v-else-if="column.key === 'account'">
                 <div class="primary-stack" :class="{ 'accounts-tree-child': row._treeDepth === 1, 'accounts-tree-child--last': row._treeIsLastChild }">
                   <div class="accounts-identity-row list-identity-row">
                     <button v-if="row._treeRole === 'organizer' && row._treeChildCount > 0" type="button" class="accounts-tree-toggle-btn" :aria-expanded="row._treeCollapsed ? 'false' : 'true'" :data-tree-toggle="row._treeGroupKey" @click.stop="toggleTreeGroup(row._treeGroupKey)">{{ row._treeCollapsed ? "▸" : "▾" }}</button>
@@ -175,20 +311,40 @@
         </div>
 
         <div v-if="displayedAccounts.length > 0 && pageSize <= 100 && pageSize > ALL_PAGE_SIZE && isMobileViewport" class="mobile-record-list" :aria-busy="loading">
-          <article v-for="account in displayedAccounts" :key="account.id" class="mobile-record lg-crystal-subrow" :class="{ 'accounts-tree-child-card': account._treeDepth === 1 }">
+          <article
+            v-for="account in displayedAccounts"
+            :key="account.id"
+            class="mobile-record lg-crystal-subrow"
+            :class="{
+              'accounts-tree-child-card': account._treeDepth === 1,
+              'mobile-record--selected': isSelected(account.id),
+            }"
+          >
             <header class="mobile-record__header">
-              <div class="primary-stack">
-                <div class="accounts-identity-row accounts-identity-row--mobile">
-                  <button v-if="account._treeRole === 'organizer' && account._treeChildCount > 0" type="button" class="accounts-tree-toggle-btn" :aria-expanded="account._treeCollapsed ? 'false' : 'true'" @click.stop="toggleTreeGroup(account._treeGroupKey)">{{ account._treeCollapsed ? "▸" : "▾" }}</button>
-                  <el-tag v-if="account.mailboxType !== 'custom' && isMemberRoleBadge(account)" size="small" type="warning" effect="plain" disable-transitions>{{ t("accountsSec.roles.member", {}, "子号") }}</el-tag>
-                  <el-tag v-else-if="account.mailboxType !== 'custom'" size="small" type="info" effect="plain" disable-transitions>{{ t("accountsSec.roles.primary", {}, "主号") }}</el-tag>
-                  <el-tag v-if="formatRegionBadge(account)" size="small" type="info" effect="plain" disable-transitions>{{ formatRegionBadge(account) }}</el-tag>
-                  <strong>{{ account.mailboxType === "custom" ? `@${account.emailSuffix}` : account.email }}</strong>
-                  <el-tag v-if="account._treeRole === 'organizer' && account._treeChildCount > 0" size="small" type="success" effect="plain" disable-transitions>{{ account._treeCollapsed ? tt("已收起 {n} 子号", "{n} hidden", { n: account._treeChildCount }) : (account._treeTotalMembers > 0 ? `${account._treeTotalMembers}/6` : tt("{n} 子号", "{n} members", { n: account._treeChildCount })) }}</el-tag>
-                  <el-tag v-if="account._treeStandaloneHint" size="small" type="info" effect="plain" disable-transitions>{{ account._treeStandaloneHint }}</el-tag>
-                  <el-tag v-if="isRowDisabled(account)" size="small" type="info" effect="plain" disable-transitions>{{ t("common.disabled", {}, "已停用") }}</el-tag>
+              <div class="mobile-account-head-left">
+                <div class="mobile-account-selection">
+                  <el-checkbox
+                    :model-value="isSelected(account.id)"
+                    :disabled="selectionBusy"
+                    :data-selection-id="account.id"
+                    :data-selection-disabled="selectionBusy"
+                    :aria-label="t('accountsSec.list.selectRowAria', { email: formatRowIdentity(account) })"
+                    @change="toggleRow(account, $event)"
+                  />
                 </div>
-                <small>{{ account.name ? tt(`备注：${account.name}`, `Note: ${account.name}`) : t("accountsSec.common.noNote", {}, "未填写备注") }}</small>
+                <div class="primary-stack">
+                  <div class="accounts-identity-row accounts-identity-row--mobile">
+                    <button v-if="account._treeRole === 'organizer' && account._treeChildCount > 0" type="button" class="accounts-tree-toggle-btn" :aria-expanded="account._treeCollapsed ? 'false' : 'true'" @click.stop="toggleTreeGroup(account._treeGroupKey)">{{ account._treeCollapsed ? "▸" : "▾" }}</button>
+                    <el-tag v-if="account.mailboxType !== 'custom' && isMemberRoleBadge(account)" size="small" type="warning" effect="plain" disable-transitions>{{ t("accountsSec.roles.member", {}, "子号") }}</el-tag>
+                    <el-tag v-else-if="account.mailboxType !== 'custom'" size="small" type="info" effect="plain" disable-transitions>{{ t("accountsSec.roles.primary", {}, "主号") }}</el-tag>
+                    <el-tag v-if="formatRegionBadge(account)" size="small" type="info" effect="plain" disable-transitions>{{ formatRegionBadge(account) }}</el-tag>
+                    <strong>{{ account.mailboxType === "custom" ? `@${account.emailSuffix}` : account.email }}</strong>
+                    <el-tag v-if="account._treeRole === 'organizer' && account._treeChildCount > 0" size="small" type="success" effect="plain" disable-transitions>{{ account._treeCollapsed ? tt("已收起 {n} 子号", "{n} hidden", { n: account._treeChildCount }) : (account._treeTotalMembers > 0 ? `${account._treeTotalMembers}/6` : tt("{n} 子号", "{n} members", { n: account._treeChildCount })) }}</el-tag>
+                    <el-tag v-if="account._treeStandaloneHint" size="small" type="info" effect="plain" disable-transitions>{{ account._treeStandaloneHint }}</el-tag>
+                    <el-tag v-if="isRowDisabled(account)" size="small" type="info" effect="plain" disable-transitions>{{ t("common.disabled", {}, "已停用") }}</el-tag>
+                  </div>
+                  <small>{{ account.name ? tt(`备注：${account.name}`, `Note: ${account.name}`) : t("accountsSec.common.noNote", {}, "未填写备注") }}</small>
+                </div>
               </div>
               <div class="list-status-cell list-status-cell--end" :title="rowStatusTooltip(account)">
                 <div class="list-badge-group">
@@ -235,25 +391,42 @@
       </template>
       </div>
     </Transition>
+
+    <AccountBatchCreateDialog
+      v-model="batchCreateVisible"
+      :default-role="batchCreateDefaultRole"
+      @completed="handleBatchMutationCompleted"
+    />
+
+    <AccountBatchDeleteDialog
+      v-model="batchDeleteVisible"
+      :account-ids="batchDeleteAccountIds"
+      @completed="handleBatchMutationCompleted"
+    />
   </section>
 </template>
 
 <script setup>
-import { Operation, Plus, Refresh, Search, Setting } from "@element-plus/icons-vue";
+import { Delete, Operation, Plus, Refresh, Search, Setting, Upload } from "@element-plus/icons-vue";
+import { ElMessage } from "element-plus";
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 
 import { getAccountPage, getAllAccounts } from "../api/admin.js";
-import { onSwrRevalidate } from "../api/client.js";
+import { invalidateApiCache, onSwrRevalidate } from "../api/client.js";
 import { getAccountHealthSummary } from "../api/admin/accountHealth.js";
+import AccountBatchCreateDialog from "../components/accounts/AccountBatchCreateDialog.vue";
+import AccountBatchDeleteDialog from "../components/accounts/AccountBatchDeleteDialog.vue";
 import AccountCapabilityFilterBanner from "../components/accounts/AccountCapabilityFilterBanner.vue";
 import AccountInlineExpandCard from "../components/accounts/AccountInlineExpandCard.vue";
 import AccountPoolHealthBar from "../components/accounts/AccountPoolHealthBar.vue";
 import AccountRoiPanel from "../components/accounts/AccountRoiPanel.vue";
 import FamilyTreeModeBar from "../components/common/FamilyTreeModeBar.vue";
 import { useAccountInlineExpand } from "../composables/accounts/useAccountInlineExpand.js";
+import { useAccountSelection } from "../composables/accounts/useAccountSelection.js";
 import { useAccountFamilyTreeState } from "../composables/useAccountFamilyTreeState.js";
 import GlassSkeleton from "../components/common/GlassSkeleton.vue";
+import { useAuth } from "../stores/auth.js";
 import { beginAccountSharedTransition } from "../stores/sharedTransition.js";
 import EmptyState from "../components/EmptyState.vue";
 import ListPagination from "../components/ListPagination.vue";
@@ -269,11 +442,12 @@ import * as healthPoolMod from "../utils/accountPoolHealth.js";
 import { normalizeRoiDispositionFilter } from "../utils/accountRoi.js";
 import { createLatestRequestGate } from "../utils/asyncState.js";
 import * as capNav from "../utils/capabilityNavigation.js";
+import { successMessage } from "../utils/feedback.js";
 import { formatNumber as formatNum, formatTime } from "../utils/format.js";
 import * as keepaliveScheduleMod from "../utils/keepaliveScheduleFormat.js";
 import { createKeepaliveDueTracker } from "../utils/accountKeepaliveRefresh.js";
 import { createLiveRefresh } from "../utils/liveRefresh.js";
-import { useApprovalViewAutoRefresh } from "../composables/useApprovalRealtimeSync.js";
+import { emitApprovalChanged, useApprovalViewAutoRefresh } from "../composables/useApprovalRealtimeSync.js";
 import { ALL_PAGE_SIZE, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, normalizePageSize } from "../utils/pagination.js";
 
 defineOptions({ name: "AccountsView" });
@@ -283,6 +457,24 @@ const currentLocale = () => locale.value;
 
 const route = useRoute();
 const router = useRouter();
+const auth = useAuth();
+const canBatchCreate = computed(() => auth.canGlobal("manage_account"));
+const canBatchDelete = computed(() => auth.canAnyAccount("manage_account"));
+
+const BATCH_INVALIDATE_PATHS = [
+  "/accounts",
+  "/accounts/health-summary",
+  "/accounts/roi",
+  "/aliases",
+  "/pool",
+  "/family/overview",
+  "/dashboard/summary",
+];
+
+const batchCreateVisible = ref(false);
+const batchCreateDefaultRole = ref("primary");
+const batchDeleteVisible = ref(false);
+const batchDeleteAccountIds = ref([]);
 const tabTrackRef = ref(null);
 function hasExplicitRoiDisposition(raw) {
   return normalizeRoiDispositionFilter(raw, "all") !== "all";
@@ -308,13 +500,19 @@ function resolveAccountPageSize(value) {
 const localizedAccountColumns = computed(() => {
   void currentLocale();
   return [
-    { key: "account", title: t("accountsSec.list.colAccount", {}, "账号"), sortableKey: "email", width: 288, minWidth: 256, flexGrow: 3 },
-    { key: "status", title: t("accountsSec.list.colStatus", {}, "状态"), sortableKey: "health_bucket", width: 214, minWidth: 158, flexGrow: 2 },
-    { key: "aliasCount", title: t("accountsSec.list.colAliases", {}, "隐私邮箱"), sortableKey: "alias_count", width: 102, minWidth: 88, align: "center" },
-    { key: "lastSyncedAt", title: t("accountsSec.list.colLastSync", {}, "最近同步"), sortableKey: "updated_at", width: 142, minWidth: 112, flexGrow: 1 },
-    { key: "actions", title: t("accountsSec.list.colActions", {}, "操作"), width: 268, minWidth: 236, align: "right", fixed: "right" },
+    { key: "selection", title: "", width: 44, minWidth: 44, align: "center", fixed: "left" },
+    { key: "account", title: t("accountsSec.list.colAccount", {}, "账号"), sortableKey: "email", width: 266, minWidth: 224, flexGrow: 3 },
+    { key: "status", title: t("accountsSec.list.colStatus", {}, "状态"), sortableKey: "health_bucket", width: 196, minWidth: 144, flexGrow: 2 },
+    { key: "aliasCount", title: t("accountsSec.list.colAliases", {}, "隐私邮箱"), sortableKey: "alias_count", width: 92, minWidth: 78, align: "center" },
+    { key: "lastSyncedAt", title: t("accountsSec.list.colLastSync", {}, "最近同步"), sortableKey: "updated_at", width: 132, minWidth: 104, flexGrow: 1 },
+    { key: "actions", title: t("accountsSec.list.colActions", {}, "操作"), width: 254, minWidth: 226, align: "right", fixed: "right" },
   ];
 });
+
+function formatRowIdentity(row) {
+  if (!row) return "";
+  return row.mailboxType === "custom" ? `@${row.emailSuffix || ""}` : String(row.email || `#${row.id || ""}`);
+}
 
 function isRowDisabled(row) {
   return Boolean(row && (row.enabled === false || row.enabled === 0));
@@ -435,6 +633,39 @@ const hasAccountFilter = computed(() => Boolean(appliedQuery.value || roleFilter
 const loading = ref(activeTab.value === "list");
 const hasLoadedOnce = ref(false);
 const loadError = ref(null);
+const selectionBusy = computed(() => loading.value || batchCreateVisible.value || batchDeleteVisible.value);
+const accountSelection = useAccountSelection({
+  visibleRows: displayedAccounts,
+  allLoadedRows: accounts,
+  tree: treeState.tree,
+  isDisabled: () => selectionBusy.value,
+  filterResetDeps: () => [
+    appliedQuery.value,
+    roleFilter.value,
+    healthFilter.value,
+    capabilityFilter.value,
+    capabilityStateFilter.value,
+  ],
+});
+const accountSelectionContainer = accountSelection.selectionContainer;
+const {
+  selectedIds,
+  selectedCount,
+  selectedPrimaryCount,
+  selectedMemberCount,
+  hiddenSelectedCount,
+  isAllVisibleSelected,
+  isIndeterminate,
+  attachedMemberCandidatesCount,
+  isSelected,
+  toggleRow,
+  toggleAllVisible,
+  selectOnlyRole,
+  selectAttachedMembersOfSelected,
+  clearSelection,
+  pruneMissingIds,
+  syncRecords,
+} = accountSelection;
 const loadGate = createLatestRequestGate();
 const keepaliveDueTracker = createKeepaliveDueTracker();
 let listAbortController = null;
@@ -574,6 +805,10 @@ async function loadAccounts({ silent = false, bypassCache = true, refreshHealth 
     if (!(silent && nextSig && nextSig === lastAccountsSig)) accounts.value = nextItems;
     lastAccountsSig = silent ? nextSig : "";
     if (treeMode && pagedTree.value && currentPage.value > pagedTree.value.totalPages) currentPage.value = pagedTree.value.totalPages;
+    syncRecords(nextItems);
+    if (allItems && !hasAccountFilter.value) {
+      pruneMissingIds(new Set(nextItems.map((row) => row?.id)));
+    }
     keepaliveDueTracker.syncRows(nextItems, resolveRowKeepaliveMeta);
     total.value = resolvedTotal;
     hasLoadedOnce.value = true;
@@ -618,17 +853,58 @@ const liveRefresh = createLiveRefresh(() => loadAccounts({ silent: true }), {
   getIntervalMs: () => keepaliveDueTracker.computeIntervalMs(accounts.value),
 });
 useApprovalViewAutoRefresh(() => {
-  if (viewActive && activeTab.value === "list") {
+  if (viewActive && activeTab.value === "list" && !batchCreateVisible.value && !batchDeleteVisible.value) {
     if (expandedAccountId.value != null) invalidateReadinessCache(expandedAccountId.value);
     return loadAccounts({ silent: true, refreshHealth: true });
   }
 }, { ignoreSources: ["accounts"] });
 let stopSwrRevalidate = null;
 function handleSwrRevalidate(payload) {
-  if (!viewActive || activeTab.value !== "list") return;
+  if (!viewActive || activeTab.value !== "list" || batchCreateVisible.value || batchDeleteVisible.value) return;
   if (/\/(?:accounts|family|system|challenges|observability)(?:\/|\?|$)/i.test(String(payload?.path || ""))) {
     void loadAccounts({ silent: true, bypassCache: true, refreshHealth: true });
     if (expandedAccountId.value != null) invalidateReadinessCache(expandedAccountId.value);
+  }
+}
+
+function openBatchCreateDialog() {
+  if (!canBatchCreate.value) return;
+  batchCreateDefaultRole.value = roleFilter.value === "member" ? "member" : "primary";
+  batchCreateVisible.value = true;
+}
+
+function openBatchDeleteDialog() {
+  if (!canBatchDelete.value || selectedIds.value.length === 0) return;
+  batchDeleteAccountIds.value = [...selectedIds.value];
+  batchDeleteVisible.value = true;
+}
+
+function handleSelectOnlyRole(role) {
+  const count = selectOnlyRole(role);
+  if (count === 0) {
+    ElMessage.info(t("accountsSec.selection.roleSelectEmpty", {}, "当前页没有对应角色的账号"));
+  }
+}
+
+function handleSelectAttachedMembers() {
+  const added = selectAttachedMembersOfSelected();
+  if (added > 0) {
+    successMessage(t("accountsSec.selection.attachedMembersAdded", { count: formatNum(added) }));
+  } else {
+    ElMessage.info(t("accountsSec.selection.attachedMembersNone", {}, "已选主号名下暂无未勾选的本地子号"));
+  }
+}
+
+function handleBatchMutationCompleted() {
+  clearSelection();
+  closeInlineExpand();
+  lastAccountsSig = "";
+  for (const path of BATCH_INVALIDATE_PATHS) {
+    invalidateApiCache({ path, reason: "account-batch-mutation" });
+  }
+  emitApprovalChanged({ source: "accounts" });
+  if (viewActive && activeTab.value === "list") {
+    void loadAccounts({ bypassCache: true, refreshHealth: true });
   }
 }
 
@@ -658,6 +934,7 @@ function selectTab(next) {
   const query = { ...route.query };
   if (next === "roi") {
     query.tab = "roi";
+    accountSelection.drag.stop();
     liveRefresh.stop();
   } else {
     delete query.tab;
@@ -731,6 +1008,7 @@ onActivated(() => {
 
 function pauseAccounts() {
   viewActive = false;
+  accountSelection.drag.stop();
   listAbortController?.abort();
   healthRequest?.controller.abort();
   healthRequest = null;
@@ -748,9 +1026,69 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+:deep(.section-header__actions) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.tabular-nums { font-variant-numeric: tabular-nums lining-nums; }
 .accounts-mode-bar { display: flex; align-items: center; justify-content: flex-start; }
 .accounts-search-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 16px; border-radius: 16px; }
 .accounts-search-bar .el-input { flex: 1 1 240px; max-width: 420px; }
+.account-selection-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 10px 14px;
+  border-radius: 14px;
+}
+.selection-count,
+.account-selection-toolbar__hint {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.account-selection-toolbar__quick {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 4px;
+}
+.account-selection-toolbar__quick :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+.account-selection-toolbar__spacer {
+  flex: 1 1 auto;
+}
+.virtual-list-table.lg-crystal-panel :deep(.el-table-v2__left),
+.virtual-list-table.lg-crystal-panel :deep(.el-table-v2__right) {
+  background: var(--lg-table-fixed-glass-bg, var(--lg-table-fixed-cell-bg, transparent));
+}
+.mobile-account-head-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 0;
+}
+.mobile-account-head-left .primary-stack {
+  min-width: 0;
+  flex: 1 1 0;
+}
+.mobile-account-head-left strong {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.mobile-account-selection {
+  flex: 0 0 auto;
+  padding-top: 2px;
+}
+.mobile-record--selected {
+  border-color: var(--el-color-primary-light-3, var(--el-color-primary));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--el-color-primary) 28%, transparent);
+}
 .accounts-identity-row { display: flex; align-items: center; flex-wrap: nowrap; gap: 4px 6px; min-width: 0; max-width: 100%; }
 .accounts-identity-row--mobile { flex-wrap: wrap; }
 .accounts-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px 6px; flex-wrap: nowrap; width: 100%; }
@@ -773,4 +1111,19 @@ onBeforeUnmount(() => {
 .lg-inline-expand-enter-active { transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1), transform 240ms cubic-bezier(0.22, 1, 0.36, 1); }
 .lg-inline-expand-leave-active { transition: opacity 160ms ease-in, transform 180ms ease-in; }
 .lg-inline-expand-enter-from, .lg-inline-expand-leave-to { opacity: 0; transform: translate3d(0, 8px, 0) scale(0.985); }
+@media (max-width: 640px) {
+  .account-selection-toolbar {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .account-selection-toolbar__spacer {
+    display: none;
+  }
+  .account-selection-toolbar__quick {
+    width: 100%;
+  }
+  .accounts-tree-child-card {
+    margin-left: 10px;
+  }
+}
 </style>

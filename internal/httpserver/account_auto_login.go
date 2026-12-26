@@ -57,6 +57,20 @@ func (s *Server) notifyAutomaticLogin(id int64) {
 	}
 }
 
+func (s *Server) autoLoginNeedsApproveSignin(ctx context.Context, config *domain.AccountAutoLoginConfig) bool {
+	if config == nil || !config.Enabled {
+		return false
+	}
+	if config.CodeSource == domain.AutoLoginCodeSourceTrustedDeviceLocal {
+		return true
+	}
+	if s == nil || s.familyService == nil || config.AccountID <= 0 {
+		return false
+	}
+	eligible, err := s.familyService.LocalDeviceCodeEligible(ctx, config.AccountID)
+	return err == nil && eligible
+}
+
 func (s *Server) adminAPIRequireAutoLoginPermission(c *gin.Context, config *domain.AccountAutoLoginConfig) bool {
 	// A nil prepared config preserves existing settings without changing them.
 	if config == nil || !config.Enabled {
@@ -96,7 +110,7 @@ func (s *Server) prepareAccountAutoLogin(ctx context.Context, input *adminAPIAut
 		return nil, "请明确指定自动保活服务是否开启", nil
 	}
 	var existing domain.AccountAutoLoginConfig
-	if account.ID > 0 {
+	if account.ID > 0 && s.store != nil {
 		var err error
 		existing, err = s.store.GetAccountAutoLoginConfig(ctx, account.ID)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -113,13 +127,20 @@ func (s *Server) prepareAccountAutoLogin(ctx context.Context, input *adminAPIAut
 	if region != "global" && region != "cn" {
 		return nil, "请选择 Apple 账户区域", nil
 	}
+	hasPassword := strings.TrimSpace(input.Password) != ""
+	codeURL := strings.TrimSpace(input.CodeURL)
+	hasCodeURL := codeURL != ""
 	codeSource := input.CodeSource
 	if codeSource == "" {
 		codeSource = existing.CodeSource
 	}
-	if codeSource == "" && strings.TrimSpace(input.CodeURL) == "" && account.ID > 0 && s.familyService != nil {
-		if ready, _ := s.familyService.LocalDeviceCodeEligible(ctx, account.ID); ready {
+	if codeSource == "" && !hasCodeURL {
+		if !*input.Enabled && hasPassword {
 			codeSource = domain.AutoLoginCodeSourceTrustedDeviceLocal
+		} else if account.ID > 0 && s.familyService != nil {
+			if ready, _ := s.familyService.LocalDeviceCodeEligible(ctx, account.ID); ready {
+				codeSource = domain.AutoLoginCodeSourceTrustedDeviceLocal
+			}
 		}
 	}
 	codeSource = domain.NormalizeAutoLoginCodeSource(codeSource)
@@ -129,6 +150,9 @@ func (s *Server) prepareAccountAutoLogin(ctx context.Context, input *adminAPIAut
 	icloud := domain.NormalizeMailboxType(account.MailboxType) == domain.MailboxTypeICloud
 	if *input.Enabled && !icloud {
 		return nil, "自动保活服务仅适用于 iCloud 主号", nil
+	}
+	if !*input.Enabled && !icloud && (hasPassword || hasCodeURL) {
+		return nil, "自动保活凭据仅适用于 iCloud 账号", nil
 	}
 	fallbackURLChanged := input.ClearFallbackCodeURL || input.FallbackCodeURL != nil
 	fallbackMethodChanged := input.FallbackMethod != nil
@@ -152,7 +176,7 @@ func (s *Server) prepareAccountAutoLogin(ctx context.Context, input *adminAPIAut
 	if identityUnchanged {
 		config.CredentialsCiphertext = existing.CredentialsCiphertext
 	}
-	if !config.Enabled && !fallbackURLChanged && !fallbackMethodChanged {
+	if !config.Enabled && !hasPassword && !hasCodeURL && !fallbackURLChanged && !fallbackMethodChanged {
 		if existing.Revision > 0 && !existing.Enabled && config.Region == existing.Region && config.CodeSource == existing.CodeSource && config.CredentialsCiphertext == existing.CredentialsCiphertext {
 			return nil, "", nil
 		}
@@ -161,7 +185,6 @@ func (s *Server) prepareAccountAutoLogin(ctx context.Context, input *adminAPIAut
 	if len(input.Password) > 1024 || len(input.CodeURL) > 4096 || strings.ContainsRune(input.Password, 0) {
 		return nil, "请检查 Apple 账户密码和接码链接长度", nil
 	}
-	codeURL := strings.TrimSpace(input.CodeURL)
 	if codeSource == domain.AutoLoginCodeSourceTrustedDeviceLocal && codeURL != "" {
 		return nil, "本地受信任设备接码请留空接码链接", nil
 	}
@@ -212,10 +235,12 @@ func (s *Server) prepareAccountAutoLogin(ctx context.Context, input *adminAPIAut
 	if fallbackMethodChanged {
 		credentials.FallbackMethod = strings.TrimSpace(*input.FallbackMethod)
 	}
-	if credentials.Password == "" || codeSource == domain.AutoLoginCodeSourceURL && credentials.CodeURL == "" {
-		return nil, "开启自动保活时，请填写 Apple 账户密码、双重验证接码链接和账户区域", nil
+	if config.Enabled {
+		if credentials.Password == "" || (codeSource == domain.AutoLoginCodeSourceURL && credentials.CodeURL == "") {
+			return nil, "开启自动保活时，请填写 Apple 账户密码、双重验证接码链接和账户区域", nil
+		}
 	}
-	if codeSource == domain.AutoLoginCodeSourceURL && autologincode.ValidateURL(credentials.CodeURL) != nil {
+	if codeSource == domain.AutoLoginCodeSourceURL && credentials.CodeURL != "" && autologincode.ValidateURL(credentials.CodeURL) != nil {
 		return nil, "接码链接格式无效，请使用指向公网服务的完整 HTTP 或 HTTPS 链接", nil
 	}
 	if credentials.FallbackCodeURL != "" && autologincode.ValidateURL(credentials.FallbackCodeURL) != nil {
@@ -301,6 +326,8 @@ func (s *Server) adminAPIGetAccountAutoLogin(c *gin.Context) {
 		})
 	}
 	configured := config.CredentialsCiphertext != ""
+	passwordConfigured := false
+	codeURLConfigured := false
 	fallbackConfigured := false
 	fallbackMethod := domain.AutoLoginFallbackMethodAuto
 	if configured {
@@ -310,6 +337,8 @@ func (s *Server) adminAPIGetAccountAutoLogin(c *gin.Context) {
 			return
 		}
 		defer func() { credentials = secure.AccountAutoLoginCredentials{} }()
+		passwordConfigured = strings.TrimSpace(credentials.Password) != ""
+		codeURLConfigured = config.CodeSource == domain.AutoLoginCodeSourceURL && strings.TrimSpace(credentials.CodeURL) != ""
 		fallbackConfigured = credentials.FallbackCodeURL != ""
 		if validAutoLoginFallbackMethod(credentials.FallbackMethod) && credentials.FallbackMethod != "" {
 			fallbackMethod = credentials.FallbackMethod
@@ -318,7 +347,7 @@ func (s *Server) adminAPIGetAccountAutoLogin(c *gin.Context) {
 	writeAdminAPIData(c, http.StatusOK, gin.H{
 		"enabled": config.Enabled, "region": config.Region, "code_source": config.CodeSource,
 		"recommended_code_source": recommendedCodeSource,
-		"password_configured":     configured, "code_url_configured": configured && config.CodeSource == domain.AutoLoginCodeSourceURL,
+		"password_configured":     passwordConfigured, "code_url_configured": codeURLConfigured,
 		"fallback_code_url_configured": fallbackConfigured, "fallback_method": fallbackMethod, "channels": channels,
 	})
 }

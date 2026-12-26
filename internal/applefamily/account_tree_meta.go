@@ -50,6 +50,10 @@ func canFallbackToOrganizerMember(targetSnap *domain.FamilySnapshot, organizerCh
 }
 
 func (s *Service) buildLocalOrganizerIndex(ctx context.Context, ids []int64) (localOrganizerIndex, error) {
+	return s.buildLocalOrganizerIndexWithOptions(ctx, ids, false)
+}
+
+func (s *Service) buildLocalOrganizerIndexWithOptions(ctx context.Context, ids []int64, includeDisabledOrganizers bool) (localOrganizerIndex, error) {
 	idx := localOrganizerIndex{
 		capacity:      organizerCapacitySummary{Known: true},
 		overviewByID:  make(map[int64]store.FamilyOverviewRow),
@@ -80,7 +84,7 @@ func (s *Service) buildLocalOrganizerIndex(ctx context.Context, ids []int64) (lo
 	}
 	for _, row := range rows {
 		idx.overviewByID[row.AccountID] = row
-		if !row.Enabled || row.Snapshot == nil || !row.Snapshot.Organizer {
+		if (!includeDisabledOrganizers && !row.Enabled) || row.Snapshot == nil || !row.Snapshot.Organizer {
 			continue
 		}
 		groupKey := familyGroupKey(*row.Snapshot, row.LoginID)
@@ -180,9 +184,20 @@ func (s *Service) isAccountInLocalOrganizerRoster(ctx context.Context, account d
 // organizer-member grouping metadata for a batch of accounts without issuing
 // any upstream network calls. Multi-admin visibility is enforced via allowed.
 func (s *Service) ResolveAccountsTreeMeta(ctx context.Context, accounts []domain.Account, allowed func(int64) bool) map[int64]AccountTreeMeta {
+	result, _ := s.resolveAccountsTreeMeta(ctx, accounts, allowed, false, false)
+	return result
+}
+
+// ResolveAccountsTreeMetaStrict resolves local organizer-member grouping metadata
+// including disabled organizers and propagates repository read errors.
+func (s *Service) ResolveAccountsTreeMetaStrict(ctx context.Context, accounts []domain.Account, allowed func(int64) bool, includeDisabledOrganizers bool) (map[int64]AccountTreeMeta, error) {
+	return s.resolveAccountsTreeMeta(ctx, accounts, allowed, includeDisabledOrganizers, true)
+}
+
+func (s *Service) resolveAccountsTreeMeta(ctx context.Context, accounts []domain.Account, allowed func(int64) bool, includeDisabledOrganizers, strictErrors bool) (map[int64]AccountTreeMeta, error) {
 	result := make(map[int64]AccountTreeMeta, len(accounts))
 	if s == nil || s.repo == nil || len(accounts) == 0 {
-		return result
+		return result, nil
 	}
 	ids := make([]int64, 0, len(accounts))
 	for _, acc := range accounts {
@@ -191,9 +206,12 @@ func (s *Service) ResolveAccountsTreeMeta(ctx context.Context, accounts []domain
 		}
 	}
 	if len(ids) == 0 {
-		return result
+		return result, nil
 	}
-	idx, _ := s.buildLocalOrganizerIndex(ctx, ids)
+	idx, err := s.buildLocalOrganizerIndexWithOptions(ctx, ids, includeDisabledOrganizers)
+	if err != nil && strictErrors {
+		return nil, err
+	}
 	reader, _ := s.marketReaderFor(ctx, ids)
 	for _, acc := range accounts {
 		if acc.ID <= 0 || domain.NormalizeMailboxType(acc.MailboxType) == domain.MailboxTypeCustom {
@@ -254,5 +272,5 @@ func (s *Service) ResolveAccountsTreeMeta(ctx context.Context, accounts []domain
 
 		result[acc.ID] = meta
 	}
-	return result
+	return result, nil
 }

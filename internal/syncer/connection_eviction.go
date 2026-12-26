@@ -11,10 +11,15 @@ import (
 // any active receiver worker bound to the account, and cascades eviction to
 // shared receiver physical connections (-receiverID) tied to the account.
 func (m *Manager) EvictAccountConnection(accountID int64) {
-	m.evictMailConnection(accountID)
+	m.EvictAccountConnectionWithReceivers(accountID, nil)
 }
 
 func (m *Manager) evictMailConnection(accountID int64) {
+	m.EvictAccountConnection(accountID)
+}
+
+// EvictAccountConnectionWithReceivers also handles bindings captured before deletion.
+func (m *Manager) EvictAccountConnectionWithReceivers(accountID int64, receiverIDs []int64) {
 	if m == nil || accountID == 0 {
 		return
 	}
@@ -27,11 +32,9 @@ func (m *Manager) evictMailConnection(accountID int64) {
 	if m.accountEvictionHook != nil {
 		m.accountEvictionHook(accountID)
 	}
-	if accountID < 1 || m.repo == nil {
+	if accountID < 1 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
 	evictedShared := make(map[int64]struct{})
 	evictShared := func(receiverID int64) {
 		if receiverID < 1 {
@@ -43,6 +46,14 @@ func (m *Manager) evictMailConnection(accountID int64) {
 		evictedShared[receiverID] = struct{}{}
 		evictRaw(-receiverID)
 	}
+	for _, receiverID := range receiverIDs {
+		evictShared(receiverID)
+	}
+	if m.repo == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	if account, err := m.repo.GetAccount(ctx, accountID); err == nil && account.ReceiverID != nil && *account.ReceiverID > 0 {
 		if receivers, ok := m.repo.(interface {
 			GetMailReceiver(context.Context, int64) (domain.MailReceiver, error)

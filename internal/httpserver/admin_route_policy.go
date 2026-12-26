@@ -153,6 +153,14 @@ func adminResourceRoutePolicy(method, route string) adminResourcePolicy {
 		// the exact account/global permission check after decoding it.
 		return adminResourcePolicy{public: true}
 	}
+	if route == "/accounts/batch" && method == http.MethodPost {
+		return adminResourcePolicy{permissions: []string{adminPermissionManageAccount}, global: true}
+	}
+	if route == "/accounts/batch-delete" && method == http.MethodPost {
+		policy := adminPolicy(adminPermissionManageAccount)
+		policy.aggregate = true
+		return policy
+	}
 	if route == "/admin/grants" && (read || method == http.MethodPut || method == http.MethodDelete) {
 		// These handlers check the account parsed from their bounded body/query.
 		return adminResourcePolicy{public: true}

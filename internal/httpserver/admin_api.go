@@ -23,6 +23,7 @@ const (
 	adminAPILoginCSRFCookie   = "icloud_api_login_csrf"
 	adminAPICSRFHeader        = "X-CSRF-Token"
 	adminAPIMaxJSONBytes      = 64 << 10
+	adminAPIBatchMaxJSONBytes = 512 << 10
 	adminAPIDefaultPageLimit  = 20
 	adminAPIMaxPageLimit      = 1000
 	adminAPIMaxPageOffset     = 1_000_000
@@ -87,6 +88,8 @@ func (s *Server) registerAdminAPIRoutes(api *gin.RouterGroup) {
 	protected.GET("/accounts/health-summary", s.adminAPIAccountHealthSummary)
 	protected.POST("/accounts", s.adminAPICreateAccount(basePath))
 	protected.POST("/accounts/proxy-test", s.adminAPITestAccountProxy)
+	protected.POST("/accounts/batch", s.adminAPIBatchCreateAccounts)
+	protected.POST("/accounts/batch-delete", s.adminAPIBatchDeleteAccounts)
 	protected.GET("/accounts/:id", s.adminAPIGetAccount)
 	protected.POST("/accounts/:id/web-session/keepalive", s.adminAPIKeepAliveWebSession)
 	protected.GET("/accounts/:id/auto-login", s.adminAPIGetAccountAutoLogin)

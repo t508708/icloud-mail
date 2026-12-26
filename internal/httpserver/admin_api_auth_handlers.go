@@ -474,27 +474,19 @@ func (s *Server) adminAPIDeleteAccount(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := s.withAccountLock(c.Request.Context(), id, func() error {
-		return s.store.DeleteAccount(c.Request.Context(), id)
-	}); err != nil {
+	res, err := s.deleteAccountCore(c.Request.Context(), id, false)
+	if err != nil {
+		if res.Account.ID > 0 && res.HandoverPending {
+			session := mustSession(c)
+			s.audit(c, &session.AdminID, session.Username, "delete", "account", strconv.FormatInt(id, 10), "success", "runtime_handover_pending")
+			writeAdminAPIError(c, http.StatusServiceUnavailable, "ACCOUNT_RUNTIME_HANDOVER_PENDING", "账号已删除，正在等待设备进程结束旧连接；请稍后刷新状态")
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			writeAdminAPIError(c, http.StatusNotFound, "NOT_FOUND", "主号不存在")
 		} else {
 			s.writeAdminAPIInternalError(c, err)
 		}
-		return
-	}
-	if evictor, ok := s.hmeSyncSnapshot().(interface{ EvictAccountTransport(int64) }); ok {
-		evictor.EvictAccountTransport(id)
-	}
-	if s.familyService != nil {
-		s.familyService.EvictAccountTransport(id)
-		_ = s.familyService.DeleteAccountProxyEgressProfile(c.Request.Context(), id)
-	}
-	if err := s.evictAccountRuntime(c.Request.Context(), id); err != nil {
-		session := mustSession(c)
-		s.audit(c, &session.AdminID, session.Username, "delete", "account", strconv.FormatInt(id, 10), "success", "runtime_handover_pending")
-		writeAdminAPIError(c, http.StatusServiceUnavailable, "ACCOUNT_RUNTIME_HANDOVER_PENDING", "账号已删除，正在等待设备进程结束旧连接；请稍后刷新状态")
 		return
 	}
 	session := mustSession(c)

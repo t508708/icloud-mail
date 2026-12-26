@@ -1627,6 +1627,126 @@ paths:
         '502':
           description: 代理链路或 iCloud 连接失败
 
+  /api/v1/accounts/batch:
+    servers:
+      - url: https://HOST/{admin_path}
+        variables:
+          admin_path:
+            default: 00000000000000000000000000000000/admin
+      - url: https://HOST/admin
+    post:
+      tags: [Admin Accounts]
+      operationId: batchCreateAdminAccounts
+      summary: 批量添加主号/子号
+      description: |
+        单次最多提交 100 条账号记录（请求体上限 512 KiB），支持 `defaults` 公共默认值、
+        `dry_run` 预览与 `on_duplicate` 重复策略（`skip` / `fail` / `abort`）。
+        全链路剥离人工直通出站豁免且不发起任何同步 Apple 上游请求；允许设置 `enabled: false`
+        预录入，或以 `auto_login.enabled: false` 仅加密保存 Apple 密码。若任意待建项开启
+        `trusted_device_local` 自动保活，将在写库前统一预检全局 `approve_signin` 权限，无权
+        直接返回 403 且零写入。
+      security:
+        - adminSession: []
+      parameters:
+        - $ref: '#/components/parameters/AdminCSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminBatchCreateAccountsRequest'
+      responses:
+        '200':
+          description: 批量预检或批量创建结果
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/AdminNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminBatchCreateAccountsResponse'
+        '400':
+          description: 请求参数无效，或 on_duplicate=abort 时存在字段校验失败项（details.results 含明细）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminAppleErrorResponse'
+        '401':
+          $ref: '#/components/responses/AdminAuthUnauthorized'
+        '403':
+          $ref: '#/components/responses/AdminCSRFForbidden'
+        '409':
+          description: on_duplicate=abort 时仅存在重复冲突项（零写入，details.results 含明细）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminAppleErrorResponse'
+        '413':
+          description: JSON 请求体超过 512 KiB
+        '415':
+          $ref: '#/components/responses/AdminUnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/AdminInternalError'
+
+  /api/v1/accounts/batch-delete:
+    servers:
+      - url: https://HOST/{admin_path}
+        variables:
+          admin_path:
+            default: 00000000000000000000000000000000/admin
+      - url: https://HOST/admin
+    post:
+      tags: [Admin Accounts]
+      operationId: batchDeleteAdminAccounts
+      summary: 批量删除本地主号/子号
+      description: |
+        单次最多选择 100 个账号 ID，支持 `dry_run` 影响评估与 `cascade_members` 级联删除本地子号
+        （展开后总待删目标超过 200 时在执行任何删除前整批返回 400）。全链路纯本地删除，绝不向
+        Apple 发起退组请求（防 429）。执行顺序为子号/非主号优先、主号在后、同组按 ID 升序。
+        若启用 `cascade_members` 且某主号下存在当前管理员无 `manage_account` 权限的子号，仅拒绝该主号
+        （`FORBIDDEN_CASCADE_MEMBER`）且不级联其子号，绝不泄露无权子号身份。remote 模式下单号驱逐
+        使用 3s 短超时，超时投递有界后台补驱逐池并在回执标注 `runtime_handover_pending: true`。
+      security:
+        - adminSession: []
+      parameters:
+        - $ref: '#/components/parameters/AdminCSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminBatchDeleteAccountsRequest'
+      responses:
+        '200':
+          description: 批量删除影响评估或执行回执
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/AdminNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminBatchDeleteAccountsResponse'
+        '400':
+          description: account_ids 参数无效或级联展开总数超过 200 上限
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminAppleErrorResponse'
+        '401':
+          $ref: '#/components/responses/AdminAuthUnauthorized'
+        '403':
+          $ref: '#/components/responses/AdminCSRFForbidden'
+        '413':
+          $ref: '#/components/responses/AdminJSONTooLarge'
+        '415':
+          $ref: '#/components/responses/AdminUnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/AdminInternalError'
+
   /api/v1/accounts/{id}/auto-login:
     servers:
       - url: https://HOST/{admin_path}
@@ -9313,6 +9433,11 @@ components:
           else:
             required: [email]
       properties:
+        account_role:
+          type: string
+          enum: [primary, member]
+          default: primary
+          description: 账号角色：`primary` 表示主号，`member` 表示家庭子号；省略默认 `primary`。
         name:
           type: string
           maxLength: 80
@@ -9333,9 +9458,9 @@ components:
           description: 独立的 Apple 登录账号，保存前规范化大小写和首尾空白；省略、空字符串或 null 时使用 email 登录 Apple。
         receive_mode:
           type: string
-          enum: [none, imap, webmail]
-          default: imap
-          description: none 暂不收件；imap 使用 IMAP；webmail 使用直连 iCloud Webmail。none 和 webmail 可省略 IMAP 用户名及密码，webmail 仅适用于直接收件的 iCloud 主号。值须完全匹配。
+          enum: [none, imap, webmail, apple_native]
+          default: apple_native
+          description: none 暂不收件；imap 使用 IMAP；webmail 使用直连 iCloud Webmail；apple_native 使用原生虚拟设备/iCloud 收件。none、webmail 和 apple_native 可省略 IMAP 用户名及密码，webmail 和 apple_native 仅适用于直接收件的 iCloud 账号。值须完全匹配。
         mailbox_type:
           type: string
           enum: [icloud, custom]
@@ -9394,6 +9519,229 @@ components:
       properties:
         data:
           $ref: "#/components/schemas/AdminAccount"
+
+    AdminBatchAutoLoginInput:
+      type: object
+      additionalProperties: false
+      description: |
+        批量添加时的自动保活输入。若省略 `enabled`，自动回填 `defaults.auto_login_enabled`（缺省 `false`）。
+        当 `enabled: false` 且提供了 `password`（或 `code_url`）时，仅适用于 iCloud 账号，缺省 `code_source` 为
+        `trusted_device_local`，不强制填写 `code_url`，密码正常加密落库且绝不触发自动登录。
+      properties:
+        enabled: {type: boolean}
+        region: {type: string, enum: [global, cn]}
+        code_source:
+          type: string
+          enum: [external_url, trusted_device_local, url, '']
+        password: {type: string, writeOnly: true, maxLength: 1024}
+        code_url: {type: string, writeOnly: true, maxLength: 4096}
+        fallback_code_url: {type: string, writeOnly: true, maxLength: 4096}
+        fallback_method: {type: string, enum: ['', auto, trusted_device, sms]}
+        clear_fallback_code_url: {type: boolean}
+
+    AdminBatchCreateAccountDefaults:
+      type: object
+      additionalProperties: false
+      properties:
+        account_role: {type: string, enum: [primary, member]}
+        mailbox_type: {type: string, enum: [icloud, custom]}
+        receive_mode: {type: string, enum: [none, imap, webmail, apple_native]}
+        enabled: {type: boolean}
+        region: {type: string, enum: [global, cn, '']}
+        proxy:
+          $ref: '#/components/schemas/AdminProxyInput'
+        auto_login_enabled: {type: boolean}
+
+    AdminBatchCreateAccountItem:
+      type: object
+      additionalProperties: false
+      properties:
+        account_role: {type: string, enum: [primary, member]}
+        name: {type: string, maxLength: 80}
+        email: {type: string, format: email}
+        apple_login_id:
+          anyOf:
+            - type: string
+              const: ''
+            - type: string
+              format: email
+            - type: 'null'
+        enabled: {type: boolean}
+        mailbox_type: {type: string, enum: [icloud, custom]}
+        account_type: {type: string, enum: [icloud, custom]}
+        provider: {type: string, enum: [icloud, custom]}
+        receive_mode: {type: string, enum: [none, imap, webmail, apple_native]}
+        email_suffix: {type: string, maxLength: 242}
+        custom_email: {type: string}
+        imap_host: {type: string}
+        imap_port: {type: integer, minimum: 1, maximum: 65535}
+        imap_username: {type: string}
+        imap_password: {type: string, writeOnly: true}
+        region: {type: string, enum: [global, cn, '']}
+        proxy:
+          $ref: '#/components/schemas/AdminProxyInput'
+        auto_login:
+          $ref: '#/components/schemas/AdminBatchAutoLoginInput'
+
+    AdminBatchCreateAccountsRequest:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        dry_run: {type: boolean, default: false}
+        on_duplicate:
+          type: string
+          enum: ['', skip, fail, abort]
+          default: skip
+        defaults:
+          $ref: '#/components/schemas/AdminBatchCreateAccountDefaults'
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/AdminBatchCreateAccountItem'
+
+    AdminBatchCreateResultItem:
+      type: object
+      additionalProperties: false
+      required: [index, email, status]
+      properties:
+        index: {type: integer, minimum: 0}
+        email: {type: string}
+        account_role: {type: string, enum: [primary, member]}
+        status: {type: string, enum: [ready, created, skipped, failed]}
+        account_id: {type: integer, format: int64, minimum: 1}
+        code: {type: string}
+        message: {type: string}
+        account:
+          $ref: '#/components/schemas/AdminAccount'
+
+    AdminBatchCreateAccountsResponse:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [dry_run, on_duplicate, requested, created, ready, skipped, failed, results]
+          properties:
+            dry_run: {type: boolean}
+            on_duplicate: {type: string, enum: [skip, fail, abort]}
+            requested: {type: integer, minimum: 1}
+            created: {type: integer, minimum: 0}
+            ready: {type: integer, minimum: 0}
+            skipped: {type: integer, minimum: 0}
+            failed: {type: integer, minimum: 0}
+            results:
+              type: array
+              items:
+                $ref: '#/components/schemas/AdminBatchCreateResultItem'
+
+    AdminBatchDeleteAccountsRequest:
+      type: object
+      additionalProperties: false
+      required: [account_ids]
+      properties:
+        account_ids:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: integer
+            format: int64
+            minimum: 1
+        cascade_members: {type: boolean, default: false}
+        dry_run: {type: boolean, default: false}
+
+    AdminBatchDeleteDetachedMember:
+      type: object
+      additionalProperties: false
+      required: [account_id, email, name, account_role, organizer_account_id, organizer_email, alias_count]
+      properties:
+        account_id: {type: integer, format: int64, minimum: 1}
+        email: {type: string}
+        name: {type: string}
+        account_role: {type: string, enum: [primary, member]}
+        organizer_account_id: {type: integer, format: int64, minimum: 1}
+        organizer_email: {type: string}
+        alias_count: {type: integer, minimum: 0}
+
+    AdminBatchDeleteResultItem:
+      type: object
+      additionalProperties: false
+      required: [account_id, alias_count, deletable, deleted]
+      properties:
+        account_id: {type: integer, format: int64, minimum: 1}
+        email: {type: string}
+        name: {type: string}
+        account_role: {type: string, enum: [primary, member]}
+        cascaded: {type: boolean}
+        cascaded_from_account_id: {type: integer, format: int64, minimum: 1}
+        alias_count: {type: integer, minimum: 0}
+        deletable: {type: boolean}
+        deleted: {type: boolean}
+        runtime_handover_pending: {type: boolean}
+        code: {type: string}
+        message: {type: string}
+
+    AdminBatchDeleteSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - requested_count
+        - target_count
+        - primary_count
+        - member_count
+        - cascaded_member_count
+        - deletable_count
+        - deleted_count
+        - failed_count
+        - handover_pending_count
+        - total_aliases_affected
+        - detached_member_count
+        - unauthorized_attached_member_count
+      properties:
+        requested_count: {type: integer, minimum: 0}
+        target_count: {type: integer, minimum: 0}
+        primary_count: {type: integer, minimum: 0}
+        member_count: {type: integer, minimum: 0}
+        cascaded_member_count: {type: integer, minimum: 0}
+        deletable_count: {type: integer, minimum: 0}
+        deleted_count: {type: integer, minimum: 0}
+        failed_count: {type: integer, minimum: 0}
+        handover_pending_count: {type: integer, minimum: 0}
+        total_aliases_affected: {type: integer, minimum: 0}
+        detached_member_count: {type: integer, minimum: 0}
+        unauthorized_attached_member_count: {type: integer, minimum: 0}
+
+    AdminBatchDeleteAccountsResponse:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [dry_run, cascade_members, requested, deleted, failed, total_aliases_affected, summary, detached_members, results]
+          properties:
+            dry_run: {type: boolean}
+            cascade_members: {type: boolean}
+            requested: {type: integer, minimum: 1}
+            deleted: {type: integer, minimum: 0}
+            failed: {type: integer, minimum: 0}
+            total_aliases_affected: {type: integer, minimum: 0}
+            summary:
+              $ref: '#/components/schemas/AdminBatchDeleteSummary'
+            detached_members:
+              type: array
+              items:
+                $ref: '#/components/schemas/AdminBatchDeleteDetachedMember'
+            results:
+              type: array
+              items:
+                $ref: '#/components/schemas/AdminBatchDeleteResultItem'
 
     AdminAccountDetailResponse:
       type: object
@@ -9606,6 +9954,7 @@ components:
       type: object
       additionalProperties: false
       required:
+        - account_role
         - id
         - name
         - email
@@ -9628,6 +9977,10 @@ components:
         - email_suffix
         - proxy
       properties:
+        account_role:
+          type: string
+          enum: [primary, member]
+          description: 账号角色：`primary` 表示主号，`member` 表示家庭子号。
         health_bucket:
           $ref: "#/components/schemas/AccountHealthBucket"
         credential_expires_at:
@@ -9649,8 +10002,8 @@ components:
           description: 独立的 Apple 登录账号；空字符串表示使用 email 登录 Apple。
         receive_mode:
           type: string
-          enum: [none, imap, webmail]
-          description: 当前收件模式；none 暂不收件，主动取件返回 409 RECEIVE_MODE_UNCONFIGURED。
+          enum: [none, imap, webmail, apple_native]
+          description: 当前收件模式；none 暂不收件，主动取件返回 409 RECEIVE_MODE_UNCONFIGURED；apple_native 使用原生虚拟设备/iCloud 收件。
         receiver_id:
           type: [integer, 'null']
           format: int64

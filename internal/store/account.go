@@ -12,36 +12,83 @@ import (
 )
 
 func (s *Store) CreateAccount(ctx context.Context, account domain.Account) (domain.Account, error) {
+	tx, err := s.beginAddressNamespaceTx(ctx)
+	if err != nil {
+		return domain.Account{}, fmt.Errorf("begin account creation: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	id, err := s.createAccountTx(ctx, tx, account)
+	if err != nil {
+		return domain.Account{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return domain.Account{}, fmt.Errorf("commit account creation: %w", err)
+	}
+	s.invalidateAccountCache(id)
+	return s.getAccountAfterWrite(id)
+}
+
+// CreateAccountsAtomic creates a batch of accounts inside a single address-namespace
+// transaction. If any item fails validation or hits a duplicate/alias conflict, the
+// entire transaction rolls back and returns the failing index alongside the error.
+func (s *Store) CreateAccountsAtomic(ctx context.Context, accounts []domain.Account) ([]domain.Account, int, error) {
+	if len(accounts) == 0 {
+		return nil, -1, nil
+	}
+	tx, err := s.beginAddressNamespaceTx(ctx)
+	if err != nil {
+		return nil, -1, fmt.Errorf("begin atomic batch account creation: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	created := make([]domain.Account, 0, len(accounts))
+	for idx, acc := range accounts {
+		id, createErr := s.createAccountTx(ctx, tx, acc)
+		if createErr != nil {
+			return nil, idx, createErr
+		}
+		loaded, loadErr := scanAccount(s.txQueryRowContext(ctx, tx,
+			`SELECT `+accountColumns+accountJoins+` WHERE a.id = ?`, id,
+		))
+		if loadErr != nil {
+			return nil, idx, loadErr
+		}
+		created = append(created, loaded)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, -1, fmt.Errorf("commit atomic batch account creation: %w", err)
+	}
+	for _, acc := range created {
+		s.invalidateAccountCache(acc.ID)
+	}
+	return created, -1, nil
+}
+
+func (s *Store) createAccountTx(ctx context.Context, tx *sql.Tx, account domain.Account) (int64, error) {
 	accountRole := domain.NormalizeAccountRole(account.AccountRole)
 	if accountRole == "" {
-		return domain.Account{}, ErrInvalidAccountRole
+		return 0, ErrInvalidAccountRole
 	}
 	receiveMode := domain.NormalizeReceiveMode(account.ReceiveMode)
 	if receiveMode == "" {
-		return domain.Account{}, ErrInvalidReceiveMode
+		return 0, ErrInvalidReceiveMode
 	}
 	if receiveMode != domain.ReceiveModeIMAP && account.IMAPPort == 0 {
 		account.IMAPPort = domain.DefaultIMAPPort
 	}
 	mailboxType, mailboxSuffix, mailboxErr := normalizeAccountMailboxSettings(account.MailboxType, account.EmailSuffix)
 	if mailboxErr != nil {
-		return domain.Account{}, fmt.Errorf("create account mailbox settings: %w", mailboxErr)
+		return 0, fmt.Errorf("create account mailbox settings: %w", mailboxErr)
 	}
 	normalizedEmail := domain.NormalizeEmail(sanitizePostgresText(account.Email))
 	if (receiveMode == domain.ReceiveModeWebmail || receiveMode == domain.ReceiveModeNative) && (mailboxType != domain.MailboxTypeICloud || domain.UsesForwardedICloudIMAP(account)) {
-		return domain.Account{}, ErrICloudMailboxRequired
+		return 0, ErrICloudMailboxRequired
 	}
-	tx, err := s.beginAddressNamespaceTx(ctx)
-	if err != nil {
-		return domain.Account{}, fmt.Errorf("begin account creation: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
 	identityConflict, err := s.aliasAddressIdentityConflictTx(ctx, tx, normalizedEmail)
 	if err != nil {
-		return domain.Account{}, fmt.Errorf("check alias address before account creation: %w", err)
+		return 0, fmt.Errorf("check alias address before account creation: %w", err)
 	}
 	if identityConflict {
-		return domain.Account{}, ErrAliasIdentityConflict
+		return 0, ErrAliasIdentityConflict
 	}
 
 	now := s.now()
@@ -64,42 +111,42 @@ func (s *Store) CreateAccount(ctx context.Context, account domain.Account) (doma
 		nullableTimestamp(account.LastSyncedAt), timestamp(now), timestamp(now),
 	).Scan(&id)
 	if err != nil {
-		return domain.Account{}, fmt.Errorf("create account: %w", err)
+		return 0, fmt.Errorf("create account: %w", err)
 	}
 	if upgradedPwd, upgraded, upgradeErr := s.upgradeAccountPasswordV1(id, account.PasswordCiphertext); upgradeErr != nil {
-		return domain.Account{}, fmt.Errorf("create account password upgrade: %w", upgradeErr)
+		return 0, fmt.Errorf("create account password upgrade: %w", upgradeErr)
 	} else if upgraded {
 		if _, err := s.txExecContext(ctx, tx, `UPDATE accounts SET password_ciphertext = ? WHERE id = ?`, upgradedPwd, id); err != nil {
-			return domain.Account{}, fmt.Errorf("store v2 account password: %w", err)
+			return 0, fmt.Errorf("store v2 account password: %w", err)
 		}
 		account.PasswordCiphertext = upgradedPwd
 	}
 	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, account.PasswordCiphertext); err != nil {
-		return domain.Account{}, err
+		return 0, err
 	}
 	if err := s.upsertAccountMailboxSettingsTx(ctx, tx, id, mailboxType, mailboxSuffix, timestamp(now)); err != nil {
-		return domain.Account{}, fmt.Errorf("create account mailbox settings: %w", err)
+		return 0, fmt.Errorf("create account mailbox settings: %w", err)
 	}
 	if err := s.saveAccountReceiveModeTx(ctx, tx, id, receiveMode, timestamp(now)); err != nil {
-		return domain.Account{}, err
+		return 0, err
 	}
 	if account.AutoLogin != nil {
 		if err := s.saveAccountAutoLoginConfigTx(ctx, tx, id, *account.AutoLogin, mailboxType); err != nil {
-			return domain.Account{}, err
+			return 0, err
 		}
 	}
 	if account.Proxy != nil {
 		if err := s.saveAccountProxyConfigTx(ctx, tx, id, *account.Proxy); err != nil {
-			return domain.Account{}, err
+			return 0, err
 		}
 	}
 	if receiveMode == domain.ReceiveModeNative {
 		if _, err := s.txExecContext(ctx, tx, `UPDATE accounts SET receiver_migrated=TRUE WHERE id=?`, id); err != nil {
-			return domain.Account{}, err
+			return 0, err
 		}
 	} else if account.ReceiverID != nil {
 		if err := s.bindReceiverTx(ctx, tx, id, *account.ReceiverID); err != nil {
-			return domain.Account{}, err
+			return 0, err
 		}
 	} else if receiveMode != domain.ReceiveModeNone && receiveMode != domain.ReceiveModeNative {
 		r, err := s.createMailReceiverTx(ctx, tx, MailReceiver{Name: account.Name, Email: normalizedEmail,
@@ -107,26 +154,22 @@ func (s *Store) CreateAccount(ctx context.Context, account domain.Account) (doma
 			IMAPUsername: account.IMAPUsername, PasswordCiphertext: account.PasswordCiphertext,
 			Enabled: account.Enabled, OwnerAccountID: &id})
 		if err != nil {
-			return domain.Account{}, err
+			return 0, err
 		}
 		if _, err := s.txExecContext(ctx, tx, `UPDATE accounts SET receiver_id=?,receiver_migrated=TRUE WHERE id=?`, r.ID, id); err != nil {
-			return domain.Account{}, err
+			return 0, err
 		}
 	} else {
 		if _, err := s.txExecContext(ctx, tx, `UPDATE accounts SET receiver_migrated=TRUE WHERE id=?`, id); err != nil {
-			return domain.Account{}, err
+			return 0, err
 		}
 	}
 	if mailboxType == domain.MailboxTypeICloud {
 		if _, err := s.txExecContext(ctx, tx, `INSERT INTO pool_accounts(account_id,auto_enroll,target,enroll_after) VALUES(?,TRUE,0,0) ON CONFLICT(account_id) DO NOTHING`, id); err != nil {
-			return domain.Account{}, fmt.Errorf("init pool auto-enroll for account: %w", err)
+			return 0, fmt.Errorf("init pool auto-enroll for account: %w", err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return domain.Account{}, fmt.Errorf("commit account creation: %w", err)
-	}
-	s.invalidateAccountCache(id)
-	return s.getAccountAfterWrite(id)
+	return id, nil
 }
 
 // UpdateAccount updates administrator-editable IMAP settings. Rotating the
@@ -600,26 +643,163 @@ func normalizeAccountMailboxSettings(mailboxType, suffix string) (string, string
 	return mailboxType, suffix, nil
 }
 
-func (s *Store) DeleteAccount(ctx context.Context, id int64) error {
+func (s *Store) FindExistingAccountAndAliasEmails(ctx context.Context, emails []string) (map[string]string, error) {
+	found := make(map[string]string)
+	seen := make(map[string]bool, len(emails))
+	keys := make([]string, 0, len(emails))
+	for _, email := range emails {
+		key := domain.NormalizeEmail(sanitizePostgresText(email))
+		if key != "" && !seen[key] {
+			seen[key] = true
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return found, nil
+	}
+	rows, err := s.queryContext(ctx, `SELECT email, 'account' FROM accounts WHERE email=ANY(?::text[])
+		UNION ALL SELECT address, 'alias' FROM aliases WHERE address=ANY(?::text[])`, keys, keys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var email, kind string
+		if err := rows.Scan(&email, &kind); err != nil {
+			return nil, err
+		}
+		email = domain.NormalizeEmail(email)
+		if found[email] != "account" {
+			found[email] = kind
+		}
+	}
+	return found, rows.Err()
+}
+
+func (s *Store) CountAliasesByAccountIDs(ctx context.Context, accountIDs []int64) (map[int64]int, error) {
+	counts := make(map[int64]int)
+	ids := make([]int64, 0, len(accountIDs))
+	for _, id := range accountIDs {
+		if _, seen := counts[id]; id > 0 && !seen {
+			counts[id] = 0
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return counts, nil
+	}
+	rows, err := s.queryContext(ctx, `SELECT account_id, COUNT(*) FROM aliases
+		WHERE account_id=ANY(?::bigint[]) GROUP BY account_id`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var count int
+		if err := rows.Scan(&id, &count); err != nil {
+			return nil, err
+		}
+		counts[id] = count
+	}
+	return counts, rows.Err()
+}
+
+// Close the row stream before issuing any writes on the transaction's connection.
+func (s *Store) accountDeletionIDs(ctx context.Context, tx *sql.Tx, query string, accountID int64) ([]int64, error) {
+	rows, err := s.txQueryContext(ctx, tx, query, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (s *Store) DeleteAccount(ctx context.Context, id int64) (err error) {
 	unlockArchive := s.lockMailArchiveAccount(id)
 	defer unlockArchive()
 	quarantine, err := s.quarantineMailArchiveAccount(id)
 	if err != nil {
 		return err
 	}
-	result, err := s.execContext(ctx, `DELETE FROM accounts WHERE id = ?`, id)
-	if err != nil {
-		if restoreErr := quarantine.restore(); restoreErr != nil {
-			return fmt.Errorf("delete account: %w", errors.Join(err, restoreErr))
+	committed := false
+	var tx *sql.Tx
+	defer func() {
+		if committed {
+			return
 		}
-		return fmt.Errorf("delete account: %w", err)
-	}
-	if err := requireAffected(result, "account"); err != nil {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
 		if restoreErr := quarantine.restore(); restoreErr != nil {
-			return errors.Join(err, restoreErr)
+			err = errors.Join(err, restoreErr)
+		}
+	}()
+	tx, err = s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := s.lockPoolTx(ctx, tx); err != nil {
+		return err
+	}
+	var lockedID int64
+	if err := s.txQueryRowContext(ctx, tx, `SELECT id FROM accounts WHERE id = ? FOR UPDATE`, id).Scan(&lockedID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
 		}
 		return err
 	}
+	aliases, err := s.accountDeletionIDs(ctx, tx, `SELECT id FROM aliases WHERE account_id = ? ORDER BY id`, id)
+	if err != nil {
+		return err
+	}
+	for _, aliasID := range aliases {
+		if err := s.closeDeletedAliasPoolLeasesTx(ctx, tx, aliasID); err != nil {
+			return err
+		}
+	}
+	jobs, err := s.accountDeletionIDs(ctx, tx, `SELECT DISTINCT job_id FROM batch_job_items
+		WHERE account_id = ? AND status IN ('pending','retry_wait') ORDER BY job_id`, id)
+	if err != nil {
+		return err
+	}
+	for _, jobID := range jobs {
+		if err := s.txQueryRowContext(ctx, tx, `SELECT id FROM batch_jobs WHERE id = ? FOR UPDATE`, jobID).Scan(&lockedID); err != nil {
+			return err
+		}
+		if _, err := s.txExecContext(ctx, tx, `UPDATE batch_job_items SET status='cancelled', locked_until=NULL,
+			error_code='ACCOUNT_DELETED', error_message='关联账号已删除', updated_at=?
+			WHERE job_id = ? AND account_id = ? AND status IN ('pending','retry_wait')`, timestamp(s.now()), jobID, id); err != nil {
+			return err
+		}
+		if err := s.refreshBatchJob(ctx, tx, jobID); err != nil {
+			return err
+		}
+	}
+	if id >= 1 {
+		if _, err := s.txExecContext(ctx, tx, `DELETE FROM account_grants WHERE account_id = ?`, id); err != nil {
+			return err
+		}
+	}
+	result, err := s.txExecContext(ctx, tx, `DELETE FROM accounts WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete account: %w", err)
+	}
+	if err := requireAffected(result, "account"); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	committed = true
 	s.invalidateAccountCache(id)
 	quarantine.discard()
 	return nil

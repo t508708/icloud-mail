@@ -146,6 +146,7 @@ func (s *Service) Close() {
 	s.forwardFlows = make(map[int64]*forwardingFlow)
 	s.challengeMu.Unlock()
 	s.lifecycle.Unlock()
+	s.stopProxyGeoBatch()
 	for _, ch := range challenges {
 		ch.dispose()
 	}

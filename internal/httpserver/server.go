@@ -33,6 +33,8 @@ type Server struct {
 	shutdown             chan struct{}
 	shutdownOnce         sync.Once
 	store                *store.Store
+	accountBatchStore    adminAccountBatchStore
+	batchFamilyTarget    any
 	resourceGovernance   resourceGovernanceStore
 	systemDefaultProxy   systemDefaultProxyStore
 	cipher               *secure.Cipher
@@ -63,6 +65,11 @@ type Server struct {
 	autoCreate           AliasAutoCreationService
 	lockAccount          func(context.Context, int64, func() error) error
 	accountRuntimeEvict  func(context.Context, int64) error
+	batchEvictSemOnce    sync.Once
+	batchEvictSem        chan struct{}
+	batchEvictQueueMu    sync.Mutex
+	batchEvictQueue      chan batchEvictTask
+	batchEvictWorkers    int
 	defaultEgressEvict   func(context.Context)
 	seenNotify           func()
 	ready                func() bool
@@ -199,17 +206,203 @@ func (s *Server) SetAccountRuntimeEvictor(evictor func(context.Context, int64) e
 	s.accountRuntimeEvict = evictor
 }
 
+const (
+	adminBatchEvictConcurrency = 4
+	adminBatchEvictQueueSize   = 256
+)
+
+var (
+	singleAccountRemoteEvictTimeout = 35 * time.Second
+	batchAccountRemoteEvictTimeout  = 3 * time.Second
+	batchAccountTotalSyncTimeout    = 10 * time.Second
+	batchAccountAsyncEvictTimeout   = 30 * time.Second
+)
+
+func (s *Server) batchEvictSemaphore() chan struct{} {
+	s.batchEvictSemOnce.Do(func() {
+		if s.batchEvictSem == nil {
+			s.batchEvictSem = make(chan struct{}, adminBatchEvictConcurrency)
+		}
+	})
+	return s.batchEvictSem
+}
+
+func (s *Server) enqueueBatchEvictAsync(accountID int64) bool {
+	if s == nil || s.accountRuntimeEvict == nil || s.serverShuttingDown() {
+		return false
+	}
+	sem := s.batchEvictSemaphore()
+	asyncTimeout := batchAccountAsyncEvictTimeout
+	if asyncTimeout <= 0 {
+		asyncTimeout = 10 * time.Second
+	}
+	s.batchEvictQueueMu.Lock()
+	if s.batchEvictQueue == nil {
+		s.batchEvictQueue = make(chan batchEvictTask, adminBatchEvictQueueSize)
+	}
+	queue := s.batchEvictQueue
+	var enqueued bool
+	select {
+	case queue <- batchEvictTask{accountID: accountID, timeout: asyncTimeout}:
+		enqueued = true
+	default:
+		enqueued = false
+	}
+	startWorker := enqueued && s.batchEvictWorkers < cap(sem)
+	if startWorker {
+		s.batchEvictWorkers++
+	}
+	s.batchEvictQueueMu.Unlock()
+
+	if !enqueued {
+		return false
+	}
+	if startWorker {
+		evictFn := s.accountRuntimeEvict
+		logger := s.logger
+		go func() {
+			counted := true
+			defer func() {
+				if counted {
+					s.batchEvictQueueMu.Lock()
+					if s.batchEvictWorkers > 0 {
+						s.batchEvictWorkers--
+					}
+					s.batchEvictQueueMu.Unlock()
+				}
+			}()
+			for {
+				if s.serverShuttingDown() {
+					return
+				}
+				var task batchEvictTask
+				select {
+				case task = <-queue:
+				default:
+					s.batchEvictQueueMu.Lock()
+					select {
+					case task = <-queue:
+						s.batchEvictQueueMu.Unlock()
+					default:
+						if s.batchEvictWorkers > 0 {
+							s.batchEvictWorkers--
+						}
+						counted = false
+						s.batchEvictQueueMu.Unlock()
+						return
+					}
+				}
+				if s.shutdown != nil {
+					select {
+					case sem <- struct{}{}:
+					case <-s.shutdown:
+						return
+					}
+				} else {
+					sem <- struct{}{}
+				}
+				bgCtx, bgCancel := s.batchEvictBackgroundContext(task.timeout)
+				if err := evictFn(bgCtx, task.accountID); err != nil && logger != nil {
+					logger.Warn("批量删号后台补驱逐失败", "account_id", task.accountID, "error", err)
+				}
+				bgCancel()
+				<-sem
+			}
+		}()
+	}
+	return true
+}
+
+type batchEvictTask struct {
+	accountID int64
+	timeout   time.Duration
+}
+
+func (s *Server) serverShuttingDown() bool {
+	if s == nil || s.shutdown == nil {
+		return false
+	}
+	select {
+	case <-s.shutdown:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) batchEvictBackgroundContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	bgCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	if s == nil || s.shutdown == nil {
+		return bgCtx, cancel
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-s.shutdown:
+			cancel()
+		case <-done:
+		}
+	}()
+	return bgCtx, func() {
+		cancel()
+		close(done)
+	}
+}
+
 func (s *Server) evictAccountRuntime(ctx context.Context, accountID int64) error {
+	_, err := s.evictAccountRuntimeWithReceivers(ctx, accountID, nil, false)
+	return err
+}
+
+func (s *Server) evictAccountRuntimeWithReceivers(ctx context.Context, accountID int64, receiverIDs []int64, batchMode bool) (bool, error) {
+	return s.evictAccountRuntimeWithReceiversBudget(ctx, accountID, receiverIDs, batchMode, batchAccountRemoteEvictTimeout)
+}
+
+func (s *Server) evictAccountRuntimeWithReceiversBudget(ctx context.Context, accountID int64, receiverIDs []int64, batchMode bool, syncTimeout time.Duration) (bool, error) {
 	if s.mailSyncObserver != nil {
-		s.mailSyncObserver.EvictAccountConnection(accountID)
+		if evictor, ok := any(s.mailSyncObserver).(mailSyncReceiverEvictor); ok {
+			evictor.EvictAccountConnectionWithReceivers(accountID, receiverIDs)
+		} else {
+			s.mailSyncObserver.EvictAccountConnection(accountID)
+		}
 	}
 	if s.accountRuntimeEvict == nil {
-		return nil
+		return false, nil
 	}
-	// 账号已经保存，客户端断开后仍等待设备进程确认停止旧连接。
-	evictCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
-	defer cancel()
-	return s.accountRuntimeEvict(evictCtx, accountID)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !batchMode {
+		// 账号已经保存，客户端断开后仍等待设备进程确认停止旧连接。
+		evictCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleAccountRemoteEvictTimeout)
+		defer cancel()
+		if err := s.accountRuntimeEvict(evictCtx, accountID); err != nil {
+			return true, err
+		}
+		return false, nil
+	}
+
+	var evictErr error
+	if syncTimeout > 0 {
+		evictCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), syncTimeout)
+		evictErr = s.accountRuntimeEvict(evictCtx, accountID)
+		cancel()
+		if evictErr == nil {
+			return false, nil
+		}
+	}
+
+	if s.serverShuttingDown() {
+		if s.logger != nil {
+			s.logger.Warn("服务停机中，跳过批量删号后台补驱逐", "account_id", accountID, "error", evictErr)
+		}
+		return true, nil
+	}
+
+	if !s.enqueueBatchEvictAsync(accountID) && s.logger != nil {
+		s.logger.Warn("批量删号后台补驱逐队列已满，已跳过异步重试", "account_id", accountID, "error", evictErr)
+	}
+	return true, nil
 }
 
 // SetSeenNotifier wakes the durable IMAP flag worker after a legacy direct
@@ -357,6 +550,7 @@ func New(st *store.Store, cipher *secure.Cipher, cfg config.Config, logger *slog
 	st.SetEventBus(eventBus)
 	return &Server{
 		shutdown:                    make(chan struct{}),
+		batchEvictSem:               make(chan struct{}, adminBatchEvictConcurrency),
 		store:                       st,
 		cipher:                      cipher,
 		cfg:                         cfg,

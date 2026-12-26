@@ -621,6 +621,10 @@ func (a mailSyncObserverAdapter) EvictAccountConnection(accountID int64) {
 	a.manager.EvictAccountConnection(accountID)
 }
 
+func (a mailSyncObserverAdapter) EvictAccountConnectionWithReceivers(accountID int64, receiverIDs []int64) {
+	a.manager.EvictAccountConnectionWithReceivers(accountID, receiverIDs)
+}
+
 func (adapter imapLogAdapter) Printf(format string, arguments ...any) {
 	if adapter.logger != nil {
 		adapter.logger.Warn("IMAPS 协议错误", "error", fmt.Sprintf(format, arguments...))
