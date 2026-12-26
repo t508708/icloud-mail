@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	stdmail "net/mail"
 	"os"
 	"sort"
@@ -129,6 +130,7 @@ func fetchArchiveCandidateHeaders(
 	for message := command.Next(); message != nil; message = command.Next() {
 		var candidate archiveCandidate
 		var header []byte
+		gotHeader := false
 		headerTruncated := false
 		for item := message.Next(); item != nil; item = message.Next() {
 			switch item := item.(type) {
@@ -149,6 +151,17 @@ func fetchArchiveCandidateHeaders(
 				if item.Literal == nil {
 					continue
 				}
+				if !matchesHeaderFetchSection(item, section) {
+					if _, err := io.Copy(io.Discard, item.Literal); err != nil {
+						return nil, fmt.Errorf("drain unexpected body section: %w", err)
+					}
+					continue
+				}
+				if gotHeader {
+					_, _ = io.Copy(io.Discard, item.Literal)
+					return nil, fmt.Errorf("fetch candidate headers returned duplicate header section for UID %d", candidate.uid)
+				}
+				gotHeader = true
 				if item.Literal.Size() > int64(settings.maxHeaderBytes) {
 					headerTruncated = true
 				}
@@ -173,6 +186,9 @@ func fetchArchiveCandidateHeaders(
 			return nil, fmt.Errorf("fetch candidate headers returned duplicate UID %d", candidate.uid)
 		}
 		seen[candidate.uid] = struct{}{}
+		if !gotHeader {
+			return nil, fmt.Errorf("fetch candidate headers omitted header literal for UID %d", candidate.uid)
+		}
 		if headerTruncated {
 			truncatedList = append(truncatedList, pendingTruncated{
 				uid:          candidate.uid,
@@ -198,8 +214,16 @@ func fetchArchiveCandidateHeaders(
 	}
 	for _, item := range truncatedList {
 		narrowHeader, narrowErr := fetchMinimalCandidateHeader(client, item.uid, settings.maxHeaderBytes)
-		if narrowErr != nil || len(narrowHeader) == 0 {
-			return nil, fmt.Errorf("candidate header for UID %d exceeded limit (%d bytes)", item.uid, settings.maxHeaderBytes)
+		if errors.Is(narrowErr, errMinimalHeaderExceeded) {
+			slog.Warn("跳过精简头部仍超限的候选邮件", "account_id", account.ID, "uid", item.uid, "limit_bytes", max(settings.maxHeaderBytes, 256<<10))
+			continue
+		}
+		if narrowErr != nil {
+			return nil, fmt.Errorf("fetch minimal candidate header for UID %d: %w", item.uid, narrowErr)
+		}
+		if len(narrowHeader) == 0 {
+			slog.Warn("跳过精简头部为空的候选邮件", "account_id", account.ID, "uid", item.uid)
+			continue
 		}
 		candidate := archiveCandidate{
 			uid:          item.uid,
@@ -219,6 +243,8 @@ func fetchArchiveCandidateHeaders(
 	return candidates, nil
 }
 
+var errMinimalHeaderExceeded = errors.New("minimal candidate header still exceeded limit")
+
 func classifyCandidateFromHeader(
 	candidate archiveCandidate,
 	header []byte,
@@ -227,17 +253,23 @@ func classifyCandidateFromHeader(
 	settings fetchSettings,
 ) (archiveCandidate, bool, error) {
 	if len(header) == 0 {
-		return archiveCandidate{}, false, fmt.Errorf("candidate header for UID %d is empty", candidate.uid)
+		slog.Warn("跳过空头部候选邮件", "account_id", account.ID, "uid", candidate.uid)
+		return archiveCandidate{}, false, nil
 	}
 	parsedHeader, err := stdmail.ReadMessage(bytes.NewReader(header))
 	if err != nil {
-		return archiveCandidate{}, false, fmt.Errorf("parse candidate header for UID %d: %w", candidate.uid, err)
+		slog.Warn("跳过头部解析失败的候选邮件", "account_id", account.ID, "uid", candidate.uid, "reason", "malformed_header")
+		return archiveCandidate{}, false, nil
 	}
 	trustedHeader := trustedDeliveryHeader(header, parsedHeader.Header)
 	var determinate bool
 	candidate.aliasIDs, determinate = classifyArchiveRecipientAliases(trustedHeader, aliases, account, settings.allowWeakRecipientHeaders)
 	if !determinate {
-		return archiveCandidate{}, false, fmt.Errorf("indeterminate recipient headers for UID %d", candidate.uid)
+		// Never abort the entire mailbox batch on a single spam/malformed or
+		// ambiguous message; skipping prevents permanent cursor stalls while
+		// refusing to guess attribution.
+		slog.Warn("跳过收件归属不明确的候选邮件", "account_id", account.ID, "uid", candidate.uid)
+		return archiveCandidate{}, false, nil
 	}
 	if len(candidate.aliasIDs) == 0 && settings.targetAliasID > 0 &&
 		matchesDirectICloudTargetFallback(trustedHeader, aliases, account, settings.targetAliasID) {
@@ -267,7 +299,8 @@ func classifyCandidateFromHeader(
 		true,
 	)
 	if err != nil {
-		return archiveCandidate{}, false, fmt.Errorf("parse candidate metadata for UID %d: %w", candidate.uid, err)
+		slog.Warn("跳过元数据解析失败的候选邮件", "account_id", account.ID, "uid", candidate.uid, "reason", "metadata_parse_failed")
+		return archiveCandidate{}, false, nil
 	}
 	if candidate.internalDate.IsZero() {
 		candidate.internalDate = time.Now().UTC()
@@ -275,25 +308,48 @@ func classifyCandidateFromHeader(
 	return candidate, true, nil
 }
 
-// fetchMinimalCandidateHeader retries a single UID whose full recipient header
-// selection exceeded maxHeaderBytes (for example due to a massive Cc list),
-// requesting only the compact delivery/routing headers needed to classify it.
+// matchesHeaderFetchSection verifies that a FETCH BODY section response
+// actually corresponds to our requested top-level header fetch (offset 0) and
+// covers every requested header field, rejecting unrelated sections such as
+// BODY[TEXT], sub-parts, non-zero partials, or incomplete field subsets.
+func matchesHeaderFetchSection(item imapclientv2.FetchItemDataBodySection, req *imapv2.FetchItemBodySection) bool {
+	resp := item.Section
+	if resp == nil || req == nil {
+		return false
+	}
+	if item.MatchCommand(req) {
+		return true
+	}
+	if resp.Specifier != imapv2.PartSpecifierHeader || len(resp.Part) > 0 || len(resp.HeaderFieldsNot) > 0 {
+		return false
+	}
+	if resp.Partial != nil && resp.Partial.Offset != 0 {
+		return false
+	}
+	// A server returning the full BODY[HEADER] superset contains all requested fields.
+	if len(resp.HeaderFields) == 0 {
+		return true
+	}
+	present := make(map[string]struct{}, len(resp.HeaderFields))
+	for _, field := range resp.HeaderFields {
+		present[strings.ToLower(strings.TrimSpace(field))] = struct{}{}
+	}
+	for _, want := range req.HeaderFields {
+		if _, ok := present[strings.ToLower(strings.TrimSpace(want))]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// fetchMinimalCandidateHeader retries a single UID whose initial header fetch
+// exceeded maxHeaderBytes with a larger bounded header limit while keeping the
+// full recipient header set intact so HME conflict checks (including Cc and
+// Resent-* headers) cannot be bypassed.
 func fetchMinimalCandidateHeader(client *imapclientv2.Client, uid uint32, maxBytes int) ([]byte, error) {
 	narrowLimit := max(maxBytes, 256<<10)
-	fields := []string{
-		"Received",
-		icloudHMEHeaderField,
-		"Delivered-To",
-		"X-Original-To",
-		"Original-Recipient",
-		"Envelope-To",
-		"X-Forwarded-To",
-		"To",
-		"From",
-		"Subject",
-		"Date",
-		"Message-ID",
-	}
+	fields := recipientHeaderFieldsForFetch()
+	fields = append(fields, "Message-ID", "Date", "From", "Subject")
 	section := &imapv2.FetchItemBodySection{
 		Specifier:    imapv2.PartSpecifierHeader,
 		HeaderFields: uniqueHeaderFields(fields),
@@ -308,25 +364,66 @@ func fetchMinimalCandidateHeader(client *imapclientv2.Client, uid uint32, maxByt
 	})
 	defer command.Close()
 	var header []byte
+	gotUID := false
+	gotHeader := false
+	exceeded := false
 	for message := command.Next(); message != nil; message = command.Next() {
+		var respUID uint32
+		var msgHeader []byte
+		msgGotHeader := false
+		msgExceeded := false
 		for item := message.Next(); item != nil; item = message.Next() {
-			if bodyItem, ok := item.(imapclientv2.FetchItemDataBodySection); ok && bodyItem.Literal != nil {
-				raw, err := io.ReadAll(io.LimitReader(bodyItem.Literal, int64(narrowLimit)+1))
+			switch item := item.(type) {
+			case imapclientv2.FetchItemDataUID:
+				respUID = uint32(item.UID)
+			case imapclientv2.FetchItemDataBodySection:
+				if item.Literal == nil {
+					continue
+				}
+				if !matchesHeaderFetchSection(item, section) {
+					if _, err := io.Copy(io.Discard, item.Literal); err != nil {
+						return nil, fmt.Errorf("drain unexpected minimal body section: %w", err)
+					}
+					continue
+				}
+				if msgGotHeader {
+					_, _ = io.Copy(io.Discard, item.Literal)
+					return nil, fmt.Errorf("minimal candidate header returned duplicate header section for UID %d", uid)
+				}
+				msgGotHeader = true
+				raw, err := io.ReadAll(io.LimitReader(item.Literal, int64(narrowLimit)+1))
 				if err != nil {
 					return nil, err
 				}
-				if _, err := io.Copy(io.Discard, bodyItem.Literal); err != nil {
+				if _, err := io.Copy(io.Discard, item.Literal); err != nil {
 					return nil, err
 				}
 				if len(raw) > narrowLimit {
-					return nil, errors.New("minimal candidate header still exceeded limit")
+					msgExceeded = true
+					continue
 				}
-				header = raw
+				msgHeader = raw
 			}
 		}
+		if respUID != uid {
+			return nil, fmt.Errorf("minimal candidate header returned unexpected UID %d (want %d)", respUID, uid)
+		}
+		if gotUID {
+			return nil, fmt.Errorf("minimal candidate header returned duplicate UID %d", uid)
+		}
+		gotUID = true
+		gotHeader = msgGotHeader
+		exceeded = msgExceeded
+		header = msgHeader
 	}
 	if err := command.Close(); err != nil {
 		return nil, err
+	}
+	if !gotUID || !gotHeader {
+		return nil, fmt.Errorf("minimal candidate header response omitted header literal for UID %d", uid)
+	}
+	if exceeded {
+		return nil, errMinimalHeaderExceeded
 	}
 	return header, nil
 }

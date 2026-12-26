@@ -3,10 +3,12 @@ package mail
 import (
 	"bytes"
 	stdmail "net/mail"
+	"net/netip"
 	"net/textproto"
 	"slices"
 	"sort"
 	"strings"
+	"unicode"
 
 	"icloud-api/internal/domain"
 )
@@ -149,16 +151,26 @@ func parseOrderedHeaderFields(raw []byte) []orderedHeaderField {
 	return fields
 }
 
-func isDeliveryRoutingHeader(name string) bool {
-	if strings.EqualFold(name, icloudHMEHeaderField) {
-		return true
-	}
+func isStrongDeliveryHeader(name string) bool {
 	for _, field := range strongRecipientHeaderFields {
 		if strings.EqualFold(name, field) {
 			return true
 		}
 	}
 	return false
+}
+
+func isWeakRecipientHeader(name string) bool {
+	for _, field := range weakRecipientHeaderFields {
+		if strings.EqualFold(name, field) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDeliveryRoutingHeader(name string) bool {
+	return strings.EqualFold(name, icloudHMEHeaderField) || isStrongDeliveryHeader(name)
 }
 
 func isOriginContentHeader(name string) bool {
@@ -170,46 +182,307 @@ func isOriginContentHeader(name string) bool {
 	}
 }
 
-func isTrustedRelayReceived(value string) bool {
-	lower := strings.ToLower(value)
-	fromIdx := strings.Index(lower, "from ")
-	if fromIdx < 0 {
-		// Internal LDA hops such as "by mx.local with LMTP" have no external from clause.
-		return true
+func isAppleRelayHost(host string) bool {
+	host = strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]().,;:\"<>"))
+	if host == "" {
+		return false
 	}
-	rest := strings.TrimSpace(lower[fromIdx+5:])
-	if byIdx := strings.Index(rest, " by "); byIdx >= 0 {
-		rest = rest[:byIdx]
-	}
-	fields := strings.Fields(rest)
-	if len(fields) == 0 {
-		return true
-	}
-	host := strings.Trim(fields[0], "[]().,;:")
-	if host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" || !strings.Contains(host, ".") {
-		return true
-	}
-	for _, suffix := range []string{".icloud.com", ".icloud.com.cn", ".me.com", ".apple.com"} {
+	for _, suffix := range []string{".icloud.com", ".icloud.com.cn", ".me.com", ".mac.com", ".apple.com"} {
 		if host == strings.TrimPrefix(suffix, ".") || strings.HasSuffix(host, suffix) {
 			return true
 		}
+	}
+	// Apple internal MTA / mailgateway pod names (e.g. p00-icloudmta-smtpin-...,
+	// p204-mailgateway-smtp-...) strictly match ^p[0-9]+-(icloudmta|mailgateway)-.+
+	// without dots.
+	return isAppleInternalPodHost(host)
+}
+
+func isAppleInternalPodHost(host string) bool {
+	if len(host) < 13 || host[0] != 'p' || strings.Contains(host, ".") {
+		return false
+	}
+	i := 1
+	for i < len(host) && host[i] >= '0' && host[i] <= '9' {
+		i++
+	}
+	if i == 1 || i >= len(host) || host[i] != '-' {
+		return false
+	}
+	rest := host[i+1:]
+	var suffix string
+	switch {
+	case strings.HasPrefix(rest, "icloudmta-"):
+		suffix = rest[len("icloudmta-"):]
+	case strings.HasPrefix(rest, "mailgateway-"):
+		suffix = rest[len("mailgateway-"):]
+	default:
+		return false
+	}
+	if suffix == "" {
+		return false
+	}
+	for j := 0; j < len(suffix); j++ {
+		c := suffix[j]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+type parsedReceivedClauses struct {
+	hasFrom      bool
+	fromHost     string
+	fromComments []string
+	byHost       string
+	malformed    bool
+}
+
+func isASCIIHeaderSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// parseReceivedClauses parses top-level RFC 5321 Received clauses (from/by)
+// while respecting arbitrary ASCII whitespace (spaces/tabs) and nested (...)
+// comments so keywords inside comments cannot truncate or spoof hosts.
+func parseReceivedClauses(value string) parsedReceivedClauses {
+	var out parsedReceivedClauses
+	s := strings.TrimSpace(value)
+	if s == "" {
+		return out
+	}
+
+	section := ""
+	i := 0
+	for i < len(s) {
+		for i < len(s) && isASCIIHeaderSpace(s[i]) {
+			i++
+		}
+		if i >= len(s) || s[i] == ';' {
+			break
+		}
+		if s[i] == '(' {
+			depth := 0
+			start := i + 1
+			for i < len(s) {
+				if s[i] == '\\' && i+1 < len(s) {
+					i += 2
+					continue
+				}
+				if s[i] == '(' {
+					depth++
+				} else if s[i] == ')' {
+					depth--
+					if depth == 0 {
+						comment := strings.TrimSpace(s[start:i])
+						if section == "from" && comment != "" {
+							out.fromComments = append(out.fromComments, comment)
+						}
+						i++
+						break
+					}
+				}
+				i++
+			}
+			if depth != 0 {
+				out.malformed = true
+				return out
+			}
+			continue
+		}
+		start := i
+		for i < len(s) && !isASCIIHeaderSpace(s[i]) && s[i] != '(' && s[i] != ')' && s[i] != ';' {
+			i++
+		}
+		if i == start {
+			// Stray unmatched ')' at top level.
+			out.malformed = true
+			return out
+		}
+		tok := s[start:i]
+		lowerTok := strings.ToLower(tok)
+		switch lowerTok {
+		case "from":
+			if !out.hasFrom && section == "" {
+				out.hasFrom = true
+				section = "from"
+				continue
+			}
+		case "by":
+			if out.byHost == "" {
+				section = "by"
+				continue
+			}
+		case "via", "with", "id", "for":
+			section = lowerTok
+			continue
+		}
+		cleaned := strings.ToLower(strings.Trim(tok, "[]().,;:\"<>"))
+		if section == "from" && out.fromHost == "" {
+			out.fromHost = cleaned
+		} else if section == "by" && out.byHost == "" {
+			out.byHost = cleaned
+		}
+	}
+	return out
+}
+
+func parseReceivedIP(token string) (netip.Addr, bool) {
+	cleaned := strings.ToLower(strings.Trim(strings.TrimSpace(token), "[]().,;:\"<>"))
+	if strings.HasPrefix(cleaned, "ipv6:") {
+		cleaned = strings.TrimPrefix(cleaned, "ipv6:")
+	}
+	if idx := strings.IndexByte(cleaned, '%'); idx > 0 {
+		cleaned = cleaned[:idx]
+	}
+	addr, err := netip.ParseAddr(cleaned)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr, true
+}
+
+func isApplePublicIP(addr netip.Addr) bool {
+	if addr.Is4() {
+		// Apple owns the entire 17.0.0.0/8 allocation.
+		return addr.As4()[0] == 17
+	}
+	return false
+}
+
+// fromCommentsValidatePeer inspects MTA-recorded parenthesized peer metadata
+// (reverse DNS and IP literals) in a Received "from" clause. It defeats EHLO
+// spoofing such as "from mail.icloud.com (attacker.evil [203.0.113.5])" or
+// "from localhost ([203.0.113.5])".
+func fromCommentsValidatePeer(comments []string, allowApplePeer bool) (hasUntrusted, hasAppleRDNS bool) {
+	var sawNonLoopbackIP bool
+	var sawNonApplePublicIP bool
+	for _, comment := range comments {
+		fields := strings.FieldsFunc(comment, func(r rune) bool {
+			return unicode.IsSpace(r) || r == '(' || r == ')' || r == ',' || r == ';'
+		})
+		for _, raw := range fields {
+			tok := strings.ToLower(strings.Trim(raw, "[]\"'<>"))
+			if tok == "" {
+				continue
+			}
+			// Ignore key=value annotations like helo=... or ehlo=... when checking
+			// reverse DNS, except inspect IP values if present (e.g. client-ip=...).
+			if k, v, hasEq := strings.Cut(tok, "="); hasEq {
+				if addr, ok := parseReceivedIP(v); ok && !addr.IsLoopback() {
+					sawNonLoopbackIP = true
+					if !isApplePublicIP(addr) {
+						sawNonApplePublicIP = true
+					}
+				}
+				if k == "unknown" || v == "unknown" {
+					hasUntrusted = true
+				}
+				continue
+			}
+			if tok == "unknown" {
+				hasUntrusted = true
+				continue
+			}
+			if addr, ok := parseReceivedIP(tok); ok {
+				if !addr.IsLoopback() {
+					sawNonLoopbackIP = true
+					if !isApplePublicIP(addr) {
+						sawNonApplePublicIP = true
+					}
+				}
+				continue
+			}
+			if tok == "localhost" {
+				continue
+			}
+			if strings.Contains(tok, ".") {
+				if allowApplePeer && isAppleRelayHost(tok) {
+					hasAppleRDNS = true
+				} else {
+					hasUntrusted = true
+				}
+			}
+		}
+	}
+	if sawNonLoopbackIP {
+		if !allowApplePeer {
+			hasUntrusted = true
+		} else if sawNonApplePublicIP && !hasAppleRDNS {
+			hasUntrusted = true
+		} else if !hasAppleRDNS && !sawNonApplePublicIP {
+			// Apple 17.0.0.0/8 peer IP is acceptable even if reverse DNS was omitted.
+		}
+	}
+	return hasUntrusted, hasAppleRDNS
+}
+
+func isAppleRelayReceived(value string) bool {
+	p := parseReceivedClauses(value)
+	if p.malformed {
+		return false
+	}
+	if isAppleRelayHost(p.byHost) {
+		return true
+	}
+	if p.hasFrom && isAppleRelayHost(p.fromHost) {
+		untrusted, _ := fromCommentsValidatePeer(p.fromComments, true)
+		return !untrusted
+	}
+	return false
+}
+
+func isTrustedRelayReceived(value string) bool {
+	p := parseReceivedClauses(value)
+	if p.malformed {
+		return false
+	}
+	if !p.hasFrom {
+		// Internal LDA hops such as "by mx.local with LMTP" have no external from clause.
+		return true
+	}
+	if p.fromHost == "" {
+		return false
+	}
+	if addr, ok := parseReceivedIP(p.fromHost); ok {
+		if !addr.IsLoopback() {
+			return false
+		}
+		untrusted, _ := fromCommentsValidatePeer(p.fromComments, false)
+		return !untrusted
+	}
+	if p.fromHost == "localhost" {
+		untrusted, _ := fromCommentsValidatePeer(p.fromComments, false)
+		return !untrusted
+	}
+	if isAppleRelayHost(p.fromHost) {
+		untrusted, _ := fromCommentsValidatePeer(p.fromComments, true)
+		return !untrusted
 	}
 	return false
 }
 
 // trustedDeliveryHeader strips sender-forged delivery headers (Delivered-To,
 // X-Original-To, X-ICLOUD-HME, etc.) that appear below an untrusted external
-// Received boundary or after sender-authored message headers.
+// Received boundary or after sender-authored message headers, while preserving
+// genuine Apple mailgateway trailing X-ICLOUD-HME headers backed by top-level
+// trusted Apple Received evidence.
 func trustedDeliveryHeader(rawHeader []byte, parsed stdmail.Header) stdmail.Header {
 	entries := parseOrderedHeaderFields(rawHeader)
 	if len(entries) == 0 {
 		return parsed
 	}
 	hasReceived := false
-	for _, e := range entries {
+	lastNonTrailingIdx := -1
+	for i, e := range entries {
 		if strings.EqualFold(e.name, "Received") {
 			hasReceived = true
-			break
+			lastNonTrailingIdx = i
+			continue
+		}
+		if isOriginContentHeader(e.name) || isStrongDeliveryHeader(e.name) || isWeakRecipientHeader(e.name) {
+			lastNonTrailingIdx = i
 		}
 	}
 	filtered := make(stdmail.Header, len(parsed))
@@ -222,8 +495,12 @@ func trustedDeliveryHeader(rawHeader []byte, parsed stdmail.Header) stdmail.Head
 	crossedUntrusted := false
 	seenOriginHeader := false
 	seenTopDelivery := false
-	for _, e := range entries {
+	hasTopAppleRelay := false
+	for i, e := range entries {
 		if strings.EqualFold(e.name, "Received") {
+			if !seenOriginHeader && !crossedUntrusted && isAppleRelayReceived(e.value) {
+				hasTopAppleRelay = true
+			}
 			if !isTrustedRelayReceived(e.value) {
 				crossedUntrusted = true
 			}
@@ -239,17 +516,34 @@ func trustedDeliveryHeader(rawHeader []byte, parsed stdmail.Header) stdmail.Head
 		if !isDeliveryRoutingHeader(e.name) {
 			continue
 		}
-		if hasReceived {
-			if crossedUntrusted {
+		if strings.EqualFold(e.name, icloudHMEHeaderField) {
+			// Apple's mailgateway appends X-ICLOUD-HME at the very end of the
+			// message header block (after Received, From, Date, Subject, and To).
+			// Accept it either in the trusted top section or in the trailing
+			// append position backed by top-level trusted Apple Received
+			// evidence, while continuing to strip sender-forged headers injected
+			// below external Received hops or without trusted Apple provenance.
+			isTrailing := i > lastNonTrailingIdx
+			if hasReceived {
+				if crossedUntrusted && !(isTrailing && hasTopAppleRelay) {
+					continue
+				}
+			} else if seenOriginHeader && seenTopDelivery {
 				continue
 			}
-		} else if seenOriginHeader && seenTopDelivery {
-			// Without Received headers, preserve legacy minimal fixtures while
-			// still dropping forged delivery headers appended below From/Subject
-			// when a top-of-message delivery header already exists.
-			continue
+		} else {
+			if hasReceived {
+				if crossedUntrusted {
+					continue
+				}
+			} else if seenOriginHeader && seenTopDelivery {
+				// Without Received headers, preserve legacy minimal fixtures while
+				// still dropping forged delivery headers appended below From/Subject
+				// when a top-of-message delivery header already exists.
+				continue
+			}
+			seenTopDelivery = true
 		}
-		seenTopDelivery = true
 		canon := textproto.CanonicalMIMEHeaderKey(e.name)
 		filtered[canon] = append(filtered[canon], e.value)
 	}
