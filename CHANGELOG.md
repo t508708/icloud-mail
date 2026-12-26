@@ -2,6 +2,19 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.11 - 2026-12-26
+
+- **运行期 PostgreSQL 零空转重构、HOT 写放大根治与全控制台 SLA 全面提速**：
+  - **消除高频读写、全表/索引扫表与写放大**：清理 5 个伤 HOT/冗余索引（覆盖 `account_runtime_leases`、`apple_family_snapshots`、`account_jobs`、`pool_members` 等核心热表），启动自检 `pg_stat_user_tables` 统计缺失并按需执行 `ANALYZE`；落地 `account_runtime_leases` 增量续租、`apple_family_snapshots` 内容无变更跳过覆写、`pool_members` 零扫表精准查询与停用账号非心跳僵尸任务自动清理（`cancelled`）；生产实测稳态下 `account_runtime_leases` HOT 更新率从 `0.35%` 提升至 `100.00%`、`apple_aps_devices` HOT 率达 `100.00%`、`pool_members` 与 `apple_family_snapshots` 稳态零扫表/零无效写。
+  - **后台调度全面事件驱动化与 IMAP 503 根治**：将自动建号（`autocreate`）、Webhook 投递、邮箱池维护与后台设备作业从高频盲轮询重构为事件驱动唤醒与精准到期调度；实现 IMAP 同步连接分流抢占与人工操作通道优先解阻，消除业务高峰收信 503 与长轮询积压。
+  - **管理台慢查询与 SLA 下推优化**：将运维概览、仪表盘聚合、审计日志、账号健康列表及 SLA 百分位统计下推至 PostgreSQL 并补齐复合索引；前端落地按接口类型分层超时、SWR 请求去重、保活状态精准刷新与详情页零卡顿体验。
+- **Apple 原生协议、Sidecar 原子发布与收件链路全栈复检修复**：
+  - **APS 证书强续期闭环与 Sidecar 原子隔离**：在 `apple_aps_devices` 引入 `rotation_reregister_pending` 持久化标记并与 `withDeviceOpPermit` / `RemoveAccountDevice` / `ClearAppleAPSRegistration` 原子协同，彻底消除证书轮换重注册竞态、移除当前设备后误重注册、旧保活报错覆写以及 `last_error_message` 清理边界缺陷；在 `sidecar/apple-device/server.py` 为 `force_renew` 与 `restore_snapshot` 的 `os.rename` 补齐目录 `fsync` 失败即时隔离机制（`_quarantine_profile`），确保半落盘设备配置绝不被消费。
+  - **Store 204/2FA、GSA 凭据错误与 Delegate 原生协议加固**：修复 Store 204 重签与本机 2FA 协议、首次 `DiscoverPhones` 返回 201 `AutoSent` 且空 `Continuation` 遗漏冷却、以及 `!hasLiveGSA` 重建遇 `noTrustedDevices=true` 时残留旧 SMS 挑战与摘要不同步缺陷；修复 GSA 密码/凭据错误被误包装问题并在前后端精准透传真实错误；强化 `DELEGATE_MOBILEME_STATUS_1` / 未激活 / 分区不匹配诊断提示，完善原生条款自动同意与跨区自愈能力，并增加 Apple 上游协议漂移防护。
+  - **收件尾置 `X-ICLOUD-HME` 头保真与 18 项误拦截清零**：修复 IMAP 抓取截断导致 Apple 尾置 `X-ICLOUD-HME` 路由头丢失进而无法归属隐藏邮箱的问题；全面清理此前 87 条批量安全加固引入的 18 项真实业务误拦截（涵盖直连 IMAP 代理回退、受控 DNS/TUN Fake-IP 策略、共享接收器独立排空游标 `forward_drain_sync_states`、Public IMAP 跨消息流式扫描预算、自动登录接码提取与 Let's Encrypt / Kubernetes 合法符号链接权限校验），保留全部安全底线并补齐双面回归测试。
+- **主号与子号批量新增 / 批量删除全栈落地**：
+  - 新增主号与子号批量创建及批量删除管理端接口与前端树状表格中英双语交互（支持文本批量导入、角色/代理配置、部分失败明细回显与逐项结果追踪），内置 RBAC 权限校验、代理地理探测复用与防封节流护栏，同步更新 [docs/openapi.yaml](docs/openapi.yaml) 与内置 `/docs/` 文档。
+
 ## v0.3.0-rc.10 - 2026-12-25
 
 - **全仓顶级工程打磨（深水区边界漏洞清零、全链路 10x~100x 性能重构、Native-First 原生设备化与全仓大瘦身，非测试代码净减约 8,300+ 行）**：

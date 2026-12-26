@@ -24,20 +24,20 @@ type storeGSA interface {
 }
 
 type storeVerification struct {
-	client             storeGSA
-	state              *applenative.GSALogin
-	transport          *http.Transport
-	phones             []applenative.TrustedPhone
-	trustedDeviceCount int
-	trustedDeviceNames []string
-	noTrustedDevices   bool
-	localCodeEligible  bool
+	client               storeGSA
+	state                *applenative.GSALogin
+	transport            *http.Transport
+	phones               []applenative.TrustedPhone
+	trustedDeviceCount   int
+	trustedDeviceNames   []string
+	noTrustedDevices     bool
+	localCodeEligible    bool
 	method               string
 	phoneID              int
 	autoSentPendingPhone bool
 	requestAfter         time.Time
-	deviceReady        bool
-	deviceIdentity     domain.NativeDeviceSecrets
+	deviceReady          bool
+	deviceIdentity       domain.NativeDeviceSecrets
 }
 
 func (v *storeVerification) dispose() {

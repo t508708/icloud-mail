@@ -198,7 +198,7 @@ const (
 )
 
 type proxyGeoBatchItem struct {
-	id int64
+	id  int64
 	gen uint64
 }
 
@@ -299,13 +299,13 @@ func (s *Service) runProxyGeoBatch(ctx context.Context, q *proxyGeoBatchQueue) {
 
 func (s *Service) probeProxyGeoGroups(ctx context.Context, items []proxyGeoBatchItem) {
 	type member struct {
-		account domain.Account
-		gen uint64
+		account  domain.Account
+		gen      uint64
 		revision string
 	}
 	type route struct{ endpoint, upstream string }
 	type group struct {
-		proxy netproxy.Config
+		proxy   netproxy.Config
 		members []member
 	}
 	groups := make(map[route]*group)

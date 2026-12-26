@@ -214,11 +214,11 @@ func TestW2CLoginRepairURLQueryFlexAndSecurity(t *testing.T) {
 
 func TestW2CErrorServiceCodesClassification(t *testing.T) {
 	cases := []struct {
-		code            string
-		wantCategory    ServiceCodeCategory
-		wantLocked      bool
-		wantConflict    bool
-		wantNonRetry    bool
+		code         string
+		wantCategory ServiceCodeCategory
+		wantLocked   bool
+		wantConflict bool
+		wantNonRetry bool
 	}{
 		{"-20208", ServiceCodeAccountLocked, true, false, true},
 		{"-20209", ServiceCodeAccountLocked, true, false, true},

@@ -40,20 +40,20 @@ import (
 
 type batch2RuntimeTestRepo struct {
 	*stubRuntimeGovRepo
-	nativeDevice      domain.NativeDevice
-	nativeDeviceErr   error
-	dueIDs            []int64
-	claimCalls        atomic.Int32
-	claimJob          store.AccountJob
-	claimErr          error
-	seedBatchCalled   bool
-	seededJobs        []store.AccountJob
-	getAccountFn      func(int64) (domain.Account, error)
-	leaseByAccount    map[int64]store.AccountRuntimeLease
-	saveSessionErr    error
-	saveSessionCalls  atomic.Int32
-	savedSessionRows  []domain.NativeSession
-	savedSessionMu    sync.Mutex
+	nativeDevice        domain.NativeDevice
+	nativeDeviceErr     error
+	dueIDs              []int64
+	claimCalls          atomic.Int32
+	claimJob            store.AccountJob
+	claimErr            error
+	seedBatchCalled     bool
+	seededJobs          []store.AccountJob
+	getAccountFn        func(int64) (domain.Account, error)
+	leaseByAccount      map[int64]store.AccountRuntimeLease
+	saveSessionErr      error
+	saveSessionCalls    atomic.Int32
+	savedSessionRows    []domain.NativeSession
+	savedSessionMu      sync.Mutex
 	apsCertCommitHook   func()
 	recoveryMarks       atomic.Int32
 	candidateGenNo      int

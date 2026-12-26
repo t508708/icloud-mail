@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { autoLoginPayload } from "./autoLogin.js";
 import { useAuth } from "../stores/auth.js";
@@ -62,8 +63,10 @@ function createMemoryStorage() {
   };
 }
 
+const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+
 function readWebFile(relPath) {
-  return fs.readFileSync(path.resolve(process.cwd(), relPath), "utf8");
+  return fs.readFileSync(path.resolve(WEB_ROOT, relPath), "utf8");
 }
 
 test("#74-1 autoLoginPayload always emits explicit code_source when switching back to external_url", () => {

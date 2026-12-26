@@ -8,15 +8,15 @@ import (
 )
 
 type AppleAPSDevice struct {
-	AccountID        int64
-	Enabled          bool
-	CertSubject      string
-	CertNotAfter     time.Time
-	Fingerprint      string
-	Ciphertext       string
-	State            string
-	LastConnectedAt  *time.Time
-	LastError        string
+	AccountID                 int64
+	Enabled                   bool
+	CertSubject               string
+	CertNotAfter              time.Time
+	Fingerprint               string
+	Ciphertext                string
+	State                     string
+	LastConnectedAt           *time.Time
+	LastError                 string
 	DeviceName                string
 	DeviceRegistered          bool
 	LastRegisteredAt          *time.Time

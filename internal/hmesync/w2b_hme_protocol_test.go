@@ -355,7 +355,9 @@ func TestW2BStage2WebFallbackWithoutAccountOrThirdPartyEmail(t *testing.T) {
 			requestedChannel: "auto",
 			ops: autoCreateRepoOps{
 				countEnabled: func(context.Context, int64) (int, error) { return 0, nil },
-				getPending:   func(context.Context, int64) (domain.PendingAliasAPIKey, error) { return domain.PendingAliasAPIKey{}, store.ErrNotFound },
+				getPending: func(context.Context, int64) (domain.PendingAliasAPIKey, error) {
+					return domain.PendingAliasAPIKey{}, store.ErrNotFound
+				},
 			},
 		}
 		if err := run.loadAndValidateSession(ctx); err != nil {
@@ -382,7 +384,9 @@ func TestW2BStage2WebFallbackWithoutAccountOrThirdPartyEmail(t *testing.T) {
 			requestedChannel: "auto",
 			ops: autoCreateRepoOps{
 				countEnabled: func(context.Context, int64) (int, error) { return 0, nil },
-				getPending:   func(context.Context, int64) (domain.PendingAliasAPIKey, error) { return domain.PendingAliasAPIKey{}, store.ErrNotFound },
+				getPending: func(context.Context, int64) (domain.PendingAliasAPIKey, error) {
+					return domain.PendingAliasAPIKey{}, store.ErrNotFound
+				},
 			},
 		}
 		if err := run.loadAndValidateSession(ctx); err != nil {

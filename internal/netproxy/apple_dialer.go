@@ -180,12 +180,12 @@ func DialAppleUTLS(ctx context.Context, rawConn net.Conn, serverName string, nex
 
 	sessionCache, ticketsDisabled := resolveAppleUTLSSessionCache(ctx, baseTLS)
 	cfg := &utls.Config{
-		ServerName:                       resolvedSNI,
-		MinVersion:                       tls.VersionTLS12,
-		InsecureSkipVerify:               false,
-		SessionTicketsDisabled:           ticketsDisabled,
-		ClientSessionCache:               sessionCache,
-		OmitEmptyPsk:                     true,
+		ServerName:                         resolvedSNI,
+		MinVersion:                         tls.VersionTLS12,
+		InsecureSkipVerify:                 false,
+		SessionTicketsDisabled:             ticketsDisabled,
+		ClientSessionCache:                 sessionCache,
+		OmitEmptyPsk:                       true,
 		PreferSkipResumptionOnNilExtension: true,
 	}
 	if len(nextProtos) > 0 {

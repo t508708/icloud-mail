@@ -1,6 +1,6 @@
 # 安装与交付
 
-官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.10**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
+官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.11**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
 ## 1. 标准镜像安装（GHCR / 私有镜像仓库）
 
@@ -82,8 +82,8 @@ docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-unzip icloud-mail-v0.3.0-rc.10-linux-amd64.zip
-cd icloud-mail-v0.3.0-rc.10
+unzip icloud-mail-v0.3.0-rc.11-linux-amd64.zip
+cd icloud-mail-v0.3.0-rc.11
 cp -n .env.example .env
 chmod 600 .env
 docker load -i images/linux-amd64.tar.gz
@@ -91,6 +91,12 @@ docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull n
 ```
 
 ## 发布记录
+
+### v0.3.0-rc.11（2026-12-26 · 预发布候选版）
+
+- **运行期零空转 PostgreSQL 治理、HOT 写放大根治与全控制台 SLA 提速**：清理 5 个伤 HOT/冗余索引并落地启动热表统计自检与按需 `ANALYZE`，生产实测 `account_runtime_leases` HOT 更新率由 `0.35%` 跃升至 `100.00%`、`apple_aps_devices` HOT 率 `100.00%`、`pool_members` 与 `apple_family_snapshots` 稳态零扫表/零无效覆盖写；全面重构 `autocreate` / `webhook` / 邮箱池维护 / 后台任务循环为事件驱动零空转调度并自动清理停用账号僵尸非心跳任务；将管理台聚合统计与 SLA 计算下推 PostgreSQL，消除仪表盘、审计日志与账号列表热路径卡顿，并强化前端超时分层、SWR 去重与详情页交互体验。
+- **Apple 原生协议、Sidecar 原子发布与收件/认证全栈修复**：新增 `apple_aps_devices.rotation_reregister_pending` 持久化状态与设备操作许可原子协同，根治 APS 证书强续期竞态、解绑后误重注册与保活报错覆写；强化 Sidecar `force_renew` / `restore_snapshot` 目录 `fsync` 故障自动隔离机制；修复 Store 204/2FA 重签、首次 `DiscoverPhones` 201 空 `Continuation` 冷却与 `!hasLiveGSA` 且无受信设备时残留旧 SMS 挑战问题；修复 GSA 密码/凭据错误真实透传、原生 Delegate `MOBILEME_STATUS_1` / 未激活 / 分区错诊断与自动同意条款及分区自愈；修复 Apple 尾置 `X-ICLOUD-HME` 头丢失、IMAP 503 抢占分流与人工通道优先解阻，并根治此前批量加固引入的 18 项真实业务误拦截故障。
+- **主号与子号批量新增/批量删除闭环**：新增管理端与前端中英双语主号/子号批量创建与批量删除能力，集成 RBAC 权限门禁、受控并发、代理地理探测复用与防封护栏，同步更新 [docs/openapi.yaml](docs/openapi.yaml)。
 
 ### v0.3.0-rc.10（2026-12-25 · 预发布候选版）
 
