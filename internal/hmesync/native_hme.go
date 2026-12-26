@@ -139,6 +139,23 @@ func (s *Service) allowNativeWebFallback(ctx context.Context, id int64) bool {
 	return !s.hasAuthenticatedNativeSession(ctx, id)
 }
 
+// Forwarding requires premiumMailSettingsURL even with a valid device login.
+// Only a definite capability failure permits switching a native write to Web.
+func (s *Service) forwardingWebFallback(ctx context.Context, id int64, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if nativeHMECapabilityMissing(err) {
+		s.rememberMissingNativeHME(ctx, id)
+		return true
+	}
+	return s.rememberNativeHMEUnavailable(ctx, id, err)
+}
+
+func nativeHMECapabilityMissing(err error) bool {
+	return (errors.Is(err, apple.ErrHMEUnavailable) || errors.Is(err, ErrHMEUnavailable)) && nativeUnavailableOnly(err)
+}
+
 func (s *Service) nativeHMEForOperation(ctx context.Context, id int64) (bool, error) {
 	ready, err := s.HasNativeHME(ctx, id)
 	if nativeHMEAuthFailure(err) && s.allowNativeWebFallback(ctx, id) && s.legacyHMERecoverable(ctx, id) {
@@ -261,14 +278,18 @@ func (s *Service) rememberNativeHMEUnavailable(ctx context.Context, id int64, er
 		}
 		return true
 	}
-	if (!errors.Is(err, apple.ErrHMEUnavailable) && !errors.Is(err, applenative.ErrNativeHMEUnavailable)) || !nativeUnavailableOnly(err) {
+	if !nativeHMECapabilityMissing(err) {
 		return false
 	}
+	s.rememberMissingNativeHME(ctx, id)
+	return true
+}
+
+func (s *Service) rememberMissingNativeHME(ctx context.Context, id int64) {
 	version, versionErr := s.nativeHMEVersion(ctx, id)
 	if versionErr == nil {
 		s.cacheNativeHMEUnavailable(id, nativeHMEPause{version: version, until: s.nativeHMECacheNow().Add(5 * time.Minute)})
 	}
-	return true
 }
 
 // Local reads only: directory callers may hold the Apple operation lock.
@@ -340,7 +361,7 @@ func nativeUnavailableOnly(err error) bool {
 	if err == nil {
 		return true
 	}
-	if err == apple.ErrHMEUnavailable || err == applenative.ErrNativeHMEUnavailable {
+	if err == apple.ErrHMEUnavailable || err == ErrHMEUnavailable {
 		return true
 	}
 	if coded, ok := err.(*codedError); ok {

@@ -13,8 +13,14 @@ var (
 	keepAliveBackgroundRecoveryTimeout = 2 * time.Minute
 )
 
-// Only the caller that registered the flight may run and finish it.
+// Both Web channels sign in through IDMSA. Keep the target channel on the
+// attempt, but reserve the entire account until that attempt finishes.
+func loginFlightKey(key keepAliveRecoveryKey) keepAliveRecoveryKey {
+	return keepAliveRecoveryKey{accountID: key.accountID}
+}
+
 func (s *Service) automaticLoginFlight(key keepAliveRecoveryKey, start bool) (done chan struct{}, owner bool) {
+	key = loginFlightKey(key)
 	s.keepAliveRecoveryMu.Lock()
 	defer s.keepAliveRecoveryMu.Unlock()
 	if existing := s.keepAliveRecoveries[key]; existing != nil || !start {
@@ -29,6 +35,7 @@ func (s *Service) automaticLoginFlight(key keepAliveRecoveryKey, start bool) (do
 }
 
 func (s *Service) finishAutomaticLoginFlight(key keepAliveRecoveryKey, done chan struct{}) {
+	key = loginFlightKey(key)
 	s.keepAliveRecoveryMu.Lock()
 	defer s.keepAliveRecoveryMu.Unlock()
 	if s.keepAliveRecoveries[key] == done {
@@ -39,6 +46,7 @@ func (s *Service) finishAutomaticLoginFlight(key keepAliveRecoveryKey, done chan
 }
 
 func (s *Service) markLoginFlightStarted(key keepAliveRecoveryKey, done chan struct{}) bool {
+	key = loginFlightKey(key)
 	s.keepAliveRecoveryMu.Lock()
 	defer s.keepAliveRecoveryMu.Unlock()
 	if s.keepAliveRecoveries[key] != done {
@@ -60,7 +68,7 @@ func (s *Service) manualKeepAliveRecovery(ctx context.Context, id int64, channel
 	if err != nil || !config.Enabled {
 		return wrapError(CodeLoginRequired, ErrLoginRequired, err)
 	}
-	key := keepAliveRecoveryKey{accountID: id, channel: channel}
+	key := keepAliveRecoveryKey{accountID: id}
 	s.keepAliveRecoveryMu.Lock()
 	if done := s.keepAliveRecoveries[key]; s.keepAliveRecoveryStarted[done] {
 		s.keepAliveRecoveryMu.Unlock()

@@ -401,6 +401,23 @@ func (c *Client) accountCallPolicy(ctx context.Context, s *AccountSession, metho
 
 func accountResponseError(r responseData, kind error) *Error {
 	e := r.operationError("account API", kind, nil)
+	// A cookie diagnostic must never mask a second sign-in rejection.
+	if r.status == http.StatusBadRequest && accountCookieRejected(e) {
+		var body accountCreationErrorEnvelope
+		if json.Unmarshal(r.body, &body) != nil || body.IneligibilityReason != "" {
+			e.ServiceCode = ""
+		} else {
+			for _, raw := range body.codes() {
+				if code := serviceCodeValue(raw); code != "" && code != "0" && code != e.ServiceCode {
+					e.ServiceCode = safeAccountServiceCode(code)
+					if accountCookieRejected(e) {
+						e.ServiceCode = ""
+					}
+					break
+				}
+			}
+		}
+	}
 	var envelope struct {
 		IneligibilityReason string `json:"ineligibilityReason"`
 	}
@@ -535,39 +552,35 @@ func (c *Client) SignInAccount(ctx context.Context, appleID, password string, re
 		password = ""
 	}()
 	s, pending, err := c.signInAccountAttempt(ctx, appleID, password, region, previous)
-	if err != nil && ctx.Err() == nil && previous != nil && (len(previous.Cookies) > 0 || strings.TrimSpace(previous.TrustToken) != "") {
-		var appleErr *Error
-		if errors.As(err, &appleErr) && appleErr.StatusCode == http.StatusBadRequest && !isDeterministicBadCredentialsError(err) {
-			hasTrust := strings.TrimSpace(previous.TrustToken) != ""
-			// When stale cookies caused HTTP 400, first retry with cookies/SCNT
-			// cleared while preserving TrustToken to avoid unnecessary 2FA prompts.
-			if len(previous.Cookies) > 0 && hasTrust {
-				cleanWithTrust := &AccountSession{
-					AppleID:     previous.AppleID,
-					Region:      previous.Region,
-					CountryCode: previous.CountryCode,
-					TrustToken:  previous.TrustToken,
-				}
-				s, pending, err = c.signInAccountAttempt(ctx, appleID, password, region, cleanWithTrust)
-				if err == nil || ctx.Err() != nil {
-					return s, pending, err
-				}
-				var retryErr *Error
-				if !(errors.As(err, &retryErr) && retryErr.StatusCode == http.StatusBadRequest && !isDeterministicBadCredentialsError(err)) {
-					return s, pending, err
-				}
-			}
-			// Fallback without TrustToken only if retrying with TrustToken still
-			// returned HTTP 400 (or no TrustToken was present initially).
-			cleanPrev := &AccountSession{
-				AppleID:     previous.AppleID,
-				Region:      previous.Region,
-				CountryCode: previous.CountryCode,
-			}
-			return c.signInAccountAttempt(ctx, appleID, password, region, cleanPrev)
-		}
+	if err == nil || pending || ctx.Err() != nil || previous == nil || len(previous.Cookies) == 0 ||
+		!strings.EqualFold(previous.AppleID, s.AppleID) || !accountCookieRejected(err) {
+		return s, pending, err
 	}
-	return s, pending, err
+	delay := 200 * time.Millisecond
+	if n, randomErr := cryptorand.Int(cryptorand.Reader, big.NewInt(201)); randomErr == nil {
+		delay += time.Duration(n.Int64()) * time.Millisecond
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return s, false, ctx.Err()
+	case <-timer.C:
+	}
+	clean := &AccountSession{AppleID: previous.AppleID, Region: previous.Region, CountryCode: previous.CountryCode, TrustToken: previous.TrustToken}
+	return c.signInAccountAttempt(ctx, appleID, password, region, clean)
+}
+
+func accountCookieRejected(err error) bool {
+	e, ok := err.(*Error)
+	if !ok || e.StatusCode != http.StatusBadRequest || e.Kind != ErrService || e.RetryAfter > 0 || e.Err != nil {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(e.ServiceCode)) {
+	case "COOKIE_EXPIRED", "EXPIRED_COOKIE", "INVALID_COOKIE", "SESSION_COOKIE_EXPIRED":
+		return true
+	}
+	return false
 }
 
 func (c *Client) signInAccountAttempt(ctx context.Context, appleID, password string, region Region, previous *AccountSession) (AccountSession, bool, error) {

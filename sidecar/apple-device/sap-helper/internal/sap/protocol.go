@@ -12,7 +12,7 @@ import (
 	"howett.net/plist"
 )
 
-const defaultSAPUserAgent = "Configurator/2.17 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0620.1.16.11.6"
+const defaultSAPUserAgent = "Configurator/2.18 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0621.1.15.11.10"
 
 // ResolveUserAgent selects an explicit User-Agent or synthesizes one matching the account OS version.
 func ResolveUserAgent(userAgent, osVersion string) string {
@@ -33,7 +33,7 @@ func ResolveUserAgent(userAgent, osVersion string) string {
 		case strings.HasPrefix(cleanOS, "13.") || cleanOS == "13":
 			build = "22G720"
 		}
-		return fmt.Sprintf("Configurator/2.17 (Macintosh; OS X %s; %s) AppleWebKit/0620.1.16.11.6", cleanOS, build)
+		return fmt.Sprintf("Configurator/2.18 (Macintosh; OS X %s; %s) AppleWebKit/0621.1.15.11.10", cleanOS, build)
 	}
 	return defaultSAPUserAgent
 }

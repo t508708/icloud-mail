@@ -89,12 +89,34 @@ func loginRepairLocation(response responseData, widget string) (*url.URL, bool) 
 	if q.Get("rv") != rv {
 		return nil, false
 	}
-	for key := range q {
-		if key != "widgetKey" && key != "rv" && key != "language" && key != "v" {
+	for key, vals := range q {
+		if !isSafeRepairQueryParam(key, vals) {
 			return nil, false
 		}
 	}
 	return u, true
+}
+
+func isSafeRepairQueryParam(key string, vals []string) bool {
+	switch key {
+	case "widgetKey", "rv", "language", "locale", "v",
+		"appIdKey", "clientId", "client_id", "authVersion",
+		"state", "frame_id", "flow.id", "trace-id",
+		"isRememberMeEnabled", "domain":
+	default:
+		return false
+	}
+	for _, val := range vals {
+		if len(val) > 512 {
+			return false
+		}
+		for i := 0; i < len(val); i++ {
+			if val[i] < 0x20 || val[i] == 0x7f {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func repairCodeWasAccepted(response responseData) bool {
@@ -208,9 +230,10 @@ func loginRepairDiagnostic(response responseData, widget string) string {
 			case len(q["rv"]) != 1 || q.Get("rv") != rv:
 				location = "rv"
 			default:
-				for key := range q {
-					if key != "widgetKey" && key != "rv" && key != "language" && key != "v" {
+				for key, vals := range q {
+					if !isSafeRepairQueryParam(key, vals) {
 						location = "query_extra"
+						break
 					}
 				}
 			}

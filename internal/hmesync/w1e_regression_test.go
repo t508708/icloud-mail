@@ -843,7 +843,7 @@ func TestW1E_65_3_4_AntiBanSingleRecordWithRegionAndEgressAndNativeBatch(t *test
 	})
 
 	t.Run("egress_breaker_blocks_and_non_manual_web_keepalive_checks_guard", func(t *testing.T) {
-		account := domain.Account{ID: 402, Email: "ab402@icloud.com", Enabled: true, MailboxType: domain.MailboxTypeICloud}
+		account := domain.Account{ID: 402, Email: "ab402@icloud.com", Enabled: true, MailboxType: domain.MailboxTypeICloud, ReceiveMode: domain.ReceiveModeWebmail}
 		web := apple.Session{AppleID: account.Email, Region: apple.RegionGlobal, DSID: "402", AuthenticatedAt: now}
 		raw, _ := json.Marshal(web)
 		repo := &nativeFirstRenewalRepo{

@@ -28,7 +28,18 @@ const (
 func (s *Service) ensureForwardingWebChannel(ctx context.Context, id int64) error {
 	waitCtx, cancel := context.WithTimeout(ctx, forwardingWebFallbackWaitTimeout)
 	defer cancel()
+	if row, session, err := s.loadSession(waitCtx, id); err == nil && HMEWebReady(row, session, s.now()) {
+		return nil
+	}
 	return s.ensureHMEOperation(waitCtx, id, domain.HMEIntentManage, domain.AutoLoginChannelICloudWeb)
+}
+
+func (s *Service) nativeForwardingReady(ctx context.Context, id int64) (bool, error) {
+	ready, err := s.nativeHMEDirectReady(ctx, id)
+	if s.forwardingWebFallback(ctx, id, err) {
+		return false, nil
+	}
+	return ready, err
 }
 
 type mailForwardGuardKey struct{}
@@ -269,7 +280,7 @@ func confirmedForwardingTarget(list apple.ListResult) string {
 }
 
 func (s *Service) LoadForwardingTargets(ctx context.Context, id int64) (forward string, targets []string, err error) {
-	if native, nativeErr := s.nativeHMEForOperation(ctx, id); nativeErr != nil {
+	if native, nativeErr := s.nativeForwardingReady(ctx, id); nativeErr != nil {
 		return "", nil, nativeErr
 	} else if native {
 		err = s.withNativeHMEOperation(ctx, id, func(ctx context.Context, account domain.Account) error {
@@ -302,7 +313,7 @@ func (s *Service) LoadForwardingTargets(ctx context.Context, id int64) (forward 
 		if targets == nil {
 			targets = []string{}
 		}
-		if !s.allowNativeWebFallback(ctx, id) || !s.rememberNativeHMEUnavailable(ctx, id, err) {
+		if !s.forwardingWebFallback(ctx, id, err) {
 			return forward, targets, err
 		}
 		forward, targets = "", nil
@@ -483,7 +494,7 @@ func (s *Service) UpdateAccountForwardTo(ctx context.Context, id int64, target s
 	if target == "" || !strings.Contains(target, "@") {
 		return errors.New("forwarding target is invalid")
 	}
-	if native, err := s.nativeHMEForOperation(ctx, id); err != nil {
+	if native, err := s.nativeForwardingReady(ctx, id); err != nil {
 		return err
 	} else if native {
 		allowFallback := false
@@ -502,6 +513,10 @@ func (s *Service) UpdateAccountForwardTo(ctx context.Context, id int64, target s
 			readCtx, confirmed := ctx, settings
 			if confirmedForwardingTarget(settings) != target {
 				writeErr := mapAppleError(s.nativeHME.NativeHMEUpdateForwardTo(ctx, id, target), false)
+				if nativeHMECapabilityMissing(writeErr) {
+					allowFallback = true
+					return writeErr
+				}
 				if forwardingWriteRejected(writeErr) {
 					if nativeHMEAuthFailure(writeErr) {
 						allowFallback = true
@@ -542,7 +557,7 @@ func (s *Service) UpdateAccountForwardTo(ctx context.Context, id int64, target s
 				return s.saveSyncForwardingSnapshot(readCtx, account, syncDirectory{list: confirmed, fromNative: true})
 			})
 		})
-		if !allowFallback || !s.allowNativeWebFallback(ctx, id) || !s.rememberNativeHMEUnavailable(ctx, id, nativeErr) {
+		if !allowFallback || !s.forwardingWebFallback(ctx, id, nativeErr) {
 			return nativeErr
 		}
 	}

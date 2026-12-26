@@ -116,9 +116,73 @@ func retryableStatus(status int) bool {
 	return status == http.StatusTooManyRequests || status >= 500
 }
 
-func isAccountLockedServiceCode(code string) bool {
+// ServiceCodeCategory classifies known Apple IDMSA, Auth, and Store numeric service codes.
+type ServiceCodeCategory string
+
+const (
+	ServiceCodeUnknown             ServiceCodeCategory = ""
+	ServiceCodeAccountLocked       ServiceCodeCategory = "account_locked"
+	ServiceCodeSignInRestricted    ServiceCodeCategory = "signin_restricted"
+	ServiceCodeSessionConflict     ServiceCodeCategory = "session_conflict"
+	ServiceCodeAuthRestricted      ServiceCodeCategory = "auth_restricted"
+	ServiceCodeDeviceAttestation   ServiceCodeCategory = "device_attestation"
+	ServiceCodeSignatureInvalid    ServiceCodeCategory = "signature_invalid"
+	ServiceCodeStoreSessionInvalid ServiceCodeCategory = "store_session_invalid"
+	ServiceCodeRateLimited         ServiceCodeCategory = "rate_limited"
+)
+
+// ClassifyServiceCode categorizes well-known Apple service error codes so callers
+// can route recovery accurately instead of blindly retrying deterministic failures.
+func ClassifyServiceCode(code string) ServiceCodeCategory {
 	switch strings.TrimSpace(code) {
-	case "-20209", "-20210", "-20755":
+	case "-20208", "-20209", "-20210", "-20755":
+		return ServiceCodeAccountLocked
+	case "-20283":
+		return ServiceCodeSignInRestricted
+	case "-900007":
+		return ServiceCodeSessionConflict
+	case "-22420", "-22422":
+		return ServiceCodeAuthRestricted
+	case "-28043":
+		return ServiceCodeDeviceAttestation
+	case "-29004":
+		return ServiceCodeSignatureInvalid
+	case "2034", "2002", "-5001":
+		return ServiceCodeStoreSessionInvalid
+	case hmeRateLimitCodeBatch:
+		return ServiceCodeRateLimited
+	default:
+		return ServiceCodeUnknown
+	}
+}
+
+func isAccountLockedServiceCode(code string) bool {
+	return ClassifyServiceCode(code) == ServiceCodeAccountLocked
+}
+
+// IsAccountLockedServiceCode reports whether code indicates an Apple account
+// lock or unlock-required restriction.
+func IsAccountLockedServiceCode(code string) bool {
+	return isAccountLockedServiceCode(code)
+}
+
+// IsSessionConflictServiceCode reports whether code indicates an IDMSA session
+// conflict or risk-control rejection (such as -900007).
+func IsSessionConflictServiceCode(code string) bool {
+	return ClassifyServiceCode(code) == ServiceCodeSessionConflict
+}
+
+// IsNonRetryableServiceCode reports whether code is a known deterministic Apple
+// business/auth rejection that should not be blindly retried with the same request.
+func IsNonRetryableServiceCode(code string) bool {
+	switch ClassifyServiceCode(code) {
+	case ServiceCodeAccountLocked,
+		ServiceCodeSignInRestricted,
+		ServiceCodeSessionConflict,
+		ServiceCodeAuthRestricted,
+		ServiceCodeDeviceAttestation,
+		ServiceCodeSignatureInvalid,
+		ServiceCodeStoreSessionInvalid:
 		return true
 	default:
 		return false

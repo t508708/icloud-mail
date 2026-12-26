@@ -16,18 +16,22 @@ func TestResolveUserAgentDynamic(t *testing.T) {
 	if got := ResolveUserAgent("CustomStore/1.0 Darwin/24.1.0", "15.1"); got != "CustomStore/1.0 Darwin/24.1.0" {
 		t.Fatalf("expected explicit UA, got %q", got)
 	}
+	gotDefault := ResolveUserAgent("", "")
+	if !strings.HasPrefix(gotDefault, "Configurator/2.18 ") || !strings.Contains(gotDefault, "AppleWebKit/0621.1.15.11.10") {
+		t.Fatalf("expected Configurator/2.18 default UA, got %q", gotDefault)
+	}
 	got14 := ResolveUserAgent("", "14.6.1")
-	if !strings.Contains(got14, "OS X 14.6.1") || !strings.Contains(got14, "23G93") {
-		t.Fatalf("expected macOS 14 synthesized UA, got %q", got14)
+	if !strings.HasPrefix(got14, "Configurator/2.18 ") || !strings.Contains(got14, "OS X 14.6.1") || !strings.Contains(got14, "23G93") || !strings.Contains(got14, "AppleWebKit/0621.1.15.11.10") {
+		t.Fatalf("expected macOS 14 synthesized Configurator/2.18 UA, got %q", got14)
 	}
 	got15 := ResolveUserAgent("", "15.2")
-	if !strings.Contains(got15, "OS X 15.2") || !strings.Contains(got15, "24C101") {
-		t.Fatalf("expected macOS 15 synthesized UA, got %q", got15)
+	if !strings.HasPrefix(got15, "Configurator/2.18 ") || !strings.Contains(got15, "OS X 15.2") || !strings.Contains(got15, "24C101") || !strings.Contains(got15, "AppleWebKit/0621.1.15.11.10") {
+		t.Fatalf("expected macOS 15 synthesized Configurator/2.18 UA, got %q", got15)
 	}
-	// CRLF injection must be rejected and fall back cleanly.
+	// CRLF injection must be rejected and fall back cleanly to Configurator/2.18.
 	gotSafe := ResolveUserAgent("Bad\r\nUA", "15.2")
-	if strings.ContainsAny(gotSafe, "\r\n") {
-		t.Fatalf("UA contains CR/LF: %q", gotSafe)
+	if strings.ContainsAny(gotSafe, "\r\n") || !strings.HasPrefix(gotSafe, "Configurator/2.18 ") {
+		t.Fatalf("UA contains CR/LF or wrong product: %q", gotSafe)
 	}
 }
 

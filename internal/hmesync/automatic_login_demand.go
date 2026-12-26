@@ -530,6 +530,8 @@ func webmailReceiveChannel(account domain.Account, channel string) bool {
 	return channel == domain.AutoLoginChannelICloudWeb && domain.NormalizeReceiveMode(account.ReceiveMode) == domain.ReceiveModeWebmail
 }
 
+const channelDemandTTL = 10 * time.Minute
+
 func hasUnsatisfiedChannelDemand(state domain.AccountAutoLoginState, configRevision int64, lastConfirmed *time.Time) bool {
 	return state.ConfigRevision == configRevision && state.DemandedAt != nil &&
 		(state.LastSuccessAt == nil || state.DemandedAt.After(*state.LastSuccessAt)) &&
@@ -538,6 +540,13 @@ func hasUnsatisfiedChannelDemand(state domain.AccountAutoLoginState, configRevis
 
 // Manual sign-ins and session refreshes can satisfy demand without updating the auto-login state.
 func (s *Service) channelDemandPending(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, state domain.AccountAutoLoginState, info *SessionInfo) bool {
+	now := time.Now().UTC()
+	if s.now != nil {
+		now = s.now()
+	}
+	if state.DemandedAt == nil || state.DemandedAt.After(now) || !now.Before(state.DemandedAt.Add(channelDemandTTL)) {
+		return false
+	}
 	if !hasUnsatisfiedChannelDemand(state, config.Revision, nil) {
 		return false
 	}

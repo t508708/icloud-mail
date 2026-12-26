@@ -706,6 +706,20 @@ func (c *GSAClient) grandSlam(ctx context.Context, fields map[string]any) (map[s
 			headers["X-Apple-Client-App-Name"] = "AppleIDSettings"
 			headers["X-Apple-I-Client-Bundle-Id"] = "com.apple.systempreferences.AppleIDSettings"
 		}
+		for _, name := range []string{
+			"X-Apple-I-MD",
+			"X-Apple-I-MD-M",
+			"X-Mme-Device-Id",
+			"X-Apple-I-MD-LU",
+			"X-Apple-I-MD-RINFO",
+		} {
+			if _, exists := headers[name]; exists {
+				continue
+			}
+			if value := strings.TrimSpace(lookupFamilyHeader(h, name)); value != "" {
+				headers[name] = value
+			}
+		}
 		status, responseHeaders, data, err := c.request(ctx, http.MethodPost, gsaPath, body, headers)
 		clear(body)
 		if err != nil {
@@ -824,13 +838,15 @@ func gsaLoginStatus(doc map[string]any) (map[string]any, error) {
 // stay ErrUpstreamService but keep their numeric code on the error.
 func gsaErrorKind(ec int64) error {
 	switch ec {
-	case -20209, -20210, -20755: // locked / account security locked / inactive
+	case -20208, -20209, -20210, -20755: // locked / account restricted / security locked / inactive
 		return ErrAccountLocked
-	case -20283:
+	case -20283, -22420, -22422: // sign-in or password/auth method restricted
 		return ErrSignInRestricted
 	case -22421, -22410: // high-risk rejection / cannot complete action
 		return ErrRiskBlocked
-	case -22406, -20101, -20970: // bad credentials
+	case -28043: // Anisette MD / device attestation rejected (recoverable via device proof refresh)
+		return ErrDeviceIdentityRequired
+	case -22406, -20101, -20970, -29004: // bad credentials / authentication signature failure
 		return ErrInvalidCredentials
 	case -21669: // wrong verification code
 		return ErrVerificationCode
@@ -1146,6 +1162,9 @@ func (c *GSAClient) loginOnce(ctx context.Context, email string, password []byte
 		if errors.Is(err, ErrRiskBlocked) {
 			return nil, nil, newGSAProtocolError("gsa_init", "", gsaPath, http.StatusOK, initialHeaders, code, "risk_blocked", err)
 		}
+		if errors.Is(err, ErrDeviceIdentityRequired) {
+			return nil, nil, newGSAProtocolError("gsa_init", "", gsaPath, http.StatusOK, initialHeaders, code, "device_attestation_failed", err)
+		}
 		if errors.Is(err, ErrUpstreamService) {
 			return nil, nil, newGSAProtocolError("gsa_init", "", gsaPath, http.StatusOK, initialHeaders, code, "plist_status_error", err)
 		}
@@ -1192,6 +1211,9 @@ func (c *GSAClient) loginOnce(ctx context.Context, email string, password []byte
 		}
 		if errors.Is(err, ErrRiskBlocked) {
 			return nil, nil, newGSAProtocolError("gsa_complete", "", gsaPath, http.StatusOK, headers, code, "risk_blocked", err)
+		}
+		if errors.Is(err, ErrDeviceIdentityRequired) {
+			return nil, nil, newGSAProtocolError("gsa_complete", "", gsaPath, http.StatusOK, headers, code, "device_attestation_failed", err)
 		}
 		if errors.Is(err, ErrUpstreamService) {
 			return nil, nil, newGSAProtocolError("gsa_complete", "", gsaPath, http.StatusOK, headers, code, "plist_status_error", err)
@@ -1337,6 +1359,9 @@ func (c *GSAClient) fetchTokens(ctx context.Context, state *GSALogin, services .
 			}
 			if errors.Is(err, ErrRiskBlocked) {
 				return newGSAProtocolError("gsa_apptokens", service, gsaPath, http.StatusOK, respHeaders, code, "risk_blocked", err)
+			}
+			if errors.Is(err, ErrDeviceIdentityRequired) {
+				return newGSAProtocolError("gsa_apptokens", service, gsaPath, http.StatusOK, respHeaders, code, "device_attestation_failed", err)
 			}
 			var statusErr *GSAStatusError
 			if errors.As(err, &statusErr) && statusErr.Code == -22411 {

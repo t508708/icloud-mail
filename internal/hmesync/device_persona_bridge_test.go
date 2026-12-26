@@ -27,7 +27,15 @@ func TestFrozenSafariWebUserAgent(t *testing.T) {
 		{"15.1", "18.1", "Version/18."},
 		{"15.2", "18.2", "Version/18."},
 		{"15.4", "18.4", "Version/18."},
-		{"", "18.3.1", "Version/18."},
+		{"15.5", "18.5", "Version/18."},
+		{"15.6", "18.6", "Version/18."},
+		{"15.7.1", "18.6", "Version/18."},
+		{"26.0", "26.0", "Version/26."},
+		{"26.3.1", "26.3", "Version/26."},
+		{"26.6", "26.6", "Version/26."},
+		{"26.9", "26.0", "Version/26."},
+		{"16.0", "18.6", "Version/18."},
+		{"", "18.6", "Version/18."},
 	}
 	for _, tc := range cases {
 		ver := frozenSafariVersion(tc.osVersion)

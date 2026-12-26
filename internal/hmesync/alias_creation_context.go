@@ -134,8 +134,10 @@ func (s *Service) prepareWebCreationFallback(ctx context.Context, account domain
 	if err := s.preserveValidatedDirectorySession(ctx, account, record, validated, returned, accountLocked); err != nil {
 		return aliasCreationContext{}, apple.ListResult{}, wrapPersistenceError(err)
 	}
-	if err := validateAutoCreateForwardingTarget(list, forwardTarget); err != nil {
-		return aliasCreationContext{}, apple.ListResult{}, err
+	if strings.TrimSpace(forwardTarget) != "" {
+		if err := validateAutoCreateForwardingTarget(list, forwardTarget); err != nil {
+			return aliasCreationContext{}, apple.ListResult{}, err
+		}
 	}
 	normalizeSession(&returned, account.LoginID(), validated.Region, s.now())
 	return aliasCreationContext{Record: record, Session: returned}, list, nil

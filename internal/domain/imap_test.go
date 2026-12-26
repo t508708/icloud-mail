@@ -67,3 +67,52 @@ func TestNormalizeIMAPEndpointBlocksInternalAddresses(t *testing.T) {
 		}
 	}
 }
+
+func TestIMAPFailureClassification(t *testing.T) {
+	transientMessages := []string{
+		"IMAP LOGIN failed: [TEMPFAIL] temporary error",
+		"IMAP login failed: authentication failed, try again later",
+		"IMAP [OVERQUOTA] mailbox quota exceeded",
+		"IMAP server throttled connection",
+		"IMAP LOGIN: authentication failed - temporarily unavailable",
+		"IMAP server unavailable during login authentication failed",
+		"IMAP LOGIN: TRYAGAIN later",
+		"IMAP LOGIN authentication failed due to rate limit",
+	}
+	for _, msg := range transientMessages {
+		if !IsIMAPTransientFailure(msg) {
+			t.Errorf("IsIMAPTransientFailure(%q) = false, want true", msg)
+		}
+		if IsIMAPAuthenticationFailure(msg) {
+			t.Errorf("IsIMAPAuthenticationFailure(%q) = true, want false for transient failure", msg)
+		}
+	}
+
+	authFailureMessages := []string{
+		ErrIMAPAuthenticationPaused.Error(),
+		"NO [AUTHENTICATIONFAILED] Invalid credentials",
+		"NO [AUTHENTICATIONFAILED] Try again later",
+		"NO [AUTHORIZATIONFAILED] account blocked (tempfail)",
+		"IMAP LOGIN: authentication failed",
+		"IMAP login failed: user disabled",
+	}
+	for _, msg := range authFailureMessages {
+		if !IsIMAPAuthenticationFailure(msg) {
+			t.Errorf("IsIMAPAuthenticationFailure(%q) = false, want true", msg)
+		}
+	}
+
+	neutralMessages := []string{
+		"connection reset by peer",
+		"i/o timeout",
+		"EOF",
+	}
+	for _, msg := range neutralMessages {
+		if IsIMAPTransientFailure(msg) {
+			t.Errorf("IsIMAPTransientFailure(%q) = true, want false", msg)
+		}
+		if IsIMAPAuthenticationFailure(msg) {
+			t.Errorf("IsIMAPAuthenticationFailure(%q) = true, want false", msg)
+		}
+	}
+}

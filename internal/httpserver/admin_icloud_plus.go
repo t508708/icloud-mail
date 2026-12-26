@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -342,6 +343,12 @@ func (s *Server) writeAdminICloudPlusError(c *gin.Context, err error) {
 				} else if upstream.HTTPStatus >= http.StatusBadRequest && upstream.HTTPStatus < http.StatusInternalServerError {
 					message = "Apple Store 拒绝了本次请求（HTTP " + strconv.Itoa(upstream.HTTPStatus) + "），请检查账号地区、付款状态或操作日志后重试"
 				}
+			} else if target == applenative.ErrStoreRejected && upstream.HTTPStatus == http.StatusNoContent {
+				if upstream.Stage == "auth_code" {
+					message = "Apple Store 二阶段验证通道返回空响应（HTTP 204，非验证码错误），系统未重放验证码；请检查账号代理出口或切换短信验证后重试"
+				} else {
+					message = "Apple Store 边缘通道返回空响应（HTTP 204），请检查账号代理出口或稍后重试"
+				}
 			}
 			s.logAdminUpstreamError(c, "apple_icloud_plus", status, code, err)
 			writeAdminAPIErrorDetails(c, status, code, message, storeUpstreamDetails(upstream))
@@ -394,17 +401,62 @@ func storeUpstreamDetails(upstream *applenative.StoreUpstreamError) gin.H {
 	}
 	if upstream.FailureType != "" {
 		details["failure_type"] = upstream.FailureType
-		details["summary"] = formatStoreDiagnostic(upstream)
 	}
 	if upstream.MessageKind != "" {
 		details["message_kind"] = upstream.MessageKind
 	}
+	if diagCode := storeUpstreamDiagnosticCode(upstream); diagCode != "" {
+		details["diagnostic_code"] = diagCode
+	}
+	if summary := formatStoreDiagnostic(upstream); summary != "" {
+		details["summary"] = summary
+	}
 	return details
 }
 
-func formatStoreDiagnostic(upstream *applenative.StoreUpstreamError) string {
-	if upstream.FailureType == "" {
+func storeUpstreamDiagnosticCode(upstream *applenative.StoreUpstreamError) string {
+	if upstream == nil {
 		return ""
 	}
-	return "ft=" + upstream.FailureType
+	if upstream.FailureType != "" {
+		return "STORE_FAILURE_" + strings.ToUpper(upstream.FailureType)
+	}
+	if upstream.HTTPStatus == http.StatusNoContent {
+		if upstream.Stage == "auth_code" {
+			return "STORE_AUTH_CODE_EDGE_204"
+		}
+		return "STORE_EDGE_NO_CONTENT_204"
+	}
+	if upstream.HTTPStatus > 0 {
+		return "STORE_UPSTREAM_HTTP_" + strconv.Itoa(upstream.HTTPStatus)
+	}
+	if upstream.Stage != "" {
+		return "STORE_STAGE_" + strings.ToUpper(upstream.Stage)
+	}
+	return ""
+}
+
+func formatStoreDiagnostic(upstream *applenative.StoreUpstreamError) string {
+	if upstream == nil {
+		return ""
+	}
+	if upstream.FailureType != "" {
+		return "ft=" + upstream.FailureType
+	}
+	parts := make([]string, 0, 4)
+	if upstream.Stage != "" {
+		parts = append(parts, "stage="+upstream.Stage)
+	}
+	if upstream.HTTPStatus > 0 {
+		parts = append(parts, "http="+strconv.Itoa(upstream.HTTPStatus))
+	}
+	if upstream.OriginatingSystem != "" {
+		parts = append(parts, "orig="+upstream.OriginatingSystem)
+	} else if upstream.HTTPStatus == http.StatusNoContent {
+		parts = append(parts, "orig=edge_empty")
+	}
+	if upstream.MessageKind != "" {
+		parts = append(parts, "msg="+upstream.MessageKind)
+	}
+	return strings.Join(parts, ";")
 }

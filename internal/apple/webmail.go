@@ -955,8 +955,8 @@ func webMailBase(s Session) (string, error) {
 func webMailEndpoint(base, path, clientID, dsid string) string {
 	u, _ := url.Parse(strings.TrimRight(base, "/") + path)
 	q := u.Query()
-	q.Set("clientBuildNumber", "2622Build20")
-	q.Set("clientMasteringNumber", "2622Build20")
+	q.Set("clientBuildNumber", defaultBuild)
+	q.Set("clientMasteringNumber", defaultMastering)
 	q.Set("clientId", clientID)
 	q.Set("dsid", dsid)
 	if path == "/mailws2/v1/geqs/query" {

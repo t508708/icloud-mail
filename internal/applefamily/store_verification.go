@@ -233,7 +233,7 @@ func (s *Service) prepareStoreVerification(ctx context.Context, ch *storeChallen
 	}
 	defer releaseAuth()
 
-	client, err := s.newStoreGSA(ctx, ch, v)
+	client, err := newStoreGSAFn(s, ctx, ch, v)
 	if err != nil {
 		if ctx.Err() != nil || storeVerificationSourceError(err) {
 			return err
@@ -325,6 +325,10 @@ func storeVerificationSourceError(err error) bool {
 	return errors.Is(err, ErrAccountUnavailable) || errors.Is(err, ErrChallengeExpired) ||
 		errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrNativeAccountChanged) ||
 		isAccountLockError(err) || errors.Is(err, apple.ErrSignInRestricted) || applenative.AccountRiskEvidence(err) != nil
+}
+
+var newStoreGSAFn = func(s *Service, ctx context.Context, ch *storeChallenge, v *storeVerification) (storeGSA, error) {
+	return s.newStoreGSA(ctx, ch, v)
 }
 
 func (s *Service) newStoreGSA(ctx context.Context, ch *storeChallenge, v *storeVerification) (storeGSA, error) {
@@ -430,6 +434,96 @@ func (s *Service) RequestStoreCode(ctx context.Context, accountID, adminID int64
 	return result, err
 }
 
+func (s *Service) ensureStoreVerificationGSA(ctx context.Context, ch *storeChallenge) (applenative.PhoneDiscovery, error) {
+	if ch == nil {
+		return applenative.PhoneDiscovery{}, ErrChallengeExpired
+	}
+	if ch.verification == nil {
+		ch.verification = &storeVerification{
+			method:            applenative.MethodTrustedDevice,
+			localCodeEligible: s.localCodeEligible(ctx, ch.account.ID),
+		}
+	}
+	v := ch.verification
+	if v.client != nil && v.state != nil {
+		return applenative.PhoneDiscovery{
+			Phones:             slices.Clone(v.phones),
+			TrustedDeviceCount: v.trustedDeviceCount,
+			TrustedDeviceNames: slices.Clone(v.trustedDeviceNames),
+			NoTrustedDevices:   v.noTrustedDevices,
+		}, nil
+	}
+	if ch.passwordBox == "" {
+		return applenative.PhoneDiscovery{}, ErrVerificationMethod
+	}
+	password, err := s.cipher.DecryptNativeChallengePassword(ch.binding(), ch.passwordBox)
+	if err != nil {
+		return applenative.PhoneDiscovery{}, err
+	}
+	defer clear(password)
+
+	if !v.deviceReady && ch.deviceSource != nil {
+		identity, decryptErr := s.cipher.DecryptNativeDevice(ch.account.ID, ch.deviceSource.device.DeviceCiphertext, accountAppleLoginID(ch.account))
+		if decryptErr == nil {
+			v.deviceReady = true
+			v.deviceIdentity = identity
+		}
+	}
+
+	// Lazily initializing GSA for SMS / external-device fallback must be serialized
+	// with the account's native auth lock so SRP never races main session login/renewal.
+	releaseAuth, admitErr := s.nativeAuthOperations.admit(ch.account.ID, 0)
+	if admitErr != nil {
+		return applenative.PhoneDiscovery{}, ErrNativeAuthBusy
+	}
+	defer releaseAuth()
+
+	client, err := newStoreGSAFn(s, ctx, ch, v)
+	if err != nil {
+		v.closeGSA()
+		return applenative.PhoneDiscovery{}, err
+	}
+	if client == nil {
+		v.closeGSA()
+		return applenative.PhoneDiscovery{}, ErrVerificationMethod
+	}
+	v.client = client
+	keep := false
+	defer func() {
+		if !keep {
+			v.closeGSA()
+		}
+	}()
+
+	state, err := client.Login(ctx, accountAppleLoginID(ch.account), password)
+	clear(password)
+	if err != nil {
+		return applenative.PhoneDiscovery{}, err
+	}
+	if state == nil {
+		return applenative.PhoneDiscovery{}, ErrVerificationMethod
+	}
+	v.state = state
+
+	discovery, err := client.DiscoverPhones(ctx, v.state)
+	if err != nil {
+		return applenative.PhoneDiscovery{}, err
+	}
+	v.phones = slices.Clone(discovery.Phones)
+	v.trustedDeviceCount = discovery.TrustedDeviceCount
+	v.trustedDeviceNames = slices.Clone(discovery.TrustedDeviceNames)
+	v.noTrustedDevices = discovery.NoTrustedDevices
+	v.localCodeEligible = v.localCodeEligible && !discovery.NoTrustedDevices && v.state.Continuation == "trustedDeviceSecondaryAuth"
+	if len(discovery.Phones) > 0 {
+		_ = s.RecordTrustedPhonesFromDiscovery(ctx, ch.account, "store", discovery.Phones)
+	}
+	if v.state.Continuation == "" {
+		return applenative.PhoneDiscovery{}, ErrVerificationMethod
+	}
+	keep = true
+	return discovery, nil
+}
+
 func (s *Service) requestStoreCode(ctx context.Context, accountID, adminID int64, id, method string, phoneID int) (StoreChallenge, error) {
 	if err := s.enterLifecycle(ctx); err != nil {
 		return StoreChallenge{}, err
@@ -450,16 +544,89 @@ func (s *Service) requestStoreCode(ctx context.Context, accountID, adminID int64
 		s.removeStoreChallenge(accountID, id)
 		return StoreChallenge{}, err
 	}
-	if ch.verification == nil || ch.verification.client == nil {
-		return StoreChallenge{}, ErrVerificationMethod
-	}
 	if ch.gsaVerified {
 		return StoreChallenge{}, ErrVerificationMethod
 	}
+	switch method {
+	case applenative.MethodSMS:
+		if phoneID < 0 {
+			return StoreChallenge{}, ErrPhoneSelection
+		}
+	case applenative.MethodTrustedDevice:
+		if phoneID != 0 {
+			return StoreChallenge{}, ErrVerificationMethod
+		}
+	default:
+		return StoreChallenge{}, ErrVerificationMethod
+	}
+	op, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(ch.lifetime, cancel)
+	defer stop()
+
+	var lazyDiscovery applenative.PhoneDiscovery
+	lazyInitialized := false
+	if ch.verification == nil || ch.verification.client == nil {
+		lazyDiscovery, err = s.ensureStoreVerificationGSA(op, ch)
+		if err != nil {
+			logGSAAuthFailure(op, "apple_store_code_gsa_init", accountID, err)
+			if ch.lifetime.Err() != nil || storeVerificationSourceError(err) {
+				s.removeStoreChallenge(accountID, id)
+			}
+			return StoreChallenge{}, err
+		}
+		if ch.lifetime.Err() != nil || !s.now().Before(ch.expires) {
+			s.removeStoreChallenge(accountID, id)
+			return StoreChallenge{}, ErrChallengeExpired
+		}
+		if err := s.checkStoreChallengeSource(op, ch); err != nil {
+			s.removeStoreChallenge(accountID, id)
+			return StoreChallenge{}, err
+		}
+		lazyInitialized = true
+	}
+
+	if lazyInitialized && method == applenative.MethodSMS {
+		if len(ch.verification.phones) == 0 {
+			return StoreChallenge{}, ErrPhoneSelection
+		}
+		if phoneID == 0 {
+			if lazyDiscovery.AutoSent && lazyDiscovery.DefaultID > 0 &&
+				slices.ContainsFunc(ch.verification.phones, func(p applenative.TrustedPhone) bool { return p.ID == lazyDiscovery.DefaultID }) {
+				ch.verification.method, ch.verification.phoneID = applenative.MethodSMS, lazyDiscovery.DefaultID
+				ch.verification.requestAfter = s.now().Add(codeCooldown)
+				metadata := ch.storeVerificationMetadata()
+				if err := s.UpdateChallengeVerification(ctx, id, adminID, metadata); err != nil {
+					return StoreChallenge{}, err
+				}
+				return *ch.publicChallenge(ch.authAttempts), nil
+			}
+			if len(ch.verification.phones) == 1 {
+				phoneID = ch.verification.phones[0].ID
+			} else {
+				// Multiple trusted phones discovered lazily: return phone list so operator can pick one.
+				metadata := ch.storeVerificationMetadata()
+				if err := s.UpdateChallengeVerification(ctx, id, adminID, metadata); err != nil {
+					return StoreChallenge{}, err
+				}
+				return *ch.publicChallenge(ch.authAttempts), nil
+			}
+		} else if lazyDiscovery.AutoSent && phoneID == lazyDiscovery.DefaultID &&
+			slices.ContainsFunc(ch.verification.phones, func(p applenative.TrustedPhone) bool { return p.ID == phoneID }) {
+			ch.verification.method, ch.verification.phoneID = applenative.MethodSMS, phoneID
+			ch.verification.requestAfter = s.now().Add(codeCooldown)
+			metadata := ch.storeVerificationMetadata()
+			if err := s.UpdateChallengeVerification(ctx, id, adminID, metadata); err != nil {
+				return StoreChallenge{}, err
+			}
+			return *ch.publicChallenge(ch.authAttempts), nil
+		}
+	}
+
 	if err := ch.verification.validateMethod(method, phoneID); err != nil {
 		return StoreChallenge{}, err
 	}
-	if method == applenative.MethodTrustedDevice && ch.verification.localCodeEligible {
+	if method == applenative.MethodTrustedDevice && ch.verification.localCodeEligible && !lazyInitialized && ch.verification.method == applenative.MethodSMS {
 		ch.verification.method, ch.verification.phoneID = method, phoneID
 		metadata := ch.storeVerificationMetadata()
 		if err := s.UpdateChallengeVerification(ctx, id, adminID, metadata); err != nil {
@@ -471,10 +638,6 @@ func (s *Service) requestStoreCode(ctx context.Context, accountID, adminID int64
 	if now.Before(ch.verification.requestAfter) {
 		return StoreChallenge{}, &applenative.RetryError{Kind: applenative.ErrCodeCooldown, After: ch.verification.requestAfter.Sub(now)}
 	}
-	op, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stop := context.AfterFunc(ch.lifetime, cancel)
-	defer stop()
 	prevRequestAfter := ch.verification.requestAfter
 	ch.verification.requestAfter = now.Add(codeCooldown)
 	if err := ch.verification.client.SendCode(op, ch.verification.state, method, phoneID); err != nil {

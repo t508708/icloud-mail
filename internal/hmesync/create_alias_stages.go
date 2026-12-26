@@ -255,6 +255,7 @@ type aliasCreationRun struct {
 	accountID        int64
 	channel          string
 	requestedChannel string
+	activeChannel    string
 	probe            bool
 
 	appleCtx                   context.Context
@@ -316,12 +317,14 @@ func (r *aliasCreationRun) expireAutoSession(ctx context.Context, sessionErr err
 	defer cancelCleanup()
 	if r.accountOnly {
 		managed, readErr := r.s.readAccountManagementSession(cleanupContext, r.accountID)
-		if readErr == nil {
+		if readErr == nil && managed != nil {
 			managed.RefreshRejected, managed.UpdatedAt = true, r.s.now()
 			readErr = r.s.persistAccountManagementSession(cleanupContext, r.accountID, r.creationIdentity, *managed)
 		}
-		r.s.markAutomaticChannelDemandedOnExpiry(cleanupContext, r.accountID, domain.AutoLoginChannelAppleAccount)
-		r.s.NotifyAutomaticLogin(r.accountID)
+		if r.requestedChannel == domain.AutoLoginChannelAppleAccount && !r.probe {
+			r.s.markAutomaticChannelDemandedOnExpiry(cleanupContext, r.accountID, domain.AutoLoginChannelAppleAccount)
+			r.s.NotifyAutomaticLogin(r.accountID)
+		}
 		return wrapError(CodeAccountSessionExpired, ErrSessionExpired, errors.Join(sessionErr, readErr))
 	}
 	deleteErr := r.s.locker.WithAccountLock(cleanupContext, r.accountID, func() error {
@@ -331,8 +334,10 @@ func (r *aliasCreationRun) expireAutoSession(ctx context.Context, sessionErr err
 		}
 		return err
 	})
-	r.s.markAutomaticChannelDemandedOnExpiry(cleanupContext, r.accountID, domain.AutoLoginChannelICloudWeb)
-	r.s.NotifyAutomaticLogin(r.accountID)
+	if r.requestedChannel == domain.AutoLoginChannelICloudWeb && !r.probe {
+		r.s.markAutomaticChannelDemandedOnExpiry(cleanupContext, r.accountID, domain.AutoLoginChannelICloudWeb)
+		r.s.NotifyAutomaticLogin(r.accountID)
+	}
 	if errors.Is(deleteErr, store.ErrNotFound) {
 		deleteErr = nil
 	}
@@ -343,6 +348,28 @@ func (r *aliasCreationRun) expireAutoSession(ctx context.Context, sessionErr err
 		sessionErr,
 		fmt.Errorf("delete expired Apple session: %w", deleteErr),
 	))
+}
+
+func (r *aliasCreationRun) canTryWebCreation(err error) bool {
+	if !r.accountOnly || r.requestedChannel != "auto" || r.probe || r.hasPendingConfirmation || r.hasIntent || !remoteCreationDefinitelyFailed(err) {
+		return false
+	}
+	if explicitWebFailure(err, apple.ErrInvalidSession) || explicitWebFailure(err, ErrLoginRequired) {
+		return true
+	}
+	var upstream *apple.Error
+	if !explicitWebFailure(err, apple.ErrCreationNotAllowed) || !errors.As(err, &upstream) {
+		return false
+	}
+	// Explicit entitlement, quota, terms and security decisions apply across channels.
+	return upstream.StatusCode == 412 && (upstream.AccountFailure == nil || upstream.AccountFailure.Evidence == "account_creation_rejected")
+}
+
+func (r *aliasCreationRun) useWebCreation(fallback aliasCreationContext) {
+	r.accountOnly = false
+	r.activeChannel = domain.AutoLoginChannelICloudWeb
+	r.record, r.listedSession = fallback.Record, fallback.Session
+	r.validated, r.trustedDSID = r.listedSession, r.listedSession.DSID
 }
 
 func (r *aliasCreationRun) listAliases(ctx context.Context, session apple.Session) (apple.ListResult, apple.Session, error) {
@@ -541,7 +568,8 @@ func (r *aliasCreationRun) loadAndValidateSession(ctx context.Context) error {
 	}
 
 	r.reportProgress(ctx, domain.AliasCreationPhaseLoadingSession, autoCreateLoadingSessionPercent, 0)
-	prepared, err := r.s.prepareAliasCreation(ctx, account, r.channel)
+	r.activeChannel = r.channel
+	prepared, err := r.s.prepareAliasCreation(ctx, account, r.activeChannel)
 	if err != nil {
 		return err
 	}
@@ -550,7 +578,7 @@ func (r *aliasCreationRun) loadAndValidateSession(ctx context.Context) error {
 	session := prepared.Session
 	if r.accountOnly {
 		originalCreateAlias, originalConfirmPending := r.ops.createAlias, r.ops.confirmPending
-		r.channel = "apple_account"
+		r.activeChannel = domain.AutoLoginChannelAppleAccount
 		repo := r.s.repo.(channelAutoCreateRepository)
 		r.ops.createAlias = func(ctx context.Context, record domain.AppleWebSession, alias domain.Alias, key string) (domain.Alias, domain.AppleWebSession, error) {
 			if !r.accountOnly {
@@ -582,7 +610,7 @@ func (r *aliasCreationRun) loadAndValidateSession(ctx context.Context) error {
 	// the channel they will actually select. An expired ACC candidate must not
 	// block an independent Web attempt; unknown provenance still gates both.
 	if repo, ok := r.s.repo.(channelPendingRepository); ok && r.hasPendingConfirmation {
-		selected := r.channel
+		selected := r.activeChannel
 		if selected == "auto" {
 			selected = ""
 			if !r.probe {
@@ -654,6 +682,23 @@ func (r *aliasCreationRun) loadAndValidateSession(ctx context.Context) error {
 	}
 	r.listedAt = r.s.now()
 	settings, listedSession, err := r.listAliases(r.appleCtx, validated)
+	if r.canTryWebCreation(err) {
+		if listedSession.Account != nil {
+			if explicitWebFailure(err, apple.ErrInvalidSession) {
+				listedSession.Account.RefreshRejected = true
+				listedSession.Account.UpdatedAt = r.s.now()
+			}
+			if saveErr := r.checkpointSession(ctx, listedSession); saveErr != nil {
+				return errors.Join(mapAppleError(err, false), wrapPersistenceError(saveErr))
+			}
+		}
+		fallback, list, fallbackErr := r.s.prepareWebCreationFallback(r.appleCtx, account, "", false)
+		if fallbackErr != nil {
+			return errors.Join(mapAppleError(err, false), fallbackErr)
+		}
+		r.useWebCreation(fallback)
+		validated, listedSession, settings, err = fallback.Session, fallback.Session, list, nil
+	}
 	if err != nil {
 		if r.accountOnly && listedSession.Account != nil {
 			if explicitWebFailure(err, apple.ErrInvalidSession) {
@@ -1004,7 +1049,7 @@ func (r *aliasCreationRun) reserveAndConfirmAlias(ctx context.Context) (domain.A
 	if err := ctx.Err(); err != nil {
 		return domain.Alias{}, err
 	}
-	preparedIntent, err := r.s.prepareCreationIntent(ctx, r.account, r.channel, r.settings.Aliases, r.listedAt)
+	preparedIntent, err := r.s.prepareCreationIntent(ctx, r.account, r.activeChannel, r.settings.Aliases, r.listedAt)
 	if err != nil {
 		return domain.Alias{}, err
 	}
@@ -1040,7 +1085,7 @@ func (r *aliasCreationRun) reserveAndConfirmAlias(ctx context.Context) (domain.A
 		}
 		r.pendingConfirmationTracked = intent != nil
 		remoteCtx, cancelRemote := creationIntentRemoteContext(r.appleCtx, intent)
-		created, updated, createErr = r.s.createRemoteAliasWithModeContext(ctx, remoteCtx, r.accountID, r.listedSession, r.client, r.channel, r.probe)
+		created, updated, createErr = r.s.createRemoteAliasWithModeContext(ctx, remoteCtx, r.accountID, r.listedSession, r.client, r.activeChannel, r.probe)
 		cancelRemote()
 		var notStarted *remoteCreationNotStartedError
 		if createErr == nil || !errors.As(createErr, &notStarted) {
@@ -1048,11 +1093,7 @@ func (r *aliasCreationRun) reserveAndConfirmAlias(ctx context.Context) (domain.A
 		}
 	}
 
-	// A definite Account throttle can use a real Web checkpoint. Web preparation
-	// happens only here, after Account has failed without returning a candidate.
-	var uncertain interface{ RemoteSideEffectPossible() bool }
-	if r.accountOnly && r.requestedChannel == "auto" && !r.probe && created.HME == "" && apple.IsRateLimited(createErr) &&
-		!(errors.As(createErr, &uncertain) && uncertain.RemoteSideEffectPossible()) {
+	if created.HME == "" && created.AnonymousID == "" && r.canTryWebCreation(createErr) {
 		if isoErr := r.s.checkScheduledSelfHealIsolation(ctx, r.accountID, r.probe); isoErr != nil {
 			createErr = isoErr
 		} else if fallback, list, fallbackErr := r.s.prepareWebCreationFallback(r.appleCtx, r.account, r.forwardTarget, false); fallbackErr == nil {
@@ -1061,9 +1102,7 @@ func (r *aliasCreationRun) reserveAndConfirmAlias(ctx context.Context) (domain.A
 					return domain.Alias{}, errors.Join(wrapPersistenceError(err), createErr)
 				}
 			}
-			r.accountOnly = false
-			r.record, r.listedSession = fallback.Record, fallback.Session
-			r.validated, r.trustedDSID = r.listedSession, r.listedSession.DSID
+			r.useWebCreation(fallback)
 			r.settings = list
 			if err := r.checkpointSession(ctx, r.listedSession); err != nil {
 				return domain.Alias{}, wrapPersistenceError(err)
@@ -1073,7 +1112,7 @@ func (r *aliasCreationRun) reserveAndConfirmAlias(ctx context.Context) (domain.A
 				createErr = isoErr
 			} else {
 				remoteCtx, cancelRemote := creationIntentRemoteContext(r.appleCtx, intent)
-				created, updated, createErr = r.s.createRemoteAliasWithModeContext(ctx, remoteCtx, r.accountID, r.listedSession, r.client, "icloud_web", false)
+				created, updated, createErr = r.s.createRemoteAliasWithModeContext(ctx, remoteCtx, r.accountID, r.listedSession, r.client, r.activeChannel, false)
 				cancelRemote()
 				var notStarted *remoteCreationNotStartedError
 				if createErr == nil || !errors.As(createErr, &notStarted) {

@@ -33,7 +33,7 @@ import (
 const (
 	defaultTimeout          = 30 * time.Second
 	defaultMaxResponseBytes = int64(8 << 20)
-	userAgent               = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3.1 Safari/605.1.15"
+	userAgent               = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15"
 )
 
 // Config controls request limits and permits transport/endpoint injection.
@@ -1187,6 +1187,8 @@ func (response responseData) operationError(operation string, kind error, cause 
 	} else if err.ServiceCode == "-20283" {
 		err.Kind = ErrSignInRestricted
 		err.Retryable = false
+	} else if IsNonRetryableServiceCode(err.ServiceCode) {
+		err.Retryable = false
 	}
 	err.RetryAfter = parseRetryAfter(response.header.Get("Retry-After"), time.Now())
 	return err
@@ -2128,8 +2130,10 @@ func responseError(operation string, kind error, response responseData) error {
 }
 
 func containsPaginationMarker(body []byte) bool {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
 	var value any
-	if json.Unmarshal(body, &value) != nil {
+	if decoder.Decode(&value) != nil {
 		return false
 	}
 	return hasPaginationMarker(value)
@@ -2139,7 +2143,10 @@ func hasPaginationMarker(value any) bool {
 	switch typed := value.(type) {
 	case map[string]any:
 		for key, child := range typed {
-			if isPaginationKey(key) || hasPaginationMarker(child) {
+			if paginationFieldIndicatesMore(key, child) {
+				return true
+			}
+			if hasPaginationMarker(child) {
 				return true
 			}
 		}
@@ -2155,11 +2162,142 @@ func hasPaginationMarker(value any) bool {
 
 func isPaginationKey(key string) bool {
 	switch strings.ToLower(key) {
-	case "next", "cursor", "page", "pagination", "paging", "hasmore", "has_more", "hasnext", "has_next", "offset", "continuationtoken", "continuation_token", "nexttoken", "next_token", "nextpage", "next_page", "nextcursor", "next_cursor":
+	case "next", "cursor", "page", "currentpage", "current_page", "pagenumber", "page_number",
+		"totalpages", "total_pages", "pagecount", "page_count", "pages",
+		"pagination", "paging",
+		"hasmore", "has_more", "hasnext", "has_next", "hasnextpage", "has_next_page",
+		"offset", "continuationtoken", "continuation_token", "nexttoken", "next_token",
+		"nextpage", "next_page", "nextcursor", "next_cursor", "nextoffset", "next_offset",
+		"bookmark", "startkey", "lastevaluatedkey", "last_evaluated_key",
+		"limit", "pagesize", "page_size", "perpage", "per_page":
 		return true
 	default:
 		return false
 	}
+}
+
+func isKnownPaginationContainerKey(key string) bool {
+	if isPaginationKey(key) {
+		return true
+	}
+	switch strings.ToLower(key) {
+	case "total", "totalcount", "total_count", "count":
+		return true
+	default:
+		return false
+	}
+}
+
+func paginationFieldIndicatesMore(key string, child any) bool {
+	switch strings.ToLower(key) {
+	case "hasmore", "has_more", "hasnext", "has_next", "hasnextpage", "has_next_page":
+		if child == nil {
+			return false
+		}
+		v, ok := child.(bool)
+		return !ok || v
+	case "next", "cursor", "continuationtoken", "continuation_token", "nexttoken", "next_token",
+		"nextpage", "next_page", "nextcursor", "next_cursor", "nextoffset", "next_offset",
+		"bookmark", "startkey", "lastevaluatedkey", "last_evaluated_key":
+		return !isEmptyPaginationToken(child)
+	case "offset":
+		return !isZeroPaginationNumber(child)
+	case "page", "currentpage", "current_page", "pagenumber", "page_number",
+		"totalpages", "total_pages", "pagecount", "page_count", "pages":
+		return !isFirstPageNumber(child)
+	case "limit", "pagesize", "page_size", "perpage", "per_page":
+		return !isPositivePaginationNumber(child)
+	case "pagination", "paging":
+		if child == nil {
+			return false
+		}
+		switch v := child.(type) {
+		case bool:
+			return v
+		case map[string]any:
+			for subKey, subVal := range v {
+				if !isKnownPaginationContainerKey(subKey) && subVal != nil {
+					return true
+				}
+				if strings.ToLower(subKey) == "count" && subVal != nil && !isNonNegativePaginationInt(subVal) {
+					return true
+				}
+			}
+			// Known nested keys are checked via recursive traversal in hasPaginationMarker.
+			return false
+		default:
+			return true
+		}
+	default:
+		return false
+	}
+}
+
+func isEmptyPaginationToken(child any) bool {
+	if child == nil {
+		return true
+	}
+	switch v := child.(type) {
+	case string:
+		return v == ""
+	case []any:
+		return len(v) == 0
+	case map[string]any:
+		return len(v) == 0
+	default:
+		return false
+	}
+}
+
+func isZeroPaginationNumber(child any) bool {
+	if child == nil {
+		return true
+	}
+	num, ok := child.(json.Number)
+	if !ok {
+		return false
+	}
+	n, err := num.Int64()
+	return err == nil && n == 0
+}
+
+func isFirstPageNumber(child any) bool {
+	if child == nil {
+		return true
+	}
+	num, ok := child.(json.Number)
+	if !ok {
+		return false
+	}
+	n, err := num.Int64()
+	return err == nil && (n == 0 || n == 1)
+}
+
+func isPositivePaginationNumber(child any) bool {
+	if child == nil {
+		return true
+	}
+	num, ok := child.(json.Number)
+	if !ok {
+		return false
+	}
+	n, err := num.Int64()
+	return err == nil && n > 0
+}
+
+func isNonNegativePaginationInt(child any) bool {
+	num, ok := child.(json.Number)
+	if !ok {
+		return false
+	}
+	n, err := num.Int64()
+	return err == nil && n >= 0
+}
+
+type listCountCheckState struct {
+	hasLimit         bool
+	minLimit         int64
+	explicitComplete bool
 }
 
 func validateListCounts(body []byte, aliasCount int) error {
@@ -2169,14 +2307,25 @@ func validateListCounts(body []byte, aliasCount int) error {
 	if err := decoder.Decode(&value); err != nil {
 		return err
 	}
-	return validateListCountValue(value, aliasCount)
+	state := &listCountCheckState{}
+	if err := validateListCountValue(value, aliasCount, 0, state); err != nil {
+		return err
+	}
+	if state.hasLimit && int64(aliasCount) >= state.minLimit && !state.explicitComplete {
+		return fmt.Errorf("alias list reached page limit %d without explicit completion marker", state.minLimit)
+	}
+	return nil
 }
 
-func validateListCountValue(value any, aliasCount int) error {
+// scope: 0=root, 1=result, 2=direct pagination/paging container, 3=other nested value.
+func validateListCountValue(value any, aliasCount int, scope int, state *listCountCheckState) error {
+	inCompletionScope := scope <= 2
+	inPaginationContainer := scope == 2
 	switch typed := value.(type) {
 	case map[string]any:
 		for key, child := range typed {
-			switch strings.ToLower(key) {
+			lower := strings.ToLower(key)
+			switch lower {
 			case "total", "totalcount", "total_count":
 				count, ok := child.(json.Number)
 				if !ok {
@@ -2189,14 +2338,69 @@ func validateListCountValue(value any, aliasCount int) error {
 				if parsed != int64(aliasCount) {
 					return fmt.Errorf("%s does not match hmeEmails length", key)
 				}
+				if inCompletionScope {
+					state.explicitComplete = true
+				}
+			case "count":
+				if inPaginationContainer && child != nil {
+					count, ok := child.(json.Number)
+					if !ok {
+						return fmt.Errorf("%s must be a number", key)
+					}
+					parsed, err := count.Int64()
+					if err != nil || parsed < 0 || parsed != int64(aliasCount) {
+						return fmt.Errorf("%s does not match hmeEmails length", key)
+					}
+				}
+			case "totalpages", "total_pages", "pagecount", "page_count", "pages":
+				if child != nil {
+					num, ok := child.(json.Number)
+					if !ok {
+						return fmt.Errorf("%s must be an integer", key)
+					}
+					parsed, err := num.Int64()
+					if err != nil || (aliasCount == 0 && parsed != 0 && parsed != 1) || (aliasCount > 0 && parsed != 1) {
+						return fmt.Errorf("%s is incompatible with hmeEmails length", key)
+					}
+					if inCompletionScope {
+						state.explicitComplete = true
+					}
+				}
+			case "hasmore", "has_more", "hasnext", "has_next", "hasnextpage", "has_next_page":
+				if inCompletionScope {
+					if b, ok := child.(bool); ok && !b {
+						state.explicitComplete = true
+					}
+				}
+			case "limit", "pagesize", "page_size", "perpage", "per_page":
+				if child != nil {
+					num, ok := child.(json.Number)
+					if !ok {
+						return fmt.Errorf("%s must be a positive integer", key)
+					}
+					parsed, err := num.Int64()
+					if err != nil || parsed <= 0 {
+						return fmt.Errorf("%s must be a positive integer", key)
+					}
+					if !state.hasLimit || parsed < state.minLimit {
+						state.hasLimit = true
+						state.minLimit = parsed
+					}
+				}
 			}
-			if err := validateListCountValue(child, aliasCount); err != nil {
+			childScope := 3
+			if scope == 0 && lower == "result" {
+				childScope = 1
+			} else if (scope == 0 || scope == 1) && (lower == "pagination" || lower == "paging") {
+				childScope = 2
+			}
+			if err := validateListCountValue(child, aliasCount, childScope, state); err != nil {
 				return err
 			}
 		}
 	case []any:
 		for _, child := range typed {
-			if err := validateListCountValue(child, aliasCount); err != nil {
+			if err := validateListCountValue(child, aliasCount, 3, state); err != nil {
 				return err
 			}
 		}

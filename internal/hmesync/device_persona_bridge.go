@@ -143,11 +143,11 @@ func (s *Service) accountDevicePersona(ctx context.Context, account domain.Accou
 func frozenSafariVersion(osVersion string) string {
 	parts := strings.Split(strings.TrimSpace(osVersion), ".")
 	if len(parts) == 0 || parts[0] == "" {
-		return "18.3.1"
+		return "18.6"
 	}
 	major, err := strconv.Atoi(parts[0])
 	if err != nil {
-		return "18.3.1"
+		return "18.6"
 	}
 	minor := -1
 	if len(parts) > 1 {
@@ -156,12 +156,18 @@ func frozenSafariVersion(osVersion string) string {
 		}
 	}
 	switch major {
+	case 26:
+		// macOS 26 Tahoe ships Safari 26.x.
+		if minor >= 0 && minor <= 6 {
+			return fmt.Sprintf("26.%d", minor)
+		}
+		return "26.0"
 	case 15:
 		// macOS 15 Sequoia ships Safari 18.x.
-		if minor >= 0 && minor <= 5 {
+		if minor >= 0 && minor <= 6 {
 			return fmt.Sprintf("18.%d", minor)
 		}
-		return "18.3.1"
+		return "18.6"
 	case 14:
 		// macOS 14 Sonoma ships Safari 17.x (capped at 17.6).
 		if minor >= 0 && minor <= 6 {
@@ -181,6 +187,6 @@ func frozenSafariVersion(osVersion string) string {
 		}
 		return "15.6"
 	default:
-		return "18.3.1"
+		return "18.6"
 	}
 }

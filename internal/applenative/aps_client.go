@@ -22,6 +22,7 @@ import (
 const apsCourier = "1-courier.push.apple.com:5223"
 const apsServerName = "courier.push.apple.com"
 const apsALPN = "apns-security-v3"
+const apsDefaultHeartbeat = 4 * time.Minute
 
 var (
 	ErrAPSCredential   = errors.New("APS_INVALID_CREDENTIAL")
@@ -78,7 +79,7 @@ func apsJitteredHeartbeat(base time.Duration) time.Duration {
 
 // ListenAPS runs one Courier connection and stops when ctx is cancelled.
 func ListenAPS(ctx context.Context, dial APSDial, creds *APSCredentials, token []byte, connected func([]byte) error, notice func(APSNotice)) error {
-	return (apsCourierClient{dial, AppleRootCertPool(), time.Minute}).listen(ctx, creds, token, connected, notice)
+	return (apsCourierClient{dial, AppleRootCertPool(), apsDefaultHeartbeat}).listen(ctx, creds, token, connected, notice)
 }
 
 func (c apsCourierClient) listen(ctx context.Context, creds *APSCredentials, token []byte, connected func([]byte) error, notice func(APSNotice)) error {
@@ -305,7 +306,16 @@ func apsConnectCourier(creds *APSCredentials, conn net.Conn, send func(apsFrame)
 	if err != nil || ack.command != apsConnectAck {
 		return nil, ErrAPSConnection
 	}
-	if !bytes.Equal(ack.get(1), []byte{0}) {
+	status := ack.get(1)
+	switch {
+	case bytes.Equal(status, []byte{0}):
+		// Connected successfully.
+	case bytes.Equal(status, []byte{2}) || apsAckHasRedirectServer(ack):
+		// APNs Courier 0x02 / redirect indicates transient server load or
+		// server migration; treat as retryable connection failure instead of
+		// poisoning healthy device credentials.
+		return nil, ErrAPSConnection
+	default:
 		return nil, ErrAPSCredential
 	}
 	if fresh := ack.get(3); len(fresh) != 0 {
@@ -318,4 +328,16 @@ func apsConnectCourier(creds *APSCredentials, conn net.Conn, send func(apsFrame)
 		return nil, ErrAPSConnection
 	}
 	return bytes.Clone(token), nil
+}
+
+func apsAckHasRedirectServer(ack apsFrame) bool {
+	for _, field := range ack.fields {
+		if field.id == 1 || field.id == 3 || len(field.value) == 0 {
+			continue
+		}
+		if bytes.Contains(bytes.ToLower(field.value), []byte("push.apple.com")) {
+			return true
+		}
+	}
+	return false
 }

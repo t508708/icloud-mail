@@ -132,47 +132,207 @@ func (c *HMEClient) listPage(ctx context.Context, path string) (apple.ListResult
 	return list, status, err
 }
 
+func isKnownNativePaginationContainerKey(key string) bool {
+	switch strings.ToLower(key) {
+	case "hasmore", "has_more", "hasnext", "has_next", "hasnextpage", "has_next_page",
+		"next", "cursor", "continuationtoken", "continuation_token", "nexttoken", "next_token",
+		"nextpage", "next_page", "nextcursor", "next_cursor", "nextoffset", "next_offset",
+		"bookmark", "startkey", "lastevaluatedkey", "last_evaluated_key",
+		"offset",
+		"page", "currentpage", "current_page", "pagenumber", "page_number",
+		"totalpages", "total_pages", "pagecount", "page_count", "pages",
+		"total", "totalcount", "total_count", "count",
+		"limit", "pagesize", "page_size", "perpage", "per_page",
+		"pagination", "paging":
+		return true
+	default:
+		return false
+	}
+}
+
 func nativeHMEListMetadata(value any, count int) error {
-	var visit func(any) error
-	visit = func(value any) error {
+	var (
+		hasLimit         bool
+		minLimit         int64
+		explicitComplete bool
+	)
+	// scope: 0=root, 1=result, 2=direct pagination/paging container, 3=other nested value.
+	var visit func(any, int) error
+	visit = func(value any, scope int) error {
+		inCompletionScope := scope <= 2
+		inPaginationContainer := scope == 2
 		switch value := value.(type) {
 		case map[string]any:
 			for key, child := range value {
-				switch strings.ToLower(key) {
-				case "hasmore", "has_more", "hasnext", "has_next":
-					if complete, ok := child.(bool); !ok || complete {
+				lower := strings.ToLower(key)
+				switch lower {
+				case "hasmore", "has_more", "hasnext", "has_next", "hasnextpage", "has_next_page":
+					if child != nil {
+						hasMore, ok := child.(bool)
+						if !ok || hasMore {
+							return apple.ErrInvalidResponse
+						}
+						if inCompletionScope {
+							explicitComplete = true
+						}
+					}
+				case "next", "cursor", "continuationtoken", "continuation_token", "nexttoken", "next_token",
+					"nextpage", "next_page", "nextcursor", "next_cursor", "nextoffset", "next_offset",
+					"bookmark", "startkey", "lastevaluatedkey", "last_evaluated_key":
+					if !isEmptyNativePaginationToken(child) {
 						return apple.ErrInvalidResponse
 					}
-				case "next", "cursor", "continuationtoken", "continuation_token", "nexttoken", "next_token", "nextpage", "next_page", "nextcursor", "next_cursor":
-					if child != nil && child != "" {
+				case "offset":
+					if !isZeroNativePaginationNumber(child) {
 						return apple.ErrInvalidResponse
 					}
-				case "page", "pagination", "paging", "offset":
-					return apple.ErrInvalidResponse
+				case "page", "currentpage", "current_page", "pagenumber", "page_number":
+					if !isFirstNativePageNumber(child) {
+						return apple.ErrInvalidResponse
+					}
+				case "totalpages", "total_pages", "pagecount", "page_count", "pages":
+					if child != nil {
+						number, ok := child.(json.Number)
+						if !ok {
+							return apple.ErrInvalidResponse
+						}
+						n, err := number.Int64()
+						if err != nil || (count == 0 && n != 0 && n != 1) || (count > 0 && n != 1) {
+							return apple.ErrInvalidResponse
+						}
+						if inCompletionScope {
+							explicitComplete = true
+						}
+					}
+				case "limit", "pagesize", "page_size", "perpage", "per_page":
+					if child != nil {
+						number, ok := child.(json.Number)
+						if !ok {
+							return apple.ErrInvalidResponse
+						}
+						n, err := number.Int64()
+						if err != nil || n <= 0 {
+							return apple.ErrInvalidResponse
+						}
+						if !hasLimit || n < minLimit {
+							hasLimit = true
+							minLimit = n
+						}
+					}
+				case "pagination", "paging":
+					if child != nil {
+						switch v := child.(type) {
+						case bool:
+							if v {
+								return apple.ErrInvalidResponse
+							}
+						case map[string]any:
+							for subKey, subVal := range v {
+								if !isKnownNativePaginationContainerKey(subKey) && subVal != nil {
+									return apple.ErrInvalidResponse
+								}
+							}
+							// Known nested keys are validated recursively below.
+						default:
+							return apple.ErrInvalidResponse
+						}
+					}
 				case "total", "totalcount", "total_count":
 					number, ok := child.(json.Number)
 					if !ok {
 						return apple.ErrInvalidResponse
 					}
 					n, err := number.Int64()
-					if err != nil || n != int64(count) {
+					if err != nil || n < 0 || n != int64(count) {
 						return apple.ErrInvalidResponse
 					}
+					if inCompletionScope {
+						explicitComplete = true
+					}
+				case "count":
+					if inPaginationContainer && child != nil {
+						number, ok := child.(json.Number)
+						if !ok {
+							return apple.ErrInvalidResponse
+						}
+						n, err := number.Int64()
+						if err != nil || n < 0 || n != int64(count) {
+							return apple.ErrInvalidResponse
+						}
+					}
 				}
-				if err := visit(child); err != nil {
+				childScope := 3
+				if scope == 0 && lower == "result" {
+					childScope = 1
+				} else if (scope == 0 || scope == 1) && (lower == "pagination" || lower == "paging") {
+					childScope = 2
+				}
+				if err := visit(child, childScope); err != nil {
 					return err
 				}
 			}
 		case []any:
 			for _, child := range value {
-				if err := visit(child); err != nil {
+				if err := visit(child, 3); err != nil {
 					return err
 				}
 			}
 		}
 		return nil
 	}
-	return visit(value)
+	if err := visit(value, 0); err != nil {
+		return err
+	}
+	if hasLimit && int64(count) >= minLimit && !explicitComplete {
+		return apple.ErrInvalidResponse
+	}
+	return nil
+}
+
+func isEmptyNativePaginationToken(child any) bool {
+	if child == nil {
+		return true
+	}
+	switch v := child.(type) {
+	case string:
+		return v == ""
+	case []any:
+		return len(v) == 0
+	case map[string]any:
+		return len(v) == 0
+	default:
+		return false
+	}
+}
+
+func isZeroNativePaginationNumber(child any) bool {
+	if child == nil {
+		return true
+	}
+	number, ok := child.(json.Number)
+	if !ok {
+		return false
+	}
+	n, err := number.Int64()
+	return err == nil && n == 0
+}
+
+func isFirstNativePageNumber(child any) bool {
+	if child == nil {
+		return true
+	}
+	number, ok := child.(json.Number)
+	if !ok {
+		return false
+	}
+	n, err := number.Int64()
+	return err == nil && (n == 0 || n == 1)
+}
+
+func isAllowedNativeHMEDomain(address string) bool {
+	return strings.HasSuffix(address, "@icloud.com") ||
+		strings.HasSuffix(address, "@me.com") ||
+		strings.HasSuffix(address, "@mac.com")
 }
 
 func decodeNativeHMEList(data []byte, status int) (apple.ListResult, error) {
@@ -214,7 +374,7 @@ func decodeNativeHMEList(data []byte, status int) (apple.ListResult, error) {
 		if strings.HasSuffix(address, "@privaterelay.appleid.com") {
 			continue
 		}
-		if !strings.HasSuffix(address, "@icloud.com") {
+		if !isAllowedNativeHMEDomain(address) {
 			return apple.ListResult{}, apple.ErrInvalidResponse
 		}
 		alias := envelope.Result.Aliases[i]

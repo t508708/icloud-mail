@@ -3283,7 +3283,6 @@ func (s *Service) updateAccountHMEForwarding(ctx context.Context, accountID int6
 		return AccountHMEForwardingState{}, ErrHMEForwardingUnavailable
 	}
 	// Load once outside the account lock; a live directory can precede the Plus snapshot.
-	s.clearNativeHMEUnavailableFlag(ctx, account.ID)
 	current, candidates, err := s.forwarding.LoadForwardingTargets(ctx, accountID)
 	if err != nil {
 		return AccountHMEForwardingState{}, err

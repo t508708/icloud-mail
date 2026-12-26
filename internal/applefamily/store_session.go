@@ -130,8 +130,12 @@ func (s *Service) keepStoreChallenge(ch *storeChallenge) error {
 	return err
 }
 
-func (s *Service) newStoreClient(ctx context.Context, account domain.Account) (*applenative.StoreClient, error) {
+var newStoreClientFn = func(s *Service, ctx context.Context, account domain.Account) (*applenative.StoreClient, error) {
 	return s.newObservedStoreClient(ctx, account)
+}
+
+func (s *Service) newStoreClient(ctx context.Context, account domain.Account) (*applenative.StoreClient, error) {
+	return newStoreClientFn(s, ctx, account)
 }
 
 // Authentication reads existing device material without provisioning or taking
@@ -262,6 +266,31 @@ func (s *Service) StartStoreSessionWithOptions(ctx context.Context, accountID, a
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if !storeAutoLocalCodeShouldFallback(submitErr, ctx) {
+			var upstream *applenative.StoreUpstreamError
+			if errors.As(submitErr, &upstream) && upstream != nil {
+				slog.WarnContext(ctx, "STORE_AUTO_LOCAL_CODE_UPSTREAM_FAILED",
+					"account_id", accountID,
+					"challenge_id", challenge.ID,
+					"stage", upstream.Stage,
+					"upstream_status", upstream.HTTPStatus,
+					"originating_system", upstream.OriginatingSystem,
+					"route_summary", upstream.RouteSummary,
+					"failure_type", upstream.FailureType,
+					"message_kind", upstream.MessageKind,
+					"error", submitErr.Error(),
+				)
+			} else {
+				slog.WarnContext(ctx, "STORE_AUTO_LOCAL_CODE_FAILED",
+					"account_id", accountID,
+					"challenge_id", challenge.ID,
+					"error", submitErr.Error(),
+				)
+			}
+			s.removeStoreChallenge(accountID, challenge.ID)
+			challenge = nil
+			return submitErr
+		}
 		var upstream *applenative.StoreUpstreamError
 		if errors.As(submitErr, &upstream) && upstream != nil {
 			slog.WarnContext(ctx, "STORE_AUTO_LOCAL_CODE_FALLBACK",
@@ -282,7 +311,8 @@ func (s *Service) StartStoreSessionWithOptions(ctx context.Context, accountID, a
 				"error", submitErr.Error(),
 			)
 		}
-		// Code-provider failures keep the published challenge available for manual input.
+		// Verification code rejections or local code-provider failures keep the published
+		// challenge available for manual input or SMS fallback.
 		challengeExists := false
 		liveErr := s.withAccountLock(ctx, accountID, func() error {
 			s.challengeMu.Lock()
@@ -306,6 +336,41 @@ func (s *Service) StartStoreSessionWithOptions(ctx context.Context, accountID, a
 		return nil
 	})
 	return session, challenge, err
+}
+
+// storeAutoLocalCodeShouldFallback decides whether an automatic local-device 2FA failure
+// may safely fall back to the manual 2FA dialog (and optional SMS switch).
+// Store upstream rejections (such as edge HTTP 204 or non-code upstream errors) must NOT
+// be swallowed so callers receive structured diagnostics instead of a misleading fallback.
+func storeAutoLocalCodeShouldFallback(err error, parentCtx context.Context) bool {
+	if err == nil || (parentCtx != nil && parentCtx.Err() != nil) {
+		return false
+	}
+	// Check explicit Apple code/2FA rejections first because StoreClient wraps them in
+	// StoreAuthenticationError / StoreUpstreamError as well.
+	if errors.Is(err, applenative.ErrVerificationCode) || errors.Is(err, applenative.ErrStoreTwoFactor) {
+		return true
+	}
+	if storeVerificationSourceError(err) {
+		return false
+	}
+	if errors.Is(err, applenative.ErrStoreRejected) ||
+		errors.Is(err, applenative.ErrUpstreamService) ||
+		errors.Is(err, applenative.ErrRateLimited) ||
+		errors.Is(err, applenative.ErrInvalidCredentials) ||
+		errors.Is(err, applenative.ErrAccountRepairRequired) ||
+		errors.Is(err, applenative.ErrStoreExpired) {
+		return false
+	}
+	var upstream *applenative.StoreUpstreamError
+	if errors.As(err, &upstream) && upstream != nil {
+		return false
+	}
+	var authErr *applenative.StoreAuthenticationError
+	if errors.As(err, &authErr) && authErr != nil {
+		return false
+	}
+	return true
 }
 
 func (s *Service) startStoreSession(ctx context.Context, accountID, adminID int64, password []byte, options StoreLoginOptions) (StoreSession, *StoreChallenge, error) {
@@ -555,7 +620,9 @@ func (s *Service) verifyStoreSessionWithMethod(ctx context.Context, accountID, a
 			return ErrChallengeExpired
 		}
 		if err != nil {
-			if errors.Is(err, applenative.ErrVerificationCode) || errors.Is(err, applenative.ErrStoreTwoFactor) || errors.Is(err, applenative.ErrStoreRejected) {
+			// Only increment invalidCodes when Apple explicitly rejects the verification code.
+			// Upstream/edge rejections (e.g. HTTP 204 ErrStoreRejected) are not invalid-code attempts.
+			if errors.Is(err, applenative.ErrVerificationCode) || errors.Is(err, applenative.ErrStoreTwoFactor) {
 				ch.invalidCodes++
 				if ch.invalidCodes >= maxInvalidCodes {
 					s.removeStoreChallenge(accountID, id)

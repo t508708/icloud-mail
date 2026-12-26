@@ -249,10 +249,39 @@ type StoreSAPSignInput struct {
 	CertURL          string
 	Version          uint32
 	Body             []byte
+	UserAgent        string
+	OSVersion        string
 	ProxyURL         string
 	UpstreamProxyURL string
 	DirectEgress     bool
 	Timeout          time.Duration
+}
+
+type storeSAPSignContextKey struct{}
+
+type storeSAPSignContext struct {
+	userAgent string
+	osVersion string
+}
+
+func withStoreSAPSignContext(ctx context.Context, userAgent, osVersion string) context.Context {
+	ua := strings.TrimSpace(userAgent)
+	osVer := strings.TrimSpace(osVersion)
+	if ua == "" && osVer == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, storeSAPSignContextKey{}, storeSAPSignContext{
+		userAgent: ua,
+		osVersion: osVer,
+	})
+}
+
+func storeSAPSignContextFrom(ctx context.Context) (string, string) {
+	if ctx == nil {
+		return "", ""
+	}
+	meta, _ := ctx.Value(storeSAPSignContextKey{}).(storeSAPSignContext)
+	return meta.userAgent, meta.osVersion
 }
 
 func validStoreSAPSignature(signature string) bool {
@@ -272,6 +301,23 @@ func (c *DeviceSidecarClient) SignStoreSAP(ctx context.Context, input StoreSAPSi
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	ctxUA, ctxOS := storeSAPSignContextFrom(ctx)
+	userAgent := strings.TrimSpace(input.UserAgent)
+	if userAgent == "" {
+		// Never fall back to c.deviceOptions.UserAgent (which carries akd/1.0 for GSA).
+		userAgent = ctxUA
+	}
+	osVersion := strings.TrimSpace(input.OSVersion)
+	if osVersion == "" {
+		osVersion = ctxOS
+	}
+	if osVersion == "" && c != nil && c.deviceOptions != nil {
+		osVersion = strings.TrimSpace(c.deviceOptions.OSVersion)
+	}
+	if strings.ContainsAny(userAgent, "\r\n\x00") || len(userAgent) > 256 ||
+		strings.ContainsAny(osVersion, "\r\n\x00;()") || len(osVersion) > 32 {
+		return "", ErrSidecarFailed
+	}
 	var clientTimeout time.Duration
 	if c != nil {
 		clientTimeout = c.timeout
@@ -289,11 +335,13 @@ func (c *DeviceSidecarClient) SignStoreSAP(ctx context.Context, input StoreSAPSi
 		CertURL          string `json:"cert_url"`
 		Version          uint32 `json:"version"`
 		Body             []byte `json:"body_b64"`
+		UserAgent        string `json:"user_agent,omitempty"`
+		OSVersion        string `json:"os_version,omitempty"`
 		ProxyURL         string `json:"proxy_url,omitempty"`
 		UpstreamProxyURL string `json:"upstream_proxy_url,omitempty"`
 		DirectEgress     bool   `json:"direct_egress,omitempty"`
 		TimeoutMS        int64  `json:"timeout_ms"`
-	}{input.HardwareHex, input.SetupURL, input.CertURL, input.Version, input.Body, input.ProxyURL, input.UpstreamProxyURL, input.DirectEgress, wireTimeoutMS}
+	}{input.HardwareHex, input.SetupURL, input.CertURL, input.Version, input.Body, userAgent, osVersion, input.ProxyURL, input.UpstreamProxyURL, input.DirectEgress, wireTimeoutMS}
 	var output struct {
 		Signature string `json:"signature_b64"`
 	}
