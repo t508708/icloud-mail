@@ -526,27 +526,18 @@ func (s *Store) GetPoolUsageSummary(ctx context.Context, clientID string, days i
 		return args
 	}
 	activeByClient := make(map[string]int)
-	rows, err := s.queryContext(ctx, `
-		SELECT client_id, COUNT(*) FROM pool_leases
-		WHERE (state = 'leased' AND expires_at > ?)`+filter+`
-		GROUP BY client_id`, withFilter(timestamp(now))...)
-	if err != nil {
-		return nil, fmt.Errorf("pool usage active leases: %w", err)
-	}
-	for rows.Next() {
+	if err := s.scanPoolUsageRows(ctx, "pool usage active leases", func(rows rowScanner) error {
 		var id string
 		var count int
 		if err := rows.Scan(&id, &count); err != nil {
-			_ = rows.Close()
-			return nil, err
+			return err
 		}
 		activeByClient[id] = count
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
+		return nil
+	}, `
+		SELECT client_id, COUNT(*) FROM pool_leases
+		WHERE (state = 'leased' AND expires_at > ?)`+filter+`
+		GROUP BY client_id`, withFilter(timestamp(now))...); err != nil {
 		return nil, err
 	}
 	usedFilter := ""
@@ -554,29 +545,20 @@ func (s *Store) GetPoolUsageSummary(ctx context.Context, clientID string, days i
 		usedFilter = ` AND l.client_id = ?`
 	}
 	usedByClient := make(map[string]int)
-	rows, err = s.queryContext(ctx, `
+	if err := s.scanPoolUsageRows(ctx, "pool usage active used leases", func(rows rowScanner) error {
+		var id string
+		var count int
+		if err := rows.Scan(&id, &count); err != nil {
+			return err
+		}
+		usedByClient[id] = count
+		return nil
+	}, `
 		SELECT l.client_id, COUNT(*) FROM pool_leases l
 		JOIN aliases al ON al.id = l.alias_id
 		JOIN accounts a ON a.id = al.account_id
 		WHERE l.state = 'used' AND al.enabled = TRUE AND a.enabled = TRUE`+usedFilter+`
-		GROUP BY l.client_id`, withFilter()...)
-	if err != nil {
-		return nil, fmt.Errorf("pool usage active used leases: %w", err)
-	}
-	for rows.Next() {
-		var id string
-		var count int
-		if err := rows.Scan(&id, &count); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		usedByClient[id] = count
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
+		GROUP BY l.client_id`, withFilter()...); err != nil {
 		return nil, err
 	}
 	sharedFilter := ""
@@ -584,56 +566,38 @@ func (s *Store) GetPoolUsageSummary(ctx context.Context, clientID string, days i
 		sharedFilter = ` AND p.client_id = ?`
 	}
 	sharedByClient := make(map[string]int)
-	rows, err = s.queryContext(ctx, `
+	if err := s.scanPoolUsageRows(ctx, "pool usage shared aliases", func(rows rowScanner) error {
+		var id string
+		var count int
+		if err := rows.Scan(&id, &count); err != nil {
+			return err
+		}
+		sharedByClient[id] = count
+		return nil
+	}, `
 		SELECT p.client_id, COUNT(*) FROM pool_project_aliases p
 		JOIN aliases al ON al.id = p.alias_id
 		JOIN accounts a ON a.id = al.account_id
 		WHERE al.enabled = TRUE AND a.enabled = TRUE`+sharedFilter+`
-		GROUP BY p.client_id`, withFilter()...)
-	if err != nil {
-		return nil, fmt.Errorf("pool usage shared aliases: %w", err)
-	}
-	for rows.Next() {
-		var id string
-		var count int
-		if err := rows.Scan(&id, &count); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		sharedByClient[id] = count
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
+		GROUP BY p.client_id`, withFilter()...); err != nil {
 		return nil, err
 	}
 	type usageKey struct {
 		client, day string
 	}
 	stats := make(map[usageKey][3]int)
-	rows, err = s.queryContext(ctx, `
-		SELECT client_id, day_utc, SUM(claims_count), SUM(webhook_delivered), SUM(webhook_failed)
-		FROM pool_client_daily_stats WHERE day_utc >= ? AND day_utc < ?`+filter+`
-		GROUP BY client_id, day_utc`, withFilter(cutoffStart.Format("2006-01-02"), tomorrow.Format("2006-01-02"))...)
-	if err != nil {
-		return nil, fmt.Errorf("pool usage daily stats: %w", err)
-	}
-	for rows.Next() {
+	if err := s.scanPoolUsageRows(ctx, "pool usage daily stats", func(rows rowScanner) error {
 		var key usageKey
 		var agg [3]int
 		if err := rows.Scan(&key.client, &key.day, &agg[0], &agg[1], &agg[2]); err != nil {
-			_ = rows.Close()
-			return nil, err
+			return err
 		}
 		stats[key] = agg
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
+		return nil
+	}, `
+		SELECT client_id, day_utc, SUM(claims_count), SUM(webhook_delivered), SUM(webhook_failed)
+		FROM pool_client_daily_stats WHERE day_utc >= ? AND day_utc < ?`+filter+`
+		GROUP BY client_id, day_utc`, withFilter(cutoffStart.Format("2006-01-02"), tomorrow.Format("2006-01-02"))...); err != nil {
 		return nil, err
 	}
 	type leaseKey struct {
@@ -642,54 +606,36 @@ func (s *Store) GetPoolUsageSummary(ctx context.Context, clientID string, days i
 	}
 	leaseCounts := make(map[leaseKey]int)
 	// Both dialects divide integer nanoseconds into UTC days, preserving midnight precision.
-	rows, err = s.queryContext(ctx, `
-		SELECT client_id, (created_at - ?) / 86400000000000 AS day_bucket, COUNT(*)
-		FROM pool_leases WHERE created_at >= ? AND created_at < ?`+filter+`
-		GROUP BY client_id, day_bucket`, withFilter(timestamp(cutoffStart), timestamp(cutoffStart), timestamp(tomorrow))...)
-	if err != nil {
-		return nil, fmt.Errorf("pool usage daily lease count: %w", err)
-	}
-	for rows.Next() {
+	if err := s.scanPoolUsageRows(ctx, "pool usage daily lease count", func(rows rowScanner) error {
 		var key leaseKey
 		var count int
 		if err := rows.Scan(&key.client, &key.bucket, &count); err != nil {
-			_ = rows.Close()
-			return nil, err
+			return err
 		}
 		leaseCounts[key] = count
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
+		return nil
+	}, `
+		SELECT client_id, (created_at - ?) / 86400000000000 AS day_bucket, COUNT(*)
+		FROM pool_leases WHERE created_at >= ? AND created_at < ?`+filter+`
+		GROUP BY client_id, day_bucket`, withFilter(timestamp(cutoffStart), timestamp(cutoffStart), timestamp(tomorrow))...); err != nil {
 		return nil, err
 	}
 	webhookCounts := make(map[leaseKey][2]int)
-	rows, err = s.queryContext(ctx, `
+	if err := s.scanPoolUsageRows(ctx, "pool usage daily webhook count", func(rows rowScanner) error {
+		var key leaseKey
+		var agg [2]int
+		if err := rows.Scan(&key.client, &key.bucket, &agg[0], &agg[1]); err != nil {
+			return err
+		}
+		webhookCounts[key] = agg
+		return nil
+	}, `
 		SELECT client_id, (created_at - ?) / 86400000000000 AS day_bucket,
 		       COUNT(*) FILTER (WHERE status = 'delivered'),
 		       COUNT(*) FILTER (WHERE status = 'failed')
 		FROM pool_webhook_deliveries
 		WHERE event_type <> 'webhook.test' AND created_at >= ? AND created_at < ?`+filter+`
-		GROUP BY client_id, day_bucket`, withFilter(timestamp(cutoffStart), timestamp(cutoffStart), timestamp(tomorrow))...)
-	if err != nil {
-		return nil, fmt.Errorf("pool usage daily webhook count: %w", err)
-	}
-	for rows.Next() {
-		var key leaseKey
-		var agg [2]int
-		if err := rows.Scan(&key.client, &key.bucket, &agg[0], &agg[1]); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		webhookCounts[key] = agg
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
+		GROUP BY client_id, day_bucket`, withFilter(timestamp(cutoffStart), timestamp(cutoffStart), timestamp(tomorrow))...); err != nil {
 		return nil, err
 	}
 
@@ -701,9 +647,8 @@ func (s *Store) GetPoolUsageSummary(ctx context.Context, clientID string, days i
 			bucket := days - 1 - d
 			leaseRowsCount := leaseCounts[leaseKey{c.ID, bucket}]
 			whRows := webhookCounts[leaseKey{c.ID, bucket}]
-			claims := max(agg[0], leaseRowsCount)
-			whDelivered := max(agg[1], whRows[0])
-			whFailed := max(agg[2], whRows[1])
+			counts := mergePoolUsageCounts(agg, [3]int{leaseRowsCount, whRows[0], whRows[1]})
+			claims, whDelivered, whFailed := counts[0], counts[1], counts[2]
 
 			if d == 0 || claims > 0 || whDelivered > 0 || whFailed > 0 {
 				items = append(items, PoolDailyUsageItem{
@@ -825,7 +770,18 @@ func (s *Store) GetPoolProjectOverviews(ctx context.Context, clientID string, da
 		lastClaimTS    int64
 	}
 	leaseByClient := make(map[string]leaseAgg, len(clients))
-	rows, err := s.queryContext(ctx, `
+	if err := s.scanPoolUsageRows(ctx, "pool project overview leases", func(rows rowScanner) error {
+		var id string
+		var a leaseAgg
+		if err := rows.Scan(
+			&id, &a.usedActive, &a.usedSuspended, &a.leasingNow, &a.quotaOccupied,
+			&a.totalUsed, &a.totalClaims, &a.claimsToday, &a.claims24h, &a.claimsInWindow, &a.lastClaimTS,
+		); err != nil {
+			return err
+		}
+		leaseByClient[id] = a
+		return nil
+	}, `
 		SELECT l.client_id,
 			COUNT(*) FILTER (WHERE l.state = 'used' AND al.id IS NOT NULL AND al.enabled = TRUE AND a.enabled = TRUE),
 			COUNT(*) FILTER (WHERE l.state = 'used' AND al.id IS NOT NULL AND (NOT al.enabled OR NOT a.enabled)),
@@ -842,27 +798,7 @@ func (s *Store) GetPoolProjectOverviews(ctx context.Context, clientID string, da
 		LEFT JOIN accounts a ON a.id = al.account_id
 		WHERE 1=1`+filter+`
 		GROUP BY l.client_id`,
-		withFilter(nowTS, nowTS, timestamp(todayStart), timestamp(since24h), timestamp(windowStart))...)
-	if err != nil {
-		return 0, nil, fmt.Errorf("pool project overview leases: %w", err)
-	}
-	for rows.Next() {
-		var id string
-		var a leaseAgg
-		if err := rows.Scan(
-			&id, &a.usedActive, &a.usedSuspended, &a.leasingNow, &a.quotaOccupied,
-			&a.totalUsed, &a.totalClaims, &a.claimsToday, &a.claims24h, &a.claimsInWindow, &a.lastClaimTS,
-		); err != nil {
-			_ = rows.Close()
-			return 0, nil, err
-		}
-		leaseByClient[id] = a
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return 0, nil, err
-	}
-	if err := rows.Close(); err != nil {
+		withFilter(nowTS, nowTS, timestamp(todayStart), timestamp(since24h), timestamp(windowStart))...); err != nil {
 		return 0, nil, err
 	}
 
@@ -875,7 +811,15 @@ func (s *Store) GetPoolProjectOverviews(ctx context.Context, clientID string, da
 		sharedFilter = ` AND p.client_id = ?`
 	}
 	sharedByClient := make(map[string]int, len(clients))
-	rows, err = s.queryContext(ctx, `
+	if err := s.scanPoolUsageRows(ctx, "pool project overview shared aliases", func(rows rowScanner) error {
+		var id string
+		var cnt int
+		if err := rows.Scan(&id, &cnt); err != nil {
+			return err
+		}
+		sharedByClient[id] = cnt
+		return nil
+	}, `
 		SELECT p.client_id, COUNT(*)
 		FROM pool_project_aliases p
 		JOIN aliases al ON al.id = p.alias_id
@@ -886,24 +830,7 @@ func (s *Store) GetPoolProjectOverviews(ctx context.Context, clientID string, da
 		  AND COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'
 		  AND COALESCE(ms.mailbox_type, 'icloud') = 'icloud'
 		  AND NOT EXISTS (SELECT 1 FROM pool_leases retiring WHERE retiring.alias_id = al.id AND retiring.state = 'retiring')`+sharedFilter+`
-		GROUP BY p.client_id`, withFilter()...)
-	if err != nil {
-		return 0, nil, fmt.Errorf("pool project overview shared aliases: %w", err)
-	}
-	for rows.Next() {
-		var id string
-		var cnt int
-		if err := rows.Scan(&id, &cnt); err != nil {
-			_ = rows.Close()
-			return 0, nil, err
-		}
-		sharedByClient[id] = cnt
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return 0, nil, err
-	}
-	if err := rows.Close(); err != nil {
+		GROUP BY p.client_id`, withFilter()...); err != nil {
 		return 0, nil, err
 	}
 
@@ -914,7 +841,15 @@ func (s *Store) GetPoolProjectOverviews(ctx context.Context, clientID string, da
 		whFailed     int
 	}
 	dailyStatsByClient := make(map[string]statAgg, len(clients))
-	rows, err = s.queryContext(ctx, `
+	if err := s.scanPoolUsageRows(ctx, "pool project overview daily stats", func(rows rowScanner) error {
+		var id string
+		var st statAgg
+		if err := rows.Scan(&id, &st.claimsToday, &st.claimsWindow, &st.whDelivered, &st.whFailed); err != nil {
+			return err
+		}
+		dailyStatsByClient[id] = st
+		return nil
+	}, `
 		SELECT client_id,
 			COALESCE(SUM(CASE WHEN day_utc = ? THEN claims_count ELSE 0 END), 0),
 			COALESCE(SUM(claims_count), 0),
@@ -923,53 +858,27 @@ func (s *Store) GetPoolProjectOverviews(ctx context.Context, clientID string, da
 		FROM pool_client_daily_stats
 		WHERE day_utc >= ? AND day_utc < ?`+plainFilter+`
 		GROUP BY client_id`,
-		withFilter(todayStart.Format("2006-01-02"), windowStart.Format("2006-01-02"), tomorrow.Format("2006-01-02"))...)
-	if err != nil {
-		return 0, nil, fmt.Errorf("pool project overview daily stats: %w", err)
-	}
-	for rows.Next() {
-		var id string
-		var st statAgg
-		if err := rows.Scan(&id, &st.claimsToday, &st.claimsWindow, &st.whDelivered, &st.whFailed); err != nil {
-			_ = rows.Close()
-			return 0, nil, err
-		}
-		dailyStatsByClient[id] = st
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return 0, nil, err
-	}
-	if err := rows.Close(); err != nil {
+		withFilter(todayStart.Format("2006-01-02"), windowStart.Format("2006-01-02"), tomorrow.Format("2006-01-02"))...); err != nil {
 		return 0, nil, err
 	}
 
 	whOutboxByClient := make(map[string][2]int, len(clients))
-	rows, err = s.queryContext(ctx, `
+	if err := s.scanPoolUsageRows(ctx, "pool project overview webhook outbox", func(rows rowScanner) error {
+		var id string
+		var agg [2]int
+		if err := rows.Scan(&id, &agg[0], &agg[1]); err != nil {
+			return err
+		}
+		whOutboxByClient[id] = agg
+		return nil
+	}, `
 		SELECT client_id,
 			COUNT(*) FILTER (WHERE status = 'delivered'),
 			COUNT(*) FILTER (WHERE status = 'failed')
 		FROM pool_webhook_deliveries
 		WHERE event_type <> 'webhook.test' AND created_at >= ? AND created_at < ?`+plainFilter+`
 		GROUP BY client_id`,
-		withFilter(timestamp(windowStart), timestamp(tomorrow))...)
-	if err != nil {
-		return 0, nil, fmt.Errorf("pool project overview webhook outbox: %w", err)
-	}
-	for rows.Next() {
-		var id string
-		var agg [2]int
-		if err := rows.Scan(&id, &agg[0], &agg[1]); err != nil {
-			_ = rows.Close()
-			return 0, nil, err
-		}
-		whOutboxByClient[id] = agg
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return 0, nil, err
-	}
-	if err := rows.Close(); err != nil {
+		withFilter(timestamp(windowStart), timestamp(tomorrow))...); err != nil {
 		return 0, nil, err
 	}
 
@@ -979,9 +888,8 @@ func (s *Store) GetPoolProjectOverviews(ctx context.Context, clientID string, da
 		st := dailyStatsByClient[c.ID]
 		wh := whOutboxByClient[c.ID]
 		claimsToday := max(la.claimsToday, st.claimsToday)
-		claimsWindow := max(la.claimsInWindow, st.claimsWindow)
-		whDelivered := max(st.whDelivered, wh[0])
-		whFailed := max(st.whFailed, wh[1])
+		counts := mergePoolUsageCounts([3]int{st.claimsWindow, st.whDelivered, st.whFailed}, [3]int{la.claimsInWindow, wh[0], wh[1]})
+		claimsWindow, whDelivered, whFailed := counts[0], counts[1], counts[2]
 		expired := c.ExpiresAt != nil && !now.Before(*c.ExpiresAt)
 
 		claimable := poolAvailable
@@ -1102,4 +1010,17 @@ func (s *Store) PrunePoolHistory(ctx context.Context) error {
 		return err
 	}
 	return s.pruneCompletePoolRequests(ctx, cutoff)
+}
+
+func (s *Store) scanPoolUsageRows(ctx context.Context, operation string, aggregate func(rowScanner) error, query string, args ...any) error {
+	rows, err := s.queryContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("%s: %w", operation, err)
+	}
+	return consumeStoreRows(rows, aggregate)
+}
+
+// Stored daily totals and surviving detail rows describe the same events.
+func mergePoolUsageCounts(stored, detail [3]int) [3]int {
+	return [3]int{max(stored[0], detail[0]), max(stored[1], detail[1]), max(stored[2], detail[2])}
 }

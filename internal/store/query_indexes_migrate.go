@@ -27,6 +27,14 @@ func (s *Store) migrateAppleSessionProjections(ctx context.Context, tx *sql.Tx) 
 
 type queryIndex struct{ name, definition string }
 
+func inboxMessageSearchExpression(prefix string) string {
+	return "LOWER(" + prefix + "subject || chr(10) || " + prefix + "from_json || chr(10) || " + prefix + "to_json || chr(10) || " + prefix + "cc_json || chr(10) || " + prefix + "search_text || chr(10) || " + prefix + "search_body)"
+}
+
+func inboxAliasSearchExpression(prefix string) string {
+	return "LOWER(" + prefix + "address || chr(10) || " + prefix + "label)"
+}
+
 const queryIndexesAdvisoryLockClass = 69636768
 
 var additiveQueryIndexes = []queryIndex{
@@ -36,6 +44,9 @@ var additiveQueryIndexes = []queryIndex{
 	{"aliases_auto_enroll_account_id_idx", "ON aliases(account_id, id) WHERE auto_enroll_eligible=TRUE AND enabled=TRUE AND credential_mode='v2' AND credential_version>0"},
 	{"pool_requests_created_at_idx", "ON pool_requests(created_at)"},
 	{"pool_webhook_deliveries_done_created_idx", "ON pool_webhook_deliveries(created_at) WHERE status IN ('delivered', 'failed', 'canceled')"},
+	{"pool_webhook_pending_client_idx", "ON pool_webhook_deliveries(client_id) WHERE status IN ('pending', 'sending')"},
+	{"pool_leases_client_created_desc_idx", "ON pool_leases(client_id, created_at DESC)"},
+	{"pool_leases_client_live_expiry_idx", "ON pool_leases(client_id, state, expires_at) WHERE state IN ('used', 'leased')"},
 	{"pool_client_daily_stats_day_utc_idx", "ON pool_client_daily_stats(day_utc)"},
 	{"apple_account_sessions_refresh_due_idx", "ON apple_account_sessions(next_refresh_at, account_id) WHERE next_refresh_at IS NOT NULL AND projection_source_updated_at = updated_at"},
 	{"apple_web_sessions_refresh_due_idx", "ON apple_web_sessions(next_refresh_at, account_id) WHERE next_refresh_at IS NOT NULL AND projection_source_updated_at = updated_at"},
@@ -83,6 +94,15 @@ func (s *Store) withPostgresMigrationSession(ctx context.Context, run func(*sql.
 }
 
 func (s *Store) migratePostgresQueryIndexes(ctx context.Context, conn *sql.Conn) error {
+	// Extension installation and its indexes are optional on restricted hosts.
+	if _, err := conn.ExecContext(ctx, `DO $$ BEGIN
+		CREATE EXTENSION IF NOT EXISTS pg_trgm;
+		CREATE INDEX IF NOT EXISTS archived_messages_search_trgm_idx ON archived_messages USING gin ((`+inboxMessageSearchExpression("")+`) gin_trgm_ops);
+		CREATE INDEX IF NOT EXISTS aliases_search_trgm_idx ON aliases USING gin ((`+inboxAliasSearchExpression("")+`) gin_trgm_ops);
+	EXCEPTION WHEN insufficient_privilege OR undefined_file OR feature_not_supported OR undefined_object THEN NULL;
+	END $$;`); err != nil {
+		return fmt.Errorf("create optional inbox search indexes: %w", err)
+	}
 	for _, index := range additiveQueryIndexes {
 		var valid bool
 		err := conn.QueryRowContext(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)`, index.name).Scan(&valid)

@@ -295,109 +295,6 @@ func TestFamilyTransportPoolLRUAndEviction(t *testing.T) {
 	}
 }
 
-func TestAnisetteHeadersNeverReplayOTP(t *testing.T) {
-	defer func() {
-		invalidateAnisetteHeadersCache("pk-test-ttl")
-		invalidateAnisetteHeadersCache("pk-test-sf")
-		invalidateAnisetteHeadersCache("pk-test-inv")
-		invalidateAnisetteHeadersCache("pk-test-err")
-		invalidateAnisetteHeadersCache("pk-test-race")
-	}()
-
-	// 1. 连续两次请求绝不命中缓存重放，每次均必须铸造新鲜递增 OTP，且外部修改返回 map 不影响下次调用。
-	var calls atomic.Int64
-	fetchTTL := func() (map[string]string, error) {
-		n := calls.Add(1)
-		return map[string]string{
-			"X-Apple-I-MD":   fmt.Sprintf("md-%d", n),
-			"X-Apple-I-MD-M": "mdm-1",
-		}, nil
-	}
-	h1, err := loadAnisetteHeadersCached(context.Background(), "pk-test-ttl", 10, "pk-test-ttl\x00k1", true, fetchTTL)
-	if err != nil || h1["X-Apple-I-MD"] != "md-1" {
-		t.Fatalf("first fetch unexpected: h=%v err=%v", h1, err)
-	}
-	h1["X-Apple-I-MD"] = "mutated"
-	h2, err := loadAnisetteHeadersCached(context.Background(), "pk-test-ttl", 10, "pk-test-ttl\x00k1", true, fetchTTL)
-	if err != nil || h2["X-Apple-I-MD"] != "md-2" || calls.Load() != 2 {
-		t.Fatalf("expected fresh OTP without cache replay, got h=%v calls=%d err=%v", h2, calls.Load(), err)
-	}
-	h3, err := loadAnisetteHeadersCached(context.Background(), "pk-test-ttl", 10, "pk-test-ttl\x00k1", true, fetchTTL)
-	if err != nil || h3["X-Apple-I-MD"] != "md-3" || calls.Load() != 3 {
-		t.Fatalf("expected fresh OTP on third call, got h=%v calls=%d err=%v", h3, calls.Load(), err)
-	}
-
-	// 2. 并发请求同样各自铸造独立一次性 OTP，绝不跨请求共享同一 X-Apple-I-MD。
-	var sfCalls atomic.Int64
-	gate := make(chan struct{})
-	var wg sync.WaitGroup
-	results := make([]string, 8)
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			h, fErr := loadAnisetteHeadersCached(context.Background(), "pk-test-sf", 11, "pk-test-sf\x00k", true, func() (map[string]string, error) {
-				<-gate
-				n := sfCalls.Add(1)
-				return map[string]string{"X-Apple-I-MD": fmt.Sprintf("sf-%d", n), "X-Apple-I-MD-M": "m"}, nil
-			})
-			if fErr != nil {
-				t.Errorf("goroutine %d error: %v", idx, fErr)
-				return
-			}
-			results[idx] = h["X-Apple-I-MD"]
-		}(i)
-	}
-	time.Sleep(30 * time.Millisecond)
-	close(gate)
-	wg.Wait()
-	if sfCalls.Load() != 8 {
-		t.Fatalf("expected each concurrent request to mint its own OTP (8 calls), got %d", sfCalls.Load())
-	}
-	seen := make(map[string]struct{}, 8)
-	for i, val := range results {
-		if val == "" {
-			t.Fatalf("goroutine %d got empty OTP", i)
-		}
-		if _, dup := seen[val]; dup {
-			t.Fatalf("goroutine %d received replayed OTP %q", i, val)
-		}
-		seen[val] = struct{}{}
-	}
-
-	// 3. 失效纪元仍正确递增，供账号登出/换新/换代理感知。
-	beforeEpoch := anisetteAccountEpoch(12)
-	invalidateAnisetteHeadersCacheByAccount(12)
-	if afterEpoch := anisetteAccountEpoch(12); afterEpoch != beforeEpoch+1 {
-		t.Fatalf("expected account epoch increment %d -> %d, got %d", beforeEpoch, beforeEpoch+1, afterEpoch)
-	}
-
-	// 4. 错误与已取消上下文不污染后续调用。
-	var errCalls atomic.Int64
-	_, err = loadAnisetteHeadersCached(context.Background(), "pk-test-err", 13, "pk-test-err\x00k", true, func() (map[string]string, error) {
-		errCalls.Add(1)
-		return nil, errors.New("boom")
-	})
-	if err == nil {
-		t.Fatal("expected error")
-	}
-	cctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := loadAnisetteHeadersCached(cctx, "pk-test-err", 13, "pk-test-err\x00k", true, func() (map[string]string, error) {
-		errCalls.Add(1)
-		return map[string]string{"X-Apple-I-MD": "never"}, nil
-	}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled, got %v", err)
-	}
-	hOK, err := loadAnisetteHeadersCached(context.Background(), "pk-test-err", 13, "pk-test-err\x00k", true, func() (map[string]string, error) {
-		errCalls.Add(1)
-		return map[string]string{"X-Apple-I-MD": "ok", "X-Apple-I-MD-M": "m"}, nil
-	})
-	if err != nil || hOK["X-Apple-I-MD"] != "ok" || errCalls.Load() != 2 {
-		t.Fatalf("expected clean retry after error/cancel, got h=%v calls=%d err=%v", hOK, errCalls.Load(), err)
-	}
-}
-
 type fakeTransportPoolRepo struct {
 	Repository
 	accounts map[int64]domain.Account
@@ -481,8 +378,6 @@ func TestResolveAnisetteHeadersSidecarNeverReplaysOTP(t *testing.T) {
 	_, _ = rand.Read(rawID)
 	pushToken := make([]byte, 32)
 	_, _ = rand.Read(pushToken)
-	profileKey := applenative.DeriveDeviceProfileKey(rawID)
-	defer invalidateAnisetteHeadersCache(profileKey)
 
 	repo := &fakeTransportPoolRepo{
 		accounts: map[int64]domain.Account{
@@ -539,8 +434,6 @@ func TestRemoveTrustedDevicesDoesNotHoldAccountLockDuringNetworkIO(t *testing.T)
 	_, _ = rand.Read(rawID)
 	pushToken := make([]byte, 32)
 	_, _ = rand.Read(pushToken)
-	profileKey := applenative.DeriveDeviceProfileKey(rawID)
-	defer invalidateAnisetteHeadersCache(profileKey)
 
 	acct := domain.Account{ID: 42, Email: "dev@icloud.com", MailboxType: domain.MailboxTypeICloud, Enabled: true}
 	identity := domain.NativeDeviceSecrets{

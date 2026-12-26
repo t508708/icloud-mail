@@ -308,12 +308,13 @@ func TestNativeFirstAccountRenewalDefersHighFrequencyIDMSA(t *testing.T) {
 		t.Fatalf("fresh unsatisfied demand must not be blocked, got (%v, %v)", eligible, err)
 	}
 
-	// 3. Restore historical demand; once stretched baseline + max jitter (72h + 24h) passes, renewal becomes eligible.
+	// 3. Restore historical demand; under Native-First even after 96h+, a healthy
+	//    native non-webmail account does NOT trigger periodic Web renewal without fresh demand.
 	st.DemandedAt = &oldDemand
 	repo.autoStates[domain.AutoLoginChannelAppleAccount] = st
 	now = confirmedAt.Add(nativeFirstAccountWebRenewalBase + nativeFirstWebJitterSpread + time.Minute)
-	if eligible, err := svc.accountEligibleForBackgroundAccountRenewal(context.Background(), 101); err != nil || !eligible {
-		t.Fatalf("healthy native account should renew after stretched+jittered baseline, got (%v, %v)", eligible, err)
+	if eligible, err := svc.accountEligibleForBackgroundAccountRenewal(context.Background(), 101); err != nil || eligible {
+		t.Fatalf("healthy native account should stay quiet without explicit demand even past 96h, got (%v, %v)", eligible, err)
 	}
 
 	// 4. Unauthenticated native session must keep normal background renewal without deferral.
@@ -423,7 +424,8 @@ func TestNativeFirstICloudWebKeepAliveAndStandbyAutoHeal(t *testing.T) {
 	}
 	delete(repo.autoStates, domain.AutoLoginChannelAppleAccount)
 
-	// 5. Authenticated standby session stays quiet at 50h (<96h) and wakes after 120h (96h+24h).
+	// 5. Authenticated standby session stays quiet for healthy native non-webmail account
+	//    even after 120h+ without explicit demand, while pure webmail / non-native accounts still auto-heal.
 	acctSess := apple.AccountSession{
 		AppleID:         "native2@icloud.com",
 		Region:          apple.RegionGlobal,
@@ -448,8 +450,11 @@ func TestNativeFirstICloudWebKeepAliveAndStandbyAutoHeal(t *testing.T) {
 	now = lastValidated.Add(nativeFirstStandbyRefreshBase + nativeFirstWebJitterSpread + time.Minute)
 	acctSess.ExpiresAt = now.Add(time.Hour)
 	repo.accountSession.Ciphertext = encodeTestAccountSession(t, acctSess)
-	if allowed, err := svc.standbyWebAutoHealAllowed(context.Background(), repo.account, repo.autoCfg, domain.AutoLoginChannelAppleAccount); err != nil || !allowed {
-		t.Fatalf("standby session past stretched+jittered baseline should allow refresh, got (%v, %v)", allowed, err)
+	if allowed, err := svc.standbyWebAutoHealAllowed(context.Background(), repo.account, repo.autoCfg, domain.AutoLoginChannelAppleAccount); err != nil || allowed {
+		t.Fatalf("healthy native non-webmail account must not trigger periodic standby web refresh, got (%v, %v)", allowed, err)
+	}
+	if allowed, err := svc.standbyWebAutoHealAllowed(context.Background(), webmailAcct, repo.autoCfg, domain.AutoLoginChannelAppleAccount); err != nil || !allowed {
+		t.Fatalf("explicit webmail account must still allow standby web refresh, got (%v, %v)", allowed, err)
 	}
 
 	// 6. Custom mailbox accounts remain completely excluded from background web renewal.

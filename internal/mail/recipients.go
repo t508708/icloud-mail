@@ -357,10 +357,6 @@ func normalizeAliasAddress(value string) (string, bool) {
 	return normalized, normalized != ""
 }
 
-func matchingAliasIDs(header stdmail.Header, aliases map[string][]int64, allowWeak bool) []int64 {
-	return matchingAliasIDsForAccount(header, aliases, domain.Account{}, allowWeak)
-}
-
 func matchingAliasIDsForAccount(
 	header stdmail.Header,
 	aliases map[string][]int64,

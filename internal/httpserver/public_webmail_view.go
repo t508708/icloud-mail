@@ -140,10 +140,6 @@ const publicBrandIconLinks = `<link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">`
 
-func renderPublicInboxErrorHTML(title, description string) []byte {
-	return renderPublicInboxErrorHTMLForLang("zh-CN", title, description, "")
-}
-
 func renderPublicWebmailCommunityBar(lang string) string {
 	info, err := loadVerifiedCommunity()
 	if err != nil {
@@ -198,10 +194,6 @@ func publicInboxEmailCSP(allowRemoteImages bool) string {
 	return "default-src 'none'; img-src " + imgSrc + "; style-src 'self'; media-src 'none'; font-src 'none'; connect-src 'none'; form-action 'none'"
 }
 
-func buildPublicInboxEmailSrcdoc(safeHTML string, allowRemoteImages bool) string {
-	return buildPublicInboxEmailSrcdocForLang(safeHTML, allowRemoteImages, "zh-CN")
-}
-
 func buildPublicInboxEmailSrcdocForLang(safeHTML string, allowRemoteImages bool, lang string) string {
 	htmlLang := "zh-CN"
 	if lang == "en-US" {
@@ -212,17 +204,6 @@ func buildPublicInboxEmailSrcdocForLang(safeHTML string, allowRemoteImages bool,
 		publicInboxEmailCSP(allowRemoteImages) +
 		`"><link rel="stylesheet" href="/inbox/assets/webmail-mail.css"></head><body>` +
 		cleanedHTML + `</body></html>`
-}
-
-func renderPublicInboxHTML(
-	alias domain.Alias,
-	token, tag string,
-	messages []inboxMessageDTO,
-	totalArchived int,
-	syncWarning string,
-	allowRemoteImages bool,
-) []byte {
-	return renderPublicInboxHTMLForLang(alias, token, tag, messages, totalArchived, syncWarning, allowRemoteImages, "zh-CN", "")
 }
 
 func renderPublicInboxHTMLForLang(

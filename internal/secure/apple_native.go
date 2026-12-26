@@ -1,6 +1,7 @@
 package secure
 
 import (
+	"container/list"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -12,14 +13,87 @@ import (
 	"icloud-api/internal/domain"
 )
 
+const nativeCacheShardLimit = 64
+
 type nativeCacheKey struct {
-	keyID, aad, login string
-	digest            [sha256.Size]byte
+	kind, keyID, aad, login string
+	digest                  [sha256.Size]byte
+}
+
+type nativeCacheEntry struct {
+	key   nativeCacheKey
+	value any
 }
 
 type nativeCacheShard struct {
-	mu    sync.RWMutex
-	items map[nativeCacheKey]any
+	mu    sync.Mutex
+	items map[nativeCacheKey]*list.Element
+	order *list.List
+}
+
+func (s *nativeCacheShard) get(key nativeCacheKey) (any, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.items == nil {
+		return nil, false
+	}
+	elem, ok := s.items[key]
+	if !ok {
+		return nil, false
+	}
+	s.order.MoveToFront(elem)
+	return elem.Value.(nativeCacheEntry).value, true
+}
+
+func (s *nativeCacheShard) put(key nativeCacheKey, value any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.items == nil {
+		s.items = make(map[nativeCacheKey]*list.Element, nativeCacheShardLimit)
+		s.order = list.New()
+	}
+	if elem, ok := s.items[key]; ok {
+		elem.Value = nativeCacheEntry{key: key, value: value}
+		s.order.MoveToFront(elem)
+		return
+	}
+	if s.order.Len() >= nativeCacheShardLimit {
+		if oldest := s.order.Back(); oldest != nil {
+			s.order.Remove(oldest)
+			delete(s.items, oldest.Value.(nativeCacheEntry).key)
+		}
+	}
+	s.items[key] = s.order.PushFront(nativeCacheEntry{key: key, value: value})
+}
+
+func (c *Cipher) decryptCached(expectedVersion, aad, value string) (string, error) {
+	if !c.ready() {
+		return "", errKeyRingCiphertext
+	}
+	var key nativeCacheKey
+	var shard *nativeCacheShard
+	if len(value) <= 64<<10 && len(aad) <= 2048 {
+		key = nativeCacheKey{
+			kind:   "str:" + expectedVersion,
+			keyID:  c.ActiveKeyID(),
+			aad:    aad,
+			digest: sha256.Sum256([]byte(value)),
+		}
+		shard = &c.nativeCache[key.digest[0]&63]
+		if hit, ok := shard.get(key); ok {
+			if plain, ok := hit.(string); ok {
+				return plain, nil
+			}
+		}
+	}
+	plain, err := c.decrypt(expectedVersion, aad, value)
+	if err != nil {
+		return "", err
+	}
+	if shard != nil {
+		shard.put(key, plain)
+	}
+	return plain, nil
 }
 
 // Every Cipher owns its own shards. Legacy AAD omits the login, so include
@@ -36,13 +110,18 @@ func readNative[T any](c *Cipher, v1, v2, purpose string, accountID int64, ciphe
 	var key nativeCacheKey
 	var shard *nativeCacheShard
 	if len(ciphertext) <= 64<<10 && len(aad)+len(login) <= 2048 {
-		key = nativeCacheKey{c.ActiveKeyID(), aad, login, sha256.Sum256([]byte(ciphertext))}
+		key = nativeCacheKey{
+			kind:   "native:" + version + ":" + purpose,
+			keyID:  c.ActiveKeyID(),
+			aad:    aad,
+			login:  login,
+			digest: sha256.Sum256([]byte(ciphertext)),
+		}
 		shard = &c.nativeCache[key.digest[0]&63]
-		shard.mu.RLock()
-		hit, ok := shard.items[key].(T)
-		shard.mu.RUnlock()
-		if ok {
-			return clone(hit), nil
+		if raw, ok := shard.get(key); ok {
+			if hit, ok := raw.(T); ok {
+				return clone(hit), nil
+			}
 		}
 	}
 	payload, err := c.decryptBytes(version, aad, ciphertext)
@@ -55,18 +134,7 @@ func readNative[T any](c *Cipher, v1, v2, purpose string, accountID int64, ciphe
 		return zero, err
 	}
 	if shard != nil {
-		shard.mu.Lock()
-		if shard.items == nil {
-			shard.items = make(map[nativeCacheKey]any)
-		}
-		if len(shard.items) >= 8 {
-			for victim := range shard.items {
-				delete(shard.items, victim)
-				break
-			}
-		}
-		shard.items[key] = value
-		shard.mu.Unlock()
+		shard.put(key, value)
 		return clone(value), nil
 	}
 	return value, nil

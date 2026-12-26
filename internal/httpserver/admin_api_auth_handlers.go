@@ -292,6 +292,8 @@ func adminAPIAccountReceiveIdentityInput(loginID, receiveMode adminAPIOptionalSt
 			return "收件模式必须是 none、imap、webmail 或 apple_native"
 		}
 		account.ReceiveMode = receiveMode.Value
+	} else if strings.TrimSpace(account.ReceiveMode) == "" && domain.NormalizeMailboxType(account.MailboxType) != domain.MailboxTypeCustom {
+		account.ReceiveMode = domain.ReceiveModeNative
 	} else {
 		account.ReceiveMode = domain.NormalizeReceiveMode(account.ReceiveMode)
 	}

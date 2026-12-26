@@ -46,26 +46,6 @@ func (s *Service) requireLocalDeviceReady(ctx context.Context, accountID int64) 
 	return nil
 }
 
-func (s *Service) runLocalAutomaticLogin(ctx context.Context, attempt *automaticLoginAttempt) error {
-	if s.localCodeCoordinator == nil || s.trustedDeviceCodeContext == nil {
-		return localCodeUnavailable()
-	}
-	var result error
-	called := false
-	err := s.localCodeCoordinator.WithCodePermit(ctx, attempt.account.ID, func(permitCtx context.Context) error {
-		called = true
-		result = s.runPermittedLocalAutomaticLogin(permitCtx, attempt)
-		return result
-	})
-	if err != nil {
-		if !called || result == nil {
-			return localCodeError(ctx, err)
-		}
-		return result
-	}
-	return result
-}
-
 func (s *Service) runPermittedLocalAutomaticLogin(ctx context.Context, attempt *automaticLoginAttempt) (result error) {
 	appleCtx, err := s.accountProxyForAccount(ctx, attempt.account)
 	if err != nil {

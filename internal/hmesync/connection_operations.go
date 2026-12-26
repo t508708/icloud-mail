@@ -48,6 +48,8 @@ func (s *Service) ensureHMEOperation(ctx context.Context, id int64, intent, chan
 			}
 		} else if native {
 			return nil
+		} else if s.nativeHME != nil && s.hasAuthenticatedNativeSession(ctx, id) {
+			return nil
 		}
 		if pause, ok := s.nativeHMEUnavailable.Load(id); ok {
 			if pause, ok := pause.(nativeHMEPause); ok && pause.cause != nil {

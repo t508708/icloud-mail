@@ -5,12 +5,7 @@ import {
 } from "../api/admin/slaSelfHealModel.js";
 import { apiRequest } from "../api/client.js";
 import { isEnglish, tt } from "../i18n/index.js";
-
-function toNonNegInt(value) {
-  if (value === null || value === undefined || value === "") return 0;
-  const num = Number(value);
-  return Number.isFinite(num) && num > 0 ? Math.trunc(num) : 0;
-}
+import { toNonNegInt } from "./coerce.js";
 
 function toFinitePctOrNull(value) {
   if (value === null || value === undefined || value === "") return null;
@@ -102,75 +97,43 @@ export function enrichNormalizedSlaSummary(normalizedSummary, rawPayload = {}) {
   const win24Base = base?.windows?.["24h"] || {};
   const win7dBase = base?.windows?.["7d"] || {};
 
-  const win24 = {
-    ...win24Base,
+  const enrichWindow = (rawWin, winBase) => ({
+    ...winBase,
     evaluated_accounts: toNonNegInt(
-      raw24?.evaluated_accounts ?? raw24?.evaluatedAccounts ?? win24Base?.evaluated_accounts,
+      rawWin?.evaluated_accounts ?? rawWin?.evaluatedAccounts ?? winBase?.evaluated_accounts,
     ),
     active_accounts: toNonNegInt(
-      raw24?.active_accounts ??
-        raw24?.activeAccounts ??
-        raw24?.evaluated_accounts ??
-        raw24?.evaluatedAccounts ??
-        raw24?.monitored_accounts ??
-        raw24?.monitoredAccounts ??
-        win24Base?.active_accounts ??
-        win24Base?.evaluated_accounts,
+      rawWin?.active_accounts ??
+        rawWin?.activeAccounts ??
+        rawWin?.evaluated_accounts ??
+        rawWin?.evaluatedAccounts ??
+        rawWin?.monitored_accounts ??
+        rawWin?.monitoredAccounts ??
+        winBase?.active_accounts ??
+        winBase?.evaluated_accounts,
     ),
     heartbeat_samples: toNonNegInt(
-      raw24?.heartbeat_samples ?? raw24?.heartbeatSamples ?? raw24?.probe_samples ?? win24Base?.heartbeat_samples,
+      rawWin?.heartbeat_samples ?? rawWin?.heartbeatSamples ?? rawWin?.probe_samples ?? winBase?.heartbeat_samples,
     ),
     sample_basis: String(
-      raw24?.sample_basis ??
-        raw24?.sampleBasis ??
-        raw24?.evaluation_basis ??
-        raw24?.evaluationBasis ??
-        win24Base?.sample_basis ??
-        win24Base?.evaluation_basis ??
+      rawWin?.sample_basis ??
+        rawWin?.sampleBasis ??
+        rawWin?.evaluation_basis ??
+        rawWin?.evaluationBasis ??
+        winBase?.sample_basis ??
+        winBase?.evaluation_basis ??
         "",
     ).trim(),
     sample_basis_zh: String(
-      raw24?.sample_basis_zh ?? raw24?.sampleBasisZh ?? win24Base?.sample_basis_zh ?? "",
+      rawWin?.sample_basis_zh ?? rawWin?.sampleBasisZh ?? winBase?.sample_basis_zh ?? "",
     ).trim(),
     sample_basis_en: String(
-      raw24?.sample_basis_en ?? raw24?.sampleBasisEn ?? win24Base?.sample_basis_en ?? "",
+      rawWin?.sample_basis_en ?? rawWin?.sampleBasisEn ?? winBase?.sample_basis_en ?? "",
     ).trim(),
-  };
+  });
 
-  const win7d = {
-    ...win7dBase,
-    evaluated_accounts: toNonNegInt(
-      raw7d?.evaluated_accounts ?? raw7d?.evaluatedAccounts ?? win7dBase?.evaluated_accounts,
-    ),
-    active_accounts: toNonNegInt(
-      raw7d?.active_accounts ??
-        raw7d?.activeAccounts ??
-        raw7d?.evaluated_accounts ??
-        raw7d?.evaluatedAccounts ??
-        raw7d?.monitored_accounts ??
-        raw7d?.monitoredAccounts ??
-        win7dBase?.active_accounts ??
-        win7dBase?.evaluated_accounts,
-    ),
-    heartbeat_samples: toNonNegInt(
-      raw7d?.heartbeat_samples ?? raw7d?.heartbeatSamples ?? raw7d?.probe_samples ?? win7dBase?.heartbeat_samples,
-    ),
-    sample_basis: String(
-      raw7d?.sample_basis ??
-        raw7d?.sampleBasis ??
-        raw7d?.evaluation_basis ??
-        raw7d?.evaluationBasis ??
-        win7dBase?.sample_basis ??
-        win7dBase?.evaluation_basis ??
-        "",
-    ).trim(),
-    sample_basis_zh: String(
-      raw7d?.sample_basis_zh ?? raw7d?.sampleBasisZh ?? win7dBase?.sample_basis_zh ?? "",
-    ).trim(),
-    sample_basis_en: String(
-      raw7d?.sample_basis_en ?? raw7d?.sampleBasisEn ?? win7dBase?.sample_basis_en ?? "",
-    ).trim(),
-  };
+  const win24 = enrichWindow(raw24, win24Base);
+  const win7d = enrichWindow(raw7d, win7dBase);
 
   return {
     ...base,

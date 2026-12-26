@@ -256,13 +256,6 @@ func TestActivateICloudMailSetupFallsBackToWebInspectSuggestionsOnEmptySetupWeb(
 				Body:       io.NopCloser(strings.NewReader(`{"status":0,"termsUpdateNeeded":false,"appleAccountInfo":{"statusCode":2,"primaryEmail":"member81@example.com"}}`)),
 				Request:    r,
 			}, nil
-		case "/setup/web/activate_email/_":
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": {"application/json"}},
-				Body:       io.NopCloser(strings.NewReader(`{"passwordErrorCode":0,"success":false,"suggestions":[],"usernameErrorCode":-1}`)),
-				Request:    r,
-			}, nil
 		default:
 			t.Fatalf("unexpected native path: %s", r.URL.Path)
 			return nil, nil
@@ -305,13 +298,6 @@ func TestActivateICloudMailSetupFallsBackToWebTermsBridgeOrExplicitSavedPassword
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": {"application/json"}},
 					Body:       io.NopCloser(strings.NewReader(`{"status":0,"termsUpdateNeeded":false,"appleAccountInfo":{"statusCode":2,"primaryEmail":"member81@example.com"}}`)),
-					Request:    r,
-				}, nil
-			case "/setup/web/activate_email/_":
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": {"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"passwordErrorCode":0,"success":false,"suggestions":[],"usernameErrorCode":-1}`)),
 					Request:    r,
 				}, nil
 			default:

@@ -675,7 +675,8 @@ export const opsSecuritySectionZh = {
         resultLocation: "地域 / 时区",
         resultAsn: "ASN / 运营商",
         resultIpType: "IP 类型",
-        runtimeHint: "保存后对 icloud-api 与 device-sidecar 全部未配独立代理的账号即时热生效并驱逐旧连接；遗留兼容容器 anisette 仅读取容器环境变量 HTTP_PROXY。",
+        runtimeHint: "保存后对 icloud-api 与 device-sidecar 全部未配独立代理的账号即时热生效并驱逐旧连接。",
+        runtimeHintLegacyAnisette: "遗留兼容容器 anisette 仅读取容器环境变量 HTTP_PROXY。",
         readonlyHint: "当前账号仅具有查看权限，修改或测试全局默认代理需 manage_keys 权限。",
       },
       riskGraph: {
@@ -1469,7 +1470,8 @@ export const opsSecuritySectionEn = {
         resultLocation: "Location / Timezone",
         resultAsn: "ASN / Carrier",
         resultIpType: "IP Type",
-        runtimeHint: "Changes apply immediately to all icloud-api and device-sidecar accounts without a dedicated proxy and evict stale pools. The legacy anisette container only reads its HTTP_PROXY env var.",
+        runtimeHint: "Changes apply immediately to all icloud-api and device-sidecar accounts without a dedicated proxy and evict stale pools.",
+        runtimeHintLegacyAnisette: "The legacy anisette container only reads its HTTP_PROXY env var.",
         readonlyHint: "Read-only view. Updating or testing requires manage_keys permission.",
       },
       riskGraph: {

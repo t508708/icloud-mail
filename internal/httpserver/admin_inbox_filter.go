@@ -101,9 +101,13 @@ func (s *Server) loadFilteredAdminInboxMessages(ctx context.Context, alias domai
 				candidates[row.ID] = true
 			}
 			if len(rows) < query.Limit {
+				const projectionBodyPrefixBytes = 16 << 10
 				filtered := archived[:0]
 				for _, message := range archived {
-					if candidates[message.ID] {
+					// Search projection indexes only the first 16KB of body text;
+					// retain larger or truncated bodies so the full .eml preview
+					// can accurately verify keyword tokens beyond the prefix.
+					if candidates[message.ID] || (len(filter.tokens) > 0 && (message.ContentBytes > projectionBodyPrefixBytes || message.BodyTruncated)) {
 						filtered = append(filtered, message)
 					}
 				}
@@ -137,21 +141,35 @@ func (s *Server) loadFilteredAdminInboxMessages(ctx context.Context, alias domai
 	}
 	tag = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(tag, "+")))
 	picked := make([]int64, 0, limit)
-	for _, message := range archived {
+	batchSize := min(max(limit, archivedPreviewBatchWorker), 16)
+	for start := 0; start < len(archived) && len(result) < limit; start += batchSize {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
-		preview, err := s.previewFromArchivedMessageContext(ctx, alias.Address, message, latest, remoteImages)
+		end := min(start+batchSize, len(archived))
+		chunk := archived[start:end]
+		tasks := make([]archivedPreviewTask, len(chunk))
+		for i, message := range chunk {
+			tasks[i] = archivedPreviewTask{
+				rootAddress:       alias.Address,
+				msg:               message,
+				latestFallback:    latest,
+				allowRemoteImages: remoteImages,
+			}
+		}
+		previews, err := s.buildArchivedPreviewsBatch(ctx, tasks)
 		if err != nil {
 			return nil, 0, err
 		}
-		if tag != "" && !sliceContainsFold(preview.PlusTags, tag) || !filter.matches(preview) {
-			continue
-		}
-		picked = append(picked, message.ID)
-		result = append(result, preview)
-		if len(result) == limit {
-			break
+		for i, preview := range previews {
+			if tag != "" && !sliceContainsFold(preview.PlusTags, tag) || !filter.matches(preview) {
+				continue
+			}
+			picked = append(picked, chunk[i].ID)
+			result = append(result, preview)
+			if len(result) == limit {
+				break
+			}
 		}
 	}
 	s.store.RecordMailJourneyClientPickedBatch(picked, alias.AccountID, alias.ID, s.now().UTC(), "admin inbox pickup")

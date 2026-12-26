@@ -174,12 +174,6 @@ func (s *Service) CreationChannelAvailability(ctx context.Context, id int64) (do
 	return s.creationChannelAvailability(ctx, id, false)
 }
 
-// Manual verification ignores the automatic cooldown on the Apple-account
-// channel; only real session usability decides availability.
-func (s *Service) ManualCreationChannelAvailability(ctx context.Context, id int64) (domain.CreationChannelAvailability, error) {
-	return s.creationChannelAvailability(ctx, id, true)
-}
-
 func (s *Service) creationChannelAvailability(ctx context.Context, id int64, manual bool) (domain.CreationChannelAvailability, error) {
 	var result domain.CreationChannelAvailability
 	account, err := s.repo.GetAccount(ctx, id)
@@ -256,45 +250,8 @@ func (s *Service) KeepAliveWebSessionsManual(ctx context.Context, id int64) Manu
 	return result
 }
 
-func (s *Service) wakeNativeAssistedWebChannels(ctx context.Context, id int64) {
-	s.prepareWebChannelsDemand(ctx, id, false, true)
-}
-
 func automaticSessionReady(info SessionInfo, region string) bool {
 	return info.Status == StatusAuthenticated && (info.Region == "" || region == "" || strings.EqualFold(info.Region, region))
-}
-
-func (s *Service) prepareWebChannelsDemand(ctx context.Context, id int64, manualForce, notify bool) (needAccount, needWeb bool) {
-	repo, ok := s.repo.(automaticLoginRepository)
-	if !ok {
-		return
-	}
-	woke := false
-	_ = s.WithAutoLoginSettingsLock(ctx, id, func() error {
-		config, err := repo.GetAccountAutoLoginConfig(ctx, id)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return err
-		}
-		for _, ch := range []string{domain.AutoLoginChannelAppleAccount, domain.AutoLoginChannelICloudWeb} {
-			info, infoErr := s.automaticChannelSession(ctx, id, ch)
-			if infoErr == nil && automaticSessionReady(info, config.Region) {
-				continue
-			}
-			if ch == domain.AutoLoginChannelAppleAccount {
-				needAccount = true
-			} else {
-				needWeb = true
-			}
-			if config.Enabled && s.saveAutomaticChannelDemand(ctx, config, ch, manualForce) {
-				woke = true
-			}
-		}
-		return nil
-	})
-	if notify && woke {
-		s.NotifyAutomaticLogin(id)
-	}
-	return needAccount, needWeb
 }
 
 func (s *Service) keepAliveAccountSession(ctx context.Context, id int64, onlyDue bool, logger *slog.Logger) error {
@@ -742,10 +699,6 @@ func (s *Service) ClearAccountAuth(ctx context.Context, id int64) error {
 
 // Called under the account operation lock. Channel limits are independent;
 // an uncertain result or a returned candidate never triggers another create.
-func (s *Service) createRemoteAliasWithChannel(ctx context.Context, id int64, web apple.Session, legacy AutoAliasClient, channel string) (apple.Alias, apple.Session, error) {
-	return s.createRemoteAliasWithMode(ctx, id, web, legacy, channel, false)
-}
-
 func (s *Service) createRemoteAliasWithMode(ctx context.Context, id int64, web apple.Session, legacy AutoAliasClient, channel string, probe bool) (apple.Alias, apple.Session, error) {
 	return s.createRemoteAliasWithModeContext(ctx, ctx, id, web, legacy, channel, probe)
 }

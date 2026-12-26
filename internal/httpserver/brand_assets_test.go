@@ -88,8 +88,8 @@ func TestBrandAssetRoutes(t *testing.T) {
 	for page, body := range map[string]string{
 		"docs":   request(http.MethodGet, "/docs/", "").Body.String(),
 		"status": request(http.MethodGet, "/status", "").Body.String(),
-		"inbox":  string(renderPublicInboxHTML(domain.Alias{Address: "user@example.org"}, "", "", nil, 0, "", false)),
-		"error":  string(renderPublicInboxErrorHTML("Error", "Unavailable")),
+		"inbox":  string(renderPublicInboxHTMLForLang(domain.Alias{Address: "user@example.org"}, "", "", nil, 0, "", false, "zh-CN", "")),
+		"error":  string(renderPublicInboxErrorHTMLForLang("zh-CN", "Error", "Unavailable", "")),
 	} {
 		head, _, ok := strings.Cut(body, "</head>")
 		if !ok || strings.Contains(body, adminPath) {

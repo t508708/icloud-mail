@@ -4,16 +4,14 @@ services:
     depends_on:
       device-sidecar:
         condition: service_healthy
-      anisette:
-        condition: service_started
     environment:
       ICLOUD_API_DEVICE_SIDECAR_URL: ${ICLOUD_API_DEVICE_SIDECAR_URL:-http://device-sidecar:7979}
-      ICLOUD_API_ANISETTE_SERVERS: ${ICLOUD_API_ANISETTE_SERVERS:-http://anisette:6969}
+      ICLOUD_API_ANISETTE_SERVERS: ${ICLOUD_API_ANISETTE_SERVERS:-}
   apple-device-runtime:
     pull_policy: if_not_present
     environment:
       ICLOUD_API_DEVICE_SIDECAR_URL: ${ICLOUD_API_DEVICE_SIDECAR_URL:-http://device-sidecar:7979}
-      ICLOUD_API_ANISETTE_SERVERS: ${ICLOUD_API_ANISETTE_SERVERS:-http://anisette:6969}
+      ICLOUD_API_ANISETTE_SERVERS: ${ICLOUD_API_ANISETTE_SERVERS:-}
   postgres:
     pull_policy: if_not_present
   device-sidecar:
@@ -80,10 +78,11 @@ services:
       options:
         max-size: ${ICLOUD_API_LOG_MAX_SIZE:-20m}
         max-file: ${ICLOUD_API_LOG_MAX_FILES:-5}
-  # Optional compatibility service for legacy remote_v3 devices.
+  # Optional compatibility service for legacy remote_v3 devices (opt-in via --profile legacy-anisette).
   # Note: Apple rejects standalone dadoum/anisette-v3-server provisioning with -29003;
   # native sign-in & new virtual devices use device-sidecar above.
   anisette:
+    profiles: ["legacy-anisette"]
     image: ${ICLOUD_API_ANISETTE_IMAGE:-dadoum/anisette-v3-server:latest}
     pull_policy: if_not_present
     restart: unless-stopped

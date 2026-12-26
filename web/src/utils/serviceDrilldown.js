@@ -1,4 +1,5 @@
 import { tt } from "../i18n/index.js";
+import { toNonNegInt } from "./coerce.js";
 import {
   CAPABILITY_META,
   capabilityStatusLabel,
@@ -86,11 +87,6 @@ const LOCKED_ERROR_PATTERNS = [
 
 const GENERIC_LOCKED_RE = /(?:security[\s_-]*lock|account[\s_-]*lock|locked\s+for\s+security|已锁定|安全锁定|被锁定|账号禁用|冻结)/i;
 const GENERIC_2FA_RE = /(?:two[\s_-]*factor|2fa|auth_challenge|verification[\s_-]*code|二次验证|双重认证|验证码|hsa2)/i;
-
-function toNonNegInt(value) {
-  const num = Number(value);
-  return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : 0;
-}
 
 const FUTURE_CLOCK_SKEW_TOLERANCE_MS = 5_000;
 

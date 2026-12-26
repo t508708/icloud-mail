@@ -731,27 +731,234 @@ func (s *Service) clearNativeHMEUnavailableFlagIfActivated(ctx context.Context, 
 	s.clearNativeHMEUnavailableFlagWithGuard(ctx, accountID, true)
 }
 
-func (s *Service) clearNativeHMEUnavailableFlagWithGuard(ctx context.Context, accountID int64, requireNotUnactivated bool) {
-	allowInvalidate := !requireNotUnactivated
-	_ = s.withAccountLock(ctx, accountID, func() error {
+var nativeMailCarryForwardKeys = []string{
+	"nativeICloudAlias",
+	"mailPrimaryEmail",
+	"mailAvailable",
+	"nativeTermsUpdateNeeded",
+	"nativeAccountActivated",
+	nativeSetupConfirmedAtKey,
+	nativeMailConfirmedAtKey,
+}
+
+func carryForwardNativeMailURLs(dst, src map[string]string) {
+	if dst == nil || src == nil {
+		return
+	}
+	for _, k := range nativeMailCarryForwardKeys {
+		if strings.TrimSpace(dst[k]) == "" && strings.TrimSpace(src[k]) != "" {
+			dst[k] = src[k]
+		}
+	}
+}
+
+func clearStaleNativeMailUnavailabilityFlags(urls map[string]string) bool {
+	if urls == nil {
+		return false
+	}
+	changed := false
+	for _, staleKey := range []string{
+		domain.NativeIMAPDeniedDigestKey,
+		"nativeIMAPATokenUnavailable",
+	} {
+		if _, exists := urls[staleKey]; exists {
+			delete(urls, staleKey)
+			changed = true
+		}
+	}
+	if nativeURLsActivatedAndTermsAccepted(urls) {
+		for _, hmeKey := range []string{
+			"nativeHMEUnavailable",
+			"nativeHMEUnavailableAt",
+			"nativeHMEUnavailableScope",
+		} {
+			if _, exists := urls[hmeKey]; exists {
+				delete(urls, hmeKey)
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func applyConfirmedNativeMailboxAttrs(urls map[string]string, email string) bool {
+	if urls == nil {
+		return false
+	}
+	norm := strings.ToLower(strings.TrimSpace(email))
+	if !isAppleICloudMailboxAddress(norm) {
+		return false
+	}
+	changed := false
+	if urls["nativeICloudAlias"] != norm {
+		urls["nativeICloudAlias"] = norm
+		changed = true
+	}
+	if urls["mailPrimaryEmail"] != norm {
+		urls["mailPrimaryEmail"] = norm
+		changed = true
+	}
+	if urls["mailAvailable"] != "true" {
+		urls["mailAvailable"] = "true"
+		changed = true
+	}
+	if clearStaleNativeMailUnavailabilityFlags(urls) {
+		changed = true
+	}
+	return changed
+}
+
+type nativeMailSessionPatchOpts struct {
+	expectedAccount *domain.Account
+	validateAccount bool
+	ignoreMissing   bool
+	afterPersist    func(conn *familyConnection)
+}
+
+func (s *Service) patchNativeMailSession(
+	ctx context.Context,
+	accountID int64,
+	opts nativeMailSessionPatchOpts,
+	mutate func(conn *familyConnection, urls map[string]string) (persist bool, err error),
+) error {
+	return s.withAccountLock(ctx, accountID, func() error {
+		if opts.expectedAccount != nil {
+			var (
+				latestAccount domain.Account
+				acctErr       error
+			)
+			if opts.validateAccount {
+				latestAccount, acctErr = s.checkICloudMailAccount(ctx, accountID)
+			} else {
+				latestAccount, acctErr = s.repo.GetAccount(ctx, accountID)
+			}
+			if acctErr != nil {
+				return acctErr
+			}
+			if !sameNativeAccount(*opts.expectedAccount, latestAccount) {
+				return store.ErrNativeAccountChanged
+			}
+		}
 		conn, err := s.nativeCapabilitySession(ctx, accountID)
 		if err != nil {
-			return nil
+			if opts.ignoreMissing && (!opts.validateAccount || !isFatalSetupAccountOrContextError(err)) {
+				return nil
+			}
+			return err
 		}
 		defer clearNativeCapabilitySession(conn)
-		urls := conn.secrets.ServiceDataURLs
+		if opts.expectedAccount != nil && !sameNativeAccount(*opts.expectedAccount, conn.account) {
+			return store.ErrNativeAccountChanged
+		}
+		if conn.secrets.ServiceDataURLs == nil {
+			conn.secrets.ServiceDataURLs = make(map[string]string)
+		}
+		persist, err := mutate(conn, conn.secrets.ServiceDataURLs)
+		if err != nil {
+			return err
+		}
+		if persist {
+			if err := s.persistNativeConnection(ctx, conn); err != nil {
+				return err
+			}
+		}
+		if opts.afterPersist != nil {
+			opts.afterPersist(conn)
+		}
+		return nil
+	})
+}
+
+type nativeMailSetupPatch struct {
+	applyTerms       bool
+	termsNeeded      bool
+	accountActivated bool
+	termsTimestamp   time.Time
+	applyMail        bool
+	mailDisabled     bool
+	confirmedEmail   string
+	mailTimestamp    time.Time
+}
+
+func mergeNativeMailSetupState(conn *familyConnection, urls map[string]string, patch nativeMailSetupPatch) (changed bool, mailUpdated bool) {
+	_, priorTermsKnown := nativeCachedTermsFlag(urls)
+	_, priorActivatedKnown := nativeCachedAccountActivated(urls)
+	priorTermsOrActivatedKnown := priorTermsKnown || priorActivatedKnown
+	priorSetupTS := time.Time{}
+	if priorTermsOrActivatedKnown || strings.TrimSpace(urls[nativeSetupConfirmedAtKey]) != "" {
+		priorSetupTS = nativeSetupConfirmedTime(conn)
+	}
+	priorMailKnown := nativeURLsHaveExplicitMailState(urls)
+	priorMailTS := nativeMailConfirmedTime(conn)
+
+	allowTerms := patch.applyTerms && (!priorTermsOrActivatedKnown || priorSetupTS.IsZero() || !patch.termsTimestamp.Before(priorSetupTS))
+	allowMail := patch.applyMail && (!priorMailKnown || priorMailTS.IsZero() || !patch.mailTimestamp.Before(priorMailTS))
+
+	if allowTerms {
+		if !allowMail && priorMailKnown && urls[nativeMailConfirmedAtKey] == "" && !priorMailTS.IsZero() {
+			stampNativeMailConfirmedAt(urls, priorMailTS)
+			changed = true
+		}
+		termsTarget := "false"
+		if patch.termsNeeded {
+			termsTarget = "true"
+		}
+		activatedTarget := "false"
+		if patch.accountActivated {
+			activatedTarget = "true"
+		}
+		if urls["nativeTermsUpdateNeeded"] != termsTarget || urls["nativeAccountActivated"] != activatedTarget || urls[nativeSetupConfirmedAtKey] == "" || patch.termsTimestamp.After(priorSetupTS) {
+			urls["nativeTermsUpdateNeeded"] = termsTarget
+			urls["nativeAccountActivated"] = activatedTarget
+			delete(urls, "nativeTermsNeeded")
+			stampNativeSetupConfirmedAt(urls, patch.termsTimestamp)
+			changed = true
+		}
+	}
+
+	if allowMail {
+		if !allowTerms && (priorTermsOrActivatedKnown || strings.TrimSpace(urls[nativeSetupConfirmedAtKey]) != "") && urls[nativeSetupConfirmedAtKey] == "" && !priorSetupTS.IsZero() {
+			stampNativeSetupConfirmedAt(urls, priorSetupTS)
+			changed = true
+		}
+		if patch.mailDisabled {
+			if purgeDisabledNativeMailAttributes(urls) {
+				changed = true
+			}
+			stampNativeMailConfirmedAt(urls, patch.mailTimestamp)
+			changed = true
+			mailUpdated = true
+		} else if norm := strings.ToLower(strings.TrimSpace(patch.confirmedEmail)); isAppleICloudMailboxAddress(norm) {
+			if applyConfirmedNativeMailboxAttrs(urls, norm) {
+				changed = true
+			}
+			stampNativeMailConfirmedAt(urls, patch.mailTimestamp)
+			changed = true
+			mailUpdated = true
+		}
+	}
+	return changed, mailUpdated
+}
+
+func (s *Service) clearNativeHMEUnavailableFlagWithGuard(ctx context.Context, accountID int64, requireNotUnactivated bool) {
+	allowInvalidate := !requireNotUnactivated
+	_ = s.patchNativeMailSession(ctx, accountID, nativeMailSessionPatchOpts{
+		ignoreMissing: true,
+		afterPersist: func(*familyConnection) {
+			allowInvalidate = true
+		},
+	}, func(conn *familyConnection, urls map[string]string) (bool, error) {
 		if requireNotUnactivated {
 			termsNeeded, termsKnown := nativeCachedTermsFlag(urls)
 			activated, activatedKnown := nativeCachedAccountActivated(urls)
 			if (activatedKnown && !activated) || (termsKnown && termsNeeded) {
-				return nil
+				return false, errSkipNativeMailPatch
 			}
 		}
 		if urls["nativeHMEUnavailable"] == "" &&
 			urls["nativeHMEUnavailableAt"] == "" &&
 			urls["nativeHMEUnavailableScope"] == "" {
-			allowInvalidate = true
-			return nil
+			return false, nil
 		}
 		if urls[nativeMailConfirmedAtKey] == "" {
 			if priorMailTS := nativeMailConfirmedTime(conn); !priorMailTS.IsZero() {
@@ -761,11 +968,7 @@ func (s *Service) clearNativeHMEUnavailableFlagWithGuard(ctx context.Context, ac
 		delete(urls, "nativeHMEUnavailable")
 		delete(urls, "nativeHMEUnavailableAt")
 		delete(urls, "nativeHMEUnavailableScope")
-		if err := s.persistNativeConnection(ctx, conn); err != nil {
-			return err
-		}
-		allowInvalidate = true
-		return nil
+		return true, nil
 	})
 	if allowInvalidate {
 		if invalidator, ok := s.forwarding.(interface{ InvalidateNativeHMEAvailability(int64) }); ok {
@@ -773,6 +976,8 @@ func (s *Service) clearNativeHMEUnavailableFlagWithGuard(ctx context.Context, ac
 		}
 	}
 }
+
+var errSkipNativeMailPatch = errors.New("skip native mail session patch")
 
 // ClearNativeHMEUnavailable clears persisted and in-memory native HME
 // unavailability markers for an account.
@@ -828,13 +1033,13 @@ func nativeURLsActivatedAndTermsAccepted(urls map[string]string) bool {
 
 func (s *Service) syncNativeSessionFromBridge(ctx context.Context, accountID int64, res hmesync.ICloudMailBridgeResult) bridgeNativeSyncSnapshot {
 	hasTerms := false
-	termsTarget := ""
+	termsNeeded := false
 	if !res.TermsUpdateNeeded && res.TermsAccepted {
 		hasTerms = true
-		termsTarget = "false"
+		termsNeeded = false
 	} else if res.TermsUpdateNeeded {
 		hasTerms = true
-		termsTarget = "true"
+		termsNeeded = true
 	}
 
 	hasExplicitMail := false
@@ -858,110 +1063,30 @@ func (s *Service) syncNativeSessionFromBridge(ctx context.Context, accountID int
 	}
 
 	var snap bridgeNativeSyncSnapshot
-	_ = s.withAccountLock(ctx, accountID, func() error {
-		conn, err := s.nativeCapabilitySession(ctx, accountID)
-		if err != nil {
-			return nil
+	patch := nativeMailSetupPatch{
+		applyTerms:       hasTerms,
+		termsNeeded:      termsNeeded,
+		accountActivated: !termsNeeded,
+		termsTimestamp:   webTermsTS,
+		applyMail:        hasExplicitMail || hasExplicitNoMail,
+		mailDisabled:     !hasExplicitMail && hasExplicitNoMail,
+		confirmedEmail:   explicitEmail,
+		mailTimestamp:    webMailTS,
+	}
+	_ = s.patchNativeMailSession(ctx, accountID, nativeMailSessionPatchOpts{
+		ignoreMissing: true,
+		afterPersist: func(conn *familyConnection) {
+			snap.hasNative = true
+			snap.urls = maps.Clone(conn.secrets.ServiceDataURLs)
+			snap.setupConfirmedAt = nativeSetupConfirmedTime(conn)
+			snap.mailConfirmedAt = nativeMailConfirmedTime(conn)
+		},
+	}, func(conn *familyConnection, urls map[string]string) (bool, error) {
+		changed, mailUpdated := mergeNativeMailSetupState(conn, urls, patch)
+		if mailUpdated {
+			snap.mailUpdated = true
 		}
-		defer clearNativeCapabilitySession(conn)
-		if conn.secrets.ServiceDataURLs == nil {
-			conn.secrets.ServiceDataURLs = make(map[string]string)
-		}
-		urls := conn.secrets.ServiceDataURLs
-		_, priorTermsKnown := nativeCachedTermsFlag(urls)
-		_, priorActivatedKnown := nativeCachedAccountActivated(urls)
-		priorTermsOrActivatedKnown := priorTermsKnown || priorActivatedKnown
-		priorSetupTS := time.Time{}
-		if priorTermsOrActivatedKnown || strings.TrimSpace(urls[nativeSetupConfirmedAtKey]) != "" {
-			priorSetupTS = nativeSetupConfirmedTime(conn)
-		}
-		priorMailKnown := nativeURLsHaveExplicitMailState(urls)
-		priorMailTS := nativeMailConfirmedTime(conn)
-
-		allowTerms := hasTerms && (!priorTermsOrActivatedKnown || priorSetupTS.IsZero() || !webTermsTS.Before(priorSetupTS))
-		allowMail := (hasExplicitMail || hasExplicitNoMail) && (!priorMailKnown || priorMailTS.IsZero() || !webMailTS.Before(priorMailTS))
-
-		changed := false
-		if allowTerms {
-			if !allowMail && priorMailKnown && urls[nativeMailConfirmedAtKey] == "" && !priorMailTS.IsZero() {
-				stampNativeMailConfirmedAt(urls, priorMailTS)
-				changed = true
-			}
-			activatedTarget := "true"
-			if termsTarget != "false" {
-				activatedTarget = "false"
-			}
-			if urls["nativeTermsUpdateNeeded"] != termsTarget || urls["nativeAccountActivated"] != activatedTarget || urls[nativeSetupConfirmedAtKey] == "" || webTermsTS.After(priorSetupTS) {
-				urls["nativeTermsUpdateNeeded"] = termsTarget
-				urls["nativeAccountActivated"] = activatedTarget
-				delete(urls, "nativeTermsNeeded")
-				stampNativeSetupConfirmedAt(urls, webTermsTS)
-				changed = true
-			}
-		}
-
-		if allowMail {
-			if !allowTerms && (priorTermsOrActivatedKnown || strings.TrimSpace(urls[nativeSetupConfirmedAtKey]) != "") && urls[nativeSetupConfirmedAtKey] == "" && !priorSetupTS.IsZero() {
-				stampNativeSetupConfirmedAt(urls, priorSetupTS)
-				changed = true
-			}
-			if hasExplicitMail {
-				if urls["nativeICloudAlias"] != explicitEmail {
-					urls["nativeICloudAlias"] = explicitEmail
-					changed = true
-				}
-				if urls["mailPrimaryEmail"] != explicitEmail {
-					urls["mailPrimaryEmail"] = explicitEmail
-					changed = true
-				}
-				if urls["mailAvailable"] != "true" {
-					urls["mailAvailable"] = "true"
-					changed = true
-				}
-				for _, staleKey := range []string{
-					domain.NativeIMAPDeniedDigestKey,
-					"nativeIMAPATokenUnavailable",
-				} {
-					if _, exists := urls[staleKey]; exists {
-						delete(urls, staleKey)
-						changed = true
-					}
-				}
-				if nativeURLsActivatedAndTermsAccepted(urls) {
-					for _, hmeKey := range []string{
-						"nativeHMEUnavailable",
-						"nativeHMEUnavailableAt",
-						"nativeHMEUnavailableScope",
-					} {
-						if _, exists := urls[hmeKey]; exists {
-							delete(urls, hmeKey)
-							changed = true
-						}
-					}
-				}
-				stampNativeMailConfirmedAt(urls, webMailTS)
-				changed = true
-				snap.mailUpdated = true
-			} else if hasExplicitNoMail {
-				if purgeDisabledNativeMailAttributes(urls) {
-					changed = true
-				}
-				stampNativeMailConfirmedAt(urls, webMailTS)
-				changed = true
-				snap.mailUpdated = true
-			}
-		}
-
-		if changed {
-			if err := s.persistNativeConnection(ctx, conn); err != nil {
-				return err
-			}
-		}
-		snap.hasNative = true
-		snap.urls = maps.Clone(conn.secrets.ServiceDataURLs)
-		snap.setupConfirmedAt = nativeSetupConfirmedTime(conn)
-		snap.mailConfirmedAt = nativeMailConfirmedTime(conn)
-		return nil
+		return changed, nil
 	})
 	return snap
 }
@@ -977,102 +1102,23 @@ func (s *Service) updateNativeSessionMailAttributesForAccount(
 	if nowTS.IsZero() {
 		nowTS = s.now().UTC()
 	}
-	return s.withAccountLock(ctx, expectedAccount.ID, func() error {
-		latestAccount, acctErr := s.checkICloudMailAccount(ctx, expectedAccount.ID)
-		if acctErr != nil {
-			return acctErr
-		}
-		if !sameNativeAccount(expectedAccount, latestAccount) {
-			return store.ErrNativeAccountChanged
-		}
-		conn, err := s.nativeCapabilitySession(ctx, expectedAccount.ID)
-		if err != nil {
-			if isFatalSetupAccountOrContextError(err) {
-				return err
-			}
-			return nil
-		}
-		defer clearNativeCapabilitySession(conn)
-		if !sameNativeAccount(expectedAccount, conn.account) {
-			return store.ErrNativeAccountChanged
-		}
-		if conn.secrets.ServiceDataURLs == nil {
-			conn.secrets.ServiceDataURLs = make(map[string]string)
-		}
-		urls := conn.secrets.ServiceDataURLs
-		_, priorTermsKnown := nativeCachedTermsFlag(urls)
-		_, priorActivatedKnown := nativeCachedAccountActivated(urls)
-		priorTermsOrActivatedKnown := priorTermsKnown || priorActivatedKnown
-		priorSetupTS := time.Time{}
-		if priorTermsOrActivatedKnown || strings.TrimSpace(urls[nativeSetupConfirmedAtKey]) != "" {
-			priorSetupTS = nativeSetupConfirmedTime(conn)
-		}
-		priorMailKnown := nativeURLsHaveExplicitMailState(urls)
-		priorMailTS := nativeMailConfirmedTime(conn)
-		norm := strings.ToLower(strings.TrimSpace(icloudEmail))
-		hasValidMail := isAppleICloudMailboxAddress(norm)
-		allowTerms := clearTermsNeeded && (!priorTermsOrActivatedKnown || priorSetupTS.IsZero() || !nowTS.Before(priorSetupTS))
-		allowMail := hasValidMail && (!priorMailKnown || priorMailTS.IsZero() || !nowTS.Before(priorMailTS))
-
-		changed := false
-		if allowTerms {
-			if !allowMail && priorMailKnown && urls[nativeMailConfirmedAtKey] == "" && !priorMailTS.IsZero() {
-				stampNativeMailConfirmedAt(urls, priorMailTS)
-				changed = true
-			}
-			if urls["nativeTermsUpdateNeeded"] != "false" || urls["nativeAccountActivated"] != "true" || urls[nativeSetupConfirmedAtKey] == "" || nowTS.After(priorSetupTS) {
-				urls["nativeTermsUpdateNeeded"] = "false"
-				urls["nativeAccountActivated"] = "true"
-				delete(urls, "nativeTermsNeeded")
-				stampNativeSetupConfirmedAt(urls, nowTS)
-				changed = true
-			}
-		}
-		if allowMail {
-			if !allowTerms && (priorTermsOrActivatedKnown || strings.TrimSpace(urls[nativeSetupConfirmedAtKey]) != "") && urls[nativeSetupConfirmedAtKey] == "" && !priorSetupTS.IsZero() {
-				stampNativeSetupConfirmedAt(urls, priorSetupTS)
-				changed = true
-			}
-			if urls["nativeICloudAlias"] != norm {
-				urls["nativeICloudAlias"] = norm
-				changed = true
-			}
-			if urls["mailPrimaryEmail"] != norm {
-				urls["mailPrimaryEmail"] = norm
-				changed = true
-			}
-			if urls["mailAvailable"] != "true" {
-				urls["mailAvailable"] = "true"
-				changed = true
-			}
-			for _, staleKey := range []string{
-				domain.NativeIMAPDeniedDigestKey,
-				"nativeIMAPATokenUnavailable",
-			} {
-				if _, exists := urls[staleKey]; exists {
-					delete(urls, staleKey)
-					changed = true
-				}
-			}
-			if nativeURLsActivatedAndTermsAccepted(urls) {
-				for _, hmeKey := range []string{
-					"nativeHMEUnavailable",
-					"nativeHMEUnavailableAt",
-					"nativeHMEUnavailableScope",
-				} {
-					if _, exists := urls[hmeKey]; exists {
-						delete(urls, hmeKey)
-						changed = true
-					}
-				}
-			}
-			stampNativeMailConfirmedAt(urls, nowTS)
-			changed = true
-		}
-		if !changed {
-			return nil
-		}
-		return s.persistNativeConnection(ctx, conn)
+	norm := strings.ToLower(strings.TrimSpace(icloudEmail))
+	patch := nativeMailSetupPatch{
+		applyTerms:       clearTermsNeeded,
+		termsNeeded:      false,
+		accountActivated: true,
+		termsTimestamp:   nowTS,
+		applyMail:        isAppleICloudMailboxAddress(norm),
+		confirmedEmail:   norm,
+		mailTimestamp:    nowTS,
+	}
+	return s.patchNativeMailSession(ctx, expectedAccount.ID, nativeMailSessionPatchOpts{
+		expectedAccount: &expectedAccount,
+		validateAccount: true,
+		ignoreMissing:   true,
+	}, func(conn *familyConnection, urls map[string]string) (bool, error) {
+		changed, _ := mergeNativeMailSetupState(conn, urls, patch)
+		return changed, nil
 	})
 }
 
@@ -1165,69 +1211,22 @@ func (s *Service) persistCreateReadbackNativeSetup(
 				}
 			}
 
-			_, latestTermsKnown := nativeCachedTermsFlag(merged)
-			_, latestActivatedKnown := nativeCachedAccountActivated(merged)
-			latestTermsOrActivatedKnown := latestTermsKnown || latestActivatedKnown
-			latestSetupTS := time.Time{}
-			if latestTermsOrActivatedKnown || strings.TrimSpace(merged[nativeSetupConfirmedAtKey]) != "" {
-				latestSetupTS = nativeSetupConfirmedTime(latestConn)
-			}
-			latestMailKnown := nativeURLsHaveExplicitMailState(merged)
-			latestMailTS := nativeMailConfirmedTime(latestConn)
-
-			allowTerms := !latestTermsOrActivatedKnown || latestSetupTS.IsZero() || !confirmedTS.Before(latestSetupTS)
-			allowMail := explicitMailConfirmed && (!latestMailKnown || latestMailTS.IsZero() || !confirmedTS.Before(latestMailTS))
-
-			if allowTerms {
-				if !allowMail && latestMailKnown && merged[nativeMailConfirmedAtKey] == "" && !latestMailTS.IsZero() {
-					stampNativeMailConfirmedAt(merged, latestMailTS)
-				}
-				termsVal := "false"
-				activatedVal := "true"
-				if termsPending {
-					termsVal = "true"
-					activatedVal = "false"
-				} else if explicitActivated, known := nativeCachedAccountActivated(urls); known {
-					if explicitActivated {
-						activatedVal = "true"
-					} else {
-						activatedVal = "false"
-					}
-				}
-				merged["nativeTermsUpdateNeeded"] = termsVal
-				merged["nativeAccountActivated"] = activatedVal
-				delete(merged, "nativeTermsNeeded")
-				stampNativeSetupConfirmedAt(merged, confirmedTS)
-			}
-			if allowMail {
-				if !allowTerms && (latestTermsOrActivatedKnown || strings.TrimSpace(merged[nativeSetupConfirmedAtKey]) != "") && merged[nativeSetupConfirmedAtKey] == "" && !latestSetupTS.IsZero() {
-					stampNativeSetupConfirmedAt(merged, latestSetupTS)
-				}
-				if strings.EqualFold(strings.TrimSpace(urls["mailAvailable"]), "false") {
-					purgeDisabledNativeMailAttributes(merged)
-					stampNativeMailConfirmedAt(merged, confirmedTS)
-				} else if confirmedEmail := strings.ToLower(strings.TrimSpace(urls["nativeICloudAlias"])); isAppleICloudMailboxAddress(confirmedEmail) {
-					merged["nativeICloudAlias"] = confirmedEmail
-					merged["mailPrimaryEmail"] = confirmedEmail
-					merged["mailAvailable"] = "true"
-					for _, staleKey := range []string{
-						domain.NativeIMAPDeniedDigestKey,
-						"nativeIMAPATokenUnavailable",
-					} {
-						delete(merged, staleKey)
-					}
-					if nativeURLsActivatedAndTermsAccepted(merged) {
-						for _, hmeKey := range []string{
-							"nativeHMEUnavailable",
-							"nativeHMEUnavailableAt",
-							"nativeHMEUnavailableScope",
-						} {
-							delete(merged, hmeKey)
-						}
-					}
-					stampNativeMailConfirmedAt(merged, confirmedTS)
+			activatedVal := !termsPending
+			if !termsPending {
+				if explicitActivated, known := nativeCachedAccountActivated(urls); known {
+					activatedVal = explicitActivated
 				}
 			}
+			mergeNativeMailSetupState(latestConn, merged, nativeMailSetupPatch{
+				applyTerms:       true,
+				termsNeeded:      termsPending,
+				accountActivated: activatedVal,
+				termsTimestamp:   confirmedTS,
+				applyMail:        explicitMailConfirmed,
+				mailDisabled:     strings.EqualFold(strings.TrimSpace(urls["mailAvailable"]), "false"),
+				confirmedEmail:   urls["nativeICloudAlias"],
+				mailTimestamp:    confirmedTS,
+			})
 
 			if !maps.Equal(merged, latestConn.secrets.ServiceDataURLs) {
 				latestConn.secrets.ServiceDataURLs = merged
@@ -1296,19 +1295,7 @@ func (s *Service) refreshNativeMailConfigForAccountBestEffort(ctx context.Contex
 			if merged == nil {
 				merged = map[string]string{}
 			}
-			for _, k := range []string{
-				"nativeICloudAlias",
-				"mailPrimaryEmail",
-				"mailAvailable",
-				"nativeTermsUpdateNeeded",
-				"nativeAccountActivated",
-				nativeSetupConfirmedAtKey,
-				nativeMailConfirmedAtKey,
-			} {
-				if strings.TrimSpace(merged[k]) == "" && strings.TrimSpace(conn.secrets.ServiceDataURLs[k]) != "" {
-					merged[k] = conn.secrets.ServiceDataURLs[k]
-				}
-			}
+			carryForwardNativeMailURLs(merged, conn.secrets.ServiceDataURLs)
 			if !maps.Equal(merged, conn.secrets.ServiceDataURLs) {
 				conn.secrets.ServiceDataURLs = merged
 				return s.persistNativeConnection(ctx, conn)

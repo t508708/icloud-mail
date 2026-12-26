@@ -385,7 +385,6 @@ func (s *Service) WithNativeSessionRecovery(ctx context.Context, accountID int64
 	if !errors.Is(err, applenative.ErrNativeSessionExpired) || isNativeRecoveryStopLossError(err) {
 		return err
 	}
-	s.invalidateAnisetteHeadersCacheForAccount(ctx, accountID)
 	if err := s.recoverNativeSession(ctx, accountID, before.SessionCiphertext); err != nil {
 		if errors.Is(err, ErrAuthRequired) && errors.Is(err, ErrLocalCodeUnavailable) {
 			return err
@@ -483,7 +482,6 @@ func (s *Service) verifyNativeSessionKeepalive(ctx context.Context, accountID in
 	if errors.Is(err, applenative.ErrNativeSessionExpired) {
 		expectedCiphertext := conn.session.SessionCiphertext
 		conn.close()
-		s.invalidateAnisetteHeadersCacheForAccount(ctx, accountID)
 		if recErr := s.recoverNativeSession(ctx, accountID, expectedCiphertext); recErr != nil {
 			upstreamErr = recErr
 			return recErr
@@ -684,7 +682,6 @@ func (s *Service) recoverNativeSession(ctx context.Context, accountID int64, exp
 		if !s.isPooledFamilyTransport(transport) {
 			defer transport.CloseIdleConnections()
 		}
-		s.invalidateAnisetteHeadersCacheForAccount(ctx, accountID)
 		ctx, finish, err := s.guardEgress(ctx, account)
 		if err != nil {
 			return err
@@ -1241,24 +1238,7 @@ func (s *Service) bootstrapRecoveredNativeMailboxBestEffort(mailCtx context.Cont
 			purgeDisabledNativeMailAttributes(nextURLs)
 			stampNativeMailConfirmedAt(nextURLs, readbackTS)
 		} else if isAppleICloudMailboxAddress(claimedEmail) {
-			nextURLs["nativeICloudAlias"] = claimedEmail
-			nextURLs["mailPrimaryEmail"] = claimedEmail
-			nextURLs["mailAvailable"] = "true"
-			for _, staleKey := range []string{
-				domain.NativeIMAPDeniedDigestKey,
-				"nativeIMAPATokenUnavailable",
-			} {
-				delete(nextURLs, staleKey)
-			}
-			if nativeURLsActivatedAndTermsAccepted(nextURLs) {
-				for _, staleKey := range []string{
-					"nativeHMEUnavailable",
-					"nativeHMEUnavailableAt",
-					"nativeHMEUnavailableScope",
-				} {
-					delete(nextURLs, staleKey)
-				}
-			}
+			applyConfirmedNativeMailboxAttrs(nextURLs, claimedEmail)
 			stampNativeMailConfirmedAt(nextURLs, readbackTS)
 		}
 		return s.withAccountLock(mailCtx, accountID, func() error {
@@ -1293,38 +1273,12 @@ func (s *Service) bootstrapRecoveredNativeMailboxBestEffort(mailCtx context.Cont
 			if err := checkStrictSourceLocked(); err != nil {
 				return err
 			}
-			for _, k := range []string{
-				"nativeICloudAlias",
-				"mailPrimaryEmail",
-				"mailAvailable",
-				"nativeTermsUpdateNeeded",
-				"nativeAccountActivated",
-				nativeSetupConfirmedAtKey,
-				nativeMailConfirmedAtKey,
-			} {
-				if strings.TrimSpace(refreshedURLs[k]) == "" && strings.TrimSpace(conn.secrets.ServiceDataURLs[k]) != "" {
-					refreshedURLs[k] = conn.secrets.ServiceDataURLs[k]
-				}
-			}
+			carryForwardNativeMailURLs(refreshedURLs, conn.secrets.ServiceDataURLs)
 			conn.secrets.ServiceDataURLs = refreshedURLs
 			if err := s.persistNativeConnection(mailCtx, conn); err != nil {
 				return err
 			}
-			if accountSetter, ok := s.repo.(interface {
-				SetAccountMailTransportForAccount(context.Context, domain.Account, string, bool) error
-			}); ok {
-				return accountSetter.SetAccountMailTransportForAccount(mailCtx, expectedAccount, domain.ReceiveModeNative, true)
-			}
-			if setter, ok := s.repo.(interface {
-				SetAccountMailTransport(context.Context, int64, string) error
-			}); ok {
-				current, err := s.repo.GetAccount(mailCtx, accountID)
-				if err != nil || !sameNativeAccount(expectedAccount, current) || !needsNativeMailTransport(current) {
-					return err
-				}
-				return setter.SetAccountMailTransport(mailCtx, accountID, domain.ReceiveModeNative)
-			}
-			return nil
+			return s.promoteAccountNativeMailTransportLocked(mailCtx, expectedAccount)
 		})
 	}
 

@@ -239,7 +239,7 @@ func (w *SeenWorker) processPending(ctx context.Context) (bool, error) {
 	}
 
 	var processErrors []error
-	pendingAccounts := make([]pendingAccount, 0, len(accountIDs))
+	candidateIDs := make([]int64, 0, len(accountIDs))
 	considered := make(map[int64]struct{}, len(accountIDs))
 	now := time.Now()
 	for _, accountID := range accountIDs {
@@ -254,12 +254,26 @@ func (w *SeenWorker) processPending(ctx context.Context) (bool, error) {
 			continue
 		}
 		delete(w.retryAfter, accountID)
-		if _, ok := w.repo.(receiverSeenRepository); ok {
-			account, err := w.repo.GetAccount(ctx, accountID)
-			if err != nil {
-				processErrors = append(processErrors, err)
-				w.deferAccount(accountID)
-				continue
+		candidateIDs = append(candidateIDs, accountID)
+	}
+
+	_, hasReceiverRepo := w.repo.(receiverSeenRepository)
+	accountsByID, preloaded := w.preloadAccounts(ctx, candidateIDs)
+	pendingAccounts := make([]pendingAccount, 0, len(candidateIDs))
+	for _, accountID := range candidateIDs {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if hasReceiverRepo {
+			account, ok := accountsByID[accountID]
+			if !ok {
+				var err error
+				account, err = w.repo.GetAccount(ctx, accountID)
+				if err != nil {
+					processErrors = append(processErrors, err)
+					w.deferAccount(accountID)
+					continue
+				}
 			}
 			if account.ReceiverID != nil {
 				// Receiver tasks resolve their own source under the account lock.
@@ -267,41 +281,20 @@ func (w *SeenWorker) processPending(ctx context.Context) (bool, error) {
 				pendingAccounts = append(pendingAccounts, pendingAccount{work: &seenAccountBatch{id: accountID, receiverQueue: true}})
 				continue
 			}
-		}
-		source, err := w.readSeenSource(ctx, accountID)
-		if err != nil {
-			processErrors = append(processErrors, err)
-			w.deferAccount(accountID)
-			continue
-		}
-		tasks, err := w.repo.ListSeenTasks(ctx, accountID, w.batchSize)
-		if err != nil {
-			processErrors = append(processErrors, fmt.Errorf("account %d: list tasks: %w", accountID, err))
-			w.deferAccount(accountID)
-			continue
-		}
-		if len(tasks) == 0 {
-			continue
-		}
-		after, err := w.readSeenSource(ctx, accountID)
-		if err != nil || !sameSeenSource(source, after) {
-			if err == nil {
-				err = ErrSyncDeferred
+		} else if preloaded {
+			if _, ok := accountsByID[accountID]; !ok {
+				if _, err := w.repo.GetAccount(ctx, accountID); err != nil {
+					processErrors = append(processErrors, err)
+					w.deferAccount(accountID)
+					continue
+				}
 			}
-			processErrors = append(processErrors, err)
-			w.deferAccount(accountID)
-			continue
 		}
-		account, err := groupSeenTasks(accountID, tasks)
-		if err != nil {
-			processErrors = append(processErrors, err)
-			w.deferAccount(accountID)
-			continue
-		}
-		account.source = &source
+		// Non-receiver accounts skip redundant pre-lock DB round trips
+		// (GetAccount/readSeenSource/ListSeenTasks/readSeenSource) and perform
+		// authoritative source & task loading once under the execution lock.
 		pendingAccounts = append(pendingAccounts, pendingAccount{
-			work:      account,
-			taskCount: len(tasks),
+			work: &seenAccountBatch{id: accountID},
 		})
 	}
 
@@ -322,12 +315,15 @@ func (w *SeenWorker) processPending(ctx context.Context) (bool, error) {
 			for index := range jobs {
 				pending := pendingAccounts[index]
 				err := w.processAccount(ctx, pending.work)
+				taskCount := pending.taskCount
 				if pending.work.receiverMore {
-					pending.taskCount = w.batchSize
+					taskCount = w.batchSize
+				} else if pending.work.processedTasks > taskCount {
+					taskCount = pending.work.processedTasks
 				}
 				results[index] = accountResult{
 					accountID: pending.work.id,
-					taskCount: pending.taskCount,
+					taskCount: taskCount,
 					err:       err,
 				}
 			}
@@ -385,11 +381,51 @@ type seenUIDBatch struct {
 }
 
 type seenAccountBatch struct {
-	id            int64
-	batches       []*seenUIDBatch
-	source        *seenSource
-	receiverQueue bool
-	receiverMore  bool
+	id             int64
+	batches        []*seenUIDBatch
+	source         *seenSource
+	receiverQueue  bool
+	receiverMore   bool
+	processedTasks int
+}
+
+func (w *SeenWorker) preloadAccounts(ctx context.Context, accountIDs []int64) (map[int64]domain.Account, bool) {
+	if len(accountIDs) == 0 {
+		return nil, false
+	}
+	wanted := make(map[int64]struct{}, len(accountIDs))
+	for _, id := range accountIDs {
+		wanted[id] = struct{}{}
+	}
+	if bulk, ok := w.repo.(interface {
+		ListAccountsByIDs(context.Context, []int64) ([]domain.Account, error)
+	}); ok {
+		accounts, err := bulk.ListAccountsByIDs(ctx, accountIDs)
+		if err == nil {
+			byID := make(map[int64]domain.Account, len(accounts))
+			for _, acc := range accounts {
+				if _, ok := wanted[acc.ID]; ok {
+					byID[acc.ID] = acc
+				}
+			}
+			return byID, true
+		}
+	}
+	if lister, ok := w.repo.(interface {
+		ListAccounts(context.Context) ([]domain.Account, error)
+	}); ok {
+		accounts, err := lister.ListAccounts(ctx)
+		if err == nil {
+			byID := make(map[int64]domain.Account, len(wanted))
+			for _, acc := range accounts {
+				if _, ok := wanted[acc.ID]; ok {
+					byID[acc.ID] = acc
+				}
+			}
+			return byID, true
+		}
+	}
+	return nil, false
 }
 
 type seenSource struct {
@@ -773,8 +809,7 @@ func (w *SeenWorker) processAccountIMAP(ctx context.Context, work *seenAccountBa
 				return err
 			}
 			work.source = &source
-		}
-		if err := w.checkSeenSource(operationCtx, *work.source); err != nil {
+		} else if err := w.checkSeenSource(operationCtx, *work.source); err != nil {
 			return err
 		}
 		// Configuration errors take precedence over an empty/replaced queue,
@@ -791,6 +826,7 @@ func (w *SeenWorker) processAccountIMAP(ctx context.Context, work *seenAccountBa
 		if err != nil {
 			return err
 		}
+		work.processedTasks = len(tasks)
 		if err := w.checkSeenSource(operationCtx, *work.source); err != nil {
 			return err
 		}

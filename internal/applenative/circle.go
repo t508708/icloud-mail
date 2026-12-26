@@ -312,17 +312,6 @@ func (c *CircleClient) ReceiveStep3(pakeB64 string) (string, error) {
 	return code, nil
 }
 
-func (c *CircleClient) BuildStep4(welcome []byte) (string, error) {
-	if len(c.key) == 0 || len(c.m2) == 0 {
-		return "", ErrCircleProtocol
-	}
-	s4DER, err := asn1.Marshal(circleStep4{Step: 4, Welcome: welcome})
-	if err != nil {
-		return "", err
-	}
-	return base64.StdEncoding.EncodeToString(s4DER), nil
-}
-
 // CircleResponder implements the trusted-device responder (steps 1, 3, 5).
 type CircleResponder struct {
 	dsid        string

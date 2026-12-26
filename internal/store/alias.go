@@ -156,7 +156,7 @@ func (s *Store) CreateAlias(ctx context.Context, alias domain.Alias) (domain.Ali
 	if err := tx.Commit(); err != nil {
 		return domain.Alias{}, fmt.Errorf("commit alias creation: %w", err)
 	}
-	s.invalidateAliasCache(id)
+	s.invalidateAllMailboxCache()
 	s.PublishOperationalEvent("alias_create", "info", alias.AccountID, now)
 	return s.getAliasAfterWrite(id)
 }
@@ -316,12 +316,14 @@ func (s *Store) ListAliasesPage(ctx context.Context, filter AliasListFilter) (Al
 		predicate += ` AND (al.enabled AND EXISTS (SELECT 1 FROM accounts ac WHERE ac.id = al.account_id AND ac.enabled = TRUE)) = ?`
 		filterArgs = append(filterArgs, *filter.Enabled)
 	}
-	var total int
-	if err := s.queryRowContext(ctx,
-		`SELECT COUNT(*) FROM aliases al`+predicate,
-		filterArgs...,
-	).Scan(&total); err != nil {
-		return AliasPage{}, fmt.Errorf("count aliases page: %w", err)
+	total := summary.AllTotal
+	if filter.Enabled != nil {
+		if err := s.queryRowContext(ctx,
+			`SELECT COUNT(*) FROM aliases al`+predicate,
+			filterArgs...,
+		).Scan(&total); err != nil {
+			return AliasPage{}, fmt.Errorf("count aliases page: %w", err)
+		}
 	}
 
 	query := `SELECT ` + aliasColumns + aliasJoins + predicate +
@@ -456,7 +458,7 @@ func (s *Store) DeleteAlias(ctx context.Context, id int64) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit alias deletion: %w", err)
 	}
-	s.invalidateAliasCache(id)
+	s.invalidateAllMailboxCache()
 	return nil
 }
 
@@ -479,51 +481,6 @@ func (s *Store) TouchAliasAccess(ctx context.Context, id int64, accessedAt time.
 	}
 	if !exists {
 		return ErrNotFound
-	}
-	return nil
-}
-
-func (s *Store) TouchAliasLastAccessed(ctx context.Context, id int64, accessedAt time.Time) error {
-	return s.TouchAliasAccess(ctx, id, accessedAt)
-}
-
-func (s *Store) UpdateAliasSyncStatus(ctx context.Context, id int64, status, syncError string, syncedAt *time.Time) error {
-	sanitizedError := sanitizePostgresText(syncError)
-	reservedMarkerRequested := strings.TrimSpace(sanitizedError) == domain.AppleAliasConfirmationPending
-	result, err := s.execContext(ctx, `
-		UPDATE aliases
-		SET last_sync_status = ?, last_sync_error = ?, last_synced_at = ?, updated_at = ?
-		WHERE id = ?
-		  AND NOT (enabled = FALSE AND last_sync_error = ?)
-		  AND (enabled = TRUE OR ? = FALSE)`,
-		sanitizePostgresText(status), sanitizedError,
-		nullableTimestamp(syncedAt), timestamp(s.now()), id,
-		domain.AppleAliasConfirmationPending, reservedMarkerRequested,
-	)
-	if err != nil {
-		return fmt.Errorf("update alias sync status: %w", err)
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("read alias sync status update result: %w", err)
-	}
-	if affected != 0 {
-		return nil
-	}
-
-	var exists int
-	if err := s.queryRowContext(ctx, `SELECT 1 FROM aliases WHERE id = ?`, id).Scan(&exists); err != nil {
-		if err == sql.ErrNoRows {
-			return ErrNotFound
-		}
-		return fmt.Errorf("read alias after rejected sync status update: %w", err)
-	}
-	return fmt.Errorf("update alias sync status: reserved confirmation marker: %w", ErrAliasConfirmationPending)
-}
-
-func (s *Store) SetAliasEnabled(ctx context.Context, id int64, enabled bool) error {
-	if err := s.updateAliasState(ctx, id, nil, &enabled, nil, false); err != nil {
-		return fmt.Errorf("update alias state: %w", err)
 	}
 	return nil
 }
@@ -660,7 +617,7 @@ func (s *Store) updateAliasState(
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit transaction: %w", err)
 	}
-	s.invalidateAliasCache(id)
+	s.invalidateAllMailboxCache()
 	return nil
 }
 

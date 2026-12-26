@@ -15,10 +15,6 @@ func scanAccountGrant(row deviceFirstScanner) (AccountGrant, error) {
 	return g, err
 }
 
-func (s *Store) GetAccountGrant(ctx context.Context, accountID, adminID int64) (AccountGrant, error) {
-	return scanAccountGrant(s.queryRowContext(ctx, `SELECT `+accountGrantColumns+` FROM account_grants WHERE account_id=? AND admin_id=?`, accountID, adminID))
-}
-
 func (s *Store) ListAccountGrants(ctx context.Context, adminID int64) ([]AccountGrant, error) {
 	rows, err := s.queryContext(ctx, `SELECT `+accountGrantColumns+` FROM account_grants WHERE admin_id=? ORDER BY account_id`, adminID)
 	if err != nil {
@@ -120,46 +116,4 @@ func (s *Store) AccountGrantsConfigured(ctx context.Context, adminID int64) (boo
 	var configured bool
 	err := s.queryRowContext(ctx, `SELECT account_grants_configured FROM admins WHERE id=?`, adminID).Scan(&configured)
 	return configured, err
-}
-
-func (s *Store) CheckAccountGrant(ctx context.Context, accountID, adminID int64, permission string) (bool, error) {
-	if accountID < 0 || adminID <= 0 || !validAccountGrantPermission(permission) {
-		return false, ErrDeviceFirstInput
-	}
-	rows, err := s.ListAccountGrants(ctx, adminID)
-	if err != nil {
-		return false, err
-	}
-	// Read the sticky marker after the rows so initial configuration fails closed.
-	configured, err := s.AccountGrantsConfigured(ctx, adminID)
-	if err != nil {
-		return false, err
-	}
-	var global, scoped map[string]bool
-	globalRestricted := false
-	for _, row := range rows {
-		permissions, err := accountGrantPermissions(row.PermissionsJSON)
-		if err != nil {
-			return false, err
-		}
-		if row.AccountID == 0 {
-			global = permissions
-		}
-		if row.AccountID == accountID {
-			scoped = permissions
-		}
-		if row.AccountID > 0 && !permissions[permission] {
-			globalRestricted = true
-		}
-	}
-	if !configured && len(rows) == 0 {
-		return true, nil
-	}
-	if accountID == 0 {
-		return global[permission] && !globalRestricted, nil
-	}
-	if scoped != nil {
-		return scoped[permission], nil
-	}
-	return global[permission], nil
 }

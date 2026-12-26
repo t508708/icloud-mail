@@ -259,22 +259,27 @@ function publishFamilyChange() {
 }
 
 async function setWarmupExempt() {
-  if (!props.accountId || warmupActionLoading.value) return;
+  const targetAccountId = props.accountId;
+  if (!targetAccountId || warmupActionLoading.value) return;
+  const valid = createGuard();
   warmupActionLoading.value = true;
   panelError.value = null;
   try {
-    await setAccountWarmupExemption(props.accountId, { exempt: true }, props.csrfToken);
+    await setAccountWarmupExemption(targetAccountId, { exempt: true }, props.csrfToken);
+    if (!valid()) return;
     ElMessage.success(t("accountsSec.detail.warmupExemptedToast"));
     emit("family-change");
   } catch (error) {
-    panelError.value = error;
+    if (valid()) panelError.value = error;
   } finally {
-    warmupActionLoading.value = false;
+    if (valid()) warmupActionLoading.value = false;
   }
 }
 
 async function clearFamilyObserve() {
-  if (!props.accountId || familyObserveLoading.value) return;
+  const targetAccountId = props.accountId;
+  if (!targetAccountId || familyObserveLoading.value) return;
+  const valid = createGuard();
   try {
     await ElMessageBox.confirm(
       t("accountsSec.detail.familyObserveClearConfirm"),
@@ -286,20 +291,22 @@ async function clearFamilyObserve() {
       },
     );
   } catch (error) {
-    if (confirmationCancelled(error)) return;
+    if (!valid() || confirmationCancelled(error)) return;
     panelError.value = error;
     return;
   }
+  if (!valid()) return;
   familyObserveLoading.value = true;
   panelError.value = null;
   try {
-    await clearAccountFamilyRiskObservation(props.accountId, props.csrfToken);
+    await clearAccountFamilyRiskObservation(targetAccountId, props.csrfToken);
+    if (!valid()) return;
     ElMessage.success(t("accountsSec.detail.familyObserveClearedToast"));
     emit("family-change");
   } catch (error) {
-    panelError.value = error;
+    if (valid()) panelError.value = error;
   } finally {
-    familyObserveLoading.value = false;
+    if (valid()) familyObserveLoading.value = false;
   }
 }
 function flushFamilyPublish() {
@@ -388,7 +395,11 @@ async function submitNativeLogin() {
       applyChallenge(result); dialogStep.value = "verification"; return;
     }
     if (result.status === "authenticated") {
-      if (result.session) nativeAuth.value = result.session; else await loadLocalState();
+      if (result.session) nativeAuth.value = result.session;
+      else {
+        await loadLocalState();
+        if (!valid()) return;
+      }
       clearAuthSecrets(); dialogVisible.value = false; dialogStep.value = "login"; publishFamilyChange();
       ElMessage.success(tt("原生设备会话已连接", "Trusted device session connected")); return;
     }
@@ -429,7 +440,11 @@ async function submitNativeVerification() {
       return;
     }
     if (result.status !== "authenticated") throw new Error(tt("双重认证未完成，请重试。", "Verification incomplete; please retry."));
-    if (result.session) nativeAuth.value = result.session; else await loadLocalState();
+    if (result.session) nativeAuth.value = result.session;
+    else {
+      await loadLocalState();
+      if (!valid()) return;
+    }
     clearAuthSecrets(); dialogVisible.value = false; dialogStep.value = "login"; publishFamilyChange();
     ElMessage.success(tt("设备会话已完成验证", "Device session verified"));
   } catch (error) {
@@ -834,6 +849,7 @@ watch(() => props.accountId, () => {
   pendingRequestedAction.value = null; dialogVisible.value = false; dialogLoginMode.value = "login";
   dialogForceReauth.value = false; dialogStep.value = "login"; dialogLoading.value = false;
   codeRequestLoading.value = false; refreshLoading.value = false; logoutLoading.value = false;
+  warmupActionLoading.value = false; familyObserveLoading.value = false;
   mutationLoading.value = ""; panelError.value = null; dialogError.value = null;
   addMemberLoading.value = false; joinOrganizerLoading.value = false; removeLoading.value = false; candidatesLoading.value = false;
   addMemberVisible.value = false; inviteDialogVisible.value = false; acceptDialogVisible.value = false; removeDialogVisible.value = false; joinOrganizerVisible.value = false;

@@ -22,7 +22,7 @@ import (
 )
 
 func TestGlobalReadOnlyRoutesExplicitPolicy(t *testing.T) {
-	for _, route := range []string{"/audit", "/audit-logs", "/logs", "/dashboard/summary"} {
+	for _, route := range []string{"/audit", "/logs", "/dashboard/summary"} {
 		policy := adminResourceRoutePolicy(http.MethodGet, route)
 		if !policy.global {
 			t.Fatalf("route %s must require global:true, got %+v", route, policy)

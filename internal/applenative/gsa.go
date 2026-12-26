@@ -201,13 +201,6 @@ func (s *GSALogin) HeartbeatToken() string {
 	return s.Tokens[TokenHeartbeat]
 }
 
-func (s *GSALogin) CachedGSToken(key string) string {
-	if s == nil || len(s.cachedGSTokens) == 0 {
-		return ""
-	}
-	return s.cachedGSTokens[key]
-}
-
 func (s *GSALogin) CachedGSTokens() map[string]string {
 	if s == nil || len(s.cachedGSTokens) == 0 {
 		return nil

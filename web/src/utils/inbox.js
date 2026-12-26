@@ -341,21 +341,13 @@ export function formatRelativeMailTime(iso, now = Date.now()) {
   return formatTime(date);
 }
 
-const CONTENT_STATE_LABELS = {
-  available: "正文完整",
-  evicted: "正文已清理（保留主题、发件人与验证码）",
-  oversized: "正文过大，仅保留摘要与验证码",
-  missing: "暂未获取正文，可重试同步",
-  metadata_only: "仅保存摘要与验证码",
-};
-
-const CONTENT_STATE_LABELS_EN = {
-  available: "Full body available",
-  evicted: "Body cleared (subject, sender & OTP kept)",
-  oversized: "Body too large (summary & OTP kept)",
-  missing: "Body not loaded yet; sync again",
-  metadata_only: "Summary and OTP only",
-};
+const CONTENT_STATE_PAIRS = Object.freeze({
+  available: ["正文完整", "Full body available"],
+  evicted: ["正文已清理（保留主题、发件人与验证码）", "Body cleared (subject, sender & OTP kept)"],
+  oversized: ["正文过大，仅保留摘要与验证码", "Body too large (summary & OTP kept)"],
+  missing: ["暂未获取正文，可重试同步", "Body not loaded yet; sync again"],
+  metadata_only: ["仅保存摘要与验证码", "Summary and OTP only"],
+});
 
 /**
  * Return a localized description for archived mail `content_state`.
@@ -363,8 +355,8 @@ const CONTENT_STATE_LABELS_EN = {
 export function contentStateLabel(state) {
   const key = String(state ?? "").trim().toLowerCase();
   if (!key) return tt("正文状态未知", "Unknown body state");
-  if (Object.hasOwn(CONTENT_STATE_LABELS, key)) {
-    return tt(CONTENT_STATE_LABELS[key], CONTENT_STATE_LABELS_EN[key]);
+  if (Object.hasOwn(CONTENT_STATE_PAIRS, key)) {
+    return tt(CONTENT_STATE_PAIRS[key][0], CONTENT_STATE_PAIRS[key][1]);
   }
   return tt(`未知状态（${key}）`, `Unknown state (${key})`);
 }

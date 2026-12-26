@@ -139,24 +139,6 @@ func (c *DeviceSidecarClient) StoreHTTPTransportWithOptions(opts StoreHTTPTransp
 	}
 }
 
-func (t *storeSidecarTransport) WithUpstreamProxyURL(upstreamProxyURL string) http.RoundTripper {
-	if t == nil {
-		return nil
-	}
-	cp := *t
-	cp.upstreamProxyURL = strings.TrimSpace(upstreamProxyURL)
-	return &cp
-}
-
-func (t *storeSidecarTransport) WithAccountKey(accountKey string) http.RoundTripper {
-	if t == nil {
-		return nil
-	}
-	cp := *t
-	cp.accountKey = strings.TrimSpace(accountKey)
-	return &cp
-}
-
 const (
 	storeSidecarMaxTimeout    = 30 * time.Second
 	storeSidecarTimeoutBuffer = 1500 * time.Millisecond

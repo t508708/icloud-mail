@@ -1,99 +1,143 @@
 /* Wave 11E — Full-Site iOS 26 Dual-Theme Liquid Glass Coverage
  * Covers: Left Navigation Sidebar, Sticky Topbar, Section Headers, Empty States,
- *         All 12 Core Subpages (Panels / Toolbars / KPI & Summary Cards / Tables),
+ *         All Core Subpages (Panels / Toolbars / KPI & Summary Cards / Tables),
  *         Dialogs, Drawers, MessageBoxes, and Dropdown / Select Poppers.
  * Optical Budget: Primary shells/panels use hardware blur; dense sub-cards use multi-stop
  *                 translucent gradients + 1px specular inset rim (0 extra blur);
  *                 table/list rows strictly keep backdrop-filter: none !important. */
 
 /* ==========================================================================
-   1. Left Functional Navigation Sidebar — Dual-Theme iOS 26 Liquid Glass
+   0. Semantic Surface & Filter Dispatch Tokens (Converged across Light/Dark × Clear/Tinted/Solid)
    ========================================================================== */
-:is(.admin-shell, .mobile-drawer) :is(.admin-sidebar, .mobile-drawer__inner).lg-ios26-sidebar {
-  background: var(--lg-sidebar-light-sheen), var(--lg-sidebar-light-fill);
-  border: 1px solid var(--lg-sidebar-light-rim);
-  box-shadow:
+:root {
+  --lg-ios26-sidebar-bg: var(--lg-sidebar-light-sheen), var(--lg-sidebar-light-fill);
+  --lg-ios26-sidebar-border: var(--lg-sidebar-light-rim);
+  --lg-ios26-sidebar-shadow:
     inset 0 1.2px 0.5px rgba(255, 255, 255, 0.96),
     inset 1px 0 0.5px rgba(255, 255, 255, 0.82),
     inset 0 0 20px rgba(255, 255, 255, 0.28),
     inset 0 -1px 1px rgba(15, 23, 42, 0.08),
     0 14px 34px rgba(24, 44, 78, 0.10),
     0 2px 6px rgba(24, 44, 78, 0.05);
-  -webkit-backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(180%) brightness(104%);
-  backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(180%) brightness(104%);
-  transition:
-    background-color var(--lg-dur-state, 420ms) var(--lg-ease-smooth),
-    border-color var(--lg-dur-state, 420ms) var(--lg-ease-smooth),
-    box-shadow var(--lg-dur-state, 420ms) var(--lg-ease-smooth);
+  --lg-ios26-sidebar-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(180%) brightness(104%);
+  --lg-panel-backdrop-filter: blur(var(--lg-refract-clear-blur, 0.25px)) saturate(170%);
+  --lg-table-backdrop-filter: blur(var(--lg-refract-clear-blur, 0.25px)) saturate(160%);
+  --lg-modal-backdrop-filter: blur(var(--lg-frosted-overlay, 6px)) saturate(175%) brightness(var(--lg-brightness-3, 102%));
+  --lg-popper-backdrop-filter: blur(14px) saturate(170%);
+  --lg-auto-nav-blur: var(--lg-frosted-chrome, 4px);
+  --lg-auto-card-blur: var(--lg-refract-clear-blur, 0.25px);
+  --lg-auto-modal-blur: var(--lg-frosted-overlay, 6px);
+  --lg-auto-nav-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.20) 0%, rgba(244, 250, 255, 0.11) 52%, rgba(234, 245, 255, 0.15) 100%);
+  --lg-auto-card-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.19) 0%, rgba(244, 250, 255, 0.09) 50%, rgba(234, 245, 255, 0.13) 100%);
+  --lg-auto-modal-bg: linear-gradient(145deg, rgba(252, 254, 255, 0.46) 0%, rgba(242, 249, 255, 0.34) 56%, rgba(234, 244, 253, 0.38) 100%);
 }
 
-html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .mobile-drawer) :is(.admin-sidebar, .mobile-drawer__inner).lg-ios26-sidebar {
-  background:
+html:is(.dark, [data-theme="dark"]) {
+  --lg-ios26-sidebar-bg:
     linear-gradient(168deg, rgba(44, 78, 138, 0.34) 0%, rgba(18, 32, 60, 0.24) 52%, rgba(28, 42, 78, 0.28) 100%),
     var(--lg-sidebar-dark-sheen),
     var(--lg-sidebar-dark-fill);
-  border-color: rgba(165, 208, 255, 0.30);
-  box-shadow:
+  --lg-ios26-sidebar-border: rgba(165, 208, 255, 0.30);
+  --lg-ios26-sidebar-shadow:
     inset 0 1.2px 0.5px rgba(255, 255, 255, 0.46),
     inset 1px 0 0 rgba(147, 197, 253, 0.24),
     inset 0 0 24px rgba(56, 189, 248, 0.12),
     inset 0 -1px 1.2px rgba(2, 6, 15, 0.56),
     0 18px 42px rgba(2, 6, 15, 0.50),
     0 2px 8px rgba(0, 0, 0, 0.34);
-  -webkit-backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(165%) brightness(110%);
-  backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(165%) brightness(110%);
+  --lg-ios26-sidebar-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(165%) brightness(110%);
+  --lg-auto-nav-bg: linear-gradient(135deg, rgba(24, 38, 64, 0.20) 0%, rgba(14, 24, 42, 0.12) 52%, rgba(18, 32, 56, 0.16) 100%);
+  --lg-auto-card-bg: linear-gradient(135deg, rgba(24, 38, 64, 0.18) 0%, rgba(14, 24, 42, 0.11) 50%, rgba(20, 34, 58, 0.15) 100%);
+  --lg-auto-modal-bg: linear-gradient(145deg, rgba(16, 26, 46, 0.46) 0%, rgba(12, 20, 36, 0.34) 56%, rgba(14, 24, 44, 0.40) 100%);
 }
 
-html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) :is(.admin-shell, .mobile-drawer) :is(.admin-sidebar, .mobile-drawer__inner).lg-ios26-sidebar {
-  -webkit-backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
-  backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
+html[data-lg-intensity="clear"] {
+  --lg-ios26-sidebar-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
+  --lg-panel-backdrop-filter: blur(var(--lg-refract-clear-blur, 0px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
+  --lg-table-backdrop-filter: var(--lg-panel-backdrop-filter);
+  --lg-modal-backdrop-filter: blur(var(--lg-frosted-overlay, 3px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-brightness-3, 100%));
+  --lg-auto-nav-blur: var(--lg-refract-clear-blur, 0px);
+  --lg-auto-card-blur: var(--lg-refract-clear-blur, 0px);
+  --lg-auto-modal-blur: var(--lg-frosted-overlay, 4px);
+  --lg-auto-nav-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.13) 0%, rgba(246, 251, 255, 0.04) 50%, rgba(236, 246, 255, 0.08) 100%);
+  --lg-auto-card-bg: var(--lg-auto-nav-bg);
 }
 
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] :is(.admin-shell, .mobile-drawer) :is(.admin-sidebar, .mobile-drawer__inner).lg-ios26-sidebar {
-  -webkit-backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
-  backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
+html[data-lg-intensity="clear"]:not([data-lg-quality="lite"]):not([data-lg-reduced-transparency="1"]) {
+  --lg-popper-backdrop-filter: blur(14px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
 }
 
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.admin-shell, .mobile-drawer) :is(.admin-sidebar, .mobile-drawer__inner).lg-ios26-sidebar {
-  background: var(--lg-glass-tint-sidebar, var(--lg-sidebar-light-fill));
-  border-color: var(--lg-sidebar-light-rim);
-  box-shadow:
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] {
+  --lg-auto-nav-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.08) 0%, rgba(15, 24, 42, 0.06) 50%, rgba(186, 216, 255, 0.05) 100%);
+  --lg-auto-card-bg: var(--lg-auto-nav-bg);
+}
+
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])) {
+  --lg-ios26-sidebar-bg: var(--lg-glass-tint-sidebar, var(--lg-sidebar-light-fill));
+  --lg-ios26-sidebar-border: var(--lg-sidebar-light-rim);
+  --lg-ios26-sidebar-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.68),
     inset 1px 0 0 rgba(255, 255, 255, 0.46),
     inset 0 -1px 1px rgba(15, 23, 42, 0.06),
     0 12px 30px rgba(15, 23, 42, 0.09),
     0 2px 6px rgba(15, 23, 42, 0.045);
-  -webkit-backdrop-filter: blur(var(--lg-frosted-chrome, 18px)) saturate(var(--lg-glass-saturate, 142%)) brightness(var(--lg-glass-brightness, 100%));
-  backdrop-filter: blur(var(--lg-frosted-chrome, 18px)) saturate(var(--lg-glass-saturate, 142%)) brightness(var(--lg-glass-brightness, 100%));
+  --lg-ios26-sidebar-filter: blur(var(--lg-frosted-chrome, 18px)) saturate(var(--lg-glass-saturate, 142%)) brightness(var(--lg-glass-brightness, 100%));
+  --lg-panel-backdrop-filter: blur(var(--lg-refract-clear-blur, 18px)) saturate(var(--lg-glass-saturate, 142%));
+  --lg-table-backdrop-filter: var(--lg-panel-backdrop-filter);
+  --lg-modal-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 142%)) brightness(var(--lg-brightness-3, 100%));
+  --lg-popper-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 142%));
+  --lg-auto-nav-blur: var(--lg-frosted-chrome, 18px);
+  --lg-auto-card-blur: var(--lg-refract-clear-blur, 18px);
+  --lg-auto-modal-blur: var(--lg-frosted-overlay, 20px);
+  --lg-auto-nav-bg: var(--lg-chrome-glass-bg);
+  --lg-auto-card-bg: var(--lg-text-carrier-bg);
+  --lg-auto-modal-bg: var(--lg-glass-tint-modal);
 }
 
-html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) :is(.admin-shell, .mobile-drawer) :is(.admin-sidebar, .mobile-drawer__inner).lg-ios26-sidebar {
-  background: var(--lg-glass-tint-sidebar, var(--lg-sidebar-dark-fill));
-  border-color: var(--lg-sidebar-dark-rim);
-  box-shadow:
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) {
+  --lg-ios26-sidebar-bg: var(--lg-glass-tint-sidebar, var(--lg-sidebar-dark-fill));
+  --lg-ios26-sidebar-border: var(--lg-sidebar-dark-rim);
+  --lg-ios26-sidebar-shadow:
     inset 0 1px 0 rgba(226, 238, 255, 0.22),
     inset 1px 0 0 rgba(206, 224, 248, 0.14),
     inset 0 -1px 1px rgba(2, 6, 15, 0.50),
     0 16px 38px rgba(2, 6, 15, 0.48),
     0 2px 8px rgba(0, 0, 0, 0.30);
-  -webkit-backdrop-filter: blur(var(--lg-frosted-chrome, 18px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-glass-brightness, 102%));
-  backdrop-filter: blur(var(--lg-frosted-chrome, 18px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-glass-brightness, 102%));
 }
 
-html[data-lg-intensity="solid"]:not(.dark):not([data-theme="dark"]) :is(.admin-shell, .mobile-drawer) :is(.admin-sidebar, .mobile-drawer__inner).lg-ios26-sidebar {
-  background: var(--lg-sidebar-light-fill);
-  border-color: var(--lg-sidebar-light-rim);
-  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.06);
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
+html[data-lg-intensity="solid"] {
+  --lg-ios26-sidebar-bg: var(--lg-sidebar-light-fill);
+  --lg-ios26-sidebar-border: var(--lg-sidebar-light-rim);
+  --lg-ios26-sidebar-shadow: 0 8px 22px rgba(15, 23, 42, 0.06);
+  --lg-ios26-sidebar-filter: none;
+  --lg-auto-nav-blur: 0px;
+  --lg-auto-card-blur: 0px;
+  --lg-auto-modal-blur: 0px;
+  --lg-auto-nav-bg: var(--lg-chrome-glass-bg);
+  --lg-auto-card-bg: var(--lg-text-carrier-bg);
+  --lg-auto-modal-bg: var(--lg-glass-tint-modal);
 }
 
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"] :is(.admin-shell, .mobile-drawer) :is(.admin-sidebar, .mobile-drawer__inner).lg-ios26-sidebar {
-  background: var(--lg-sidebar-dark-fill);
-  border-color: var(--lg-sidebar-dark-rim);
-  box-shadow: 0 12px 28px rgba(2, 6, 15, 0.38);
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"] {
+  --lg-ios26-sidebar-bg: var(--lg-sidebar-dark-fill);
+  --lg-ios26-sidebar-border: var(--lg-sidebar-dark-rim);
+  --lg-ios26-sidebar-shadow: 0 12px 28px rgba(2, 6, 15, 0.38);
+  --lg-ios26-sidebar-filter: none;
+}
+
+/* ==========================================================================
+   1. Left Functional Navigation Sidebar — Dual-Theme iOS 26 Liquid Glass
+   ========================================================================== */
+:is(.admin-shell, .mobile-drawer) :is(.admin-sidebar, .mobile-drawer__inner).lg-ios26-sidebar {
+  background: var(--lg-ios26-sidebar-bg);
+  border: 1px solid var(--lg-ios26-sidebar-border);
+  box-shadow: var(--lg-ios26-sidebar-shadow);
+  -webkit-backdrop-filter: var(--lg-ios26-sidebar-filter);
+  backdrop-filter: var(--lg-ios26-sidebar-filter);
+  transition:
+    background-color var(--lg-dur-state, 420ms) var(--lg-ease-smooth),
+    border-color var(--lg-dur-state, 420ms) var(--lg-ease-smooth),
+    box-shadow var(--lg-dur-state, 420ms) var(--lg-ease-smooth);
 }
 
 /* Brand Emblem & Header Refraction */
@@ -161,13 +205,6 @@ html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .mobile-drawer) .lg-ios26-
   border-radius: 13px;
   background: var(--lg-selected-bg);
   border: 1px solid var(--lg-selected-border);
-  box-shadow: var(--lg-selected-shadow);
-}
-
-html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .mobile-drawer) .lg-ios26-sidebar .admin-nav__lens-pill,
-html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .mobile-drawer) .lg-ios26-sidebar .admin-nav:not(.has-lens-pill) .admin-nav__item.is-active {
-  background: var(--lg-selected-bg);
-  border-color: var(--lg-selected-border);
   box-shadow: var(--lg-selected-shadow);
 }
 
@@ -274,72 +311,8 @@ html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .mobile-drawer) .lg-ios26-
   border: 1px solid var(--lg-page-panel-rim);
   border-radius: var(--lg-radius-lg, 20px);
   box-shadow: var(--lg-page-panel-shadow);
-  -webkit-backdrop-filter: blur(var(--lg-refract-clear-blur, 0.25px)) saturate(170%);
-  backdrop-filter: blur(var(--lg-refract-clear-blur, 0.25px)) saturate(170%);
-}
-
-html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) .admin-shell .admin-content :is(
-  .data-panel, .form-panel, .ops-card, .tasks-panel, .tasks-runtime-strip, .load-failed,
-  .cockpit-shortcuts, .account-detail-header, .detail-workspace-bar, .forwarding-panel,
-  .apple-connection-panel, .apple-family-panel:not(.apple-family-panel--flat), .icloud-plus-panel,
-  .auto-creation-panel, .creation-job-panel, .roi-list-wrap, .alias-selection-toolbar,
-  .inbox-search-row, .inbox-global-panel, .inbox-alias-bar, .inbox-list-pane, .inbox-detail-pane,
-  .unattributed-panel__toolbar, .td-page__toolbar, .td-page__card, .td-switcher, .td-stage__bar,
-  .td-vault-card, .td-posture-card, .aps-cert-section, .aps-devices-card, .aps-approvals,
-  .pool-api, .sync-log-table-panel, .obs-restricted-card, .sla-panel, .pacing-card, .gov-card,
-  .security-header, .security-policy-card, .security-form, .rbac-masthead, .rbac-table-panel,
-  .cutover-masthead, .cutover-panel, .system-ops-view__toolbar
-) {
-  -webkit-backdrop-filter: blur(var(--lg-refract-clear-blur, 0px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
-  backdrop-filter: blur(var(--lg-refract-clear-blur, 0px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
-}
-
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] .admin-shell .admin-content :is(
-  .data-panel, .form-panel, .ops-card, .tasks-panel, .tasks-runtime-strip, .load-failed,
-  .cockpit-shortcuts, .account-detail-header, .detail-workspace-bar, .forwarding-panel,
-  .apple-connection-panel, .apple-family-panel:not(.apple-family-panel--flat), .icloud-plus-panel,
-  .auto-creation-panel, .creation-job-panel, .roi-list-wrap, .alias-selection-toolbar,
-  .inbox-search-row, .inbox-global-panel, .inbox-alias-bar, .inbox-list-pane, .inbox-detail-pane,
-  .unattributed-panel__toolbar, .td-page__toolbar, .td-page__card, .td-switcher, .td-stage__bar,
-  .td-vault-card, .td-posture-card, .aps-cert-section, .aps-devices-card, .aps-approvals,
-  .pool-api, .sync-log-table-panel, .obs-restricted-card, .sla-panel, .pacing-card, .gov-card,
-  .security-header, .security-policy-card, .security-form, .rbac-masthead, .rbac-table-panel,
-  .cutover-masthead, .cutover-panel, .system-ops-view__toolbar
-) {
-  -webkit-backdrop-filter: blur(var(--lg-refract-clear-blur, 0px)) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
-  backdrop-filter: blur(var(--lg-refract-clear-blur, 0px)) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
-}
-
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) .admin-shell .admin-content :is(
-  .data-panel, .form-panel, .ops-card, .tasks-panel, .tasks-runtime-strip, .load-failed,
-  .cockpit-shortcuts, .account-detail-header, .detail-workspace-bar, .forwarding-panel,
-  .apple-connection-panel, .apple-family-panel:not(.apple-family-panel--flat), .icloud-plus-panel,
-  .auto-creation-panel, .creation-job-panel, .roi-list-wrap, .alias-selection-toolbar,
-  .inbox-search-row, .inbox-global-panel, .inbox-alias-bar, .inbox-list-pane, .inbox-detail-pane,
-  .unattributed-panel__toolbar, .td-page__toolbar, .td-page__card, .td-switcher, .td-stage__bar,
-  .td-vault-card, .td-posture-card, .aps-cert-section, .aps-devices-card, .aps-approvals,
-  .pool-api, .sync-log-table-panel, .obs-restricted-card, .sla-panel, .pacing-card, .gov-card,
-  .security-header, .security-policy-card, .security-form, .rbac-masthead, .rbac-table-panel,
-  .cutover-masthead, .cutover-panel, .system-ops-view__toolbar
-) {
-  -webkit-backdrop-filter: blur(var(--lg-refract-clear-blur, 18px)) saturate(var(--lg-glass-saturate, 142%));
-  backdrop-filter: blur(var(--lg-refract-clear-blur, 18px)) saturate(var(--lg-glass-saturate, 142%));
-}
-
-html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) .admin-shell .admin-content :is(
-  .data-panel, .form-panel, .ops-card, .tasks-panel, .tasks-runtime-strip, .load-failed,
-  .cockpit-shortcuts, .account-detail-header, .detail-workspace-bar, .forwarding-panel,
-  .apple-connection-panel, .apple-family-panel:not(.apple-family-panel--flat), .icloud-plus-panel,
-  .auto-creation-panel, .creation-job-panel, .roi-list-wrap, .alias-selection-toolbar,
-  .inbox-search-row, .inbox-global-panel, .inbox-alias-bar, .inbox-list-pane, .inbox-detail-pane,
-  .unattributed-panel__toolbar, .td-page__toolbar, .td-page__card, .td-switcher, .td-stage__bar,
-  .td-vault-card, .td-posture-card, .aps-cert-section, .aps-devices-card, .aps-approvals,
-  .pool-api, .sync-log-table-panel, .obs-restricted-card, .sla-panel, .pacing-card, .gov-card,
-  .security-header, .security-policy-card, .security-form, .rbac-masthead, .rbac-table-panel,
-  .cutover-masthead, .cutover-panel, .system-ops-view__toolbar
-) {
-  -webkit-backdrop-filter: blur(var(--lg-refract-clear-blur, 18px)) saturate(var(--lg-glass-saturate, 155%));
-  backdrop-filter: blur(var(--lg-refract-clear-blur, 18px)) saturate(var(--lg-glass-saturate, 155%));
+  -webkit-backdrop-filter: var(--lg-panel-backdrop-filter);
+  backdrop-filter: var(--lg-panel-backdrop-filter);
 }
 
 .admin-shell .admin-content :is(
@@ -355,7 +328,7 @@ html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-
 .admin-shell .admin-content :is(
   .family-summary-card, .tasks-kpi-card, .tasks-runtime-item, .tasks-box, .tasks-subitem,
   .tasks-job-row, .tasks-subitems, .tasks-focus-banner, .observability-view__kpi,
-  .observability-shortcut, .system-ops-view__kpi, .shortcut-tile, .matrix-tile, .telemetry-pill,
+  .observability-shortcut, .matrix-tile, .telemetry-pill,
   .cockpit-attention-row, .river-item, .roi-kpi, .roi-toolbar, .cap-filter-banner, .status-strip,
   .status-strip__matrix-item, .proxy-card, .auto-login-card, .device-first-edit-banner,
   .settings-disclosure, .advanced-collapse, .legacy-settings-collapse, .inbox-message-filter-bar,
@@ -380,7 +353,6 @@ html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-
   .tasks-kpi-card,
   .observability-view__kpi,
   .observability-shortcut,
-  .shortcut-tile,
   .matrix-tile,
   .telemetry-pill--link,
   .inbox-global-row,
@@ -448,7 +420,7 @@ html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-
 }
 
 /* Pagination & Toolbar Containers + High-Contrast Light Tags */
-.admin-shell .admin-content :is(.list-toolbar, .filter-bar, .list-pagination, .tasks-pagination, .inbox-global-panel__pager) {
+.admin-shell .admin-content :is(.filter-bar, .list-pagination, .inbox-global-panel__pager) {
   position: relative;
   z-index: 1;
   padding: 10px 14px;
@@ -511,10 +483,8 @@ html:not(.dark):not([data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawe
    6. High-Density Tables — Refractive Outer Frame & Header, Solid Anti-Blur Rows
    ========================================================================== */
 :is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(.el-table, .virtual-data-table) {
-  /* The frame is the one blurred layer: rows stay sharp (row contract),
-     the frame blurs the canvas so the gradient reads as glass, not tint. */
-  -webkit-backdrop-filter: blur(var(--lg-refract-clear-blur, 0.25px)) saturate(160%);
-  backdrop-filter: blur(var(--lg-refract-clear-blur, 0.25px)) saturate(160%);
+  -webkit-backdrop-filter: var(--lg-table-backdrop-filter);
+  backdrop-filter: var(--lg-table-backdrop-filter);
   --el-table-bg-color: transparent;
   --el-table-tr-bg-color: var(--lg-table-row-bg, var(--lg-row-bg));
   --el-table-header-bg-color: transparent;
@@ -526,26 +496,6 @@ html:not(.dark):not([data-theme="dark"]) :is(.admin-shell, .el-dialog, .el-drawe
   background: var(--lg-table-frame-bg);
   box-shadow: var(--lg-page-panel-shadow);
   overflow: hidden;
-}
-
-html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) :is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(.el-table, .virtual-data-table) {
-  -webkit-backdrop-filter: blur(var(--lg-refract-clear-blur, 0px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
-  backdrop-filter: blur(var(--lg-refract-clear-blur, 0px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
-}
-
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] :is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(.el-table, .virtual-data-table) {
-  -webkit-backdrop-filter: blur(var(--lg-refract-clear-blur, 0px)) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
-  backdrop-filter: blur(var(--lg-refract-clear-blur, 0px)) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
-}
-
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(.el-table, .virtual-data-table) {
-  -webkit-backdrop-filter: blur(var(--lg-refract-clear-blur, 18px)) saturate(var(--lg-glass-saturate, 142%));
-  backdrop-filter: blur(var(--lg-refract-clear-blur, 18px)) saturate(var(--lg-glass-saturate, 142%));
-}
-
-html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) :is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(.el-table, .virtual-data-table) {
-  -webkit-backdrop-filter: blur(var(--lg-refract-clear-blur, 18px)) saturate(var(--lg-glass-saturate, 155%));
-  backdrop-filter: blur(var(--lg-refract-clear-blur, 18px)) saturate(var(--lg-glass-saturate, 155%));
 }
 
 :is(.admin-shell .admin-content, .el-dialog, .el-drawer) :is(
@@ -604,7 +554,6 @@ html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-
 .el-table-v2__row,
 .el-table-v2__row-cell,
 .virtual-table__row,
-.virtual-data-table__row,
 .mobile-record {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
@@ -622,8 +571,8 @@ html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-
     var(--lg-spec-vol-3),
     var(--lg-spec-bot-3),
     var(--lg-elevation-3);
-  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 6px)) saturate(175%) brightness(var(--lg-brightness-3, 102%));
-  backdrop-filter: blur(var(--lg-frosted-overlay, 6px)) saturate(175%) brightness(var(--lg-brightness-3, 102%));
+  -webkit-backdrop-filter: var(--lg-modal-backdrop-filter);
+  backdrop-filter: var(--lg-modal-backdrop-filter);
 }
 
 .el-drawer.el-drawer {
@@ -635,28 +584,8 @@ html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-
     var(--lg-spec-vol-3),
     var(--lg-spec-bot-3),
     var(--lg-elevation-3);
-  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 6px)) saturate(175%) brightness(var(--lg-brightness-3, 102%));
-  backdrop-filter: blur(var(--lg-frosted-overlay, 6px)) saturate(175%) brightness(var(--lg-brightness-3, 102%));
-}
-
-html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) :is(.el-dialog.el-dialog, .el-message-box.el-message-box, .el-drawer.el-drawer) {
-  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 3px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-brightness-3, 100%));
-  backdrop-filter: blur(var(--lg-frosted-overlay, 3px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-brightness-3, 100%));
-}
-
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] :is(.el-dialog.el-dialog, .el-message-box.el-message-box, .el-drawer.el-drawer) {
-  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 3px)) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-brightness-3, 100%));
-  backdrop-filter: blur(var(--lg-frosted-overlay, 3px)) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-brightness-3, 100%));
-}
-
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.el-dialog.el-dialog, .el-message-box.el-message-box, .el-drawer.el-drawer) {
-  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 142%)) brightness(var(--lg-brightness-3, 100%));
-  backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 142%)) brightness(var(--lg-brightness-3, 100%));
-}
-
-html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) :is(.el-dialog.el-dialog, .el-message-box.el-message-box, .el-drawer.el-drawer) {
-  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-brightness-3, 102%));
-  backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-brightness-3, 102%));
+  -webkit-backdrop-filter: var(--lg-modal-backdrop-filter);
+  backdrop-filter: var(--lg-modal-backdrop-filter);
 }
 
 .el-drawer.el-drawer :is(.el-drawer__header, .el-drawer__body, .el-drawer__footer) {
@@ -681,28 +610,8 @@ html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-
   background: var(--lg-dropdown-glass-bg, var(--lg-popper-bg, var(--lg-static-overlay))) !important;
   border: 1px solid var(--lg-dropdown-glass-border, var(--lg-carrier-border, var(--lg-popper-rim))) !important;
   box-shadow: var(--lg-popper-elevation, var(--lg-popper-shadow));
-  -webkit-backdrop-filter: blur(14px) saturate(170%) !important;
-  backdrop-filter: blur(14px) saturate(170%) !important;
-}
-
-html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]):not([data-lg-reduced-transparency="1"]) :is(.el-popper.is-light, .el-popper.is-dark, .el-popper.el-popper:is(.is-light, .is-dark, .el-select__popper, .el-dropdown__popper, .el-picker__popper), .alias-shared-popover) {
-  -webkit-backdrop-filter: blur(14px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%)) !important;
-  backdrop-filter: blur(14px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%)) !important;
-}
-
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"]:not([data-lg-quality="lite"]):not([data-lg-reduced-transparency="1"]) :is(.el-popper.is-light, .el-popper.is-dark, .el-popper.el-popper:is(.is-light, .is-dark, .el-select__popper, .el-dropdown__popper, .el-picker__popper), .alias-shared-popover) {
-  -webkit-backdrop-filter: blur(14px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%)) !important;
-  backdrop-filter: blur(14px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%)) !important;
-}
-
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.el-popper.is-light, .el-popper.is-dark, .el-popper.el-popper:is(.is-light, .is-dark, .el-select__popper, .el-dropdown__popper, .el-picker__popper), .alias-shared-popover) {
-  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 142%)) !important;
-  backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 142%)) !important;
-}
-
-html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) :is(.el-popper.is-light, .el-popper.is-dark, .el-popper.el-popper:is(.is-light, .is-dark, .el-select__popper, .el-dropdown__popper, .el-picker__popper), .alias-shared-popover) {
-  -webkit-backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) !important;
-  backdrop-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) !important;
+  -webkit-backdrop-filter: var(--lg-popper-backdrop-filter) !important;
+  backdrop-filter: var(--lg-popper-backdrop-filter) !important;
 }
 
 .el-popper.is-light > .el-popper__arrow::before,
@@ -740,22 +649,7 @@ html:is(.dark, [data-theme="dark"]) :is(.el-popper.is-light, .el-popper.is-dark)
 html:not(.lg-fx-sdf):not([data-lg-quality="lite"]):not([data-lg-intensity="solid"]) .admin-shell .admin-content :is(
   .data-panel, .form-panel, .ops-card, .tasks-panel, .family-summary-card, .tasks-kpi-card, .observability-view__kpi
 ) {
-  border-color: rgba(255, 255, 255, 0.88) rgba(148, 184, 232, 0.44) rgba(118, 156, 212, 0.36) rgba(255, 255, 255, 0.78);
-}
-html:is(.dark, [data-theme="dark"]):not(.lg-fx-sdf):not([data-lg-quality="lite"]):not([data-lg-intensity="solid"]) .admin-shell .admin-content :is(
-  .data-panel, .form-panel, .ops-card, .tasks-panel, .family-summary-card, .tasks-kpi-card, .observability-view__kpi
-) {
-  border-color: rgba(226, 240, 255, 0.38) rgba(120, 162, 224, 0.22) rgba(8, 14, 28, 0.50) rgba(186, 218, 255, 0.28);
-}
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not(.lg-fx-sdf):not([data-lg-quality="lite"]) .admin-shell .admin-content :is(
-  .data-panel, .form-panel, .ops-card, .tasks-panel, .family-summary-card, .tasks-kpi-card, .observability-view__kpi
-) {
-  border-color: var(--lg-webkit-focal-border-color, rgba(255, 255, 255, 0.42) rgba(132, 158, 192, 0.20) rgba(124, 150, 186, 0.22) rgba(186, 206, 232, 0.22));
-}
-html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.lg-fx-sdf):not([data-lg-quality="lite"]) .admin-shell .admin-content :is(
-  .data-panel, .form-panel, .ops-card, .tasks-panel, .family-summary-card, .tasks-kpi-card, .observability-view__kpi
-) {
-  border-color: var(--lg-webkit-focal-border-color, rgba(218, 230, 244, 0.20) rgba(148, 178, 218, 0.11) rgba(148, 178, 218, 0.14) rgba(176, 204, 236, 0.14));
+  border-color: var(--lg-webkit-surface-border);
 }
 
 /* Runtime lens filters are owned by liquid-glass-tokens-2026.css. */
@@ -763,93 +657,26 @@ html.lg-fx-sdf:not([data-lg-quality="lite"]):not([data-lg-intensity="solid"]) [d
   border-color: transparent;
 }
 
-/* Baseline crystal-clear thin glass + subtle diagonal sheen (preserved verbatim from HEAD for baseline / 'clear') */
-html.lg-fx-sdf:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) [data-lg-lens-auto="nav"] {
-  --lg-sdf-chain-blur: var(--lg-refract-blur, 0.6px);
-  --lg-gpu-glass-blur: var(--lg-frosted-chrome, 4px);
-  background: linear-gradient(135deg, rgba(255, 255, 255, 0.20) 0%, rgba(244, 250, 255, 0.11) 52%, rgba(234, 245, 255, 0.15) 100%);
-}
-html.lg-fx-sdf:is(.dark, [data-theme="dark"]):not([data-lg-quality="lite"]) [data-lg-lens-auto="nav"] {
-  --lg-sdf-chain-blur: var(--lg-refract-blur, 0.6px);
-  --lg-gpu-glass-blur: var(--lg-frosted-chrome, 4px);
-  background: linear-gradient(135deg, rgba(24, 38, 64, 0.20) 0%, rgba(14, 24, 42, 0.12) 52%, rgba(18, 32, 56, 0.16) 100%);
-}
-html.lg-fx-sdf:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) :is([data-lg-lens-auto="card"], [data-lg-lens-auto="panel"]:not(.el-table):not(.virtual-data-table)) {
-  --lg-sdf-chain-blur: var(--lg-refract-blur, 0.6px);
-  --lg-gpu-glass-blur: var(--lg-refract-clear-blur, 0.25px);
-  background: linear-gradient(135deg, rgba(255, 255, 255, 0.19) 0%, rgba(244, 250, 255, 0.09) 50%, rgba(234, 245, 255, 0.13) 100%);
-}
-html.lg-fx-sdf:is(.dark, [data-theme="dark"]):not([data-lg-quality="lite"]) :is([data-lg-lens-auto="card"], [data-lg-lens-auto="panel"]:not(.el-table):not(.virtual-data-table)) {
-  --lg-sdf-chain-blur: var(--lg-refract-blur, 0.6px);
-  --lg-gpu-glass-blur: var(--lg-refract-clear-blur, 0.25px);
-  background: linear-gradient(135deg, rgba(24, 38, 64, 0.18) 0%, rgba(14, 24, 42, 0.11) 50%, rgba(20, 34, 58, 0.15) 100%);
-}
-html.lg-fx-sdf:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) [data-lg-lens-auto="modal"] {
-  --lg-sdf-chain-blur: var(--lg-refract-blur, 0.6px);
-  --lg-gpu-glass-blur: var(--lg-frosted-overlay, 6px);
-  background: linear-gradient(145deg, rgba(252, 254, 255, 0.46) 0%, rgba(242, 249, 255, 0.34) 56%, rgba(234, 244, 253, 0.38) 100%);
-}
-html.lg-fx-sdf:is(.dark, [data-theme="dark"]):not([data-lg-quality="lite"]) [data-lg-lens-auto="modal"] {
-  --lg-sdf-chain-blur: var(--lg-refract-blur, 0.6px);
-  --lg-gpu-glass-blur: var(--lg-frosted-overlay, 6px);
-  background: linear-gradient(145deg, rgba(16, 26, 46, 0.46) 0%, rgba(12, 20, 36, 0.34) 56%, rgba(14, 24, 44, 0.40) 100%);
+html.lg-fx-sdf:not([data-lg-quality="lite"]) [data-lg-lens-auto="nav"] {
+  --lg-gpu-glass-blur: var(--lg-auto-nav-blur);
+  background: var(--lg-auto-nav-bg);
 }
 
-/* "clear" intensity (water-clear transparency + zero-blur refraction — preserved verbatim from HEAD) */
-html.lg-fx-sdf[data-lg-intensity="clear"]:not([data-lg-quality="lite"]) [data-lg-lens-mode="chromium-sdf"] {
-  --lg-sdf-chain-blur: 0px;
+html.lg-fx-sdf:not([data-lg-quality="lite"]) :is([data-lg-lens-auto="card"], [data-lg-lens-auto="panel"]:not(.el-table):not(.virtual-data-table)) {
+  --lg-gpu-glass-blur: var(--lg-auto-card-blur);
+  background: var(--lg-auto-card-bg);
 }
+
+html.lg-fx-sdf:not([data-lg-quality="lite"]) [data-lg-lens-auto="modal"] {
+  --lg-gpu-glass-blur: var(--lg-auto-modal-blur);
+  background: var(--lg-auto-modal-bg);
+}
+
 html.lg-fx-sdf[data-lg-intensity="clear"]:not([data-lg-quality="lite"]) [data-lg-lens-mode="gpu-glass"] {
   --lg-gpu-glass-blur: var(--lg-refract-clear-blur, 0px);
 }
 html.lg-fx-sdf[data-lg-intensity="clear"]:not([data-lg-quality="lite"]) [data-lg-lens-auto="modal"][data-lg-lens-mode="gpu-glass"] {
   --lg-gpu-glass-blur: var(--lg-frosted-overlay, 4px);
-}
-html.lg-fx-sdf[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) :is([data-lg-lens-auto="nav"], [data-lg-lens-auto="card"], [data-lg-lens-auto="panel"]:not(.el-table):not(.virtual-data-table)) {
-  background: linear-gradient(135deg, rgba(255, 255, 255, 0.13) 0%, rgba(246, 251, 255, 0.04) 50%, rgba(236, 246, 255, 0.08) 100%);
-}
-html.lg-fx-sdf[data-lg-intensity="clear"]:is(.dark, [data-theme="dark"]):not([data-lg-quality="lite"]) :is([data-lg-lens-auto="nav"], [data-lg-lens-auto="card"], [data-lg-lens-auto="panel"]:not(.el-table):not(.virtual-data-table)) {
-  background: linear-gradient(135deg, rgba(255, 255, 255, 0.08) 0%, rgba(15, 24, 42, 0.06) 50%, rgba(186, 216, 255, 0.05) 100%);
-}
-
-/* Default ("tinted") soft frosted mist — strictly scoped away from "clear" */
-html.lg-fx-sdf:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) [data-lg-lens-auto="nav"],
-html.lg-fx-sdf:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-quality="lite"]) [data-lg-lens-auto="nav"] {
-  --lg-sdf-chain-blur: var(--lg-refract-blur, 18px);
-  --lg-gpu-glass-blur: var(--lg-frosted-chrome, 18px);
-  background: var(--lg-chrome-glass-bg);
-}
-html.lg-fx-sdf:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) :is([data-lg-lens-auto="card"], [data-lg-lens-auto="panel"]:not(.el-table):not(.virtual-data-table)),
-html.lg-fx-sdf:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-quality="lite"]) :is([data-lg-lens-auto="card"], [data-lg-lens-auto="panel"]:not(.el-table):not(.virtual-data-table)) {
-  --lg-sdf-chain-blur: var(--lg-refract-blur, 18px);
-  --lg-gpu-glass-blur: var(--lg-refract-clear-blur, 18px);
-  background: var(--lg-text-carrier-bg);
-}
-html.lg-fx-sdf:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) [data-lg-lens-auto="modal"],
-html.lg-fx-sdf:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-quality="lite"]) [data-lg-lens-auto="modal"] {
-  --lg-sdf-chain-blur: var(--lg-refract-blur, 18px);
-  --lg-gpu-glass-blur: var(--lg-frosted-overlay, 20px);
-  background: var(--lg-glass-tint-modal);
-}
-
-/* "solid" intensity — near-opaque canonical surface tokens with zero blur */
-html.lg-fx-sdf[data-lg-intensity="solid"]:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) [data-lg-lens-auto="nav"],
-html.lg-fx-sdf:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"]:not([data-lg-quality="lite"]) [data-lg-lens-auto="nav"] {
-  --lg-sdf-chain-blur: 0px;
-  --lg-gpu-glass-blur: 0px;
-  background: var(--lg-chrome-glass-bg);
-}
-html.lg-fx-sdf[data-lg-intensity="solid"]:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) :is([data-lg-lens-auto="card"], [data-lg-lens-auto="panel"]:not(.el-table):not(.virtual-data-table)),
-html.lg-fx-sdf:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"]:not([data-lg-quality="lite"]) :is([data-lg-lens-auto="card"], [data-lg-lens-auto="panel"]:not(.el-table):not(.virtual-data-table)) {
-  --lg-sdf-chain-blur: 0px;
-  --lg-gpu-glass-blur: 0px;
-  background: var(--lg-text-carrier-bg);
-}
-html.lg-fx-sdf[data-lg-intensity="solid"]:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) [data-lg-lens-auto="modal"],
-html.lg-fx-sdf:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"]:not([data-lg-quality="lite"]) [data-lg-lens-auto="modal"] {
-  --lg-sdf-chain-blur: 0px;
-  --lg-gpu-glass-blur: 0px;
-  background: var(--lg-glass-tint-modal);
 }
 
 /* Strict Single-Layer Stacking Contract (Guide §5 & §11.5): nested surfaces inside an outer glass shell never stack a 2nd backdrop-filter */
@@ -877,14 +704,9 @@ html[data-lg-quality="lite"] .mobile-drawer .mobile-drawer__inner.lg-ios26-sideb
   backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(168%);
 }
 
-html[data-lg-quality="lite"][data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) .mobile-drawer .mobile-drawer__inner.lg-ios26-sidebar {
+html[data-lg-quality="lite"][data-lg-intensity="clear"] .mobile-drawer .mobile-drawer__inner.lg-ios26-sidebar {
   -webkit-backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
   backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
-}
-
-html:is(.dark, [data-theme="dark"])[data-lg-quality="lite"][data-lg-intensity="clear"] .mobile-drawer .mobile-drawer__inner.lg-ios26-sidebar {
-  -webkit-backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
-  backdrop-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
 }
 
 html[data-lg-quality="lite"] :is(.el-popper.is-light, .el-popper.is-dark, .alias-shared-popover) {
@@ -905,8 +727,6 @@ html[data-lg-quality="lite"] :is(.el-popper.is-light, .el-popper.is-dark, .alias
     border-color: var(--lg-solid-rim);
   }
 }
-
-/* Solid intensity preserves translucent thick-frosted glass from liquid-glass-tokens-2026.css; only system a11y media queries fall back to opaque surface */
 
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
   :is(.admin-shell, .mobile-drawer) :is(.admin-sidebar, .mobile-drawer__inner).lg-ios26-sidebar,

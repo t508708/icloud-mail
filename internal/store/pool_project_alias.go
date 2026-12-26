@@ -184,7 +184,11 @@ func (s *Store) UnlinkPoolProjectAlias(ctx context.Context, clientID string, ali
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateAllMailboxCache()
+	return nil
 }
 
 func (s *Store) poolAliasHasOtherProjectUsers(ctx context.Context, aliasID int64, clientID string) (bool, error) {

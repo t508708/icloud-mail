@@ -113,6 +113,35 @@ func (m *Manager) syncAllRoundDetailed(ctx context.Context, continuations accoun
 	return m.syncAllRoundDetailedWithContexts(ctx, ctx, nil, continuations)
 }
 
+type roundSyncTask struct {
+	account    domain.Account
+	continuing bool
+}
+
+func (m *Manager) handleRoundWaitError(
+	queueCtx, workCtx context.Context,
+	accountID int64,
+	waiting syncFlowSnapshot,
+	stage, retryStage string,
+	err error,
+	markResult func(int64, error),
+) {
+	switch {
+	case retryStage != "" && retryWindowExpiredFromQueue(queueCtx, workCtx):
+		m.logSyncDeferred(queueCtx, accountID, domain.MailboxSyncTriggerAutomatic, waiting, retryStage)
+	case retryWindowExpired(queueCtx, err):
+		m.logSyncDeferred(queueCtx, accountID, domain.MailboxSyncTriggerAutomatic, waiting, stage)
+	case resourceWaitExpired(queueCtx, err):
+		m.logSyncDeferredWithReason(queueCtx, accountID, domain.MailboxSyncTriggerAutomatic, waiting, stage, "resource_wait_timeout")
+	default:
+		m.logSyncFailure(queueCtx, accountID, domain.MailboxSyncTriggerAutomatic, waiting, stage, err)
+		if markResult != nil {
+			markResult(accountID, err)
+		}
+	}
+	m.finishProgress(accountID, domain.MailboxSyncTriggerAutomatic)
+}
+
 // syncAllRoundDetailedWithContexts keeps resource queueing separate from the
 // context that bounds mailbox work. retryCtx is also used as an early-stop
 // signal for a fast retry that is still waiting for a resource; that attempt
@@ -136,20 +165,12 @@ func (m *Manager) syncAllRoundDetailedWithContexts(
 		m.logger.Error("读取待同步主号失败", "error", err)
 		for accountID := range continuations {
 			if flow, ok := m.currentSyncFlow(accountID, domain.MailboxSyncTriggerAutomatic); ok {
-				m.logSyncFailure(
-					queueCtx,
-					accountID,
-					domain.MailboxSyncTriggerAutomatic,
-					flow,
-					"list_enabled_accounts",
-					err,
-				)
+				m.logSyncFailure(queueCtx, accountID, domain.MailboxSyncTriggerAutomatic, flow, "list_enabled_accounts", err)
 			}
 			m.finishProgress(accountID, domain.MailboxSyncTriggerAutomatic)
 		}
 		return result
 	}
-	ctx := queueCtx
 	if continuations != nil {
 		enabled := make(accountIDSet, len(accounts))
 		for _, account := range accounts {
@@ -159,7 +180,7 @@ func (m *Manager) syncAllRoundDetailedWithContexts(
 			if _, ok := enabled[accountID]; !ok {
 				if flow, active := m.currentSyncFlow(accountID, domain.MailboxSyncTriggerAutomatic); active {
 					m.logSyncCancellation(
-						ctx,
+						queueCtx,
 						accountID,
 						domain.MailboxSyncTriggerAutomatic,
 						flow,
@@ -172,6 +193,7 @@ func (m *Manager) syncAllRoundDetailedWithContexts(
 			}
 		}
 	}
+
 	var statusMu sync.Mutex
 	markResult := func(accountID int64, syncErr error) {
 		statusMu.Lock()
@@ -183,17 +205,19 @@ func (m *Manager) syncAllRoundDetailedWithContexts(
 			result.retryable[accountID] = struct{}{}
 		}
 	}
+
+	_, hasForwardDrain := m.repo.(forwardDrainRepository)
 	var wg sync.WaitGroup
-	drainSlots := make(chan struct{}, min(max(cap(m.syncSlots), 2), 8))
-	spawnBackgroundDrain := func(accountID int64) {
-		if continuations != nil {
-			return
-		}
-		if _, ok := m.repo.(forwardDrainRepository); !ok {
+	var drainSlots chan struct{}
+	if continuations == nil && hasForwardDrain {
+		drainSlots = make(chan struct{}, min(max(cap(m.syncSlots), 2), 8))
+	}
+	queueBackgroundDrain := func(accountID int64) {
+		if drainSlots == nil {
 			return
 		}
 		wg.Add(1)
-		go func() {
+		go func(id int64) {
 			defer wg.Done()
 			select {
 			case drainSlots <- struct{}{}:
@@ -203,13 +227,17 @@ func (m *Manager) syncAllRoundDetailedWithContexts(
 			case <-workCtx.Done():
 				return
 			}
-			m.logForwardDrainError(accountID, m.SyncForwardDrains(workCtx, accountID))
-		}()
+			m.logForwardDrainError(id, m.SyncForwardDrains(workCtx, id))
+		}(accountID)
 	}
+
 	sharedSources := make(map[int64]bool)
-	dispatched := 0
+	dispatchedIndex := 0
 	for _, account := range accounts {
-		account := account
+		_, continuing := continuations[account.ID]
+		if continuations != nil && !continuing {
+			continue
+		}
 		if err := m.allowSelfHealSync(workCtx, account.ID); err != nil {
 			m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
 			continue
@@ -218,24 +246,20 @@ func (m *Manager) syncAllRoundDetailedWithContexts(
 			continue
 		}
 		if !isIMAPReceiveMode(account.ReceiveMode) {
-			spawnBackgroundDrain(account.ID)
+			queueBackgroundDrain(account.ID)
 			m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
 			continue
 		}
 		if _, err := accountMailTransport(workCtx, m.repo, account.ID); errors.Is(err, ErrReceiveModeUnconfigured) {
-			spawnBackgroundDrain(account.ID)
+			queueBackgroundDrain(account.ID)
 			m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
 			continue
 		}
 		if domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
-			spawnBackgroundDrain(account.ID)
-			if _, continuing := continuations[account.ID]; continuing {
+			queueBackgroundDrain(account.ID)
+			if continuing {
 				m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
 			}
-			continue
-		}
-		_, continuing := continuations[account.ID]
-		if continuations != nil && !continuing {
 			continue
 		}
 		if continuations == nil {
@@ -248,290 +272,144 @@ func (m *Manager) syncAllRoundDetailedWithContexts(
 			}
 			if receiver.Shared {
 				if sharedSources[receiver.ID] {
-					spawnBackgroundDrain(account.ID)
+					queueBackgroundDrain(account.ID)
 					continue
 				}
 				sharedSources[receiver.ID] = true
 			}
 		}
-		accountIndex := dispatched
-		dispatched++
+		idx := dispatchedIndex
+		dispatchedIndex++
+		task := roundSyncTask{account: account, continuing: continuing}
 		wg.Add(1)
-		go func() {
+		go func(accountIndex int, task roundSyncTask) {
 			defer wg.Done()
-
-			var delay time.Duration
-			if accountIndex > 0 {
-				delay = roundStartJitter(roundStartJitterMax)
-			}
-			if !waitRoundStartJitter(queueCtx, workCtx, retryCtx, delay) {
-				if continuing {
-					m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-				}
-				return
-			}
-			if continuations == nil {
-				m.logForwardDrainError(account.ID, m.SyncForwardDrains(workCtx, account.ID))
-			}
-
-			seed := m.newSyncFlowSeed()
-			if active, ok := m.currentSyncFlow(account.ID, domain.MailboxSyncTriggerAutomatic); ok {
-				seed = syncFlowSeed{runID: active.runID, startedAt: active.startedAt}
-			}
-			if m.NativeMailFallback(workCtx, account) {
-				var releaseWeb func()
-				if continuing {
-					lockCtx, cancelLock := m.withTimeout(queueCtx, m.syncTimeout)
-					var err error
-					releaseWeb, err = m.acquireWebMailAccountUntil(lockCtx, retryCtx, account.ID)
-					if err == nil {
-						err = lockCtx.Err()
-					}
-					cancelLock()
-					if err != nil {
-						if releaseWeb != nil {
-							releaseWeb()
-						}
-						m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-						return
-					}
-				} else {
-					var acquired bool
-					releaseWeb, acquired = m.tryAcquireWebMailAccount(account.ID)
-					if !acquired {
-						return
-					}
-				}
-				defer releaseWeb()
-				if workCtx.Err() != nil {
-					m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-					return
-				}
-				flow := m.beginProgress(account.ID, domain.MailboxSyncTriggerAutomatic, domain.MailboxSyncPhasePreparing, 3, seed)
-				syncCtx, cancelSync := m.withTimeout(netproxy.WithBackgroundManagement(workCtx, ErrSyncDeferred), m.syncTimeout)
-				defer cancelSync()
-				syncErr := m.syncNativeGatewayWithLifecycle(syncCtx, account.ID, domain.MailboxSyncTriggerAutomatic, flow, false, nil)
-				markResult(account.ID, syncErr)
-				if !errors.Is(syncErr, ErrSyncPending) {
-					m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-				}
-				return
-			}
-			var release func()
-			if continuing {
-				waiting := m.ensureProgress(
-					account.ID,
-					domain.MailboxSyncTriggerAutomatic,
-					domain.MailboxSyncPhaseWaiting,
-					2,
-					seed,
-				)
-				m.logSyncFlow(
-					ctx,
-					slog.LevelDebug,
-					"邮件同步正在等待账号锁",
-					account.ID,
-					domain.MailboxSyncTriggerAutomatic,
-					"waiting",
-					waiting,
-					slog.String("wait_for", "account_lock"),
-				)
-				lockCtx, cancelLock := m.withTimeout(queueCtx, m.syncTimeout)
-				var err error
-				release, err = m.acquireIMAPAccountUntil(lockCtx, retryCtx, account.ID)
-				if err == nil {
-					err = lockCtx.Err()
-				}
-				cancelLock()
-				if err != nil {
-					if release != nil {
-						release()
-					}
-					if retryWindowExpired(queueCtx, err) {
-						m.logSyncDeferred(
-							ctx,
-							account.ID,
-							domain.MailboxSyncTriggerAutomatic,
-							waiting,
-							"wait_account_lock",
-						)
-						m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-						return
-					}
-					if resourceWaitExpired(queueCtx, err) {
-						m.logSyncDeferredWithReason(
-							ctx,
-							account.ID,
-							domain.MailboxSyncTriggerAutomatic,
-							waiting,
-							"wait_account_lock",
-							"resource_wait_timeout",
-						)
-						m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-						return
-					}
-					m.logSyncFailure(
-						ctx,
-						account.ID,
-						domain.MailboxSyncTriggerAutomatic,
-						waiting,
-						"wait_account_lock",
-						err,
-					)
-					m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-					return
-				}
-			} else {
-				var acquired bool
-				release, acquired = m.tryAcquireIMAPAccount(account.ID)
-				if !acquired {
-					return
-				}
-			}
-			defer release()
-			waiting := m.ensureProgress(
-				account.ID,
-				domain.MailboxSyncTriggerAutomatic,
-				domain.MailboxSyncPhaseWaiting,
-				2,
-				seed,
-			)
-			m.logSyncFlow(
-				ctx,
-				slog.LevelDebug,
-				"邮件同步正在等待全局连接名额",
-				account.ID,
-				domain.MailboxSyncTriggerAutomatic,
-				"waiting",
-				waiting,
-				slog.String("wait_for", "global_imap_slot"),
-			)
-
-			waitCtx, cancelWait := m.withTimeout(queueCtx, m.syncTimeout)
-			defer cancelWait()
-			releaseSlot, err := m.acquireSyncSlotUntil(waitCtx, retryCtx)
-			if err != nil {
-				if retryWindowExpired(queueCtx, err) {
-					m.logSyncDeferred(
-						ctx,
-						account.ID,
-						domain.MailboxSyncTriggerAutomatic,
-						waiting,
-						"wait_global_imap_slot",
-					)
-					m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-					return
-				}
-				if resourceWaitExpired(queueCtx, err) {
-					m.logSyncDeferredWithReason(
-						ctx,
-						account.ID,
-						domain.MailboxSyncTriggerAutomatic,
-						waiting,
-						"wait_global_imap_slot",
-						"resource_wait_timeout",
-					)
-					m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-					return
-				}
-				m.logSyncFailure(
-					ctx,
-					account.ID,
-					domain.MailboxSyncTriggerAutomatic,
-					waiting,
-					"wait_global_imap_slot",
-					err,
-				)
-				m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-				markResult(account.ID, err)
-				return
-			}
-			defer releaseSlot()
-			if err := waitCtx.Err(); err != nil {
-				if resourceWaitExpired(queueCtx, err) {
-					m.logSyncDeferredWithReason(
-						ctx,
-						account.ID,
-						domain.MailboxSyncTriggerAutomatic,
-						waiting,
-						"wait_global_imap_slot",
-						"resource_wait_timeout",
-					)
-					m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-					return
-				}
-				m.logSyncFailure(
-					ctx,
-					account.ID,
-					domain.MailboxSyncTriggerAutomatic,
-					waiting,
-					"wait_global_imap_slot",
-					err,
-				)
-				m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-				markResult(account.ID, err)
-				return
-			}
-			cancelWait()
-			if err := workCtx.Err(); err != nil {
-				if retryWindowExpiredFromQueue(queueCtx, workCtx) {
-					m.logSyncDeferred(
-						ctx,
-						account.ID,
-						domain.MailboxSyncTriggerAutomatic,
-						waiting,
-						"start_retry_sync",
-					)
-					m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-					return
-				}
-				m.logSyncFailure(
-					ctx,
-					account.ID,
-					domain.MailboxSyncTriggerAutomatic,
-					waiting,
-					"start_sync",
-					err,
-				)
-				m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-				markResult(account.ID, err)
-				return
-			}
-
-			flow := m.beginProgress(
-				account.ID,
-				domain.MailboxSyncTriggerAutomatic,
-				domain.MailboxSyncPhasePreparing,
-				3,
-				seed,
-			)
-			syncCtx, cancelSync := m.withTimeout(netproxy.WithBackgroundManagement(workCtx, ErrSyncDeferred), m.syncTimeout)
-			syncErr := m.syncAccountLocked(syncCtx, account.ID, domain.MailboxSyncTriggerAutomatic, flow)
-			cancelSync()
-			var fbNative *fallbackToNativeGatewayError
-			var fbShared *fallbackToSharedWebMailError
-			if errors.As(syncErr, &fbNative) {
-				releaseSlot()
-				release()
-				syncErr = m.WithAccountWebMailLock(workCtx, account.ID, func() error {
-					webCtx, cancelWeb := m.withTimeout(netproxy.WithBackgroundManagement(workCtx, ErrSyncDeferred), m.syncTimeout)
-					defer cancelWeb()
-					return m.syncNativeGatewayWithLifecycle(webCtx, account.ID, domain.MailboxSyncTriggerAutomatic, flow, false, fbNative)
-				})
-			} else if errors.As(syncErr, &fbShared) {
-				releaseSlot()
-				release()
-				webCtx, cancelWeb := m.withTimeout(netproxy.WithBackgroundManagement(workCtx, ErrSyncDeferred), m.syncTimeout)
-				syncErr = m.syncSharedWebMailReceiver(webCtx, fbShared.account, fbShared.receiver, fbShared.manual)
-				cancelWeb()
-				m.observePacingFailure(workCtx, account.ID, syncErr)
-			}
-			markResult(account.ID, syncErr)
-			if !errors.Is(syncErr, ErrSyncPending) {
-				m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
-			}
-		}()
+			m.runRoundAccountSync(queueCtx, workCtx, retryCtx, continuations == nil, accountIndex, task, markResult)
+		}(idx, task)
 	}
 	wg.Wait()
 	return result
+}
+
+func (m *Manager) runRoundAccountSync(
+	queueCtx, workCtx, retryCtx context.Context,
+	runForwardDrain bool,
+	accountIndex int,
+	task roundSyncTask,
+	markResult func(int64, error),
+) {
+	account := task.account
+	continuing := task.continuing
+
+	var delay time.Duration
+	if accountIndex > 0 {
+		delay = roundStartJitter(roundStartJitterMax)
+	}
+	if !waitRoundStartJitter(queueCtx, workCtx, retryCtx, delay) {
+		if continuing {
+			m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
+		}
+		return
+	}
+	if runForwardDrain {
+		m.logForwardDrainError(account.ID, m.SyncForwardDrains(workCtx, account.ID))
+	}
+
+	seed := m.newSyncFlowSeed()
+	if active, ok := m.currentSyncFlow(account.ID, domain.MailboxSyncTriggerAutomatic); ok {
+		seed = syncFlowSeed{runID: active.runID, startedAt: active.startedAt}
+	}
+
+	var release func()
+	if continuing {
+		waiting := m.ensureProgress(account.ID, domain.MailboxSyncTriggerAutomatic, domain.MailboxSyncPhaseWaiting, 2, seed)
+		m.logSyncFlow(
+			queueCtx,
+			slog.LevelDebug,
+			"邮件同步正在等待账号锁",
+			account.ID,
+			domain.MailboxSyncTriggerAutomatic,
+			"waiting",
+			waiting,
+			slog.String("wait_for", "account_lock"),
+		)
+		lockCtx, cancelLock := m.withTimeout(queueCtx, m.syncTimeout)
+		var err error
+		release, err = m.acquireIMAPAccountUntil(lockCtx, retryCtx, account.ID)
+		if err == nil {
+			err = lockCtx.Err()
+		}
+		cancelLock()
+		if err != nil {
+			if release != nil {
+				release()
+			}
+			m.handleRoundWaitError(queueCtx, workCtx, account.ID, waiting, "wait_account_lock", "", err, nil)
+			return
+		}
+	} else {
+		var acquired bool
+		release, acquired = m.tryAcquireIMAPAccount(account.ID)
+		if !acquired {
+			return
+		}
+	}
+	defer release()
+
+	waiting := m.ensureProgress(account.ID, domain.MailboxSyncTriggerAutomatic, domain.MailboxSyncPhaseWaiting, 2, seed)
+	m.logSyncFlow(
+		queueCtx,
+		slog.LevelDebug,
+		"邮件同步正在等待全局连接名额",
+		account.ID,
+		domain.MailboxSyncTriggerAutomatic,
+		"waiting",
+		waiting,
+		slog.String("wait_for", "global_imap_slot"),
+	)
+
+	waitCtx, cancelWait := m.withTimeout(queueCtx, m.syncTimeout)
+	defer cancelWait()
+	releaseSlot, err := m.acquireSyncSlotUntil(waitCtx, retryCtx)
+	if err != nil {
+		m.handleRoundWaitError(queueCtx, workCtx, account.ID, waiting, "wait_global_imap_slot", "", err, markResult)
+		return
+	}
+	defer releaseSlot()
+	if err := waitCtx.Err(); err != nil {
+		m.handleRoundWaitError(queueCtx, workCtx, account.ID, waiting, "wait_global_imap_slot", "", err, markResult)
+		return
+	}
+	cancelWait()
+	if err := workCtx.Err(); err != nil {
+		m.handleRoundWaitError(queueCtx, workCtx, account.ID, waiting, "start_sync", "start_retry_sync", err, markResult)
+		return
+	}
+
+	flow := m.beginProgress(account.ID, domain.MailboxSyncTriggerAutomatic, domain.MailboxSyncPhasePreparing, 3, seed)
+	syncCtx, cancelSync := m.withTimeout(netproxy.WithBackgroundManagement(workCtx, ErrSyncDeferred), m.syncTimeout)
+	syncErr := m.syncAccountLocked(syncCtx, account.ID, domain.MailboxSyncTriggerAutomatic, flow)
+	cancelSync()
+	var fbNative *fallbackToNativeGatewayError
+	var fbShared *fallbackToSharedWebMailError
+	if errors.As(syncErr, &fbNative) {
+		releaseSlot()
+		release()
+		syncErr = m.WithAccountWebMailLock(workCtx, account.ID, func() error {
+			webCtx, cancelWeb := m.withTimeout(netproxy.WithBackgroundManagement(workCtx, ErrSyncDeferred), m.syncTimeout)
+			defer cancelWeb()
+			return m.syncNativeGatewayWithLifecycle(webCtx, account.ID, domain.MailboxSyncTriggerAutomatic, flow, false, fbNative)
+		})
+	} else if errors.As(syncErr, &fbShared) {
+		releaseSlot()
+		release()
+		webCtx, cancelWeb := m.withTimeout(netproxy.WithBackgroundManagement(workCtx, ErrSyncDeferred), m.syncTimeout)
+		syncErr = m.syncSharedWebMailReceiver(webCtx, fbShared.account, fbShared.receiver, fbShared.manual)
+		cancelWeb()
+		m.observePacingFailure(workCtx, account.ID, syncErr)
+	}
+	markResult(account.ID, syncErr)
+	if !errors.Is(syncErr, ErrSyncPending) {
+		m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
+	}
 }

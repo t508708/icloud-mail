@@ -114,14 +114,6 @@ func loadVerifiedCommunity() (verifiedCommunityInfo, error) {
 	}, nil
 }
 
-func mustVerifiedCommunity() verifiedCommunityInfo {
-	info, err := loadVerifiedCommunity()
-	if err != nil {
-		return verifiedCommunityInfo{}
-	}
-	return info
-}
-
 func verifyAssetContainsCommunity(name string, content []byte, info verifiedCommunityInfo) error {
 	if !bytes.Contains(content, []byte(info.QQNumber)) ||
 		!bytes.Contains(content, []byte(info.QQUrl)) ||

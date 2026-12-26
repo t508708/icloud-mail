@@ -292,46 +292,39 @@ func (s *Store) validateStoredCiphertexts(ctx context.Context, tx *sql.Tx, valid
 	if err != nil {
 		return fmt.Errorf("inspect encrypted proxy storage: %w", err)
 	}
-	query := `
-		SELECT 'imap', id, password_ciphertext, '', '' FROM accounts
-		WHERE password_ciphertext <> ''
-		UNION ALL
-		SELECT 'apple', w.account_id, w.session_ciphertext, a.email, a.apple_login_id
-		FROM apple_web_sessions w JOIN accounts a ON a.id=w.account_id
-		WHERE w.session_ciphertext <> ''
-		UNION ALL
-		SELECT 'apple_account', w.account_id, w.session_ciphertext, a.email, a.apple_login_id
-		FROM apple_account_sessions w JOIN accounts a ON a.id=w.account_id
-		WHERE w.session_ciphertext <> ''
-		UNION ALL
-		SELECT 'alias_credentials', id, credential_ciphertext, '', '' FROM aliases
-		WHERE credential_ciphertext <> ''
-		UNION ALL
-		SELECT 'pending_alias_api_key', alias_id, api_key_ciphertext, '', '' FROM pending_alias_api_keys
-		WHERE api_key_ciphertext <> ''`
-	if proxyTableExists {
-		query += ` UNION ALL
-		SELECT 'proxy_endpoint', account_id, endpoint_ciphertext, '', '' FROM account_proxy_configs
-		WHERE endpoint_ciphertext <> ''
-		UNION ALL
-		SELECT 'proxy_upstream', account_id, upstream_ciphertext, '', '' FROM account_proxy_configs
-		WHERE upstream_ciphertext <> ''`
+
+	var queries []string
+	for _, name := range EncryptedRotationTargets {
+		spec := encryptedRotationTables[name]
+		if spec.startupKind == "" {
+			continue
+		}
+		if strings.HasPrefix(name, "account_proxy_configs:") {
+			if !proxyTableExists {
+				continue
+			}
+		} else if name == "device_app_passwords" || name == "apple_app_passwords" || name == "apple_store_sessions:framework" {
+			exists, err := s.tableExistsTx(ctx, tx, spec.table)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				continue
+			}
+		}
+		identity := spec.startupIdentity
+		if identity == "" {
+			identity = "'', ''"
+		}
+		from := spec.table + " r"
+		if spec.joinsAccount && name != "apple_store_sessions:framework" {
+			from += " JOIN accounts a ON a.id=r.account_id"
+		}
+		queries = append(queries, "SELECT '"+spec.startupKind+"', r."+spec.startupID+
+			", r."+spec.cipherColumn+", "+identity+" FROM "+from+
+			" WHERE r."+spec.cipherColumn+" <> ''")
 	}
-	if exists, err := s.tableExistsTx(ctx, tx, "device_app_passwords"); err != nil {
-		return err
-	} else if exists {
-		query += ` UNION ALL SELECT 'device_app_password', account_id, password_ciphertext, '', '' FROM device_app_passwords WHERE password_ciphertext <> ''`
-	}
-	if exists, err := s.tableExistsTx(ctx, tx, "apple_app_passwords"); err != nil {
-		return err
-	} else if exists {
-		query += ` UNION ALL SELECT 'apple_app_password', account_id, password_enc, login_id_snapshot, dsid_snapshot FROM apple_app_passwords WHERE password_enc <> ''`
-	}
-	if exists, err := s.tableExistsTx(ctx, tx, "apple_store_sessions"); err != nil {
-		return err
-	} else if exists {
-		query += ` UNION ALL SELECT 'store_framework', account_id, store_framework_state_enc, apple_id, '' FROM apple_store_sessions WHERE store_framework_state_enc <> ''`
-	}
+	query := strings.Join(queries, " UNION ALL ")
 	rows, err := tx.QueryContext(ctx, query+` ORDER BY 1, 2`)
 	if err != nil {
 		return fmt.Errorf("read encrypted data before binding master key: %w", err)
@@ -434,459 +427,293 @@ func (s *Store) validateStoredCiphertexts(ctx context.Context, tx *sql.Tx, valid
 }
 
 func (s *Store) validateExtendedStoredCiphertexts(ctx context.Context, tx *sql.Tx, validator MasterKeyCipherValidator) error {
-	if exists, err := s.tableColumnExistsTx(ctx, tx, "mail_receivers", "password_ciphertext"); err != nil {
-		return fmt.Errorf("inspect mail_receivers storage: %w", err)
-	} else if exists {
-		rows, err := tx.QueryContext(ctx, `SELECT id, password_ciphertext FROM mail_receivers WHERE password_ciphertext <> '' ORDER BY id`)
+	for _, name := range extendedCiphertextStartupOrder {
+		spec := encryptedRotationTables[name]
+		candidates := []string{spec.cipherColumn}
+		if spec.legacyColumn != "" {
+			candidates = append(candidates, spec.legacyColumn)
+		}
+		col, err := s.resolveExistingColumnTx(ctx, tx, spec.table, candidates...)
 		if err != nil {
-			return fmt.Errorf("read encrypted mail_receivers before binding master key: %w", err)
+			if name == "pool_clients:token" {
+				return fmt.Errorf("inspect project keys: %w", err)
+			}
+			return fmt.Errorf("inspect %s storage: %w", spec.table, err)
 		}
-		for rows.Next() {
-			var id int64
-			var ct string
-			if err := rows.Scan(&id, &ct); err != nil {
-				rows.Close()
-				return err
-			}
-			if validator == nil {
-				rows.Close()
-				return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
-			}
-			if bound, ok := validator.(receiverPasswordCipherValidator); ok {
-				if _, err := bound.DecryptReceiverPassword(id, ct); err != nil {
-					rows.Close()
-					return fmt.Errorf("validate stored mail_receiver ciphertext for receiver %d before binding master key: %w", id, err)
-				}
-			} else if !strings.HasPrefix(ct, "mrp2.") {
-				if _, err := validator.Decrypt(ct); err != nil {
-					rows.Close()
-					return fmt.Errorf("validate stored mail_receiver ciphertext for receiver %d before binding master key: %w", id, err)
-				}
-			}
+		if col == "" {
+			continue
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+		query := strings.ReplaceAll(spec.startupSelect, "{cipher}", col)
+		order := spec.startupOrder
+		if name == "device_generations" {
+			generation, err := s.resolveExistingColumnTx(ctx, tx, spec.table, "generation_no", "generation")
+			if err != nil {
+				return fmt.Errorf("inspect device_generations generation column: %w", err)
+			}
+			if generation == "" {
+				continue
+			}
+			query = strings.ReplaceAll(query, "{generation}", generation)
+			order = strings.ReplaceAll(order, "{generation}", generation)
+		}
+		query = "SELECT " + query + " FROM " + spec.table + spec.startupFrom +
+			" WHERE " + spec.startupWherePrefix + col + " <> ''" + order
+		if name == "system_default_proxy_config:endpoint" {
+			query = "SELECT " + spec.startupSelect + " FROM " + spec.table +
+				" WHERE " + spec.cipherColumn + " <> '' OR upstream_ciphertext <> '' ORDER BY id"
+		}
+		if err := s.validateCiphertextRows(ctx, tx, query, spec, validator); err != nil {
 			return err
 		}
-		rows.Close()
 	}
+	return nil
+}
 
-	if exists, err := s.tableColumnExistsTx(ctx, tx, "pool_clients", "token_ciphertext"); err != nil {
-		return fmt.Errorf("inspect project keys: %w", err)
-	} else if exists {
-		rows, err := tx.QueryContext(ctx, `SELECT id, token_ciphertext, token_hash FROM pool_clients WHERE token_ciphertext <> ''`)
-		if err != nil {
+func (s *Store) validateCiphertextRows(ctx context.Context, tx *sql.Tx, query string, spec rotationTargetSpec, validator MasterKeyCipherValidator) error {
+	rows, err := tx.QueryContext(ctx, query)
+	if err != nil {
+		if spec.target == "pool_clients:token" {
 			return err
 		}
+		return fmt.Errorf("read encrypted %s before binding master key: %w", spec.table, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := validateExtendedCiphertextRow(spec.target, validator, rows); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func validateExtendedCiphertextRow(target string, validator MasterKeyCipherValidator, scanner rowScanner) error {
+	switch target {
+	case "mail_receivers":
+		var id int64
+		var ct string
+		if err := scanner.Scan(&id, &ct); err != nil {
+			return err
+		}
+		if validator == nil {
+			return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
+		}
+		if bound, ok := validator.(receiverPasswordCipherValidator); ok {
+			if _, err := bound.DecryptReceiverPassword(id, ct); err != nil {
+				return fmt.Errorf("validate stored mail_receiver ciphertext for receiver %d before binding master key: %w", id, err)
+			}
+		} else if !strings.HasPrefix(ct, "mrp2.") {
+			if _, err := validator.Decrypt(ct); err != nil {
+				return fmt.Errorf("validate stored mail_receiver ciphertext for receiver %d before binding master key: %w", id, err)
+			}
+		}
+
+	case "pool_clients:token":
 		bound, ok := validator.(interface {
 			DecryptPoolClientToken(string, string) (string, error)
 		})
-		for rows.Next() {
-			var id, ct, digest string
-			if err := rows.Scan(&id, &ct, &digest); err != nil {
-				rows.Close()
-				return err
-			}
-			if !ok {
-				rows.Close()
-				return errors.New("first master key binding requires project key validation")
-			}
-			key, err := bound.DecryptPoolClientToken(id, ct)
-			if err != nil || poolTokenHash(key) != digest {
-				rows.Close()
-				return errors.New("invalid encrypted project key")
-			}
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
+		var id, ct, digest string
+		if err := scanner.Scan(&id, &ct, &digest); err != nil {
 			return err
 		}
-	}
+		if !ok {
+			return errors.New("first master key binding requires project key validation")
+		}
+		key, err := bound.DecryptPoolClientToken(id, ct)
+		if err != nil || poolTokenHash(key) != digest {
+			return errors.New("invalid encrypted project key")
+		}
 
-	if exists, err := s.tableColumnExistsTx(ctx, tx, "pool_clients", "webhook_secret_ciphertext"); err != nil {
-		return fmt.Errorf("inspect pool_clients storage: %w", err)
-	} else if exists {
-		rows, err := tx.QueryContext(ctx, `SELECT id, webhook_secret_ciphertext FROM pool_clients WHERE webhook_secret_ciphertext <> '' ORDER BY id`)
-		if err != nil {
-			return fmt.Errorf("read encrypted pool_clients before binding master key: %w", err)
-		}
-		for rows.Next() {
-			var id, ct string
-			if err := rows.Scan(&id, &ct); err != nil {
-				rows.Close()
-				return err
-			}
-			if validator == nil {
-				rows.Close()
-				return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
-			}
-			if bound, ok := validator.(webhookSecretCipherValidator); ok {
-				if _, err := bound.DecryptWebhookSecret(id, ct); err != nil {
-					rows.Close()
-					return fmt.Errorf("validate stored webhook_secret ciphertext for client %s before binding master key: %w", id, err)
-				}
-			} else if !strings.HasPrefix(ct, "whs2.") {
-				if _, err := validator.Decrypt(ct); err != nil {
-					rows.Close()
-					return fmt.Errorf("validate stored webhook_secret ciphertext for client %s before binding master key: %w", id, err)
-				}
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+	case "pool_clients":
+		var id, ct string
+		if err := scanner.Scan(&id, &ct); err != nil {
 			return err
 		}
-		rows.Close()
-	}
+		if validator == nil {
+			return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
+		}
+		if bound, ok := validator.(webhookSecretCipherValidator); ok {
+			if _, err := bound.DecryptWebhookSecret(id, ct); err != nil {
+				return fmt.Errorf("validate stored webhook_secret ciphertext for client %s before binding master key: %w", id, err)
+			}
+		} else if !strings.HasPrefix(ct, "whs2.") {
+			if _, err := validator.Decrypt(ct); err != nil {
+				return fmt.Errorf("validate stored webhook_secret ciphertext for client %s before binding master key: %w", id, err)
+			}
+		}
 
-	if exists, err := s.tableColumnExistsTx(ctx, tx, "hme_creation_intents", "api_key_ciphertext"); err != nil {
-		return fmt.Errorf("inspect hme_creation_intents storage: %w", err)
-	} else if exists {
-		rows, err := tx.QueryContext(ctx, `SELECT account_id, api_key_ciphertext FROM hme_creation_intents WHERE api_key_ciphertext <> '' ORDER BY id`)
-		if err != nil {
-			return fmt.Errorf("read encrypted hme_creation_intents before binding master key: %w", err)
-		}
-		for rows.Next() {
-			var accountID int64
-			var ct string
-			if err := rows.Scan(&accountID, &ct); err != nil {
-				rows.Close()
-				return err
-			}
-			if validator == nil {
-				rows.Close()
-				return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
-			}
-			if bound, ok := validator.(hmeIntentAPIKeyCipherValidator); ok {
-				if _, err := bound.DecryptHMEIntentAPIKey(accountID, ct); err != nil {
-					rows.Close()
-					return fmt.Errorf("validate stored hme_creation_intent ciphertext for account %d before binding master key: %w", accountID, err)
-				}
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+	case "hme_creation_intents":
+		var accountID int64
+		var ct string
+		if err := scanner.Scan(&accountID, &ct); err != nil {
 			return err
 		}
-		rows.Close()
-	}
+		if validator == nil {
+			return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
+		}
+		if bound, ok := validator.(hmeIntentAPIKeyCipherValidator); ok {
+			if _, err := bound.DecryptHMEIntentAPIKey(accountID, ct); err != nil {
+				return fmt.Errorf("validate stored hme_creation_intent ciphertext for account %d before binding master key: %w", accountID, err)
+			}
+		}
 
-	if exists, err := s.tableColumnExistsTx(ctx, tx, "account_auto_login_configs", "credentials_ciphertext"); err != nil {
-		return fmt.Errorf("inspect account_auto_login_configs storage: %w", err)
-	} else if exists {
-		rows, err := tx.QueryContext(ctx, `SELECT c.account_id, a.email, a.apple_login_id, c.credentials_ciphertext
-			FROM account_auto_login_configs c JOIN accounts a ON a.id = c.account_id
-			WHERE c.credentials_ciphertext <> '' ORDER BY c.account_id`)
-		if err != nil {
-			return fmt.Errorf("read encrypted account_auto_login_configs before binding master key: %w", err)
-		}
-		for rows.Next() {
-			var accountID int64
-			var identity domain.Account
-			var ct string
-			if err := rows.Scan(&accountID, &identity.Email, &identity.AppleLoginID, &ct); err != nil {
-				rows.Close()
-				return err
-			}
-			if validator == nil {
-				rows.Close()
-				return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
-			}
-			if bound, ok := validator.(autoLoginCipherValidator); ok {
-				payload, decErr := bound.DecryptAutoLoginCredentialsV2(accountID, identity.LoginID(), ct)
-				clear(payload)
-				if decErr != nil {
-					rows.Close()
-					return fmt.Errorf("validate stored auto_login ciphertext for account %d before binding master key: %w", accountID, decErr)
-				}
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+	case "account_auto_login_configs":
+		var accountID int64
+		var identity domain.Account
+		var ct string
+		if err := scanner.Scan(&accountID, &identity.Email, &identity.AppleLoginID, &ct); err != nil {
 			return err
 		}
-		rows.Close()
-	}
+		if validator == nil {
+			return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
+		}
+		if bound, ok := validator.(autoLoginCipherValidator); ok {
+			payload, decErr := bound.DecryptAutoLoginCredentialsV2(accountID, identity.LoginID(), ct)
+			clear(payload)
+			if decErr != nil {
+				return fmt.Errorf("validate stored auto_login ciphertext for account %d before binding master key: %w", accountID, decErr)
+			}
+		}
 
-	if exists, err := s.tableColumnExistsTx(ctx, tx, "apple_family_invitations", "encrypted_invite_code"); err != nil {
-		return fmt.Errorf("inspect apple_family_invitations storage: %w", err)
-	} else if exists {
-		rows, err := tx.QueryContext(ctx, `SELECT id, organizer_account_id, target_account_id, owner_admin_id, target_email_hash, encrypted_invite_code
-			FROM apple_family_invitations WHERE encrypted_invite_code <> '' ORDER BY id`)
-		if err != nil {
-			return fmt.Errorf("read encrypted apple_family_invitations before binding master key: %w", err)
-		}
-		for rows.Next() {
-			var id, emailHash, ct string
-			var organizerID, targetID, ownerAdminID int64
-			if err := rows.Scan(&id, &organizerID, &targetID, &ownerAdminID, &emailHash, &ct); err != nil {
-				rows.Close()
-				return err
-			}
-			if validator == nil {
-				rows.Close()
-				return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
-			}
-			if bound, ok := validator.(familyInviteCipherValidator); ok {
-				if _, err := bound.DecryptFamilyInviteCodeV2(id, organizerID, targetID, ownerAdminID, emailHash, ct); err != nil {
-					rows.Close()
-					return fmt.Errorf("validate stored family_invitation ciphertext for %s before binding master key: %w", id, err)
-				}
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+	case "apple_family_invitations":
+		var id, emailHash, ct string
+		var organizerID, targetID, ownerAdminID int64
+		if err := scanner.Scan(&id, &organizerID, &targetID, &ownerAdminID, &emailHash, &ct); err != nil {
 			return err
 		}
-		rows.Close()
-	}
+		if validator == nil {
+			return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
+		}
+		if bound, ok := validator.(familyInviteCipherValidator); ok {
+			if _, err := bound.DecryptFamilyInviteCodeV2(id, organizerID, targetID, ownerAdminID, emailHash, ct); err != nil {
+				return fmt.Errorf("validate stored family_invitation ciphertext for %s before binding master key: %w", id, err)
+			}
+		}
 
-	if col, err := s.resolveExistingColumnTx(ctx, tx, "apple_native_devices", "device_ciphertext", "ciphertext"); err != nil {
-		return fmt.Errorf("inspect apple_native_devices storage: %w", err)
-	} else if col != "" {
-		rows, err := tx.QueryContext(ctx, `SELECT d.account_id, COALESCE(a.email, ''), COALESCE(a.apple_login_id, ''), d.`+col+`
-			FROM apple_native_devices d LEFT JOIN accounts a ON a.id = d.account_id
-			WHERE d.`+col+` <> '' ORDER BY d.account_id`)
-		if err != nil {
-			return fmt.Errorf("read encrypted apple_native_devices before binding master key: %w", err)
-		}
-		for rows.Next() {
-			var accountID int64
-			var identity domain.Account
-			var ct string
-			if err := rows.Scan(&accountID, &identity.Email, &identity.AppleLoginID, &ct); err != nil {
-				rows.Close()
-				return err
-			}
-			if validator == nil {
-				rows.Close()
-				return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
-			}
-			bound, ok := validator.(nativeDeviceCipherValidator)
-			if !ok {
-				rows.Close()
-				return fmt.Errorf("validate stored apple_native_devices ciphertext for account %d: validator does not support native devices", accountID)
-			}
-			if _, err := bound.DecryptNativeDevice(accountID, ct, optionalLoginIDArgs(identity)...); err != nil {
-				rows.Close()
-				return fmt.Errorf("validate stored apple_native_devices ciphertext for account %d before binding master key: %w", accountID, err)
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+	case "apple_native_devices":
+		var accountID int64
+		var identity domain.Account
+		var ct string
+		if err := scanner.Scan(&accountID, &identity.Email, &identity.AppleLoginID, &ct); err != nil {
 			return err
 		}
-		rows.Close()
-	}
+		if validator == nil {
+			return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
+		}
+		bound, ok := validator.(nativeDeviceCipherValidator)
+		if !ok {
+			return fmt.Errorf("validate stored apple_native_devices ciphertext for account %d: validator does not support native devices", accountID)
+		}
+		if _, err := bound.DecryptNativeDevice(accountID, ct, optionalLoginIDArgs(identity)...); err != nil {
+			return fmt.Errorf("validate stored apple_native_devices ciphertext for account %d before binding master key: %w", accountID, err)
+		}
 
-	if col, err := s.resolveExistingColumnTx(ctx, tx, "apple_native_sessions", "session_ciphertext", "ciphertext"); err != nil {
-		return fmt.Errorf("inspect apple_native_sessions storage: %w", err)
-	} else if col != "" {
-		rows, err := tx.QueryContext(ctx, `SELECT ns.account_id, COALESCE(a.email, ''), COALESCE(a.apple_login_id, ''), ns.`+col+`
-			FROM apple_native_sessions ns LEFT JOIN accounts a ON a.id = ns.account_id
-			WHERE ns.`+col+` <> '' ORDER BY ns.account_id`)
-		if err != nil {
-			return fmt.Errorf("read encrypted apple_native_sessions before binding master key: %w", err)
-		}
-		for rows.Next() {
-			var accountID int64
-			var identity domain.Account
-			var ct string
-			if err := rows.Scan(&accountID, &identity.Email, &identity.AppleLoginID, &ct); err != nil {
-				rows.Close()
-				return err
-			}
-			if validator == nil {
-				rows.Close()
-				return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
-			}
-			bound, ok := validator.(nativeSessionCipherValidator)
-			if !ok {
-				rows.Close()
-				return fmt.Errorf("validate stored apple_native_sessions ciphertext for account %d: validator does not support native sessions", accountID)
-			}
-			loginArgs := optionalLoginIDArgs(identity)
-			if _, sessErr := bound.DecryptNativeSession(accountID, ct, loginArgs...); sessErr != nil {
-				if _, cpErr := bound.DecryptNativeCheckpoint(accountID, ct, loginArgs...); cpErr != nil {
-					rows.Close()
-					return fmt.Errorf("validate stored apple_native_sessions ciphertext for account %d before binding master key: %w", accountID, sessErr)
-				}
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+	case "apple_native_sessions":
+		var accountID int64
+		var identity domain.Account
+		var ct string
+		if err := scanner.Scan(&accountID, &identity.Email, &identity.AppleLoginID, &ct); err != nil {
 			return err
 		}
-		rows.Close()
-	}
+		if validator == nil {
+			return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
+		}
+		bound, ok := validator.(nativeSessionCipherValidator)
+		if !ok {
+			return fmt.Errorf("validate stored apple_native_sessions ciphertext for account %d: validator does not support native sessions", accountID)
+		}
+		loginArgs := optionalLoginIDArgs(identity)
+		if _, sessErr := bound.DecryptNativeSession(accountID, ct, loginArgs...); sessErr != nil {
+			if _, cpErr := bound.DecryptNativeCheckpoint(accountID, ct, loginArgs...); cpErr != nil {
+				return fmt.Errorf("validate stored apple_native_sessions ciphertext for account %d before binding master key: %w", accountID, sessErr)
+			}
+		}
 
-	if col, err := s.resolveExistingColumnTx(ctx, tx, "apple_aps_devices", "encrypted_payload", "ciphertext"); err != nil {
-		return fmt.Errorf("inspect apple_aps_devices storage: %w", err)
-	} else if col != "" {
-		rows, err := tx.QueryContext(ctx, `SELECT account_id, `+col+` FROM apple_aps_devices WHERE `+col+` <> '' ORDER BY account_id`)
-		if err != nil {
-			return fmt.Errorf("read encrypted apple_aps_devices before binding master key: %w", err)
-		}
-		for rows.Next() {
-			var accountID int64
-			var ct string
-			if err := rows.Scan(&accountID, &ct); err != nil {
-				rows.Close()
-				return err
-			}
-			if validator == nil {
-				rows.Close()
-				return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
-			}
-			bound, ok := validator.(appleAPSCipherValidator)
-			if !ok {
-				rows.Close()
-				return fmt.Errorf("validate stored apple_aps_devices ciphertext for account %d: validator does not support Apple APS", accountID)
-			}
-			if _, err := bound.DecryptAppleAPS(accountID, ct); err != nil {
-				rows.Close()
-				return fmt.Errorf("validate stored apple_aps_devices ciphertext for account %d before binding master key: %w", accountID, err)
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+	case "apple_aps_devices":
+		var accountID int64
+		var ct string
+		if err := scanner.Scan(&accountID, &ct); err != nil {
 			return err
 		}
-		rows.Close()
-	}
+		if validator == nil {
+			return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
+		}
+		bound, ok := validator.(appleAPSCipherValidator)
+		if !ok {
+			return fmt.Errorf("validate stored apple_aps_devices ciphertext for account %d: validator does not support Apple APS", accountID)
+		}
+		if _, err := bound.DecryptAppleAPS(accountID, ct); err != nil {
+			return fmt.Errorf("validate stored apple_aps_devices ciphertext for account %d before binding master key: %w", accountID, err)
+		}
 
-	if col, err := s.resolveExistingColumnTx(ctx, tx, "apple_store_sessions", "encrypted_payload", "ciphertext"); err != nil {
-		return fmt.Errorf("inspect apple_store_sessions storage: %w", err)
-	} else if col != "" {
-		rows, err := tx.QueryContext(ctx, `SELECT st.account_id, COALESCE(a.email, ''), COALESCE(a.apple_login_id, ''), st.`+col+`
-			FROM apple_store_sessions st LEFT JOIN accounts a ON a.id = st.account_id
-			WHERE st.`+col+` <> '' ORDER BY st.account_id`)
-		if err != nil {
-			return fmt.Errorf("read encrypted apple_store_sessions before binding master key: %w", err)
-		}
-		for rows.Next() {
-			var accountID int64
-			var identity domain.Account
-			var ct string
-			if err := rows.Scan(&accountID, &identity.Email, &identity.AppleLoginID, &ct); err != nil {
-				rows.Close()
-				return err
-			}
-			if validator == nil {
-				rows.Close()
-				return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
-			}
-			bound, ok := validator.(appleStoreSessionCipherValidator)
-			if !ok {
-				rows.Close()
-				return fmt.Errorf("validate stored apple_store_sessions ciphertext for account %d: validator does not support Apple Store sessions", accountID)
-			}
-			if _, err := bound.DecryptAppleStoreSession(accountID, ct, optionalLoginIDArgs(identity)...); err != nil {
-				rows.Close()
-				return fmt.Errorf("validate stored apple_store_sessions ciphertext for account %d before binding master key: %w", accountID, err)
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+	case "apple_store_sessions":
+		var accountID int64
+		var identity domain.Account
+		var ct string
+		if err := scanner.Scan(&accountID, &identity.Email, &identity.AppleLoginID, &ct); err != nil {
 			return err
 		}
-		rows.Close()
-	}
-
-	if col, err := s.resolveExistingColumnTx(ctx, tx, "device_generations", "encrypted_bundle", "profile_ciphertext"); err != nil {
-		return fmt.Errorf("inspect device_generations storage: %w", err)
-	} else if col != "" {
-		genCol, err := s.resolveExistingColumnTx(ctx, tx, "device_generations", "generation_no", "generation")
-		if err != nil {
-			return fmt.Errorf("inspect device_generations generation column: %w", err)
+		if validator == nil {
+			return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
 		}
-		if genCol != "" {
-			rows, err := tx.QueryContext(ctx, `SELECT g.account_id, g.`+genCol+`, COALESCE(a.email, ''), COALESCE(a.apple_login_id, ''), g.`+col+`
-				FROM device_generations g LEFT JOIN accounts a ON a.id = g.account_id
-				WHERE g.`+col+` <> '' ORDER BY g.account_id, g.`+genCol)
-			if err != nil {
-				return fmt.Errorf("read encrypted device_generations before binding master key: %w", err)
+		bound, ok := validator.(appleStoreSessionCipherValidator)
+		if !ok {
+			return fmt.Errorf("validate stored apple_store_sessions ciphertext for account %d: validator does not support Apple Store sessions", accountID)
+		}
+		if _, err := bound.DecryptAppleStoreSession(accountID, ct, optionalLoginIDArgs(identity)...); err != nil {
+			return fmt.Errorf("validate stored apple_store_sessions ciphertext for account %d before binding master key: %w", accountID, err)
+		}
+
+	case "device_generations":
+		var accountID, generation int64
+		var identity domain.Account
+		var ct string
+		if err := scanner.Scan(&accountID, &generation, &identity.Email, &identity.AppleLoginID, &ct); err != nil {
+			return err
+		}
+		if validator == nil {
+			return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
+		}
+		bound, ok := validator.(deviceGenerationCipherValidator)
+		if !ok {
+			return fmt.Errorf("validate stored device_generations ciphertext for account %d generation %d: validator does not support device generations", accountID, generation)
+		}
+		payload, err := bound.DecryptDeviceGeneration(accountID, generation, ct, optionalLoginIDArgs(identity)...)
+		clear(payload)
+		if err != nil {
+			return fmt.Errorf("validate stored device_generations ciphertext for account %d generation %d before binding master key: %w", accountID, generation, err)
+		}
+
+	case "system_default_proxy_config:endpoint":
+		var endpointCT, upstreamCT string
+		if err := scanner.Scan(&endpointCT, &upstreamCT); err != nil {
+			return err
+		}
+		if validator == nil {
+			return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
+		}
+		for _, item := range []struct {
+			field string
+			ct    string
+		}{
+			{field: "endpoint", ct: endpointCT},
+			{field: "upstream", ct: upstreamCT},
+		} {
+			if item.ct == "" {
+				continue
 			}
-			for rows.Next() {
-				var accountID, generation int64
-				var identity domain.Account
-				var ct string
-				if err := rows.Scan(&accountID, &generation, &identity.Email, &identity.AppleLoginID, &ct); err != nil {
-					rows.Close()
-					return err
-				}
-				if validator == nil {
-					rows.Close()
-					return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
-				}
-				bound, ok := validator.(deviceGenerationCipherValidator)
+			if strings.HasPrefix(item.ct, "spc2.") {
+				bound, ok := validator.(systemProxyCipherValidator)
 				if !ok {
-					rows.Close()
-					return fmt.Errorf("validate stored device_generations ciphertext for account %d generation %d: validator does not support device generations", accountID, generation)
+					return fmt.Errorf("validate stored system_default_proxy_config %s ciphertext: validator does not support spc2", item.field)
 				}
-				payload, err := bound.DecryptDeviceGeneration(accountID, generation, ct, optionalLoginIDArgs(identity)...)
-				clear(payload)
-				if err != nil {
-					rows.Close()
-					return fmt.Errorf("validate stored device_generations ciphertext for account %d generation %d before binding master key: %w", accountID, generation, err)
-				}
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return err
-			}
-			rows.Close()
-		}
-	}
-
-	if exists, err := s.tableColumnExistsTx(ctx, tx, "system_default_proxy_config", "endpoint_ciphertext"); err != nil {
-		return fmt.Errorf("inspect system_default_proxy_config storage: %w", err)
-	} else if exists {
-		rows, err := tx.QueryContext(ctx, `SELECT endpoint_ciphertext, upstream_ciphertext FROM system_default_proxy_config WHERE endpoint_ciphertext <> '' OR upstream_ciphertext <> '' ORDER BY id`)
-		if err != nil {
-			return fmt.Errorf("read encrypted system_default_proxy_config before binding master key: %w", err)
-		}
-		for rows.Next() {
-			var endpointCT, upstreamCT string
-			if err := rows.Scan(&endpointCT, &upstreamCT); err != nil {
-				rows.Close()
-				return err
-			}
-			for _, item := range []struct {
-				field string
-				ct    string
-			}{
-				{field: "endpoint", ct: endpointCT},
-				{field: "upstream", ct: upstreamCT},
-			} {
-				if item.ct == "" {
-					continue
-				}
-				if validator == nil {
-					rows.Close()
-					return errors.New("database contains encrypted data; first master key binding requires ciphertext validation")
-				}
-				if strings.HasPrefix(item.ct, "spc2.") {
-					bound, ok := validator.(systemProxyCipherValidator)
-					if !ok {
-						rows.Close()
-						return fmt.Errorf("validate stored system_default_proxy_config %s ciphertext: validator does not support spc2", item.field)
-					}
-					if _, err := bound.DecryptSystemProxyValue(item.field, item.ct); err != nil {
-						rows.Close()
-						return fmt.Errorf("validate stored system_default_proxy_config %s ciphertext before binding master key: %w", item.field, err)
-					}
-				} else if _, err := validator.Decrypt(item.ct); err != nil {
-					rows.Close()
+				if _, err := bound.DecryptSystemProxyValue(item.field, item.ct); err != nil {
 					return fmt.Errorf("validate stored system_default_proxy_config %s ciphertext before binding master key: %w", item.field, err)
 				}
+			} else if _, err := validator.Decrypt(item.ct); err != nil {
+				return fmt.Errorf("validate stored system_default_proxy_config %s ciphertext before binding master key: %w", item.field, err)
 			}
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		rows.Close()
+
 	}
 	return nil
 }

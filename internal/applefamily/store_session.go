@@ -38,8 +38,7 @@ type StoreChallenge struct {
 }
 
 type storeChallenge struct {
-	users                    int
-	retired                  bool
+	challengeLifecycle
 	id                       string
 	account                  domain.Account
 	adminID                  int64
@@ -47,9 +46,6 @@ type storeChallenge struct {
 	passwordBox              string
 	client                   *applenative.StoreClient
 	expires                  time.Time
-	lifetime                 context.Context
-	cancel                   context.CancelFunc
-	stopExpiry               func() bool
 	savedCredentialsRevision int64
 	expectedCiphertext       string
 	deviceSource             *authDeviceSource
@@ -77,23 +73,16 @@ func (ch *storeChallenge) dispose() {
 	if ch.verification != nil {
 		ch.verification.dispose()
 	}
+	ch.disposed.Store(true)
 }
 
 func (s *Service) removeStoreChallenge(accountID int64, id string) {
 	s.challengeMu.Lock()
-	ch := s.storeChallenges[accountID]
-	if ch != nil && (id == "" || ch.id == id) {
-		delete(s.storeChallenges, accountID)
-		ch.retired = true
-		if ch.cancel != nil {
-			ch.cancel()
-		}
-	} else {
-		ch = nil
-	}
-	dispose := ch != nil && ch.users == 0
+	ch, removed, dispose := s.storeChallenges.retireLocked(accountID, func(ch *storeChallenge) bool {
+		return id == "" || ch.id == id
+	})
 	s.challengeMu.Unlock()
-	if ch != nil {
+	if removed {
 		s.expireRemovedChallenge(accountID, ch.adminID, ch.id, "store_login")
 	}
 	if dispose {
@@ -104,18 +93,14 @@ func (s *Service) removeStoreChallenge(accountID int64, id string) {
 func (s *Service) borrowStoreChallenge(accountID, adminID int64, id string) (*storeChallenge, error) {
 	s.challengeMu.Lock()
 	defer s.challengeMu.Unlock()
-	ch := s.storeChallenges[accountID]
-	if ch == nil || ch.retired || ch.adminID != adminID || ch.id != id {
-		return nil, ErrChallengeExpired
-	}
-	ch.users++
-	return ch, nil
+	return s.storeChallenges.borrowLocked(accountID, func(ch *storeChallenge) bool {
+		return ch.adminID == adminID && ch.id == id
+	})
 }
 
 func (s *Service) releaseStoreChallenge(ch *storeChallenge) {
 	s.challengeMu.Lock()
-	ch.users--
-	dispose := ch.retired && ch.users == 0
+	dispose := s.storeChallenges.releaseLocked(ch)
 	s.challengeMu.Unlock()
 	if dispose {
 		ch.dispose()
@@ -125,37 +110,24 @@ func (s *Service) releaseStoreChallenge(ch *storeChallenge) {
 func (s *Service) detachStoreChallenge(ch *storeChallenge) bool {
 	s.challengeMu.Lock()
 	defer s.challengeMu.Unlock()
-	if s.storeChallenges[ch.account.ID] != ch || ch.retired {
-		return false
-	}
-	delete(s.storeChallenges, ch.account.ID)
-	ch.retired = true
-	if ch.stopExpiry != nil {
-		ch.stopExpiry()
-	}
-	return true
+	return s.storeChallenges.detachLocked(ch.account.ID, ch)
 }
 
 func (s *Service) keepStoreChallenge(ch *storeChallenge) error {
+	accountID, challengeID := ch.account.ID, ch.id
 	s.challengeMu.Lock()
-	defer s.challengeMu.Unlock()
 	if s.closed {
+		s.challengeMu.Unlock()
 		return ErrAccountUnavailable
 	}
-	if s.storeChallenges[ch.account.ID] == nil && !s.challengeCapacityLocked() {
-		return ErrNativeAuthBusy
-	}
-	ch.lifetime, ch.cancel = context.WithTimeout(context.Background(), ch.expires.Sub(s.now()))
-	ch.stopExpiry = context.AfterFunc(ch.lifetime, func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = s.withAccountLock(ctx, ch.account.ID, func() error {
-			s.removeStoreChallenge(ch.account.ID, ch.id)
-			return nil
-		})
+	replaced, shouldDispose, err := s.storeChallenges.keepLocked(accountID, ch, ch.expires.Sub(s.now()), false, s.challengeCapacityLocked, func() {
+		s.removeStoreChallenge(accountID, challengeID)
 	})
-	s.storeChallenges[ch.account.ID] = ch
-	return nil
+	s.challengeMu.Unlock()
+	if shouldDispose && replaced != nil {
+		replaced.dispose()
+	}
+	return err
 }
 
 func (s *Service) newStoreClient(ctx context.Context, account domain.Account) (*applenative.StoreClient, error) {

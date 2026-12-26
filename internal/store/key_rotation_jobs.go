@@ -15,35 +15,6 @@ import (
 var ErrKeyRotationConflict = errors.New("key rotation compare-and-swap conflict")
 var ErrKeyRotationInput = errors.New("invalid key rotation input")
 
-// EncryptedRotationTargets lists encrypted columns in deterministic rotation
-// order. The first 5 entries preserve the
-// legacy Apple native/device rotation prefix order.
-var EncryptedRotationTargets = []string{
-	"apple_native_devices",
-	"apple_native_sessions",
-	"apple_aps_devices",
-	"apple_store_sessions",
-	"device_generations",
-	"accounts",
-	"mail_receivers",
-	"account_proxy_configs:endpoint",
-	"account_proxy_configs:upstream",
-	"system_default_proxy_config:endpoint",
-	"system_default_proxy_config:upstream",
-	"pool_clients",
-	"pending_alias_api_keys",
-	"hme_creation_intents",
-	"aliases",
-	"apple_web_sessions",
-	"apple_account_sessions",
-	"account_auto_login_configs",
-	"apple_family_invitations",
-	"device_app_passwords",
-	"apple_store_sessions:framework",
-	"apple_app_passwords",
-	"pool_clients:token",
-}
-
 type KeyRotationJob struct {
 	ID               string     `json:"id"`
 	SourceKeyID      string     `json:"source_key_id"`
@@ -385,135 +356,6 @@ type EncryptedRotationRow struct {
 	KeyID              string `json:"-"`
 }
 
-type rotationTargetSpec struct {
-	target        string
-	table         string
-	pkColumn      string
-	pkIsInt       bool
-	cipherColumn  string
-	modernVersion string
-	legacyVersion string
-	joinsAccount  bool
-}
-
-var encryptedRotationTables = map[string]rotationTargetSpec{
-	"apple_native_devices": {
-		target: "apple_native_devices", table: "apple_native_devices",
-		pkColumn: "account_id", pkIsInt: true, cipherColumn: "device_ciphertext",
-		modernVersion: "an2", legacyVersion: "an1", joinsAccount: true,
-	},
-	"apple_native_sessions": {
-		target: "apple_native_sessions", table: "apple_native_sessions",
-		pkColumn: "account_id", pkIsInt: true, cipherColumn: "session_ciphertext",
-		modernVersion: "ans2", legacyVersion: "ans1", joinsAccount: true,
-	},
-	"apple_aps_devices": {
-		target: "apple_aps_devices", table: "apple_aps_devices",
-		pkColumn: "account_id", pkIsInt: true, cipherColumn: "encrypted_payload",
-		modernVersion: "aap2", legacyVersion: "aap1", joinsAccount: true,
-	},
-	"apple_store_sessions": {
-		target: "apple_store_sessions", table: "apple_store_sessions",
-		pkColumn: "account_id", pkIsInt: true, cipherColumn: "encrypted_payload",
-		modernVersion: "ast2", legacyVersion: "ast1", joinsAccount: true,
-	},
-	"device_generations": {
-		target: "device_generations", table: "device_generations",
-		pkColumn: "id", pkIsInt: false, cipherColumn: "encrypted_bundle",
-		modernVersion: "dg2", legacyVersion: "dg1", joinsAccount: true,
-	},
-	"accounts": {
-		target: "accounts", table: "accounts",
-		pkColumn: "id", pkIsInt: true, cipherColumn: "password_ciphertext",
-		modernVersion: "ap2", legacyVersion: "v1", joinsAccount: false,
-	},
-	"mail_receivers": {
-		target: "mail_receivers", table: "mail_receivers",
-		pkColumn: "id", pkIsInt: true, cipherColumn: "password_ciphertext",
-		modernVersion: "mrp2", legacyVersion: "v1", joinsAccount: false,
-	},
-	"account_proxy_configs:endpoint": {
-		target: "account_proxy_configs:endpoint", table: "account_proxy_configs",
-		pkColumn: "account_id", pkIsInt: true, cipherColumn: "endpoint_ciphertext",
-		modernVersion: "apc2", legacyVersion: "v1", joinsAccount: false,
-	},
-	"account_proxy_configs:upstream": {
-		target: "account_proxy_configs:upstream", table: "account_proxy_configs",
-		pkColumn: "account_id", pkIsInt: true, cipherColumn: "upstream_ciphertext",
-		modernVersion: "apc2", legacyVersion: "v1", joinsAccount: false,
-	},
-	"system_default_proxy_config:endpoint": {
-		target: "system_default_proxy_config:endpoint", table: "system_default_proxy_config",
-		pkColumn: "id", pkIsInt: true, cipherColumn: "endpoint_ciphertext",
-		modernVersion: "spc2", legacyVersion: "v1", joinsAccount: false,
-	},
-	"system_default_proxy_config:upstream": {
-		target: "system_default_proxy_config:upstream", table: "system_default_proxy_config",
-		pkColumn: "id", pkIsInt: true, cipherColumn: "upstream_ciphertext",
-		modernVersion: "spc2", legacyVersion: "v1", joinsAccount: false,
-	},
-	"pool_clients": {
-		target: "pool_clients", table: "pool_clients",
-		pkColumn: "id", pkIsInt: false, cipherColumn: "webhook_secret_ciphertext",
-		modernVersion: "whs2", legacyVersion: "v1", joinsAccount: false,
-	},
-	"pool_clients:token": {
-		target: "pool_clients:token", table: "pool_clients",
-		pkColumn: "id", pkIsInt: false, cipherColumn: "token_ciphertext",
-		modernVersion: "pck2",
-	},
-	"pending_alias_api_keys": {
-		target: "pending_alias_api_keys", table: "pending_alias_api_keys",
-		pkColumn: "alias_id", pkIsInt: true, cipherColumn: "api_key_ciphertext",
-		modernVersion: "ak2", legacyVersion: "ak1", joinsAccount: false,
-	},
-	"hme_creation_intents": {
-		target: "hme_creation_intents", table: "hme_creation_intents",
-		pkColumn: "id", pkIsInt: false, cipherColumn: "api_key_ciphertext",
-		modernVersion: "ak2i", legacyVersion: "ak1", joinsAccount: false,
-	},
-	"aliases": {
-		target: "aliases", table: "aliases",
-		pkColumn: "id", pkIsInt: true, cipherColumn: "credential_ciphertext",
-		modernVersion: "mc2", legacyVersion: "mc1", joinsAccount: false,
-	},
-	"apple_web_sessions": {
-		target: "apple_web_sessions", table: "apple_web_sessions",
-		pkColumn: "account_id", pkIsInt: true, cipherColumn: "session_ciphertext",
-		modernVersion: "as2", legacyVersion: "as1", joinsAccount: true,
-	},
-	"apple_account_sessions": {
-		target: "apple_account_sessions", table: "apple_account_sessions",
-		pkColumn: "account_id", pkIsInt: true, cipherColumn: "session_ciphertext",
-		modernVersion: "as2", legacyVersion: "as1", joinsAccount: true,
-	},
-	"account_auto_login_configs": {
-		target: "account_auto_login_configs", table: "account_auto_login_configs",
-		pkColumn: "account_id", pkIsInt: true, cipherColumn: "credentials_ciphertext",
-		modernVersion: "al2", legacyVersion: "al1", joinsAccount: true,
-	},
-	"apple_family_invitations": {
-		target: "apple_family_invitations", table: "apple_family_invitations",
-		pkColumn: "id", pkIsInt: false, cipherColumn: "encrypted_invite_code",
-		modernVersion: "afi2", legacyVersion: "afi1", joinsAccount: false,
-	},
-	"device_app_passwords": {
-		target: "device_app_passwords", table: "device_app_passwords",
-		pkColumn: "id", pkIsInt: true, cipherColumn: "password_ciphertext",
-		modernVersion: "app2", legacyVersion: "", joinsAccount: false,
-	},
-	"apple_app_passwords": {
-		target: "apple_app_passwords", table: "apple_app_passwords",
-		pkColumn: "id", pkIsInt: true, cipherColumn: "password_enc",
-		modernVersion: "as2", legacyVersion: "app2",
-	},
-	"apple_store_sessions:framework": {
-		target: "apple_store_sessions:framework", table: "apple_store_sessions",
-		pkColumn: "account_id", pkIsInt: true, cipherColumn: "store_framework_state_enc",
-		modernVersion: "as2", legacyVersion: "as1", joinsAccount: true,
-	},
-}
-
 func expectedRotationVersionForRow(spec rotationTargetSpec, loginID string) string {
 	switch spec.target {
 	case "apple_native_devices", "apple_native_sessions", "apple_store_sessions", "device_generations":
@@ -548,234 +390,42 @@ func (s *Store) ListEncryptedRotationRows(ctx context.Context, table, after stri
 		cursor = n
 	}
 
-	if spec.joinsAccount {
-		generation := "0"
-		snapshot := "''"
-		if table == "apple_store_sessions:framework" {
-			snapshot = "r.apple_id"
-		}
-		status, keyID := "''", "''"
-		if table == "apple_native_sessions" {
-			status = "r.status"
-		}
-		if table == "device_generations" {
-			generation = "r.generation_no"
-			keyID = "r.key_id"
-		}
-		q := `SELECT r.` + spec.pkColumn + `,r.account_id,` + accountLoginSQLExpr + `,` + generation + `,r.` + spec.cipherColumn + `,` + status + `,` + keyID + `,` + snapshot + `
-			FROM ` + spec.table + ` r JOIN accounts a ON a.id=r.account_id
-			WHERE r.` + spec.pkColumn + `>? AND r.` + spec.cipherColumn + `<>'' ORDER BY r.` + spec.pkColumn + ` LIMIT ?`
-		rows, err := s.queryContext(ctx, q, cursor, limit)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		result := []EncryptedRotationRow{}
-		for rows.Next() {
-			r := EncryptedRotationRow{Table: table}
-			if err := rows.Scan(&r.RowID, &r.AccountID, &r.LoginID, &r.Generation, &r.Ciphertext, &r.Status, &r.KeyID, &r.LoginSnapshot); err != nil {
-				return nil, err
-			}
-			if spec.pkIsInt {
-				r.EntityID = r.AccountID
-			}
-			result = append(result, r)
-		}
-		return result, rows.Err()
+	columns := []string{"r." + spec.pkColumn, "r." + spec.cipherColumn}
+	from := spec.table + " r"
+	if spec.joinsAccount || table == "apple_app_passwords" {
+		from += " JOIN accounts a ON a.id=r.account_id"
 	}
-
-	switch table {
-	case "accounts":
-		rows, err := s.queryContext(ctx,
-			`SELECT id, password_ciphertext FROM accounts WHERE id>? AND password_ciphertext<>'' ORDER BY id LIMIT ?`,
-			cursor, limit)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		result := []EncryptedRotationRow{}
-		for rows.Next() {
-			var id int64
-			var ct string
-			if err := rows.Scan(&id, &ct); err != nil {
-				return nil, err
-			}
-			result = append(result, EncryptedRotationRow{
-				Table:      table,
-				RowID:      strconv.FormatInt(id, 10),
-				AccountID:  id,
-				EntityID:   id,
-				Ciphertext: ct,
-			})
-		}
-		return result, rows.Err()
-
-	case "mail_receivers", "pending_alias_api_keys", "aliases":
-		q := `SELECT ` + spec.pkColumn + `, ` + spec.cipherColumn + ` FROM ` + spec.table +
-			` WHERE ` + spec.pkColumn + `>? AND ` + spec.cipherColumn + `<>'' ORDER BY ` + spec.pkColumn + ` LIMIT ?`
-		rows, err := s.queryContext(ctx, q, cursor, limit)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		result := []EncryptedRotationRow{}
-		for rows.Next() {
-			var id int64
-			var ct string
-			if err := rows.Scan(&id, &ct); err != nil {
-				return nil, err
-			}
-			result = append(result, EncryptedRotationRow{
-				Table:      table,
-				RowID:      strconv.FormatInt(id, 10),
-				EntityID:   id,
-				Ciphertext: ct,
-			})
-		}
-		return result, rows.Err()
-
-	case "account_proxy_configs:endpoint", "account_proxy_configs:upstream":
-		q := `SELECT account_id, ` + spec.cipherColumn + ` FROM account_proxy_configs` +
-			` WHERE account_id>? AND ` + spec.cipherColumn + `<>'' ORDER BY account_id LIMIT ?`
-		rows, err := s.queryContext(ctx, q, cursor, limit)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		result := []EncryptedRotationRow{}
-		for rows.Next() {
-			var accountID int64
-			var ct string
-			if err := rows.Scan(&accountID, &ct); err != nil {
-				return nil, err
-			}
-			result = append(result, EncryptedRotationRow{
-				Table:      table,
-				RowID:      strconv.FormatInt(accountID, 10),
-				AccountID:  accountID,
-				EntityID:   accountID,
-				Ciphertext: ct,
-			})
-		}
-		return result, rows.Err()
-
-	case "system_default_proxy_config:endpoint", "system_default_proxy_config:upstream":
-		q := `SELECT id, ` + spec.cipherColumn + ` FROM system_default_proxy_config` +
-			` WHERE id>? AND ` + spec.cipherColumn + `<>'' ORDER BY id LIMIT ?`
-		rows, err := s.queryContext(ctx, q, cursor, limit)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		result := []EncryptedRotationRow{}
-		for rows.Next() {
-			var id int64
-			var ct string
-			if err := rows.Scan(&id, &ct); err != nil {
-				return nil, err
-			}
-			result = append(result, EncryptedRotationRow{
-				Table:      table,
-				RowID:      strconv.FormatInt(id, 10),
-				EntityID:   id,
-				Ciphertext: ct,
-			})
-		}
-		return result, rows.Err()
-
-	case "pool_clients", "pool_clients:token":
-		rows, err := s.queryContext(ctx,
-			`SELECT id, `+spec.cipherColumn+` FROM pool_clients WHERE id>? AND `+spec.cipherColumn+`<>'' ORDER BY id LIMIT ?`,
-			cursor, limit)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		result := []EncryptedRotationRow{}
-		for rows.Next() {
-			var id, ct string
-			if err := rows.Scan(&id, &ct); err != nil {
-				return nil, err
-			}
-			result = append(result, EncryptedRotationRow{
-				Table:      table,
-				RowID:      id,
-				Ciphertext: ct,
-			})
-		}
-		return result, rows.Err()
-
-	case "hme_creation_intents":
-		rows, err := s.queryContext(ctx,
-			`SELECT id, account_id, api_key_ciphertext FROM hme_creation_intents WHERE id>? AND api_key_ciphertext<>'' ORDER BY id LIMIT ?`,
-			cursor, limit)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		result := []EncryptedRotationRow{}
-		for rows.Next() {
-			var id, ct string
-			var accountID int64
-			if err := rows.Scan(&id, &accountID, &ct); err != nil {
-				return nil, err
-			}
-			result = append(result, EncryptedRotationRow{
-				Table:      table,
-				RowID:      id,
-				AccountID:  accountID,
-				Ciphertext: ct,
-			})
-		}
-		return result, rows.Err()
-
-	case "device_app_passwords", "apple_app_passwords":
-		q := `SELECT id, account_id, password_ciphertext, '', '', '', '' FROM device_app_passwords
-			WHERE id>? AND password_ciphertext<>'' ORDER BY id LIMIT ?`
-		if table == "apple_app_passwords" {
-			// Include hidden historical rows so retiring a key never strands them.
-			q = `SELECT r.id, r.account_id, r.password_enc, r.status, r.login_id_snapshot, r.dsid_snapshot, ` + accountLoginSQLExpr + `
-				FROM apple_app_passwords r JOIN accounts a ON a.id=r.account_id
-				WHERE r.id>? AND r.password_enc<>'' ORDER BY r.id LIMIT ?`
-		}
-		rows, err := s.queryContext(ctx, q, cursor, limit)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		result := []EncryptedRotationRow{}
-		for rows.Next() {
-			r := EncryptedRotationRow{Table: table}
-			if err := rows.Scan(&r.EntityID, &r.AccountID, &r.Ciphertext, &r.Status, &r.LoginSnapshot, &r.DSIDSnapshot, &r.LoginID); err != nil {
-				return nil, err
-			}
-			r.RowID = strconv.FormatInt(r.EntityID, 10)
-			result = append(result, r)
-		}
-		return result, rows.Err()
-
-	case "apple_family_invitations":
-		rows, err := s.queryContext(ctx,
-			`SELECT id, organizer_account_id, target_account_id, owner_admin_id, target_email_hash, encrypted_invite_code
-			 FROM apple_family_invitations WHERE id>? AND encrypted_invite_code<>'' ORDER BY id LIMIT ?`,
-			cursor, limit)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		result := []EncryptedRotationRow{}
-		for rows.Next() {
-			r := EncryptedRotationRow{Table: table}
-			if err := rows.Scan(&r.RowID, &r.OrganizerAccountID, &r.TargetAccountID, &r.OwnerAdminID, &r.TargetEmailHash, &r.Ciphertext); err != nil {
-				return nil, err
-			}
-			result = append(result, r)
-		}
-		return result, rows.Err()
-
-	default:
-		return nil, ErrKeyRotationInput
+	// Registry fields retain the identities and snapshots consumed by CAS and AAD.
+	for _, field := range spec.rowFields {
+		columns = append(columns, field.expression)
 	}
+	q := "SELECT " + strings.Join(columns, ", ") + " FROM " + from +
+		" WHERE r." + spec.pkColumn + ">? AND r." + spec.cipherColumn + "<>'' ORDER BY r." + spec.pkColumn + " LIMIT ?"
+	if !spec.joinsAccount && table != "apple_app_passwords" {
+		q = strings.ReplaceAll(q, "r.", "")
+		q = strings.ReplaceAll(q, spec.table+" r", spec.table)
+	}
+	rows, err := s.queryContext(ctx, q, cursor, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []EncryptedRotationRow{}
+	for rows.Next() {
+		row := EncryptedRotationRow{Table: table}
+		dest := []any{&row.RowID, &row.Ciphertext}
+		for _, field := range spec.rowFields {
+			dest = append(dest, field.destination(&row))
+		}
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		if spec.pkIsInt {
+			row.EntityID, _ = strconv.ParseInt(row.RowID, 10, 64)
+		}
+		result = append(result, row)
+	}
+	return result, rows.Err()
 }
 
 // CompareAndSwapEncryptedRotationRow leaves timestamps and capability state untouched.
@@ -814,10 +464,7 @@ func (s *Store) compareAndSwapEncryptedRotationRowTx(ctx context.Context, tx *sq
 	}
 
 	if spec.joinsAccount {
-		if row.AccountID < 1 || row.LoginID == "" {
-			return ErrKeyRotationInput
-		}
-		if spec.pkIsInt && pkInt != row.AccountID {
+		if row.AccountID < 1 || row.LoginID == "" || (spec.pkIsInt && pkInt != row.AccountID) {
 			return ErrKeyRotationInput
 		}
 		if _, err := s.lockAccountVersionForUpdate(ctx, tx, row.AccountID); err != nil {
@@ -830,112 +477,68 @@ func (s *Store) compareAndSwapEncryptedRotationRowTx(ctx context.Context, tx *sq
 		if login != row.LoginID {
 			return ErrKeyRotationConflict
 		}
-		var key any = row.RowID
-		if spec.pkIsInt {
-			key = pkInt
+	} else {
+		switch row.Table {
+		case "accounts", "account_proxy_configs:endpoint", "account_proxy_configs:upstream":
+			if (row.AccountID != 0 && row.AccountID != pkInt) || (row.EntityID != 0 && row.EntityID != pkInt) {
+				return ErrKeyRotationInput
+			}
+			if row.Table == "accounts" {
+				if _, err := s.lockAccountVersionForUpdate(ctx, tx, pkInt); err != nil {
+					return err
+				}
+			}
+		case "mail_receivers", "pending_alias_api_keys", "aliases":
+			if row.EntityID != 0 && row.EntityID != pkInt {
+				return ErrKeyRotationInput
+			}
+		case "system_default_proxy_config:endpoint", "system_default_proxy_config:upstream":
+			if pkInt != 1 || (row.EntityID != 0 && row.EntityID != 1) {
+				return ErrKeyRotationInput
+			}
+		case "hme_creation_intents":
+			if row.AccountID < 1 {
+				return ErrKeyRotationInput
+			}
+		case "device_app_passwords", "apple_app_passwords":
+			if row.AccountID < 1 || (row.EntityID != 0 && row.EntityID != pkInt) {
+				return ErrKeyRotationInput
+			}
+			if _, err := s.lockAccountVersionForUpdate(ctx, tx, row.AccountID); err != nil {
+				return err
+			}
+		case "apple_family_invitations":
+			if row.OrganizerAccountID < 1 || row.TargetAccountID < 1 || row.OwnerAdminID < 0 || strings.TrimSpace(row.TargetEmailHash) == "" {
+				return ErrKeyRotationInput
+			}
 		}
-		q := `UPDATE ` + spec.table + ` SET ` + spec.cipherColumn + `=? WHERE ` + spec.pkColumn + `=? AND account_id=? AND ` + spec.cipherColumn + `=?`
-		args := []any{replacement, key, row.AccountID, row.Ciphertext}
-		if len(targetKeyID) == 1 {
-			q = `UPDATE device_generations SET encrypted_bundle=?,key_id=? WHERE id=? AND account_id=? AND encrypted_bundle=?`
-			args = []any{replacement, targetKeyID[0], key, row.AccountID, row.Ciphertext}
-		}
-		if row.Table == "device_generations" {
-			q += ` AND generation_no=? AND key_id=?`
-			args = append(args, row.Generation, row.KeyID)
-		}
-		if row.Table == "apple_native_sessions" {
-			q += ` AND status=?`
-			args = append(args, row.Status)
-		}
-		if row.Table == "apple_store_sessions:framework" {
-			q += ` AND apple_id=?`
-			args = append(args, row.LoginSnapshot)
-		}
-		r, err := s.txExecContext(ctx, tx, q, args...)
-		if err != nil {
-			return err
-		}
-		n, err := r.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n != 1 {
-			return ErrKeyRotationConflict
-		}
-		return nil
 	}
-
-	var q string
-	var args []any
-	switch row.Table {
-	case "accounts":
-		if (row.AccountID != 0 && row.AccountID != pkInt) || (row.EntityID != 0 && row.EntityID != pkInt) {
-			return ErrKeyRotationInput
+	var key any = row.RowID
+	if spec.pkIsInt {
+		key = pkInt
+	}
+	q := "UPDATE " + spec.table + " SET " + spec.cipherColumn + "=?"
+	args := []any{replacement}
+	if len(targetKeyID) == 1 {
+		q += ",key_id=?"
+		args = append(args, targetKeyID[0])
+	}
+	q += " WHERE " + spec.pkColumn + "=?"
+	args = append(args, key)
+	for _, field := range spec.casFields {
+		column := strings.TrimPrefix(field.expression, "r.")
+		column = strings.ReplaceAll(column, "{cipher}", spec.cipherColumn)
+		q += " AND " + column + "=?"
+		switch value := field.destination(&row).(type) {
+		case *string:
+			args = append(args, *value)
+		case *int64:
+			args = append(args, *value)
 		}
-		if _, err := s.lockAccountVersionForUpdate(ctx, tx, pkInt); err != nil {
-			return err
-		}
-		q = `UPDATE accounts SET password_ciphertext=? WHERE id=? AND password_ciphertext=?`
-		args = []any{replacement, pkInt, row.Ciphertext}
-
-	case "mail_receivers", "pending_alias_api_keys", "aliases":
-		if row.EntityID != 0 && row.EntityID != pkInt {
-			return ErrKeyRotationInput
-		}
-		q = `UPDATE ` + spec.table + ` SET ` + spec.cipherColumn + `=? WHERE ` + spec.pkColumn + `=? AND ` + spec.cipherColumn + `=?`
-		args = []any{replacement, pkInt, row.Ciphertext}
-
-	case "account_proxy_configs:endpoint", "account_proxy_configs:upstream":
-		if (row.AccountID != 0 && row.AccountID != pkInt) || (row.EntityID != 0 && row.EntityID != pkInt) {
-			return ErrKeyRotationInput
-		}
-		q = `UPDATE account_proxy_configs SET ` + spec.cipherColumn + `=? WHERE account_id=? AND ` + spec.cipherColumn + `=?`
-		args = []any{replacement, pkInt, row.Ciphertext}
-
-	case "system_default_proxy_config:endpoint", "system_default_proxy_config:upstream":
-		if pkInt != 1 || (row.EntityID != 0 && row.EntityID != 1) {
-			return ErrKeyRotationInput
-		}
-		q = `UPDATE system_default_proxy_config SET ` + spec.cipherColumn + `=? WHERE id=? AND ` + spec.cipherColumn + `=?`
-		args = []any{replacement, pkInt, row.Ciphertext}
-
-	case "pool_clients", "pool_clients:token":
-		q = `UPDATE pool_clients SET ` + spec.cipherColumn + `=? WHERE id=? AND ` + spec.cipherColumn + `=?`
-		args = []any{replacement, row.RowID, row.Ciphertext}
-
-	case "hme_creation_intents":
-		if row.AccountID < 1 {
-			return ErrKeyRotationInput
-		}
-		q = `UPDATE hme_creation_intents SET api_key_ciphertext=? WHERE id=? AND account_id=? AND api_key_ciphertext=?`
-		args = []any{replacement, row.RowID, row.AccountID, row.Ciphertext}
-
-	case "device_app_passwords", "apple_app_passwords":
-		if row.AccountID < 1 || (row.EntityID != 0 && row.EntityID != pkInt) {
-			return ErrKeyRotationInput
-		}
-		if _, err := s.lockAccountVersionForUpdate(ctx, tx, row.AccountID); err != nil {
-			return err
-		}
-		q = `UPDATE ` + spec.table + ` SET ` + spec.cipherColumn + `=? WHERE id=? AND account_id=? AND ` + spec.cipherColumn + `=?`
-		args = []any{replacement, pkInt, row.AccountID, row.Ciphertext}
-		if row.Table == "apple_app_passwords" {
-			q += ` AND status=? AND login_id_snapshot=? AND dsid_snapshot=? AND EXISTS (
-				SELECT 1 FROM accounts a WHERE a.id=apple_app_passwords.account_id AND ` + accountLoginSQLExpr + `=?)`
-			args = append(args, row.Status, row.LoginSnapshot, row.DSIDSnapshot, row.LoginID)
-		}
-
-	case "apple_family_invitations":
-		if row.OrganizerAccountID < 1 || row.TargetAccountID < 1 || row.OwnerAdminID < 0 || strings.TrimSpace(row.TargetEmailHash) == "" {
-			return ErrKeyRotationInput
-		}
-		q = `UPDATE apple_family_invitations SET encrypted_invite_code=?
-			 WHERE id=? AND organizer_account_id=? AND target_account_id=? AND owner_admin_id=? AND target_email_hash=? AND encrypted_invite_code=?`
-		args = []any{replacement, row.RowID, row.OrganizerAccountID, row.TargetAccountID, row.OwnerAdminID, row.TargetEmailHash, row.Ciphertext}
-
-	default:
-		return ErrKeyRotationInput
+	}
+	if row.Table == "apple_app_passwords" {
+		q += ` AND EXISTS (SELECT 1 FROM accounts a WHERE a.id=apple_app_passwords.account_id AND ` + accountLoginSQLExpr + `=?)`
+		args = append(args, row.LoginID)
 	}
 
 	r, err := s.txExecContext(ctx, tx, q, args...)
@@ -984,301 +587,17 @@ func RewrapEncryptedRotationRow(cipher *secure.Cipher, row EncryptedRotationRow)
 	}
 	expectedVersion := expectedRotationVersionForRow(spec, row.LoginID)
 
-	var encrypt func() (string, error)
-	switch row.Table {
-	case "apple_native_devices":
-		if row.AccountID < 1 || row.LoginID == "" {
-			return "", ErrKeyRotationInput
-		}
-		value, readErr := cipher.DecryptNativeDevice(row.AccountID, row.Ciphertext, row.LoginID)
-		if readErr != nil {
-			return "", readErr
-		}
-		encrypt = func() (string, error) {
-			return cipher.EncryptNativeDevice(row.AccountID, value, row.LoginID)
-		}
-
-	case "apple_native_sessions":
-		if row.AccountID < 1 || row.LoginID == "" {
-			return "", ErrKeyRotationInput
-		}
-		if row.Status != "delegate_failed" {
-			value, readErr := cipher.DecryptNativeSession(row.AccountID, row.Ciphertext, row.LoginID)
-			if readErr == nil {
-				encrypt = func() (string, error) {
-					return cipher.EncryptNativeSession(row.AccountID, value, row.LoginID)
-				}
-				break
-			}
-			if row.Status != "expired" {
-				return "", readErr
-			}
-		}
-		// Expiry can change the status without replacing a checkpoint envelope.
-		checkpoint, readErr := cipher.DecryptNativeCheckpoint(row.AccountID, row.Ciphertext, row.LoginID)
-		if readErr != nil {
-			return "", readErr
-		}
-		encrypt = func() (string, error) {
-			return cipher.EncryptNativeRootCheckpoint(row.AccountID, checkpoint, row.LoginID)
-		}
-
-	case "apple_aps_devices":
-		if row.AccountID < 1 {
-			return "", ErrKeyRotationInput
-		}
-		value, readErr := cipher.DecryptAppleAPS(row.AccountID, row.Ciphertext)
-		if readErr != nil {
-			return "", readErr
-		}
-		encrypt = func() (string, error) {
-			return cipher.EncryptAppleAPS(row.AccountID, value)
-		}
-
-	case "apple_store_sessions:framework":
-		if row.AccountID < 1 || row.LoginID == "" || strings.ToLower(strings.TrimSpace(row.LoginSnapshot)) != row.LoginID {
-			return "", ErrKeyRotationInput
-		}
-		// Framework state has its own channel and may use the old auto-login fallback.
-		codec := Store{rowCipher: cipher}
-		plain, readErr := codec.decryptStoreFrameworkState(row.AccountID, row.LoginSnapshot, row.Ciphertext)
-		if readErr != nil {
-			return "", readErr
-		}
-		encrypt = func() (string, error) {
-			return codec.encryptStoreFrameworkState(row.AccountID, row.LoginSnapshot, plain)
-		}
-
-	case "apple_store_sessions":
-		if row.AccountID < 1 || row.LoginID == "" {
-			return "", ErrKeyRotationInput
-		}
-		value, readErr := cipher.DecryptAppleStoreSession(row.AccountID, row.Ciphertext, row.LoginID)
-		if readErr != nil {
-			return "", readErr
-		}
-		encrypt = func() (string, error) {
-			return cipher.EncryptAppleStoreSession(row.AccountID, value, row.LoginID)
-		}
-
-	case "device_generations":
-		if row.AccountID < 1 || row.Generation < 1 || row.LoginID == "" {
-			return "", ErrKeyRotationInput
-		}
-		value, readErr := cipher.DecryptDeviceGeneration(row.AccountID, row.Generation, row.Ciphertext, row.LoginID)
-		if readErr != nil {
-			return "", readErr
-		}
-		defer clear(value)
-		encrypt = func() (string, error) {
-			return cipher.EncryptDeviceGeneration(row.AccountID, row.Generation, value, row.LoginID)
-		}
-
-	case "accounts":
-		accountID, idErr := resolvePositiveRowIntID(row.AccountID, row.EntityID, row.RowID)
-		if idErr != nil {
-			return "", idErr
-		}
-		plain, readErr := cipher.DecryptAccountPassword(accountID, row.Ciphertext)
-		if readErr != nil {
-			return "", readErr
-		}
-		encrypt = func() (string, error) {
-			return cipher.EncryptAccountPassword(accountID, plain)
-		}
-
-	case "mail_receivers":
-		receiverID, idErr := resolvePositiveRowIntID(row.EntityID, 0, row.RowID)
-		if idErr != nil {
-			return "", idErr
-		}
-		plain, readErr := cipher.DecryptReceiverPassword(receiverID, row.Ciphertext)
-		if readErr != nil {
-			return "", readErr
-		}
-		encrypt = func() (string, error) {
-			return cipher.EncryptReceiverPassword(receiverID, plain)
-		}
-
-	case "account_proxy_configs:endpoint", "account_proxy_configs:upstream":
-		accountID, idErr := resolvePositiveRowIntID(row.AccountID, row.EntityID, row.RowID)
-		if idErr != nil {
-			return "", idErr
-		}
-		field := "endpoint"
-		if row.Table == "account_proxy_configs:upstream" {
-			field = "upstream"
-		}
-		plain, readErr := cipher.DecryptAccountProxyValue(accountID, field, row.Ciphertext)
-		if readErr != nil {
-			return "", readErr
-		}
-		encrypt = func() (string, error) {
-			return cipher.EncryptAccountProxyValue(accountID, field, plain)
-		}
-
-	case "system_default_proxy_config:endpoint", "system_default_proxy_config:upstream":
-		id, idErr := resolvePositiveRowIntID(0, row.EntityID, row.RowID)
-		if idErr != nil || id != 1 {
-			return "", ErrKeyRotationInput
-		}
-		field := "endpoint"
-		if row.Table == "system_default_proxy_config:upstream" {
-			field = "upstream"
-		}
-		plain, readErr := cipher.DecryptSystemProxyValue(field, row.Ciphertext)
-		if readErr != nil {
-			return "", readErr
-		}
-		encrypt = func() (string, error) {
-			return cipher.EncryptSystemProxyValue(field, plain)
-		}
-
-	case "pool_clients:token":
-		plain, readErr := cipher.DecryptPoolClientToken(row.RowID, row.Ciphertext)
-		if readErr != nil {
-			return "", readErr
-		}
-		encrypt = func() (string, error) {
-			return cipher.EncryptPoolClientToken(row.RowID, plain)
-		}
-
-	case "pool_clients":
-		plain, readErr := cipher.DecryptWebhookSecret(row.RowID, row.Ciphertext)
-		if readErr != nil {
-			return "", readErr
-		}
-		encrypt = func() (string, error) {
-			return cipher.EncryptWebhookSecret(row.RowID, plain)
-		}
-
-	case "pending_alias_api_keys":
-		aliasID, idErr := resolvePositiveRowIntID(row.EntityID, 0, row.RowID)
-		if idErr != nil {
-			return "", idErr
-		}
-		plain, readErr := cipher.DecryptPendingAliasAPIKeyV2(aliasID, row.Ciphertext)
-		if readErr != nil {
-			return "", readErr
-		}
-		encrypt = func() (string, error) {
-			return cipher.EncryptPendingAliasAPIKeyV2(aliasID, plain)
-		}
-
-	case "hme_creation_intents":
-		if row.AccountID < 1 {
-			return "", ErrKeyRotationInput
-		}
-		plain, readErr := cipher.DecryptHMEIntentAPIKey(row.AccountID, row.Ciphertext)
-		if readErr != nil {
-			return "", readErr
-		}
-		encrypt = func() (string, error) {
-			return cipher.EncryptHMEIntentAPIKey(row.AccountID, plain)
-		}
-
-	case "device_app_passwords", "apple_app_passwords":
-		if row.AccountID < 1 {
-			return "", ErrKeyRotationInput
-		}
-		if _, err := resolvePositiveRowIntID(row.EntityID, 0, row.RowID); err != nil {
-			return "", err
-		}
-		if row.Table == "apple_app_passwords" && row.LoginSnapshot != "" {
-			plain, readErr := decryptAppleAppPasswordSnapshot(cipher, row.AccountID, row.LoginSnapshot, row.DSIDSnapshot, row.Ciphertext)
-			if readErr != nil {
-				return "", readErr
-			}
-			encrypt = func() (string, error) {
-				return cipher.EncryptAppleSessionForAccount(row.AccountID, row.LoginSnapshot, appleAppPasswordChannel(row.DSIDSnapshot), plain)
-			}
-			break
-		}
-		// A legacy row with no attributable login stays hidden and account-bound.
-		if row.Table == "apple_app_passwords" {
-			if row.DSIDSnapshot != "" {
-				return "", ErrKeyRotationInput
-			}
-			expectedVersion = spec.legacyVersion
-		}
-		plain, readErr := cipher.DecryptAppPassword(row.AccountID, row.Ciphertext)
-		if readErr != nil {
-			return "", readErr
-		}
-		encrypt = func() (string, error) {
-			return cipher.EncryptAppPassword(row.AccountID, plain)
-		}
-
-	case "aliases":
-		aliasID, idErr := resolvePositiveRowIntID(row.EntityID, 0, row.RowID)
-		if idErr != nil {
-			return "", idErr
-		}
-		creds, readErr := cipher.DecryptAliasCredentials(aliasID, row.Ciphertext)
-		if readErr != nil {
-			return "", readErr
-		}
-		encrypt = func() (string, error) {
-			return cipher.EncryptAliasCredentials(aliasID, creds)
-		}
-
-	case "apple_web_sessions", "apple_account_sessions":
-		if row.AccountID < 1 || row.LoginID == "" {
-			return "", ErrKeyRotationInput
-		}
-		channel := "icloud_web"
-		if row.Table == "apple_account_sessions" {
-			channel = "account_web"
-		}
-		plain, readErr := cipher.DecryptAppleSessionForAccount(row.AccountID, row.LoginID, channel, row.Ciphertext)
-		if readErr != nil {
-			return "", readErr
-		}
-		encrypt = func() (string, error) {
-			return cipher.EncryptAppleSessionForAccount(row.AccountID, row.LoginID, channel, plain)
-		}
-
-	case "account_auto_login_configs":
-		if row.AccountID < 1 || row.LoginID == "" {
-			return "", ErrKeyRotationInput
-		}
-		payload, readErr := cipher.DecryptAutoLoginCredentialsV2(row.AccountID, row.LoginID, row.Ciphertext)
-		if readErr != nil {
-			return "", readErr
-		}
-		defer clear(payload)
-		encrypt = func() (string, error) {
-			return cipher.EncryptAutoLoginCredentialsV2(row.AccountID, row.LoginID, payload)
-		}
-
-	case "apple_family_invitations":
-		if row.OrganizerAccountID < 1 || row.TargetAccountID < 1 || row.OwnerAdminID < 0 || strings.TrimSpace(row.TargetEmailHash) == "" {
-			return "", ErrKeyRotationInput
-		}
-		code, readErr := cipher.DecryptFamilyInviteCodeV2(
-			row.RowID, row.OrganizerAccountID, row.TargetAccountID, row.OwnerAdminID, row.TargetEmailHash, row.Ciphertext,
-		)
-		if readErr != nil {
-			return "", readErr
-		}
-		encrypt = func() (string, error) {
-			return cipher.EncryptFamilyInviteCodeV2(
-				row.RowID, row.OrganizerAccountID, row.TargetAccountID, row.OwnerAdminID, row.TargetEmailHash, code,
-			)
-		}
-
-	default:
-		return "", ErrKeyRotationInput
+	if row.Table == "apple_app_passwords" && row.LoginSnapshot == "" {
+		expectedVersion = spec.legacyVersion
 	}
-
-	if info.Keyed && info.KeyID == cipher.ActiveKeyID() && info.Version == expectedVersion {
-		return "", nil
-	}
-
-	replacement, err := encrypt()
+	replacement, err := spec.rewrap(cipher, row, info.Keyed && info.KeyID == cipher.ActiveKeyID() && info.Version == expectedVersion)
 	if err != nil {
 		return "", err
 	}
+	if replacement == "" {
+		return "", nil
+	}
+
 	newInfo, err := secure.InspectCiphertextEnvelope(replacement)
 	if err != nil || newInfo.KeyID != cipher.ActiveKeyID() {
 		return "", fmt.Errorf("unexpected rewrapped key ID for %s", row.Table)

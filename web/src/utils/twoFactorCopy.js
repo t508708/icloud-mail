@@ -103,43 +103,16 @@ export function resolveTwoFactorOwnerBanner({
         "本机虚拟设备尚未完成信任。",
         "Local virtual device is not trusted yet. ",
       );
-    if (hasPhones) {
-      return {
-        type: "warning",
-        title: tt(
-          `${labelPrefix}验证设备：外部 Apple 设备${suffix}`,
-          `${labelPrefix}Verification device: External Apple device${suffix}`,
-        ),
-        description: tt(
-          `${lead}请在 Apple 设备上查看验证码，或切换下方短信验证。`,
-          `${lead}Check your Apple device for the code, or switch to SMS below.`,
-        ),
-      };
-    }
-    if (phoneDiscoveryDegraded) {
-      return {
-        type: "warning",
-        title: tt(
-          `${labelPrefix}验证设备：外部 Apple 设备${suffix}`,
-          `${labelPrefix}Verification device: External Apple device${suffix}`,
-        ),
-        description: tt(
-          `${lead}未读到手机号列表，请在 Apple 设备上查看 6 位码，或重试登录。`,
-          `${lead}Phone numbers unavailable. Check your Apple device for the 6-digit code or retry sign-in.`,
-        ),
-      };
-    }
-    return {
-      type: "warning",
-      title: tt(
-        `${labelPrefix}验证设备：外部 Apple 设备${suffix}`,
-        `${labelPrefix}Verification device: External Apple device${suffix}`,
-      ),
-      description: tt(
-        `${lead}没有可用手机号，请在 Apple 设备上查看 6 位码，或到 appleid.apple.com 添加。`,
-        `${lead}No phone numbers available. Check your Apple device for the code or add a phone at appleid.apple.com.`,
-      ),
-    };
+    const title = tt(
+      `${labelPrefix}验证设备：外部 Apple 设备${suffix}`,
+      `${labelPrefix}Verification device: External Apple device${suffix}`,
+    );
+    const tail = hasPhones
+      ? tt("请在 Apple 设备上查看验证码，或切换下方短信验证。", "Check your Apple device for the code, or switch to SMS below.")
+      : phoneDiscoveryDegraded
+        ? tt("未读到手机号列表，请在 Apple 设备上查看 6 位码，或重试登录。", "Phone numbers unavailable. Check your Apple device for the 6-digit code or retry sign-in.")
+        : tt("没有可用手机号，请在 Apple 设备上查看 6 位码，或到 appleid.apple.com 添加。", "No phone numbers available. Check your Apple device for the code or add a phone at appleid.apple.com.");
+    return { type: "warning", title, description: `${lead}${tail}` };
   }
 
   return null;
@@ -242,31 +215,18 @@ export function resolveSmsUnavailableNote({
   );
 }
 
-const STAGE_LABELS_ZH = {
-  srp_init: "登录准备",
-  srp_complete: "校验密码",
-  phone_discovery: "读取手机号",
-  send_code_trusted_device: "发送设备验证码",
-  send_code_sms: "发送短信验证码",
-  verify_trusted_device: "校验设备验证码",
-  verify_trusted_device_legacy: "校验设备验证码（兼容）",
-  verify_sms: "校验短信验证码",
-  trust_2sv: "建立设备信任",
-  post_verify_srp_reauth: "获取登录凭证",
-};
-
-const STAGE_LABELS_EN = {
-  srp_init: "sign-in init",
-  srp_complete: "password check",
-  phone_discovery: "load phones",
-  send_code_trusted_device: "send device code",
-  send_code_sms: "send SMS code",
-  verify_trusted_device: "verify device code",
-  verify_trusted_device_legacy: "verify device code (compat)",
-  verify_sms: "verify SMS code",
-  trust_2sv: "trust device",
-  post_verify_srp_reauth: "issue login tokens",
-};
+const STAGE_LABELS = Object.freeze({
+  srp_init: ["登录准备", "sign-in init"],
+  srp_complete: ["校验密码", "password check"],
+  phone_discovery: ["读取手机号", "load phones"],
+  send_code_trusted_device: ["发送设备验证码", "send device code"],
+  send_code_sms: ["发送短信验证码", "send SMS code"],
+  verify_trusted_device: ["校验设备验证码", "verify device code"],
+  verify_trusted_device_legacy: ["校验设备验证码（兼容）", "verify device code (compat)"],
+  verify_sms: ["校验短信验证码", "verify SMS code"],
+  trust_2sv: ["建立设备信任", "trust device"],
+  post_verify_srp_reauth: ["获取登录凭证", "issue login tokens"],
+});
 
 function buildUpstreamStatusTag(details, fallbackStatus = 0) {
   const upstreamStatus = Number(details?.upstream_status || 0);
@@ -276,8 +236,8 @@ function buildUpstreamStatusTag(details, fallbackStatus = 0) {
   ).trim();
   const rawStage = String(details?.stage || "").trim();
   const rawOperation = String(details?.operation || "").trim();
-  const stageMap = isEnglish.value ? STAGE_LABELS_EN : STAGE_LABELS_ZH;
-  const stageLabel = stageMap[rawStage] || rawStage;
+  const stagePair = STAGE_LABELS[rawStage];
+  const stageLabel = stagePair ? (isEnglish.value ? stagePair[1] : stagePair[0]) : rawStage;
   const segments = [];
   if (upstreamStatus > 0) {
     segments.push(tt(`Apple HTTP ${upstreamStatus}`, `Apple HTTP ${upstreamStatus}`));

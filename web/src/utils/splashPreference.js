@@ -25,7 +25,7 @@ function dispatchSplashEvent(eventName, detail) {
   window.dispatchEvent(new EventCtor(eventName, { detail }));
 }
 
-export function triggerTransitionSplash(mode, detail = {}) {
+function triggerTransitionSplash(mode, detail = {}) {
   const normalizedMode = mode === "logout" ? "logout" : "login";
   const safeDetail = detail && typeof detail === "object" ? detail : {};
   const token = ++splashSeq;
@@ -62,8 +62,6 @@ export function consumePendingTransitionSplash() {
   pendingSplash = null;
   return payload;
 }
-
-export const consumePendingLoginSplash = consumePendingTransitionSplash;
 
 export function getActiveTransitionSplash() {
   return activeSplash;

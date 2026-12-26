@@ -327,7 +327,7 @@ func familyBusinessFailure(operation string, doc map[string]any) error {
 	}
 }
 
-func (f *FamilyClient) Close() { f.client.CloseIdleConnections() }
+func (f *FamilyClient) Close() { closeIdleIfUnpooled(f.client, nil) }
 
 func NewFamilyClient(transport http.RoundTripper, timeout time.Duration) *FamilyClient {
 	if timeout <= 0 {
@@ -825,18 +825,6 @@ func familyStatusMessageFromObjectDepth(values map[string]any, depth int) (int, 
 		}
 	}
 	return code, hasCode, sanitizeFamilyStatusMessage(rawMsg)
-}
-
-func extractFamilyErrorDetails(data []byte) (int, string) {
-	if len(bytes.TrimSpace(data)) == 0 {
-		return 0, ""
-	}
-	obj, err := familyDecodeObject(data)
-	if err != nil {
-		return 0, ""
-	}
-	code, _, msg := familyStatusMessageFromObject(obj)
-	return code, msg
 }
 
 func isSafeFamilyResponseKey(key string) bool {

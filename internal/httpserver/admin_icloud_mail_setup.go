@@ -15,7 +15,6 @@ import (
 	"icloud-api/internal/applefamily"
 	"icloud-api/internal/applenative"
 	"icloud-api/internal/hmesync"
-	"icloud-api/internal/store"
 )
 
 func isAppleTermsRequired(err error) bool {
@@ -463,9 +462,7 @@ func (s *Server) writeAppleTransportError(c *gin.Context, scope string, err erro
 			message = "本地自动连接冷却中，将在约 " + strconv.FormatInt(seconds, 10) + " 秒后自动重试"
 		}
 		writeAdminAPIError(c, http.StatusTooManyRequests, hmesync.CodeConnectionRetryWait, message)
-	case errors.Is(err, applenative.ErrCodeCooldown), errors.Is(err, applenative.ErrRateLimited),
-		errors.Is(err, hmesync.ErrRateLimited), errors.Is(err, apple.ErrRateLimited), apple.IsRateLimited(err),
-		upstreamStatus == http.StatusTooManyRequests:
+	case isAnyAppleRateLimitError(err, upstreamStatus):
 		s.writeRetryAfterHeader(c, err)
 		if errors.Is(err, applenative.ErrCodeCooldown) {
 			writeAdminAPIError(c, http.StatusTooManyRequests, "APPLE_CODE_COOLDOWN", "验证码请求处于冷却期，请稍后再试")
@@ -487,32 +484,21 @@ func (s *Server) writeAppleTransportError(c *gin.Context, scope string, err erro
 }
 
 func (s *Server) writeICloudMailSetupError(c *gin.Context, _ int64, scope string, err error) {
-	switch {
-	case errors.Is(err, applefamily.ErrICloudMailCreationPending):
-		writeAdminAPIError(c, http.StatusConflict, "ICLOUD_MAIL_UNCONFIRMED", "上次创建邮箱的结果尚未确认，请刷新邮箱状态后再操作")
+	if s.writeMatchedAppleSentinelError(c, scope, err, icloudMailSetupSentinelRules) {
 		return
-	case errors.Is(err, hmesync.ErrHMEFirstAliasRequired):
-		writeAdminAPIError(c, http.StatusConflict, "HME_FIRST_ALIAS_REQUIRED", "转发目标已保存，创建首个隐藏邮箱后将自动尝试切换")
-		return
-	case errors.Is(err, applefamily.ErrICloudMailInvalidFormat):
-		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "请输入符合规范的 @icloud.com 邮箱前缀（3–20 位字母、数字、句点或下划线，以字母开头并以字母或数字结尾）")
-		return
-	case errors.Is(err, applefamily.ErrICloudMailAlreadyCreated):
-		writeAdminAPIError(c, http.StatusConflict, "ICLOUD_MAIL_ALREADY_CREATED", "该账号已创建过 @icloud.com 邮箱，无需重复创建")
-		return
-	case errors.Is(err, applefamily.ErrICloudMailUnavailable):
-		writeAdminAPIError(c, http.StatusConflict, "ICLOUD_MAIL_UNAVAILABLE", "该 @icloud.com 邮箱已被占用或暂不可用，请更换其他前缀后重试")
-		return
-	case isICloudMailWriteUnconfirmed(err):
+	}
+	if isICloudMailWriteUnconfirmed(err) {
 		if errors.Is(err, hmesync.ErrHMEConnectionRetryWait) {
 			s.writeRetryAfterHeader(c, err)
 			writeAdminAPIError(c, http.StatusTooManyRequests, hmesync.CodeConnectionRetryWait, "本地自动连接冷却中，将在稍后自动重试；尚未确认 @icloud.com 邮箱激活结果，请稍后先刷新状态确认是否已生效，避免重复提交")
 			return
 		}
 		var upstream *apple.Error
-		upstream429 := errors.As(err, &upstream) && upstream != nil && upstream.StatusCode == http.StatusTooManyRequests
-		if errors.Is(err, applenative.ErrCodeCooldown) || errors.Is(err, applenative.ErrRateLimited) ||
-			errors.Is(err, hmesync.ErrRateLimited) || errors.Is(err, apple.ErrRateLimited) || apple.IsRateLimited(err) || upstream429 {
+		upstreamStatus := 0
+		if errors.As(err, &upstream) && upstream != nil {
+			upstreamStatus = upstream.StatusCode
+		}
+		if isAnyAppleRateLimitError(err, upstreamStatus) {
 			s.writeRetryAfterHeader(c, err)
 			code := "APPLE_RATE_LIMITED"
 			message := "Apple 上游触发频率限制，尚未确认 @icloud.com 邮箱激活结果；请稍后先刷新状态确认是否已生效，避免重复提交"
@@ -526,18 +512,8 @@ func (s *Server) writeICloudMailSetupError(c *gin.Context, _ int64, scope string
 		s.logAdminUpstreamError(c, scope, http.StatusBadGateway, "ICLOUD_MAIL_WRITE_UNCONFIRMED", err)
 		writeAdminAPIError(c, http.StatusBadGateway, "ICLOUD_MAIL_WRITE_UNCONFIRMED", "Apple 尚未确认 @icloud.com 邮箱激活结果，请先刷新状态确认是否已生效，避免重复提交")
 		return
-	case errors.Is(err, hmesync.ErrICloudMailSetupUnsupported):
-		s.logAdminUpstreamError(c, scope, http.StatusServiceUnavailable, "ICLOUD_MAIL_SETUP_UNSUPPORTED", err)
-		writeAdminAPIError(c, http.StatusServiceUnavailable, "ICLOUD_MAIL_SETUP_UNSUPPORTED", "当前服务未启用 iCloud 邮箱设置")
-		return
-	case errors.Is(err, applefamily.ErrHMEForwardingUnavailable):
-		writeAdminAPIError(c, http.StatusConflict, "HME_FORWARDING_UNAVAILABLE", "当前账号尚未启用 iCloud+ 或家庭组共享存储，启用后即可切换隐藏邮箱转发目标")
-		return
-	case errors.Is(err, applefamily.ErrForwardTarget), errors.Is(err, store.ErrForwardRouteState):
-		writeAdminAPIError(c, http.StatusConflict, "FORWARD_TARGET_NOT_READY", "仅允许切换为该账号自身的原注册邮箱或已激活的 @icloud.com 邮箱，且该地址需出现在 Apple 已验证候选列表中")
-		return
-	case errors.Is(err, hmesync.ErrSavedCredentialsRequired), errors.Is(err, applefamily.ErrSavedPasswordUnavailable):
-		writeAdminAPIError(c, http.StatusConflict, "SAVED_PASSWORD_UNAVAILABLE", "当前账号未保存登录密码，请输入一次 Apple ID 密码以完成 iCloud 激活")
+	}
+	if s.writeMatchedAppleSentinelError(c, scope, err, icloudMailSetupPostUnconfirmedRules) {
 		return
 	}
 
@@ -579,21 +555,15 @@ func (s *Server) writeAppleWebOperationError(c *gin.Context, scope string, err e
 			return true
 		}
 	}
-	if apiErr.RetryAfterSeconds > 0 {
-		writeRetryAfterSecondsHeader(c, apiErr.RetryAfterSeconds)
-	} else if apiErr.Status == http.StatusTooManyRequests {
+	retrySec := apiErr.RetryAfterSeconds
+	if retrySec == 0 && apiErr.Status == http.StatusTooManyRequests {
 		s.writeRetryAfterHeader(c, err)
 	}
 	s.logAdminUpstreamError(c, scope, apiErr.Status, apiErr.Code, err)
+	var accountAction any
 	if d := apiErr.AccountActionDiagnostics; d != nil && (d.Reason == "terms_update" || d.Reason == "account_repair") {
-		writeErrorEnvelopeEx(c, apiErr.Status, apiErr.Code, apiErr.Message, errorEnvelopeOptions{
-			Details:    apiErr.Details,
-			ErrorExtra: gin.H{"account_action": d},
-		})
-	} else if len(apiErr.Details) > 0 {
-		writeAdminAPIErrorDetails(c, apiErr.Status, apiErr.Code, apiErr.Message, apiErr.Details)
-	} else {
-		writeAdminAPIError(c, apiErr.Status, apiErr.Code, apiErr.Message)
+		accountAction = d
 	}
+	writeMappedAppleError(c, apiErr.Status, apiErr.Code, apiErr.Message, apiErr.Details, retrySec, accountAction)
 	return true
 }

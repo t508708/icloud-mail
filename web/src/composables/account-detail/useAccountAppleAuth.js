@@ -10,13 +10,11 @@ import {
   verifyAppleSession,
 } from "../../api/admin.js";
 import { tt } from "../../i18n/index.js";
-import {
-  showRequestError,
-  successMessage,
-} from "../../utils/feedback.js";
-import { isAppleSessionInvalid } from "./useAccountMailSync.js";
-import { emitApprovalChanged } from "../useApprovalRealtimeSync.js";
 import { normalizeAutoLoginRegion } from "../../utils/autoLogin.js";
+import { showRequestError, successMessage } from "../../utils/feedback.js";
+import { emitApprovalChanged } from "../useApprovalRealtimeSync.js";
+import { useAsyncAction } from "../useAsyncAction.js";
+import { isAppleSessionInvalid } from "./useAccountMailSync.js";
 
 export const appleLoginRules = {
   appleId: [{ required: true, get message() { return tt("请填写 Apple ID", "Enter your Apple ID"); }, trigger: "blur" }],
@@ -49,10 +47,8 @@ export function useAccountAppleAuth({
   onResumeAutoCreation,
   onResumeAliasSync,
 }) {
-  const hmeAutoConnecting = ref(false);
   const appleAuthVisible = ref(false);
   const appleAuthStep = ref("login");
-  const appleAuthLoading = ref(false);
   const appleAuthError = ref(null);
   const appleAuthDialogRef = ref(null);
   const appleLoginForm = reactive({
@@ -69,20 +65,17 @@ export function useAccountAppleAuth({
 
   let resumeAliasSyncAfterAuth = false;
   let resumeAutoCreationAfterAuth = false;
-  let authSeq = 0;
-  let connectionSeq = 0;
   let readSeq = 0;
 
-  function captureAuthOperation(accountId) {
-    const ticket = ++authSeq;
-    return () => ticket === authSeq && isViewActive() && isCurrentAccount(accountId);
-  }
+  const hmeConnectAction = useAsyncAction({ isAlive: isViewActive });
+  const appleAuthAction = useAsyncAction({ errorRef: appleAuthError, isAlive: isViewActive });
+  const hmeAutoConnecting = hmeConnectAction.loading;
+  const appleAuthLoading = appleAuthAction.loading;
 
   function resetAccountAuth() {
-    connectionSeq++;
     readSeq++;
-    hmeAutoConnecting.value = false;
-    appleAuthLoading.value = false;
+    hmeConnectAction.reset();
+    appleAuthAction.reset();
     cancelAppleAuth();
     appleCodeMethod.value = "device";
     appleCodePhoneId.value = null;
@@ -97,39 +90,21 @@ export function useAccountAppleAuth({
   function appleVerificationHint() {
     const info = appleWebVerification.value;
     const hasPhones = Boolean(
-      (Array.isArray(info?.phones) && info.phones.length > 0) ||
-        (Array.isArray(info?.trusted_phones) && info.trusted_phones.length > 0) ||
-        (Array.isArray(info?.trustedPhones) && info.trustedPhones.length > 0),
+      info?.phones?.length || info?.trusted_phones?.length || info?.trustedPhones?.length,
     );
     if (!info) return tt("请在受信任的 Apple 设备上查看验证码。", "Check your trusted Apple device for the code.");
-    if (info.method === "sms" && info.sent) {
-      return tt("已发送短信验证码，请查收。", "SMS code requested. Check your phone.");
-    }
-    if (info.method === "device" && info.sent) {
-      return tt("已发送设备验证码，请查看 Apple 设备。", "Device code requested. Check your Apple device.");
-    }
+    if (info.method === "sms" && info.sent) return tt("已发送短信验证码，请查收。", "SMS code requested. Check your phone.");
+    if (info.method === "device" && info.sent) return tt("已发送设备验证码，请查看 Apple 设备。", "Device code requested. Check your Apple device.");
     if (info.sms_hidden) {
       return hasPhones
-        ? tt(
-          "暂不支持重发短信；若已收到，选好号码后直接填写。",
-          "SMS resend unavailable. If received, pick the number and enter the code.",
-        )
-        : tt(
-          "暂不支持短信验证，请查看 Apple 设备获取验证码。",
-          "SMS unavailable. Check your trusted Apple device.",
-        );
+        ? tt("暂不支持重发短信；若已收到，选好号码后直接填写。", "SMS resend unavailable. If received, pick the number and enter the code.")
+        : tt("暂不支持短信验证，请查看 Apple 设备获取验证码。", "SMS unavailable. Check your trusted Apple device.");
     }
     if (!info.method && hasPhones) {
-      return tt(
-        "请选择手机号；已收到可直接填，否则点击发送。",
-        "Pick a phone number. Enter the code or click Send.",
-      );
+      return tt("请选择手机号；已收到可直接填，否则点击发送。", "Pick a phone number. Enter the code or click Send.");
     }
     if (hasPhones) {
-      return tt(
-        "尚未确认发送。可查看设备验证码，或选手机号发送短信。",
-        "Delivery not confirmed. Check your device or send an SMS.",
-      );
+      return tt("尚未确认发送。可查看设备验证码，或选手机号发送短信。", "Delivery not confirmed. Check your device or send an SMS.");
     }
     return tt(
       "请查看 Apple 设备上的 6 位验证码。如需短信，请到 appleid.apple.com 添加手机号。",
@@ -145,14 +120,9 @@ export function useAccountAppleAuth({
     Object.assign(appleAuthChallenge, { challengeId: "", flow: "" });
   }
 
-  function openAppleLogin({
-    error = null,
-    resumeSync = false,
-    resumeAutoCreation = false,
-  } = {}) {
+  function openAppleLogin({ error = null, resumeSync = false, resumeAutoCreation = false } = {}) {
     if (!account.value || !isViewActive()) return;
-    authSeq++;
-    appleAuthLoading.value = false;
+    appleAuthAction.reset();
     appleWebVerification.value = null;
     resumeAliasSyncAfterAuth = resumeSync;
     resumeAutoCreationAfterAuth = resumeAutoCreation;
@@ -160,7 +130,9 @@ export function useAccountAppleAuth({
     appleAuthError.value = error;
     appleLoginForm.appleId = appleSession.value?.appleId || account.value.email || "";
     appleLoginForm.password = "";
-    appleLoginForm.region = normalizeAutoLoginRegion(appleSession.value?.region || account.value?.region || "global");
+    appleLoginForm.region = normalizeAutoLoginRegion(
+      appleSession.value?.region || account.value?.region || "global",
+    );
     appleLoginForm.useLocalDeviceCode = Boolean(hmeConnection.value?.localDeviceReady);
     appleVerificationForm.code = "";
     Object.assign(appleAuthChallenge, { challengeId: "", flow: "" });
@@ -170,7 +142,7 @@ export function useAccountAppleAuth({
 
   function cancelAppleAuth() {
     if (appleAuthLoading.value) return;
-    authSeq++;
+    appleAuthAction.reset();
     resumeAliasSyncAfterAuth = false;
     resumeAutoCreationAfterAuth = false;
     appleAuthVisible.value = false;
@@ -179,7 +151,7 @@ export function useAccountAppleAuth({
 
   function closeAppleAuthDialog(done) {
     if (appleAuthLoading.value) return;
-    authSeq++;
+    appleAuthAction.reset();
     resumeAliasSyncAfterAuth = false;
     resumeAutoCreationAfterAuth = false;
     resetAppleAuthForm();
@@ -188,7 +160,7 @@ export function useAccountAppleAuth({
 
   function returnToAppleLogin() {
     if (appleAuthLoading.value) return;
-    authSeq++;
+    appleAuthAction.reset();
     appleAuthStep.value = "login";
     appleAuthError.value = null;
     appleLoginForm.password = "";
@@ -222,64 +194,61 @@ export function useAccountAppleAuth({
       const info = await getAccountHMEConnection(id, { bypassCache: true });
       if (ticket !== readSeq || !isViewActive() || !isCurrentAccount(id)) return;
       hmeConnection.value = info;
-      if (prevState && prevState !== info?.state) {
-        readinessCardRef.value?.reload();
-      }
+      if (prevState && prevState !== info?.state) readinessCardRef.value?.reload();
     } catch {
       // 兼容旧版或未初始化接口，不阻断页面加载
     }
   }
 
-  async function triggerAutoHMEConnect(intent = "connect") {
+  function triggerAutoHMEConnect(intent = "connect") {
     if (!account.value?.id || hmeAutoConnecting.value) return;
     const accountId = account.value.id;
-    const ticket = ++connectionSeq;
-    const current = () => ticket === connectionSeq && isViewActive() && isCurrentAccount(accountId);
-    if (!current()) return;
-    readSeq++;
-    hmeAutoConnecting.value = true;
-    try {
-      const info = await requestAccountHMEConnection(accountId, intent, auth.state.csrfToken);
-      if (!current()) return;
-      readSeq++;
-      hmeConnection.value = info;
-      readinessCardRef.value?.reload();
-      if (
-        info.state === "ready" ||
-        (intent === "create" && info.operations?.create) ||
-        (intent === "webmail" && info.operations?.webmail)
-      ) {
-        successMessage(
-          intent === "webmail"
-            ? tt("iCloud 网页收件已就绪。", "iCloud web mail is ready.")
-            : tt("隐私邮箱已通过本机虚拟 Mac 就绪。", "Hide My Email ready via local virtual Mac."),
-        );
-        await loadDetail({ silent: true });
-        if (current()) emitApprovalChanged({ source: "apple-hme-auto-connect", accountId });
-      } else if (info.state === "connecting") {
-        ElMessage({
-          type: "info",
-          message: tt("正在通过本机虚拟 Mac 自动连接，请稍候…", "Connecting via local virtual Mac…"),
-        });
-      } else if (info.requiredAction?.message) {
-        ElMessage({ type: "warning", message: info.requiredAction.message });
-      }
-    } catch (error) {
-      if (!current()) return;
-      showRequestError(
-        error,
-        tt(
-          "自动连接失败，请检查虚拟 Mac 或改用手动登录。",
-          "Auto-connect failed. Check virtual Mac or sign in manually.",
-        ),
-      );
-      await loadHMEConnection(accountId);
-      if (current()) readinessCardRef.value?.reload();
-    } finally {
-      if (current()) {
-        hmeAutoConnecting.value = false;
-      }
-    }
+    return hmeConnectAction.run(
+      async ({ isCurrent }) => {
+        const info = await requestAccountHMEConnection(accountId, intent, auth.state.csrfToken);
+        if (!isCurrent()) return;
+        readSeq++;
+        hmeConnection.value = info;
+        readinessCardRef.value?.reload();
+        if (
+          info.state === "ready" ||
+          (intent === "create" && info.operations?.create) ||
+          (intent === "webmail" && info.operations?.webmail)
+        ) {
+          successMessage(
+            intent === "webmail"
+              ? tt("iCloud 网页收件已就绪。", "iCloud web mail is ready.")
+              : tt("隐私邮箱已通过本机虚拟 Mac 就绪。", "Hide My Email ready via local virtual Mac."),
+          );
+          await loadDetail({ silent: true });
+          if (isCurrent()) emitApprovalChanged({ source: "apple-hme-auto-connect", accountId });
+        } else if (info.state === "connecting") {
+          ElMessage({
+            type: "info",
+            message: tt("正在通过本机虚拟 Mac 自动连接，请稍候…", "Connecting via local virtual Mac…"),
+          });
+        } else if (info.requiredAction?.message) {
+          ElMessage({ type: "warning", message: info.requiredAction.message });
+        }
+      },
+      {
+        guard: () => isCurrentAccount(accountId),
+        beforeRun: () => {
+          readSeq++;
+        },
+        onError: async (error, { isCurrent }) => {
+          showRequestError(
+            error,
+            tt(
+              "自动连接失败，请检查虚拟 Mac 或改用手动登录。",
+              "Auto-connect failed. Check virtual Mac or sign in manually.",
+            ),
+          );
+          await loadHMEConnection(accountId);
+          if (isCurrent()) readinessCardRef.value?.reload();
+        },
+      },
+    );
   }
 
   async function finishAppleAuthentication(result, accountId, current) {
@@ -308,161 +277,151 @@ export function useAccountAppleAuth({
     }
   }
 
-  async function submitAppleLogin() {
+  function submitAppleLogin() {
     if (appleAuthLoading.value || !account.value) return;
     const accountId = account.value.id;
-    const current = captureAuthOperation(accountId);
-    if (!current()) return;
-    appleAuthLoading.value = true;
-    try {
-      const valid = await Promise.resolve(appleAuthDialogRef.value?.validateLogin?.()).catch(() => false);
-      if (!valid || !current()) return;
-      beginDetailMutation();
-      appleAuthError.value = null;
-      const useLocalAuto = Boolean(
-        appleLoginForm.useLocalDeviceCode && hmeConnection.value?.localDeviceReady,
-      );
-      const payload = buildAppleLoginPayload(appleLoginForm);
-      const result = await loginAppleSession(accountId, payload, auth.state.csrfToken);
-      if (!current()) return;
-      appleSession.value = mergedAppleSession(result);
-      appleLoginForm.password = "";
-      if (result.status === "verification_required") {
-        if (!result.challengeId) {
-          throw new Error(tt("未返回验证标识，请重新登录。", "Missing verification challenge. Please sign in again."));
-        }
-        Object.assign(appleAuthChallenge, {
-          challengeId: result.challengeId,
-          flow: result.flow,
-        });
-        applyAppleWebVerification(result.verification);
-        appleAuthStep.value = "verification";
-        await nextTick();
-        if (!current()) return;
-        appleAuthDialogRef.value?.clearValidateVerification?.();
-        if (useLocalAuto) {
-          try {
-            const generatedRes = await generateAccountDeviceCode(accountId, auth.state.csrfToken);
-            if (!current()) return;
-            const generated = String(generatedRes?.code || "").trim();
-            if (/^\d{6}$/.test(generated)) {
-              appleCodeMethod.value = "device";
-              appleVerificationForm.code = generated;
-              const verificationPayload = {
-                challenge_id: result.challengeId,
-                code: generated,
-                verification_method: "device",
-              };
-              if (result.flow) {
-                verificationPayload.flow = result.flow;
-              }
-              const verified = await verifyAppleSession(accountId, verificationPayload, auth.state.csrfToken);
-              if (!current()) return;
-              if (verified.status === "authenticated") {
-                await finishAppleAuthentication(verified, accountId, current);
-                return;
-              }
-            }
-          } catch (autoErr) {
-            if (!current()) return;
-            appleAuthError.value = autoErr;
+    return appleAuthAction.run(
+      async ({ isCurrent }) => {
+        const valid = await Promise.resolve(appleAuthDialogRef.value?.validateLogin?.()).catch(() => false);
+        if (!valid || !isCurrent()) return;
+        beginDetailMutation();
+        appleAuthError.value = null;
+        const useLocalAuto = Boolean(
+          appleLoginForm.useLocalDeviceCode && hmeConnection.value?.localDeviceReady,
+        );
+        const result = await loginAppleSession(
+          accountId,
+          buildAppleLoginPayload(appleLoginForm),
+          auth.state.csrfToken,
+        );
+        if (!isCurrent()) return;
+        appleSession.value = mergedAppleSession(result);
+        appleLoginForm.password = "";
+        if (result.status === "verification_required") {
+          if (!result.challengeId) {
+            throw new Error(tt("未返回验证标识，请重新登录。", "Missing verification challenge. Please sign in again."));
           }
+          Object.assign(appleAuthChallenge, { challengeId: result.challengeId, flow: result.flow });
+          applyAppleWebVerification(result.verification);
+          appleAuthStep.value = "verification";
+          await nextTick();
+          if (!isCurrent()) return;
+          appleAuthDialogRef.value?.clearValidateVerification?.();
+          if (useLocalAuto) {
+            try {
+              const generatedRes = await generateAccountDeviceCode(accountId, auth.state.csrfToken);
+              if (!isCurrent()) return;
+              const generated = String(generatedRes?.code || "").trim();
+              if (/^\d{6}$/.test(generated)) {
+                appleCodeMethod.value = "device";
+                appleVerificationForm.code = generated;
+                const verificationPayload = {
+                  challenge_id: result.challengeId,
+                  code: generated,
+                  verification_method: "device",
+                  ...(result.flow ? { flow: result.flow } : {}),
+                };
+                const verified = await verifyAppleSession(accountId, verificationPayload, auth.state.csrfToken);
+                if (!isCurrent()) return;
+                if (verified.status === "authenticated") {
+                  await finishAppleAuthentication(verified, accountId, isCurrent);
+                  return;
+                }
+              }
+            } catch (autoErr) {
+              if (!isCurrent()) return;
+              appleAuthError.value = autoErr;
+            }
+          }
+          return;
         }
-        return;
-      }
-      if (result.status === "authenticated") {
-        await finishAppleAuthentication(result, accountId, current);
-        return;
-      }
-      throw new Error(tt("Apple 登录返回未知状态，请重试。", "Unexpected Apple sign-in status. Please retry."));
-    } catch (error) {
-      if (!current()) return;
-      appleAuthError.value = error;
-    } finally {
-      if (current()) appleAuthLoading.value = false;
-    }
+        if (result.status === "authenticated") {
+          await finishAppleAuthentication(result, accountId, isCurrent);
+          return;
+        }
+        throw new Error(tt("Apple 登录返回未知状态，请重试。", "Unexpected Apple sign-in status. Please retry."));
+      },
+      { guard: () => isCurrentAccount(accountId) },
+    );
   }
 
-  async function requestAppleVerificationCodeNow() {
+  function requestAppleVerificationCodeNow() {
     if (appleAuthLoading.value || !account.value || !appleAuthChallenge.challengeId) return;
     const accountId = account.value.id;
-    const current = captureAuthOperation(accountId);
-    if (!current()) return;
-    appleAuthLoading.value = true;
-    appleAuthError.value = null;
-    appleVerificationForm.code = "";
-    if (appleWebVerification.value) {
-      appleWebVerification.value = { ...appleWebVerification.value, sent: false };
-    }
-    try {
-      const result = await requestAppleVerificationCode(
-        accountId,
-        {
-          challenge_id: appleAuthChallenge.challengeId,
-          method: appleCodeMethod.value,
-          phone_id: appleCodeMethod.value === "sms" ? appleCodePhoneId.value : 0,
+    return appleAuthAction.run(
+      async ({ isCurrent }) => {
+        const result = await requestAppleVerificationCode(
+          accountId,
+          {
+            challenge_id: appleAuthChallenge.challengeId,
+            method: appleCodeMethod.value,
+            phone_id: appleCodeMethod.value === "sms" ? appleCodePhoneId.value : 0,
+          },
+          auth.state.csrfToken,
+        );
+        if (!isCurrent()) return;
+        applyAppleWebVerification(result.verification);
+      },
+      {
+        guard: () => isCurrentAccount(accountId),
+        clearError: true,
+        beforeRun: () => {
+          appleVerificationForm.code = "";
+          if (appleWebVerification.value) {
+            appleWebVerification.value = { ...appleWebVerification.value, sent: false };
+          }
         },
-        auth.state.csrfToken,
-      );
-      if (!current()) return;
-      applyAppleWebVerification(result.verification);
-    } catch (error) {
-      if (!current()) return;
-      appleAuthError.value = error;
-    } finally {
-      if (current()) appleAuthLoading.value = false;
-    }
+      },
+    );
   }
 
-  async function submitAppleVerification() {
+  function submitAppleVerification() {
     if (appleAuthLoading.value || !account.value) return;
     const accountId = account.value.id;
-    const current = captureAuthOperation(accountId);
-    if (!current()) return;
-    appleAuthLoading.value = true;
-    try {
-      const valid = await Promise.resolve(appleAuthDialogRef.value?.validateVerification?.()).catch(() => false);
-      if (!valid || !current()) return;
-      beginDetailMutation();
-      appleAuthError.value = null;
-      const verificationPayload = {
-        challenge_id: appleAuthChallenge.challengeId,
-        code: appleVerificationForm.code.trim(),
-      };
-      if (appleWebVerification.value) {
-        verificationPayload.verification_method = appleCodeMethod.value;
-        if (appleCodeMethod.value === "sms") {
-          verificationPayload.phone_id = appleCodePhoneId.value;
+    return appleAuthAction.run(
+      async ({ isCurrent }) => {
+        const valid = await Promise.resolve(appleAuthDialogRef.value?.validateVerification?.()).catch(() => false);
+        if (!valid || !isCurrent()) return;
+        beginDetailMutation();
+        appleAuthError.value = null;
+        const verificationPayload = {
+          challenge_id: appleAuthChallenge.challengeId,
+          code: appleVerificationForm.code.trim(),
+          ...(appleWebVerification.value
+            ? {
+                verification_method: appleCodeMethod.value,
+                ...(appleCodeMethod.value === "sms" ? { phone_id: appleCodePhoneId.value } : {}),
+              }
+            : {}),
+          ...(appleAuthChallenge.flow ? { flow: appleAuthChallenge.flow } : {}),
+        };
+        const result = await verifyAppleSession(accountId, verificationPayload, auth.state.csrfToken);
+        if (!isCurrent()) return;
+        if (result.status !== "authenticated") {
+          throw new Error(
+            tt(
+              "验证码已提交，但登录未完成，请重试。",
+              "Code submitted, but sign-in did not finish. Please retry.",
+            ),
+          );
         }
-      }
-      if (appleAuthChallenge.flow) {
-        verificationPayload.flow = appleAuthChallenge.flow;
-      }
-      const result = await verifyAppleSession(accountId, verificationPayload, auth.state.csrfToken);
-      if (!current()) return;
-      if (result.status !== "authenticated") {
-        throw new Error(
-          tt(
-            "验证码已提交，但登录未完成，请重试。",
-            "Code submitted, but sign-in did not finish. Please retry.",
-          ),
-        );
-      }
-      await finishAppleAuthentication(result, accountId, current);
-    } catch (error) {
-      if (!current()) return;
-      if (isAppleSessionInvalid(error)) {
-        openAppleLogin({
-          error,
-          resumeSync: resumeAliasSyncAfterAuth,
-          resumeAutoCreation: resumeAutoCreationAfterAuth,
-        });
-        return;
-      }
-      appleAuthError.value = error;
-    } finally {
-      if (current()) appleAuthLoading.value = false;
-    }
+        await finishAppleAuthentication(result, accountId, isCurrent);
+      },
+      {
+        guard: () => isCurrentAccount(accountId),
+        onError: (error) => {
+          if (isAppleSessionInvalid(error)) {
+            openAppleLogin({
+              error,
+              resumeSync: resumeAliasSyncAfterAuth,
+              resumeAutoCreation: resumeAutoCreationAfterAuth,
+            });
+            return;
+          }
+          appleAuthError.value = error;
+        },
+      },
+    );
   }
 
   return {

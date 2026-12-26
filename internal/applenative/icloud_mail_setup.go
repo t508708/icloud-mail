@@ -2280,35 +2280,6 @@ func parseNativeEmailSuggestions(body []byte) ([]NativeEmailSuggestion, error) {
 	return extractNativeEmailSuggestionItems(rawItems)
 }
 
-func (c *ICloudMailSetupClient) setupWebEmailSuggestions(ctx context.Context) ([]NativeEmailSuggestion, error) {
-	body, status, err := c.doSetupWebFormPOST(ctx, "/setup/web/activate_email/_", url.Values{"meEmail": {"_"}}, false)
-	defer clear(body)
-	if err != nil {
-		return nil, err
-	}
-	if status != http.StatusOK {
-		doc, _ := plusDocument(body)
-		return nil, mailboxResponseError(doc, status)
-	}
-	if doc, ok := plusDocument(body); ok && doc != nil {
-		if list, hasSuggestions := doc["suggestions"].([]any); hasSuggestions && len(list) == 0 {
-			// Legacy /setup/web/activate_email/_ rejects native Basic Auth with
-			// {"success":false,"usernameErrorCode":-1,"suggestions":[]} (with or without
-			// extra error text) instead of returning official recommendations. Signal
-			// ErrNativeSetupBridgeRequired unless Apple explicitly reported terms/session/rate-limit.
-			code, hasCode := familyNumericStatus(doc["usernameErrorCode"])
-			success, hasSuccess := doc["success"].(bool)
-			if (hasCode && code == -1) || (hasSuccess && !success) {
-				if mErr := mailboxResponseError(doc, status); errors.Is(mErr, ErrICloudTermsStillPending) || errors.Is(mErr, ErrRateLimited) || errors.Is(mErr, ErrNativeSessionExpired) {
-					return nil, mErr
-				}
-				return nil, ErrNativeSetupBridgeRequired
-			}
-		}
-	}
-	return parseNativeEmailSuggestions(body)
-}
-
 func evaluateMailboxAvailabilityDoc(doc map[string]any, status int, allowSuccessWithoutFlag bool) (bool, bool, error) {
 	var (
 		availVal, isAvailVal       any
@@ -2353,35 +2324,23 @@ func evaluateMailboxAvailabilityDoc(doc map[string]any, status int, allowSuccess
 }
 
 func (c *ICloudMailSetupClient) EmailSuggestions(ctx context.Context) ([]NativeEmailSuggestion, error) {
+	// Do not probe legacy POST /setup/web/activate_email/_ with native Basic Auth;
+	// hand off cleanly via ErrNativeSetupBridgeRequired when MCCGateway is absent.
 	base, err := c.resolveMCCGatewayURL(ctx)
 	if err != nil {
-		if errors.Is(err, ErrNativeSetupBridgeRequired) {
-			return c.setupWebEmailSuggestions(ctx)
-		}
 		return nil, err
 	}
 	endpoint := base + "/mailacct/v1/web/emailSuggestions?entryPoint=USER_LAUNCH"
 	body, _, status, _, err := c.doRequest(ctx, http.MethodGet, endpoint, nil, true)
 	defer clear(body)
 	if err != nil {
-		if errors.Is(err, ErrNativeSetupBridgeRequired) {
-			return c.setupWebEmailSuggestions(ctx)
-		}
 		return nil, err
 	}
 	if status != http.StatusOK {
 		doc, _ := plusDocument(body)
-		mErr := mailboxResponseError(doc, status)
-		if errors.Is(mErr, ErrNativeSetupBridgeRequired) {
-			return c.setupWebEmailSuggestions(ctx)
-		}
-		return nil, mErr
+		return nil, mailboxResponseError(doc, status)
 	}
-	suggestions, pErr := parseNativeEmailSuggestions(body)
-	if errors.Is(pErr, ErrNativeSetupBridgeRequired) {
-		return c.setupWebEmailSuggestions(ctx)
-	}
-	return suggestions, pErr
+	return parseNativeEmailSuggestions(body)
 }
 
 func (c *ICloudMailSetupClient) CheckEmailAvailability(ctx context.Context, email string) (bool, error) {

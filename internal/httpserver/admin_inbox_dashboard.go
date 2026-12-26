@@ -177,6 +177,51 @@ func inboxProjectionCandidate(msg domain.ArchivedMailboxMessage, latest *domain.
 }
 
 func (s *Server) previewFromArchivedMessageContext(ctx context.Context, rootAddress string, msg domain.ArchivedMailboxMessage, latestFallback *domain.LatestMessage, allowRemoteImages bool) (inboxMessageDTO, error) {
+	cacheKey := emlPreviewCacheKey{
+		MessageID:         msg.ID,
+		AliasID:           msg.AliasID,
+		ContentSHA256:     msg.ContentSHA256,
+		ContentBytes:      msg.ContentBytes,
+		ContentPath:       msg.ContentPath,
+		AllowRemoteImages: allowRemoteImages,
+	}
+	if cache := s.previewCache(); cache != nil && cacheKey.ContentSHA256 != "" {
+		if cached, ok := cache.Get(cacheKey); ok {
+			otp := msg.OTP
+			if !domain.IsSixDigitOTP(otp) {
+				otp = cached.ExtractedOTP
+			}
+			plusTags := mail.ExtractPlusTags(rootAddress, cached.To, cached.CC)
+			if plusTags == nil {
+				plusTags = []string{}
+			}
+			return inboxMessageDTO{
+				ID:                  msg.ID,
+				MailboxUID:          msg.MailboxUID,
+				MessageID:           cached.MessageID,
+				inReplyTo:           cached.InReplyTo,
+				Subject:             cached.Subject,
+				From:                cached.From,
+				To:                  cached.To,
+				CC:                  cached.CC,
+				SentAt:              cached.SentAt,
+				ReceivedAt:          adminAPITime(msg.InternalDate),
+				receivedAt:          msg.InternalDate,
+				OTP:                 otp,
+				Snippet:             cached.Snippet,
+				TextBody:            cached.TextBody,
+				SafeHTML:            cached.SafeHTML,
+				HasHTML:             cached.HasHTML,
+				RemoteImagesBlocked: cached.RemoteImagesBlocked,
+				ContentState:        cached.ContentState,
+				ContentBytes:        msg.ContentBytes,
+				BodyTruncated:       cached.BodyTruncated,
+				Attachments:         cached.Attachments,
+				PlusTags:            plusTags,
+			}, nil
+		}
+	}
+
 	from := nonNilAddresses(msg.From)
 	to := nonNilAddresses(msg.To)
 	cc := nonNilAddresses(msg.CC)
@@ -277,6 +322,28 @@ func (s *Server) previewFromArchivedMessageContext(ctx context.Context, rootAddr
 		textBody = strings.TrimSpace(plainTextFromHTML(rawHTML))
 	}
 	snippet := makeMailSnippet(textBody)
+	if parsedContent && cacheKey.ContentSHA256 != "" {
+		if cache := s.previewCache(); cache != nil {
+			cache.Put(cacheKey, emlPreviewCachedValue{
+				MessageID:           messageID,
+				InReplyTo:           inReplyTo,
+				Subject:             subject,
+				From:                from,
+				To:                  to,
+				CC:                  cc,
+				SentAt:              sentAt,
+				ExtractedOTP:        otp,
+				TextBody:            textBody,
+				SafeHTML:            sanitized.HTML,
+				HasHTML:             sanitized.HTML != "",
+				RemoteImagesBlocked: sanitized.RemoteImagesBlocked,
+				Snippet:             snippet,
+				ContentState:        contentState,
+				BodyTruncated:       bodyTruncated,
+				Attachments:         attachments,
+			})
+		}
+	}
 	plusTags := mail.ExtractPlusTags(rootAddress, to, cc)
 	if plusTags == nil {
 		plusTags = []string{}

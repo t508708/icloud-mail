@@ -696,21 +696,34 @@ func TestGSAAndTransport_SecurityAndStability(t *testing.T) {
 		}
 	})
 
-	t.Run("ForceHTTP1Transport and hardenHTTPTransport disable TLS session tickets and cache", func(t *testing.T) {
+	t.Run("ForceHTTP1Transport isolates per-transport TLS session cache and disables for singleUse", func(t *testing.T) {
+		baseCache := tls.NewLRUClientSessionCache(4)
 		for _, tc := range []struct {
 			name string
 			base *http.Transport
 		}{
 			{"nil base", nil},
-			{"custom base with cache", &http.Transport{TLSClientConfig: &tls.Config{ClientSessionCache: tls.NewLRUClientSessionCache(4)}}},
+			{"custom base with cache", &http.Transport{TLSClientConfig: &tls.Config{ClientSessionCache: baseCache}}},
 		} {
 			rt := ForceHTTP1Transport(tc.base, false)
 			tr, ok := rt.(*http.Transport)
 			if !ok {
 				t.Fatalf("%s: expected *http.Transport, got %T", tc.name, rt)
 			}
-			if tr.TLSClientConfig == nil || !tr.TLSClientConfig.SessionTicketsDisabled || tr.TLSClientConfig.ClientSessionCache != nil {
-				t.Fatalf("%s: TLS session ticket isolation missing: %+v", tc.name, tr.TLSClientConfig)
+			if tr.TLSClientConfig == nil || tr.TLSClientConfig.SessionTicketsDisabled || tr.TLSClientConfig.ClientSessionCache == nil {
+				t.Fatalf("%s: pooled HTTP/1.1 transport must enable an isolated TLS session cache: %+v", tc.name, tr.TLSClientConfig)
+			}
+			if tr.TLSClientConfig.ClientSessionCache == baseCache {
+				t.Fatalf("%s: cloned transport must never share caller's ClientSessionCache", tc.name)
+			}
+
+			singleRT := ForceHTTP1Transport(tc.base, true)
+			singleTr, ok := singleRT.(*http.Transport)
+			if !ok {
+				t.Fatalf("%s singleUse: expected *http.Transport, got %T", tc.name, singleRT)
+			}
+			if singleTr.TLSClientConfig == nil || !singleTr.TLSClientConfig.SessionTicketsDisabled || singleTr.TLSClientConfig.ClientSessionCache != nil {
+				t.Fatalf("%s singleUse: TLS session ticket isolation missing: %+v", tc.name, singleTr.TLSClientConfig)
 			}
 		}
 	})

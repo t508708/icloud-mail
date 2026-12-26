@@ -68,13 +68,20 @@ type Server struct {
 	ready                func() bool
 	adminSPA             *adminSPA
 
-	mailSyncWakeMu       sync.Mutex
-	mailSyncWake         map[int64]time.Time
-	credentialRotationMu ctxRWMutex
-	eventPublicationMu   ctxRWMutex
-	eventAuthRevision    uint64 // guarded by eventPublicationMu
-	publicationDrainMu   sync.RWMutex
-	publicationDrains    map[string]int
+	mailSyncWakeMu            sync.Mutex
+	mailSyncWake              map[int64]time.Time
+	credentialRotationMu      ctxRWMutex
+	eventPublicationMu        ctxRWMutex
+	eventAuthRevision         atomic.Uint64
+	publicationDrainMu        sync.RWMutex
+	publicationDrains         map[string]int
+	readCacheInitOnce         sync.Once
+	emlPreviewCache           *emlPreviewCache
+	dashboardSummaryCache     *ttlSingleflightCache[dashboardSummaryCacheKey, dashboardSummaryResponse]
+	accountHealthSummaryCache *ttlSingleflightCache[accountHealthSummaryCacheKey, adminAccountHealthSummary]
+	eventAuthCache            *eventAuthCache
+	pickupGateMu              sync.RWMutex
+	pickupGate                *pickupAdmissionGate
 
 	poolRefreshMu           sync.Mutex
 	poolRefresh             poolRefreshHealth
@@ -456,12 +463,10 @@ func (s *Server) Router() (*gin.Engine, error) {
 	adminAPI := router.Group(s.cfg.AdminPath + "/api/v1")
 	s.registerAdminAPIRoutes(adminAPI)
 	s.registerAdminEvents(adminAPI)
-	s.registerAdminAppPasswordRoutes(adminAPI)
 	if s.cfg.EnableLegacyAdminAPICompat && adminAPI.BasePath() != legacyAdminAPIBasePath {
 		legacyAdminAPI := router.Group(legacyAdminAPIBasePath)
 		s.registerAdminAPIRoutes(legacyAdminAPI)
 		s.registerAdminEvents(legacyAdminAPI)
-		s.registerAdminAppPasswordRoutes(legacyAdminAPI)
 	}
 
 	if s.adminSPA != nil {

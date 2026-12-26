@@ -10,7 +10,6 @@ import {
   SPLASH_MIN_DURATION_MS,
   SPLASH_TRIGGER_EVENT,
   cancelTransitionSplash,
-  consumePendingLoginSplash,
   consumePendingTransitionSplash,
   getActiveTransitionSplash,
   notifyAdminReadyForSplash,
@@ -81,17 +80,14 @@ test("triggerLoginTransitionSplash and triggerLogoutTransitionSplash assign mode
   });
 });
 
-test("consumePendingLoginSplash consumes pending payload once and clears it", () => {
+test("consumePendingTransitionSplash consumes pending payload once and clears it", () => {
   withMockWindow(() => {
     const triggered = triggerLoginTransitionSplash({ username: "operator" });
-    const first = consumePendingLoginSplash();
+    const first = consumePendingTransitionSplash();
     assert.deepEqual(first, triggered);
 
-    const second = consumePendingLoginSplash();
+    const second = consumePendingTransitionSplash();
     assert.equal(second, null);
-
-    const third = consumePendingTransitionSplash();
-    assert.equal(third, null);
   });
 });
 

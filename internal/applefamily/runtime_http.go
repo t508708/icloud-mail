@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -20,6 +21,55 @@ import (
 )
 
 const runtimeTokenHeader = "X-Apple-Runtime-Token"
+
+var runtimeInternalHTTPTransport = &http.Transport{
+	Proxy:                 nil,
+	DialContext:           runtimePrivateDial,
+	MaxIdleConns:          32,
+	MaxIdleConnsPerHost:   16,
+	IdleConnTimeout:       45 * time.Second,
+	TLSHandshakeTimeout:   20 * time.Second,
+	ResponseHeaderTimeout: 2 * time.Minute,
+}
+
+func classifyRemoteRuntimeRequestError(ctx context.Context, err error) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrRuntimeNotConfigured) {
+		return err
+	}
+	return fmt.Errorf("remote runtime request failed: %w", err)
+}
+
+func classifyRemoteRuntimeResponseError(statusCode int, body []byte) error {
+	var envelope struct {
+		Code  string `json:"code"`
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(body, &envelope)
+	code := strings.TrimSpace(envelope.Error.Code)
+	if code == "" {
+		code = strings.TrimSpace(envelope.Code)
+	}
+	switch code {
+	case ErrRuntimeNotOwner.Error():
+		return ErrRuntimeNotOwner
+	case ErrRuntimeDraining.Error():
+		return ErrRuntimeDraining
+	case ErrRuntimeNotConfigured.Error():
+		return ErrRuntimeNotConfigured
+	}
+	if statusCode == http.StatusConflict && code == "" {
+		return ErrRuntimeNotOwner
+	}
+	if code != "" {
+		return fmt.Errorf("remote runtime http %d: %s", statusCode, code)
+	}
+	return fmt.Errorf("remote runtime http %d", statusCode)
+}
 
 // RuntimeRoute 将保留进程内状态的设备操作交给同一个运行进程。
 func RuntimeRoute(requestPath, adminPath string, methods ...string) bool {
@@ -151,19 +201,18 @@ func evictRemoteRuntimeAccount(ctx context.Context, rawURL, token string, accoun
 	req.Header.Set(runtimeTokenHeader, token)
 	req.Header.Set("Content-Type", "application/json")
 	if transport == nil {
-		transport = &http.Transport{Proxy: nil, DialContext: runtimePrivateDial}
+		transport = runtimeInternalHTTPTransport
 	}
 	client := &http.Client{Transport: transport, Timeout: runtimeDrainTimeout + 5*time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
-		return ErrRuntimeNotOwner
+		return classifyRemoteRuntimeRequestError(ctx, err)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusNoContent {
-		return ErrRuntimeNotOwner
+		return classifyRemoteRuntimeResponseError(resp.StatusCode, body)
 	}
 	return nil
 }
@@ -257,19 +306,18 @@ func connectRemoteRuntimeAPS(ctx context.Context, rawURL, token string, original
 	}
 	req.Header.Set(runtimeTokenHeader, token)
 	if transport == nil {
-		transport = &http.Transport{Proxy: nil, DialContext: runtimePrivateDial, ResponseHeaderTimeout: 2 * time.Minute}
+		transport = runtimeInternalHTTPTransport
 	}
 	client := &http.Client{Transport: transport, Timeout: 2 * time.Minute,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
-		return ErrRuntimeNotOwner
+		return classifyRemoteRuntimeRequestError(ctx, err)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return ErrRuntimeNotOwner
+		return classifyRemoteRuntimeResponseError(resp.StatusCode, body)
 	}
 	return nil
 }
@@ -282,6 +330,12 @@ func runtimePrivateDial(ctx context.Context, network, address string) (net.Conn,
 	}
 	addresses, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	if len(addresses) == 0 {
 		return nil, ErrRuntimeNotConfigured
 	}
 	for _, candidate := range addresses {
@@ -289,11 +343,19 @@ func runtimePrivateDial(ctx context.Context, network, address string) (net.Conn,
 			return nil, ErrRuntimeNotConfigured
 		}
 	}
+	var lastErr error
 	for _, candidate := range addresses {
-		conn, err := (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, network, net.JoinHostPort(candidate.IP.String(), port))
-		if err == nil {
+		conn, dialErr := (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, network, net.JoinHostPort(candidate.IP.String(), port))
+		if dialErr == nil {
 			return conn, nil
 		}
+		lastErr = dialErr
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if lastErr != nil {
+		return nil, lastErr
 	}
 	return nil, ErrRuntimeNotConfigured
 }

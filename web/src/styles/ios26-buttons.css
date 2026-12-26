@@ -143,7 +143,7 @@ html[data-theme="dark"] {
 }
 
 /* Weighted spring compression for larger clickable summary / KPI cards */
-:where(.family-summary-card, .tasks-kpi-card, .observability-view__kpi, .observability-shortcut, .shortcut-tile, .intent-service-tile, .platter-card, .telemetry-pill--link):active {
+:where(.family-summary-card, .tasks-kpi-card, .observability-view__kpi, .observability-shortcut, .intent-service-tile, .platter-card, .telemetry-pill--link):active {
   transform: translate3d(0, 0, 0) scale3d(0.974, 0.974, 1);
   transition:
     transform var(--ios26-press-dur) var(--ios26-press-ease),
@@ -168,8 +168,8 @@ html[data-theme="dark"] {
   :where(.el-segmented__item, .el-radio-button__inner, .el-tabs__item, .detail-workspace-nav__tab, .el-pagination button, .el-pager li),
   :where(.theme-control, .quiet-action, .admin-sidebar__qq, .admin-nav__item, .inbox-inline-link, .account-detail-portal-link),
   :where(.health-pill, .cap-filter-pill, .tasks-pill, .roi-pill, .batch-pill, .billing-period-btn, .wizard-step-pill, .intent-chip-btn, .inbox-recent-chip, .inbox-global-account-btn, .td-account-pill, .status-strip__pill--btn),
-  :where(.family-summary-card, .tasks-kpi-card, .observability-view__kpi, .observability-shortcut, .shortcut-tile, .intent-service-tile, .platter-card, .telemetry-pill--link),
-  :is(.el-button, .lg-segmented__btn, .topbar-cmdk-trigger, .el-segmented__item, .el-radio-button__inner, .el-tabs__item, .detail-workspace-nav__tab, .el-pagination button, .el-pager li, .theme-control, .quiet-action, .admin-sidebar__qq, .admin-nav__item, .inbox-inline-link, .account-detail-portal-link, .health-pill, .cap-filter-pill, .tasks-pill, .roi-pill, .batch-pill, .billing-period-btn, .wizard-step-pill, .intent-chip-btn, .inbox-recent-chip, .inbox-global-account-btn, .td-account-pill, .status-strip__pill--btn, .family-summary-card, .tasks-kpi-card, .observability-view__kpi, .observability-shortcut, .shortcut-tile, .intent-service-tile, .platter-card, .telemetry-pill--link):is(:hover, :active) {
+  :where(.family-summary-card, .tasks-kpi-card, .observability-view__kpi, .observability-shortcut, .intent-service-tile, .platter-card, .telemetry-pill--link),
+  :is(.el-button, .lg-segmented__btn, .topbar-cmdk-trigger, .el-segmented__item, .el-radio-button__inner, .el-tabs__item, .detail-workspace-nav__tab, .el-pagination button, .el-pager li, .theme-control, .quiet-action, .admin-sidebar__qq, .admin-nav__item, .inbox-inline-link, .account-detail-portal-link, .health-pill, .cap-filter-pill, .tasks-pill, .roi-pill, .batch-pill, .billing-period-btn, .wizard-step-pill, .intent-chip-btn, .inbox-recent-chip, .inbox-global-account-btn, .td-account-pill, .status-strip__pill--btn, .family-summary-card, .tasks-kpi-card, .observability-view__kpi, .observability-shortcut, .intent-service-tile, .platter-card, .telemetry-pill--link):is(:hover, :active) {
     transform: none !important;
     transition: opacity 120ms linear !important;
   }

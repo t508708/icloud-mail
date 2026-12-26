@@ -793,8 +793,12 @@ func (s *Store) ListPoolMembers(ctx context.Context, state, search string, limit
 	where := ` FROM pool_members m JOIN aliases al ON al.id=m.alias_id JOIN accounts a ON a.id=al.account_id
 	 LEFT JOIN mail_groups g ON g.id=al.group_id
 	 WHERE (m.state<>'available' OR (` + poolClaimableAliasSQL + `))
-	 AND (?='' OR m.state=?) AND LOWER(al.address) LIKE ? ESCAPE '!'`
-	args := []any{state, state, "%" + escapeLikePattern(strings.ToLower(sanitizePostgresText(search))) + "%"}
+		 AND (?='' OR m.state=?)`
+	args := []any{state, state}
+	if strings.TrimSpace(search) != "" {
+		where += ` AND LOWER(al.address) LIKE ? ESCAPE '!'`
+		args = append(args, "%"+escapeLikePattern(strings.ToLower(sanitizePostgresText(search)))+"%")
+	}
 	if err := s.queryRowContext(ctx, `SELECT COUNT(*)`+where, args...).Scan(&page.Total); err != nil {
 		return page, err
 	}
@@ -1217,8 +1221,8 @@ func (s *Store) expirePoolBatch(ctx context.Context, ids []string) (int, error) 
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
-	for _, id := range batch.ids {
-		s.invalidateAliasCache(id)
+	if len(batch.ids) > 0 {
+		s.invalidateAllMailboxCache()
 	}
 	return len(ids) - expired, nil
 }

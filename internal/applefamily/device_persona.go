@@ -362,11 +362,10 @@ func (s *Service) accountSidecar(ctx context.Context, account domain.Account, id
 	if err != nil {
 		return nil, err
 	}
-	proxy, err := s.accountProxy(account)
+	proxy, requireProxy, err := s.resolveAccountEgress(ctx, account)
 	if err != nil {
 		return nil, err
 	}
-	requireProxy := (account.Proxy != nil && account.Proxy.Enabled) || strings.TrimSpace(proxy.Endpoint) != ""
 	if requireProxy && strings.TrimSpace(proxy.Endpoint) == "" {
 		return nil, applenative.ErrSidecarProxyRequired
 	}

@@ -34,8 +34,13 @@ type mailboxCacheKey struct {
 	limit                               int
 }
 
+type mailboxCacheToken struct {
+	epoch      uint64
+	aliasEpoch uint64
+}
+
 type mailboxCacheEntry struct {
-	epoch uint64
+	mailboxCacheToken
 	value any
 }
 
@@ -47,6 +52,8 @@ type mailboxCacheShard struct {
 type mailboxHotCache struct {
 	shards      [64]mailboxCacheShard
 	shared      *sharedMailboxEpoch
+	aliasMu     sync.RWMutex
+	aliasEpoch  map[int64]uint64
 	releaseOnce sync.Once
 	releaseFn   func()
 }
@@ -338,34 +345,36 @@ func (c *mailboxHotCache) shard(key mailboxCacheKey) *mailboxCacheShard {
 
 // Check the generation again after reading the shard so a concurrent
 // invalidation cannot turn an old entry into a hit.
-func (s *Store) cachedMailbox(key mailboxCacheKey) (any, uint64) {
+func (s *Store) cachedMailbox(key mailboxCacheKey) (any, mailboxCacheToken) {
 	cache := &s.mailboxCache
 	if !cache.cacheable(key) {
-		return nil, 0
+		return nil, mailboxCacheToken{}
 	}
-	epoch := cache.shared.epoch.Load()
+	token := mailboxCacheToken{epoch: cache.shared.epoch.Load(), aliasEpoch: cache.aliasVersion(key.aliasID)}
 	shard := cache.shard(key)
 	shard.mu.RLock()
 	entry, ok := shard.entries[key]
 	shard.mu.RUnlock()
-	current := cache.shared.epoch.Load()
+	current := mailboxCacheToken{epoch: cache.shared.epoch.Load(), aliasEpoch: cache.aliasVersion(key.aliasID)}
 	if !cache.shared.isListening() {
-		return nil, 0
+		return nil, mailboxCacheToken{}
 	}
-	if !ok || entry.epoch != epoch || current != epoch {
+	if !ok || entry.mailboxCacheToken != token || current != token {
 		return nil, current
 	}
-	return entry.value, epoch
+	return entry.value, token
 }
 
-func (c *mailboxHotCache) put(key mailboxCacheKey, epoch uint64, value any) {
+func (c *mailboxHotCache) put(key mailboxCacheKey, token mailboxCacheToken, value any) {
 	if !c.cacheable(key) {
 		return
 	}
 	shard := c.shard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
-	if epoch != c.shared.epoch.Load() || !c.shared.isListening() {
+	c.aliasMu.RLock()
+	defer c.aliasMu.RUnlock()
+	if token.epoch != c.shared.epoch.Load() || token.aliasEpoch != c.aliasEpoch[key.aliasID] || !c.shared.isListening() {
 		return
 	}
 	if shard.entries == nil {
@@ -377,7 +386,7 @@ func (c *mailboxHotCache) put(key mailboxCacheKey, epoch uint64, value any) {
 			break
 		}
 	}
-	shard.entries[key] = mailboxCacheEntry{epoch: epoch, value: value}
+	shard.entries[key] = mailboxCacheEntry{mailboxCacheToken: token, value: value}
 }
 
 func (s *Store) invalidateAllMailboxCache() {
@@ -387,7 +396,55 @@ func (s *Store) invalidateAllMailboxCache() {
 // A sibling alias can alter a binding's account totals. Advance the shared
 // generation for both alias and account changes without locking the shards.
 func (s *Store) invalidateAccountCache(accountID int64) { s.invalidateAllMailboxCache() }
-func (s *Store) invalidateAliasCache(aliasID int64)     { s.invalidateAllMailboxCache() }
+func (s *Store) invalidateAliasCache(aliasID int64) {
+	if aliasID <= 0 {
+		s.invalidateAllMailboxCache()
+		return
+	}
+	c := &s.mailboxCache
+	c.aliasMu.Lock()
+	if c.aliasEpoch == nil {
+		c.aliasEpoch = make(map[int64]uint64)
+	}
+	overflowed := false
+	if _, exists := c.aliasEpoch[aliasID]; !exists && len(c.aliasEpoch) >= 8192 {
+		c.aliasEpoch = make(map[int64]uint64)
+		overflowed = true
+	}
+	c.aliasEpoch[aliasID]++
+	c.aliasMu.Unlock()
+	if overflowed {
+		s.invalidateAllMailboxCache()
+		return
+	}
+	// Keep the legacy observable generation moving when the cache has not been
+	// populated yet; populated alias entries use the per-alias generation above.
+	if c.empty() && c.shared != nil {
+		c.shared.epoch.Add(1)
+	}
+}
+
+func (c *mailboxHotCache) empty() bool {
+	for i := range c.shards {
+		c.shards[i].mu.RLock()
+		empty := len(c.shards[i].entries) == 0
+		c.shards[i].mu.RUnlock()
+		if !empty {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *mailboxHotCache) aliasVersion(aliasID int64) uint64 {
+	if aliasID <= 0 {
+		return 0
+	}
+	c.aliasMu.RLock()
+	version := c.aliasEpoch[aliasID]
+	c.aliasMu.RUnlock()
+	return version
+}
 
 type recentMailboxPage struct {
 	items []domain.ArchivedMailboxMessage

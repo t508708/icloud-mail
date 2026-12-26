@@ -655,6 +655,7 @@ func (s *Service) UpdateAntiBanPolicy(ctx context.Context, policy domain.AntiBan
 	s.syncBreakerRiskPolicy(normalized)
 
 	if normalized.PanicStop {
+		s.CancelAllAPSWorkers()
 		slog.ErrorContext(ctx, "antiban panic stop enabled",
 			slog.String("actor", actor),
 			slog.String("reason", normalized.PanicStopReason))

@@ -1,6 +1,7 @@
 import { tt } from "../i18n/index.js";
 import { CAPABILITY_META, capabilityStatusLabel, normalizeCapabilityKey } from "./capabilityNavigation.js";
 import { humanizeCockpitText, humanizeMachineCode } from "./cockpitAlertSemantics.js";
+import { toNonNegInt } from "./coerce.js";
 import {
   classifyCapabilityAccountIssue,
   cleanReasonText,
@@ -48,11 +49,6 @@ const INFRA_CHECK_META = Object.freeze({
   required_capabilities: { zh: "核心收件能力", en: "Required Mail Capabilities", to: { name: "accounts", query: { health: "auth_invalid" } } },
   standby: { zh: "冷备通道汇总", en: "Standby Channels", to: { name: "accounts" } },
 });
-
-function toNonNegInt(value) {
-  const num = Number(value);
-  return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : 0;
-}
 
 function parseStrictBool(value) {
   if (typeof value === "boolean") return value;

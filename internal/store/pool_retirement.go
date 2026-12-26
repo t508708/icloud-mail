@@ -492,7 +492,11 @@ func (s *Store) FinalizePoolAliasRetirement(ctx context.Context, operationID str
 		return err
 	}
 	if item.State == "retired" {
-		return tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		s.invalidateAllMailboxCache()
+		return nil
 	}
 	if item.State != "retiring" || item.AliasID != aliasID {
 		return ErrPoolRetirementConflict
@@ -544,7 +548,11 @@ func (s *Store) FinalizePoolAliasRetirement(ctx context.Context, operationID str
 		WHERE operation_id=? AND ordinal=?`, timestamp(now), operationID, ordinal); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateAllMailboxCache()
+	return nil
 }
 
 // RestorePoolAliasRetirement returns an explicitly failed Apple deletion to

@@ -85,6 +85,149 @@ func (m *Manager) resetManualSelfHeal(ctx context.Context, accountID int64) {
 	}
 }
 
+type preparedAccountSyncBase struct {
+	account  domain.Account
+	aliases  []domain.Alias
+	failures *failureRecorder
+}
+
+func (p *preparedAccountSyncBase) finish(ctx context.Context, syncErr error) {
+	if p == nil || p.failures == nil {
+		return
+	}
+	if syncErr != nil && !errors.Is(syncErr, ErrSyncPending) && !errors.Is(syncErr, ErrSyncDeferred) &&
+		!retryWindowInterrupted(ctx, syncErr) {
+		p.failures.record(syncErr)
+	}
+	p.failures.close()
+}
+
+func (m *Manager) prepareAccountSyncBase(
+	ctx context.Context,
+	accountID int64,
+	prefetched *fallbackToNativeGatewayError,
+	onStage func(string),
+) (*preparedAccountSyncBase, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var (
+		account domain.Account
+		enabled []domain.Alias
+		err     error
+	)
+	if prefetched != nil {
+		account = prefetched.account
+		enabled = prefetched.aliases
+	} else {
+		if onStage != nil {
+			onStage("load_account")
+		}
+		account, err = m.repo.GetAccount(ctx, accountID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !account.Enabled {
+		m.evictMailConnection(accountID)
+		return nil, store.ErrAccountDisabled
+	}
+	failures := newFailureRecorder(m, ctx, accountID, account.UpdatedAt)
+	failures.account = &account
+	if prefetched == nil {
+		if onStage != nil {
+			onStage("load_enabled_aliases")
+		}
+		enabled, err = m.repo.ListEnabledAliasesByAccount(ctx, accountID)
+		if err != nil {
+			if !errors.Is(err, ErrSyncPending) && !errors.Is(err, ErrSyncDeferred) && !retryWindowInterrupted(ctx, err) {
+				failures.record(err)
+			}
+			failures.close()
+			return nil, err
+		}
+	}
+	return &preparedAccountSyncBase{
+		account:  account,
+		aliases:  enabled,
+		failures: failures,
+	}, nil
+}
+
+func normalizeWebMailSyncResult(accountID int64, result *domain.MailboxSyncResult, now time.Time) {
+	result.State.AccountID = accountID
+	if result.State.UIDValidity == 0 {
+		result.State.UIDValidity = 1
+	}
+	if result.State.UpdatedAt.IsZero() {
+		result.State.UpdatedAt = now
+	}
+}
+
+func (m *Manager) publishWebMailAccountResult(
+	ctx context.Context,
+	account domain.Account,
+	aliases []domain.Alias,
+	result domain.MailboxSyncResult,
+	allowLegacyFallback bool,
+) error {
+	now := time.Now().UTC()
+	if allowLegacyFallback {
+		normalizeWebMailSyncResult(account.ID, &result, now)
+	}
+	var err error
+	if repo, ok := m.repo.(interface {
+		ApplyAccountWebMailboxSync(context.Context, domain.Account, []domain.Alias, domain.MailboxSyncResult, time.Time) error
+	}); ok {
+		err = repo.ApplyAccountWebMailboxSync(ctx, account, aliases, result, now)
+	} else if allowLegacyFallback {
+		result.Reset = true
+		err = m.repo.ApplyMailboxSync(ctx, account.ID, account.UpdatedAt, aliases, result, now)
+	} else {
+		return errors.New("managed account mail persistence unavailable")
+	}
+	if err != nil {
+		return err
+	}
+	if result.AfterPublish != nil {
+		return result.AfterPublish(ctx)
+	}
+	return nil
+}
+
+func (m *Manager) publishWebMailAliasResult(
+	ctx context.Context,
+	account domain.Account,
+	alias domain.Alias,
+	result domain.MailboxSyncResult,
+	allowLegacyFallback bool,
+) error {
+	now := time.Now().UTC()
+	if allowLegacyFallback {
+		normalizeWebMailSyncResult(account.ID, &result, now)
+	}
+	var err error
+	if observed, ok := m.repo.(interface {
+		ApplyObservedAliasMailboxSync(context.Context, domain.Account, domain.Alias, domain.MailboxSyncResult, time.Time, bool) error
+	}); ok {
+		err = observed.ApplyObservedAliasMailboxSync(ctx, account, alias, result, now, true)
+	} else if webRepo, ok := m.repo.(webMailRepository); ok {
+		err = webRepo.ApplyAliasWebMailboxSync(ctx, account.UpdatedAt, alias, result, now)
+	} else if allowLegacyFallback {
+		result.Reset = true
+		err = m.repo.ApplyMailboxSync(ctx, account.ID, account.UpdatedAt, []domain.Alias{alias}, result, now)
+	} else {
+		return errors.New("managed native mail persistence unavailable")
+	}
+	if err != nil {
+		return err
+	}
+	if result.AfterPublish != nil {
+		return result.AfterPublish(ctx)
+	}
+	return nil
+}
+
 func (m *Manager) syncNativeGatewayWithLifecycle(
 	ctx context.Context,
 	accountID int64,
@@ -117,47 +260,19 @@ func (m *Manager) syncNativeGatewayWithLifecycle(
 		}
 		m.logSyncFailure(ctx, accountID, trigger, flow, failedOperation, syncErr, sensitiveValues...)
 	}()
-	if err := ctx.Err(); err != nil {
+	base, err := m.prepareAccountSyncBase(ctx, accountID, prefetched, func(stage string) {
+		failedOperation = stage
+	})
+	if err != nil {
 		return err
 	}
-	var account domain.Account
-	var enabled []domain.Alias
-	var err error
-	if prefetched != nil {
-		account = prefetched.account
-		enabled = prefetched.aliases
-	} else {
-		account, err = m.repo.GetAccount(ctx, accountID)
-		if err != nil {
-			return err
-		}
-	}
-	sensitiveValues = append(sensitiveValues, account.Email, account.PasswordCiphertext)
-	if !account.Enabled {
-		m.evictMailConnection(accountID)
-		return store.ErrAccountDisabled
-	}
-	failures := newFailureRecorder(m, ctx, accountID, account.UpdatedAt)
-	failures.account = &account
-	defer failures.close()
-	defer func() {
-		if syncErr != nil && !errors.Is(syncErr, ErrSyncPending) && !errors.Is(syncErr, ErrSyncDeferred) &&
-			!retryWindowInterrupted(ctx, syncErr) {
-			failures.record(syncErr)
-		}
-	}()
-	if prefetched == nil {
-		failedOperation = "load_enabled_aliases"
-		enabled, err = m.repo.ListEnabledAliasesByAccount(ctx, accountID)
-		if err != nil {
-			return err
-		}
-	}
-	for _, alias := range enabled {
+	defer func() { base.finish(ctx, syncErr) }()
+	sensitiveValues = append(sensitiveValues, base.account.Email, base.account.PasswordCiphertext)
+	for _, alias := range base.aliases {
 		sensitiveValues = append(sensitiveValues, alias.Address)
 	}
 	failedOperation = "sync_native_webmail"
-	return m.syncNativeGatewayAccount(ctx, account, enabled)
+	return m.syncNativeGatewayAccount(ctx, base.account, base.aliases)
 }
 
 func (m *Manager) executeAccountSync(

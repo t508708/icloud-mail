@@ -8,21 +8,6 @@ import { poolInboxSectionEn, poolInboxSectionZh } from "./locales/sections/poolI
 export const LOCALE_STORAGE_KEY = "icloud_ui_locale";
 export const SUPPORTED_LOCALES = Object.freeze(["zh-CN", "en-US"]);
 
-function deepMerge(target, ...sources) {
-  const out = { ...target };
-  for (const src of sources) {
-    if (!src || typeof src !== "object") continue;
-    for (const [k, v] of Object.entries(src)) {
-      if (v && typeof v === "object" && !Array.isArray(v)) {
-        out[k] = deepMerge(out[k] && typeof out[k] === "object" ? out[k] : {}, v);
-      } else {
-        out[k] = v;
-      }
-    }
-  }
-  return Object.freeze(out);
-}
-
 export function normalizeLocale(raw) {
   const v = String(raw || "").trim().toLowerCase();
   if (!v) return "";
@@ -75,10 +60,37 @@ export function isEnglishLocale(raw = locale.value) {
   return normalizeLocale(raw) === "en-US";
 }
 
-const bundles = Object.freeze({
-  "zh-CN": deepMerge({}, zhCNBase, accountsSectionZh, poolInboxSectionZh, opsSecuritySectionZh),
-  "en-US": deepMerge({}, enUSBase, accountsSectionEn, poolInboxSectionEn, opsSecuritySectionEn),
+const localeSources = Object.freeze({
+  "zh-CN": Object.freeze([zhCNBase, accountsSectionZh, poolInboxSectionZh, opsSecuritySectionZh]),
+  "en-US": Object.freeze([enUSBase, accountsSectionEn, poolInboxSectionEn, opsSecuritySectionEn]),
 });
+
+const flatBundles = new Map();
+
+function flattenIntoMap(target, obj, prefix = "") {
+  if (!obj || typeof obj !== "object") return;
+  for (const [k, v] of Object.entries(obj)) {
+    const fullKey = prefix ? `${prefix}.${k}` : k;
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      flattenIntoMap(target, v, fullKey);
+    } else {
+      target.set(fullKey, v);
+    }
+  }
+}
+
+function getFlatBundle(lang) {
+  const key = Object.prototype.hasOwnProperty.call(localeSources, lang) ? lang : "zh-CN";
+  let cached = flatBundles.get(key);
+  if (!cached) {
+    cached = new Map();
+    for (const src of localeSources[key]) {
+      flattenIntoMap(cached, src);
+    }
+    flatBundles.set(key, cached);
+  }
+  return cached;
+}
 
 function interpolate(template, params) {
   const str = String(template ?? "");
@@ -88,28 +100,16 @@ function interpolate(template, params) {
   );
 }
 
-function lookupPath(dict, dottedKey) {
-  if (!dict || !dottedKey) return undefined;
-  const parts = String(dottedKey).split(".");
-  let cur = dict;
-  for (const part of parts) {
-    if (cur && typeof cur === "object" && Object.prototype.hasOwnProperty.call(cur, part)) {
-      cur = cur[part];
-    } else {
-      return undefined;
-    }
-  }
-  return cur;
-}
-
 export function t(key, params, fallback = "") {
-  const activeBundle = bundles[locale.value] || bundles["zh-CN"];
-  let val = lookupPath(activeBundle, key);
-  if (val === undefined) {
-    val = lookupPath(bundles["zh-CN"], key);
+  const k = String(key ?? "");
+  if (!k) return interpolate(fallback || k, params);
+  const activeLang = Object.prototype.hasOwnProperty.call(localeSources, locale.value) ? locale.value : "zh-CN";
+  let val = getFlatBundle(activeLang).get(k);
+  if (val === undefined && activeLang !== "zh-CN") {
+    val = getFlatBundle("zh-CN").get(k);
   }
   if (val === undefined) {
-    return interpolate(fallback || key, params);
+    return interpolate(fallback || k, params);
   }
   return interpolate(val, params);
 }

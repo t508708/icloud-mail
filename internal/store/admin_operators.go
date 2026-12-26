@@ -64,45 +64,31 @@ func operatorPermissions(raw string) ([]string, error) {
 	return list, err
 }
 func (s *Store) ListAdminOperators(ctx context.Context) ([]AdminOperator, error) {
-	admins, err := s.ListAdmins(ctx)
+	rows, err := s.queryContext(ctx, `
+		SELECT a.id, a.username, a.role_template, a.disabled, a.pool_client_id,
+		       COALESCE(a.email,''), a.created_at, a.last_login_at, a.password_updated_at,
+		       COALESCE(sessions.active_count,0)
+		FROM admins a
+		LEFT JOIN (
+			SELECT admin_id, password_version, COUNT(*) AS active_count
+			FROM admin_sessions WHERE expires_at>?
+			GROUP BY admin_id, password_version
+		) sessions ON sessions.admin_id=a.id AND sessions.password_version=a.password_version AND a.disabled=FALSE
+		ORDER BY a.username, a.id`, timestamp(s.now()))
 	if err != nil {
 		return nil, err
 	}
-	items := make([]AdminOperator, 0, len(admins))
-	for _, a := range admins {
-		o := AdminOperator{ID: a.ID, Username: a.Username, RoleTemplate: a.RoleTemplate, Disabled: a.Disabled, PoolClientID: a.PoolClientID, CreatedAt: a.CreatedAt, UpdatedAt: a.CreatedAt, GlobalPermissions: []string{}, ScopedGrants: []OperatorScope{}}
-		if o.GrantsConfigured, err = s.AccountGrantsConfigured(ctx, a.ID); err != nil {
-			return nil, err
-		}
-		rows, e := s.ListAccountGrants(ctx, a.ID)
-		if e != nil {
-			return nil, e
-		}
-		if !o.GrantsConfigured && len(rows) == 0 {
-			o.GlobalPermissions = append([]string{}, OperatorRoleTemplates["super_admin"]...)
-		}
-		for _, g := range rows {
-			list, e := operatorPermissions(g.PermissionsJSON)
-			if e != nil {
-				return nil, e
-			}
-			if g.AccountID == 0 {
-				o.GlobalPermissions = list
-			} else {
-				o.ScopedGrants = append(o.ScopedGrants, OperatorScope{g.AccountID, list})
-			}
-			if g.UpdatedAt.After(o.UpdatedAt) {
-				o.UpdatedAt = g.UpdatedAt
-			}
-		}
-		if err = s.queryRowContext(ctx, `SELECT COUNT(*) FROM admin_sessions WHERE admin_id=? AND password_version=? AND expires_at>? AND EXISTS(SELECT 1 FROM admins WHERE id=? AND disabled=FALSE)`, a.ID, a.PasswordVersion, timestamp(s.now()), a.ID).Scan(&o.ActiveSessionCount); err != nil {
-			return nil, err
-		}
-		o.ActiveSessions = o.ActiveSessionCount
+	items, err := collectBatchRows(rows, func(row rowScanner) (AdminOperator, error) {
+		o := AdminOperator{GlobalPermissions: []string{}, ScopedGrants: []OperatorScope{}}
+		var created int64
 		var loginAt, passwordAt sql.NullInt64
-		if err = s.queryRowContext(ctx, `SELECT last_login_at,password_updated_at FROM admins WHERE id=?`, a.ID).Scan(&loginAt, &passwordAt); err != nil {
-			return nil, err
+		if err := row.Scan(&o.ID, &o.Username, &o.RoleTemplate, &o.Disabled, &o.PoolClientID,
+			&o.Email, &created, &loginAt, &passwordAt, &o.ActiveSessionCount); err != nil {
+			return o, err
 		}
+		o.CreatedAt = timeFromTimestamp(created)
+		o.UpdatedAt = o.CreatedAt
+		o.ActiveSessions = o.ActiveSessionCount
 		if loginAt.Valid {
 			v := timeFromTimestamp(loginAt.Int64)
 			o.LastLoginAt = &v
@@ -112,11 +98,71 @@ func (s *Store) ListAdminOperators(ctx context.Context) ([]AdminOperator, error)
 			o.PasswordUpdatedAt = &v
 			o.PasswordChangedAt = &v
 		}
-		if err = s.queryRowContext(ctx, `SELECT COALESCE(email,'') FROM admins WHERE id=?`, a.ID).Scan(&o.Email); err != nil {
+		o.EmailConfigured = strings.TrimSpace(o.Email) != ""
+		return o, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if items == nil {
+		items = []AdminOperator{}
+	}
+	if len(items) == 0 {
+		return items, nil
+	}
+	byID := make(map[int64]*AdminOperator, len(items))
+	for i := range items {
+		byID[items[i].ID] = &items[i]
+	}
+	rows, err = s.queryContext(ctx, `SELECT `+accountGrantColumns+` FROM account_grants ORDER BY admin_id, account_id`)
+	if err != nil {
+		return nil, err
+	}
+	grants, err := collectBatchRows(rows, func(row rowScanner) (AccountGrant, error) { return scanAccountGrant(row) })
+	if err != nil {
+		return nil, err
+	}
+	hasGrants := make(map[int64]bool, len(items))
+	for _, g := range grants {
+		o := byID[g.AdminID]
+		if o == nil {
+			continue
+		}
+		list, err := operatorPermissions(g.PermissionsJSON)
+		if err != nil {
 			return nil, err
 		}
-		o.EmailConfigured = strings.TrimSpace(o.Email) != ""
-		items = append(items, o)
+		hasGrants[g.AdminID] = true
+		if g.AccountID == 0 {
+			o.GlobalPermissions = list
+		} else {
+			o.ScopedGrants = append(o.ScopedGrants, OperatorScope{g.AccountID, list})
+		}
+		if g.UpdatedAt.After(o.UpdatedAt) {
+			o.UpdatedAt = g.UpdatedAt
+		}
+	}
+	rows, err = s.queryContext(ctx, `SELECT id, account_grants_configured FROM admins`)
+	if err != nil {
+		return nil, err
+	}
+	_, err = collectBatchRows(rows, func(row rowScanner) (int64, error) {
+		var id int64
+		var configured bool
+		err := row.Scan(&id, &configured)
+		if o := byID[id]; o != nil && err == nil {
+			o.GrantsConfigured = configured
+		}
+		return id, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	for i := range items {
+		o := &items[i]
+		if !o.GrantsConfigured && !hasGrants[o.ID] {
+			o.GlobalPermissions = append([]string{}, OperatorRoleTemplates["super_admin"]...)
+		}
 	}
 	return items, nil
 }

@@ -225,14 +225,30 @@ func unwrapPooledTransport(rt http.RoundTripper) (pooledRoundTripper, bool) {
 }
 
 type egressObservedTransport struct {
-	base   http.RoundTripper
-	pooled bool
+	base      http.RoundTripper
+	pooled    bool
+	http1Only bool
+	http1Pool func() http.RoundTripper
 }
 
 func (t egressObservedTransport) UnwrapTransport() http.RoundTripper { return t.base }
 
 func (t egressObservedTransport) WithBaseTransport(base http.RoundTripper) http.RoundTripper {
-	return egressObservedTransport{base: base, pooled: false}
+	return egressObservedTransport{base: base, pooled: false, http1Only: t.http1Only}
+}
+
+func (t egressObservedTransport) IsPooled() bool { return t.pooled }
+
+func (t egressObservedTransport) IsHTTP1Only() bool { return t.http1Only }
+
+func (t egressObservedTransport) NewHTTP1Transport() http.RoundTripper {
+	if t.http1Only {
+		return t
+	}
+	if t.http1Pool != nil {
+		return t.http1Pool()
+	}
+	return nil
 }
 
 type readCloserWrapper struct {
@@ -412,27 +428,16 @@ func (s *Service) newObservedStoreClient(ctx context.Context, account domain.Acc
 		return nil, deviceErr
 	}
 	persona := applenative.ResolveDevicePersona(identity, s.accountDeviceHeaders(ctx, account.ID, identity, nil))
-	transport, err := s.familyTransport(account)
+	proxy, requireProxy, err := s.resolveAccountEgress(ctx, account)
 	if err != nil {
 		return nil, err
 	}
-	configured := applenative.NewStoreHTTPTransport(transport)
-	var base http.RoundTripper = configured
+	transport, err := s.familyTransportHTTP1(account)
+	if err != nil {
+		return nil, err
+	}
+	base := s.familyHTTPTransport(transport)
 	name := "go_http1"
-	proxy, err := s.accountProxy(account)
-	if err != nil {
-		return nil, err
-	}
-	if configured != nil && configured.DialTLSContext == nil {
-		dialFn := configured.DialContext
-		if dialFn == nil && proxy.Endpoint != "" {
-			if err := proxy.Validate(); err != nil {
-				return nil, ErrAccountUnavailable
-			}
-			dialFn = proxy.DialContext
-		}
-		base = netproxy.WrapAppleTransportHTTP1Only(configured, dialFn)
-	}
 	// Default Store HTTP traffic to Go Safari uTLS HTTP/1.1; keep sidecar as explicit opt-in fallback.
 	canSign := s.cfg.DeviceSidecarToken != "" && s.sidecar != nil
 	useSidecar := s.cfg.StoreHTTPTransport == "sidecar"
@@ -481,23 +486,23 @@ func (s *Service) newObservedStoreClient(ctx context.Context, account domain.Acc
 			UpstreamProxyURL: upstreamProxyURL,
 			UserAgent:        persona.HardwareProfile.AKDUserAgent,
 			OSVersion:        persona.HardwareProfile.OSVersion,
-			RequireProxy:     (account.Proxy != nil && account.Proxy.Enabled) || proxyURL != "",
+			RequireProxy:     requireProxy || proxyURL != "",
 			IdentityVersion:  identity.IdentityVersion,
 			MACAddress:       mac,
 		})
 	}
 	timeout, attempts := storeClientLimits(ctx, account.ID, s.cfg.NativeTimeout)
 	if useSidecar {
-		base = signer.StoreHTTPTransportWithOptions(applenative.StoreHTTPTransportOptions{
+		base = observeEgressTransport(signer.StoreHTTPTransportWithOptions(applenative.StoreHTTPTransportOptions{
 			ProxyURL:         proxyURL,
 			UpstreamProxyURL: upstreamProxyURL,
 			AccountKey:       strconv.FormatInt(account.ID, 10),
 			DirectEgress:     proxyURL == "" && upstreamProxyURL == "",
 			Timeout:          timeout,
-		})
+		}))
 		name = "sidecar_openssl"
 	}
-	client := applenative.NewStoreClient(observeEgressTransport(base), timeout)
+	client := applenative.NewStoreClient(base, timeout)
 	client.Persona = persona
 	client.MaxRetryAttempts = attempts
 	client.TransportName = name

@@ -236,7 +236,7 @@ func (c *Cipher) DecryptAccountPassword(accountID int64, ct string) (string, err
 		if err != nil {
 			return "", err
 		}
-		return c.decrypt("ap2", aad, ct)
+		return c.decryptCached("ap2", aad, ct)
 	case "v1":
 		return c.Decrypt(ct)
 	default:
@@ -267,7 +267,7 @@ func (c *Cipher) DecryptAppPassword(accountID int64, ct string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	return c.decrypt("app2", aad, ct)
+	return c.decryptCached("app2", aad, ct)
 }
 
 // EncryptReceiverPassword binds a mail_receivers password ciphertext to receiverID.
@@ -301,7 +301,7 @@ func (c *Cipher) DecryptReceiverPassword(receiverID int64, ct string) (string, e
 		if err != nil {
 			return "", err
 		}
-		return c.decrypt("mrp2", aad, ct)
+		return c.decryptCached("mrp2", aad, ct)
 	case "v1":
 		return c.Decrypt(ct)
 	default:
@@ -339,7 +339,7 @@ func (c *Cipher) DecryptAccountProxyValue(accountID int64, field, ct string) (st
 		if err != nil {
 			return "", err
 		}
-		return c.decrypt("apc2", aad, ct)
+		return c.decryptCached("apc2", aad, ct)
 	case "v1":
 		return c.Decrypt(ct)
 	default:
@@ -377,7 +377,7 @@ func (c *Cipher) DecryptSystemProxyValue(field, ct string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return c.decrypt("spc2", aad, ct)
+		return c.decryptCached("spc2", aad, ct)
 	case "v1":
 		return c.Decrypt(ct)
 	default:
@@ -554,7 +554,7 @@ func (c *Cipher) encryptBytes(version, aad string, plaintext []byte) (string, er
 }
 
 func (c *Cipher) Decrypt(value string) (string, error) {
-	return c.decrypt("v1", credentialAAD, value)
+	return c.decryptCached("v1", credentialAAD, value)
 }
 
 func (c *Cipher) DecryptAppleSession(value string) (string, error) {

@@ -2,7 +2,6 @@ package httpserver
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -58,7 +57,7 @@ func (s *Server) adminAPICreateAppleAlias(c *gin.Context) {
 	if input.Channel == "" {
 		input.Channel = "auto"
 	}
-	if input.Channel != "auto" && input.Channel != "apple_account" && input.Channel != "icloud_web" {
+	if !validAliasCreationChannel(input.Channel) {
 		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "请选择有效的创建通道")
 		return
 	}
@@ -160,18 +159,12 @@ func (s *Server) adminAPICreateAppleAlias(c *gin.Context) {
 }
 
 func classifyManualAliasError(err error) adminAPIAppleError {
-	switch {
-	case errors.Is(err, domain.ErrIMAPAuthenticationPaused):
-		return adminAPIAppleError{Status: http.StatusConflict, Code: "IMAP_AUTHENTICATION_PAUSED", Message: domain.ErrIMAPAuthenticationPaused.Error()}
-	case errors.Is(err, store.ErrAliasLimit):
-		return adminAPIAppleError{Status: http.StatusConflict, Code: "ALIAS_LIMIT_REACHED", Message: "该主号已达到本地邮箱容量上限"}
-	case errors.Is(err, hmesync.ErrAccountDisabled):
-		return adminAPIAppleError{Status: http.StatusConflict, Code: hmesync.CodeAccountDisabled, Message: "主号已停用"}
-	case errors.Is(err, hmesync.ErrAliasConfirmationPending):
-		return adminAPIAppleError{Status: http.StatusConflict, Code: hmesync.CodeAliasConfirmationPending, Message: "Apple 创建结果待目录确认，本轮已停止；请先刷新列表，后续创建会优先确认已有结果"}
-	case errors.Is(err, hmesync.ErrForwardingTargetMissing):
-		return adminAPIAppleError{Status: http.StatusConflict, Code: hmesync.CodeForwardingTargetMissing, Message: "请先在 Apple 配置隐藏邮箱的默认转发目标"}
-	default:
-		return classifyAccountAuthError(err)
+	if rule, target, ok := matchAppleSentinelRule(err, manualAliasSentinelRules); ok {
+		code := rule.code
+		if code == "" && target != nil {
+			code = target.Error()
+		}
+		return adminAPIAppleError{Status: rule.status, Code: code, Message: rule.message}
 	}
+	return classifyAccountAuthError(err)
 }

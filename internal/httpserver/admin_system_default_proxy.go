@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -82,7 +83,7 @@ func (s *Server) buildSystemDefaultProxyDTO(ctx context.Context) systemDefaultPr
 		EnvConfigured:    strings.TrimSpace(state.EnvConfig.Endpoint) != "",
 		EnvSummary:       netproxy.DefaultEgressSummary(state.EnvConfig),
 		SidecarSynced:    true,
-		AnisetteEnvOnly:  true,
+		AnisetteEnvOnly:  strings.TrimSpace(os.Getenv("ICLOUD_API_ANISETTE_SERVERS")) != "",
 	}
 	if s == nil {
 		return dto

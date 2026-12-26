@@ -275,7 +275,6 @@ const { openCommunityDialog } = useCommunityDialog();
 const community = getCommunityConfig();
 const communityIntegrityBroken = ref(false);
 let stopCommunityGuard = null;
-let stopDesktopSidebarGuard = null;
 const drawerOpen = ref(false);
 const commandPaletteOpen = ref(false);
 const topbarEl = ref(null);
@@ -552,35 +551,23 @@ onMounted(() => {
     topbarResizeObserver = new ResizeObserver(() => syncTopbarStickyOffset());
     topbarResizeObserver.observe(topbarEl.value);
   }
-  let primaryGuardBroken = false;
-  let desktopGuardBroken = false;
-  const syncCommunityIntegrity = () => {
-    communityIntegrityBroken.value = primaryGuardBroken || desktopGuardBroken;
-  };
   stopCommunityGuard = installCommunityDomGuard({
-    selectors: ['[data-community-anchor="topbar"]', '[data-community-anchor="sidebar"]'],
-    onViolation: () => {
-      primaryGuardBroken = true;
-      syncCommunityIntegrity();
-    },
-    onRestore: () => {
-      primaryGuardBroken = false;
-      syncCommunityIntegrity();
-    },
-  });
-  stopDesktopSidebarGuard = installCommunityDomGuard({
-    selectors: ['aside.admin-sidebar [data-community-anchor="sidebar"]'],
-    expectedHrefs: [community.qq.url, community.telegram.url],
-    initialDelayMs: 1200,
+    observeRoots: [() => topbarEl.value, "aside.admin-sidebar"],
+    rules: [
+      { selectors: ['[data-community-anchor="topbar"]', '[data-community-anchor="sidebar"]'] },
+      {
+        selectors: ['aside.admin-sidebar [data-community-anchor="sidebar"]'],
+        expectedHrefs: [community.qq.url, community.telegram.url],
+        shouldEnforce: () => typeof window !== "undefined" && window.innerWidth >= 1025,
+      },
+    ],
+    initialDelayMs: 1000,
     intervalMs: 15_000,
-    shouldEnforce: () => typeof window !== "undefined" && window.innerWidth >= 1025,
     onViolation: () => {
-      desktopGuardBroken = true;
-      syncCommunityIntegrity();
+      communityIntegrityBroken.value = true;
     },
     onRestore: () => {
-      desktopGuardBroken = false;
-      syncCommunityIntegrity();
+      communityIntegrityBroken.value = false;
     },
   });
 });
@@ -588,8 +575,6 @@ onMounted(() => {
 onBeforeUnmount(() => {
   stopCommunityGuard?.();
   stopCommunityGuard = null;
-  stopDesktopSidebarGuard?.();
-  stopDesktopSidebarGuard = null;
   unsubStreamSignal();
   unsubApprovalChanged();
   unsubSwrRevalidate();

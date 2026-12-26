@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"math/rand/v2"
@@ -271,6 +270,10 @@ func (s *Service) listenAPS(w *apsWorker, dial applenative.APSDial, credentials 
 	var lastErr error
 	var routeKey string
 	for {
+		if s.IsPanicStopActive(w.ctx) {
+			lastErr, stopReason = ErrAntiBanPanicStop, "panic_stop"
+			break
+		}
 		if consecutiveFailures > 0 {
 			if err := s.accountRiskPause(w.ctx, w.account.ID); err != nil {
 				lastErr = err
@@ -373,6 +376,10 @@ func (s *Service) listenAPS(w *apsWorker, dial applenative.APSDial, credentials 
 		case <-timer.C:
 		}
 		if w.ctx.Err() != nil {
+			break
+		}
+		if s.IsPanicStopActive(w.ctx) {
+			lastErr, stopReason = ErrAntiBanPanicStop, "panic_stop"
 			break
 		}
 		backoff = nextBackoff
@@ -560,6 +567,14 @@ func (s *Service) stopAPS(id int64, clearEvents bool) {
 	s.waitAPSWorkerStopped(s.detachAPSWorker(id, clearEvents))
 }
 
+// CancelAllAPSWorkers 幂等取消所有在途 APS 推送连接与重连循环（用于急停与停机）。
+func (s *Service) CancelAllAPSWorkers() {
+	if s == nil {
+		return
+	}
+	s.cancelAllAPSWorkers()
+}
+
 func (s *Service) cancelAllAPSWorkers() {
 	s.apsMu.Lock()
 	s.apsLifecycleGeneration++
@@ -608,49 +623,6 @@ func (s *Service) closeAPS() {
 		<-worker.done
 		s.expireWorkerApprovals(worker, "worker_stopped")
 	}
-}
-
-func (s *Service) hasActiveLocalAuth(accountID int64) bool {
-	if len(s.activeLocalSignInWindowIDs(accountID)) > 0 {
-		return true
-	}
-	now := s.now()
-	s.challengeMu.Lock()
-	if ch := s.challenges[accountID]; ch != nil && !ch.retired && now.Before(ch.expiresAt) {
-		s.challengeMu.Unlock()
-		return true
-	}
-	if ch := s.storeChallenges[accountID]; ch != nil && now.Before(ch.expires) {
-		s.challengeMu.Unlock()
-		return true
-	}
-	for _, ch := range s.addChallenges {
-		if ch != nil && !ch.retired && ch.target.ID == accountID && now.Before(ch.expiresAt) {
-			s.challengeMu.Unlock()
-			return true
-		}
-	}
-	s.challengeMu.Unlock()
-	if repo, ok := s.repo.(challengeRepository); ok {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		rows, err := repo.ListAuthChallenges(ctx, "pending", accountID, "", 10)
-		if err == nil {
-			for _, row := range rows {
-				if !now.Before(row.ExpiresAt) || row.Channel != "device" && row.Channel != applenative.MethodTrustedDevice {
-					continue
-				}
-				switch row.Purpose {
-				case "native_login", "device_onboard", "store_login", "family_member_add", "account_web", "icloud_web":
-					var summary challengeSummary
-					if json.Unmarshal([]byte(row.SummaryJSON), &summary) == nil && summary.SystemInitiated {
-						return true
-					}
-				}
-			}
-		}
-	}
-	return false
 }
 
 // Serialize publication per worker. A burst retains at most one event queue.

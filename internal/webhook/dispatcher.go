@@ -330,6 +330,14 @@ func popFair(queue *[]store.PoolWebhookPayloadSource, hosts, clients map[string]
 	return item
 }
 
+func releaseActiveCounter(counts map[string]int, key string) {
+	if counts[key] <= 1 {
+		delete(counts, key)
+		return
+	}
+	counts[key]--
+}
+
 func (d *Dispatcher) run(ctx context.Context) {
 	defer d.wg.Done()
 	ticker := time.NewTicker(d.pollInterval)
@@ -374,8 +382,8 @@ func (d *Dispatcher) run(ctx context.Context) {
 			return
 		case del := <-finished:
 			active--
-			hosts[webhookHost(del.WebhookURL)]--
-			clients[del.ClientID]--
+			releaseActiveCounter(hosts, webhookHost(del.WebhookURL))
+			releaseActiveCounter(clients, del.ClientID)
 		case <-d.wakeCh:
 		case <-ticker.C:
 		}
@@ -461,8 +469,8 @@ func (d *Dispatcher) ProcessOnce(ctx context.Context) {
 		select {
 		case del := <-finished:
 			active--
-			hosts[webhookHost(del.WebhookURL)]--
-			clients[del.ClientID]--
+			releaseActiveCounter(hosts, webhookHost(del.WebhookURL))
+			releaseActiveCounter(clients, del.ClientID)
 		case <-ctx.Done():
 		}
 	}

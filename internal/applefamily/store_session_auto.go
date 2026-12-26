@@ -89,10 +89,6 @@ type storeMaintenanceError struct {
 func (e *storeMaintenanceError) Error() string { return e.Code }
 func (e *storeMaintenanceError) Unwrap() error { return e.cause }
 
-func savedStoreFailure(job store.AccountJob) *storeMaintenanceError {
-	return savedStoreFailureAt(job, time.Time{})
-}
-
 func savedStoreFailureAt(job store.AccountJob, now time.Time) *storeMaintenanceError {
 	var failure store.StoreMaintenanceFailure
 	if json.Unmarshal([]byte(job.ResultJSON), &failure) != nil || failure.Code == "" {
@@ -144,10 +140,6 @@ func storeTransportBackoff(failures int) time.Duration {
 		return delays[0]
 	}
 	return delays[min(failures-1, len(delays)-1)]
-}
-
-func storeTransportConvergeOffset(accountID int64) time.Duration {
-	return 15*time.Second + time.Duration((uint64(max(accountID, 0))*37)%106)*time.Second
 }
 
 func storeMaintenanceTransient(err error) bool {

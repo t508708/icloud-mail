@@ -1,11 +1,7 @@
 import { tt } from "../i18n/index.js";
 import { humanizeCockpitText } from "./cockpitAlertSemantics.js";
+import { toNonNegInt } from "./coerce.js";
 import { formatElapsedDuration } from "./serviceDrilldown.js";
-
-function toNonNegInt(value) {
-  const num = Number(value);
-  return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : 0;
-}
 
 export function buildWebKeepaliveAccountRoute(accountId) {
   return {

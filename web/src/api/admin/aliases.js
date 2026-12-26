@@ -514,15 +514,6 @@ export async function setAliasEnabled(id, enabled, csrfToken) {
   return normalizeAlias(data?.alias || data || {});
 }
 
-export async function updateAliasGroup(id, groupId, csrfToken) {
-  const data = await apiRequest(`/aliases/${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: { group_id: groupId == null ? null : Number(groupId) },
-    csrfToken,
-  });
-  return normalizeAlias(data?.alias || data || {});
-}
-
 export function deleteAlias(id, csrfToken) {
   return apiRequest(`/aliases/${encodeURIComponent(id)}`, {
     method: "DELETE",

@@ -11,7 +11,6 @@ var additionalHTTPOperations = map[string]string{
 	"POST /accounts/:id/family/create":                     "创建家庭组",
 	"POST /accounts/:id/family/share-storage":              "共享家庭存储",
 	"POST /accounts/:id/family/join-storage":               "加入家庭共享存储",
-	"POST /accounts/:id/family/leave-storage":              "退出家庭共享存储",
 	"POST /accounts/:id/family/leave":                      "退出家庭组",
 	"POST /accounts/:id/family/enable-storage-sharing":     "启用家庭存储共享",
 	"POST /accounts/:id/family/join-organizer":             "加入组织者家庭",
@@ -19,7 +18,6 @@ var additionalHTTPOperations = map[string]string{
 	"POST /accounts/:id/web-session/keepalive":             "续期网页自动保活",
 	"GET /accounts/:id/family/candidates":                  "读取家庭成员候选",
 	"POST /accounts/:id/family/members/add":                "添加家庭成员",
-	"POST /accounts/:id/family/members":                    "添加家庭成员",
 	"POST /accounts/:id/family/members/add/code":           "发送家庭成员验证码",
 	"POST /accounts/:id/family/members/add/verify":         "验证家庭成员加入",
 	"POST /accounts/:id/family/members/remove":             "移除家庭成员",
@@ -90,7 +88,6 @@ var additionalHTTPOperations = map[string]string{
 	"POST /operators":                                      "创建操作员",
 	"PATCH /operators/:id":                                 "更新操作员",
 	"DELETE /operators/:id":                                "删除操作员",
-	"GET /audit-logs":                                      "读取管理操作记录",
 	"GET /auth/sessions":                                   "读取当前操作员在线会话",
 	"DELETE /auth/sessions/:id":                            "吊销操作员会话",
 	"GET /inbox/messages/:id/journey":                      "读取邮件投递历程",
@@ -111,7 +108,7 @@ func additionalHTTPOperation(path, method string) string {
 		"pool": "邮箱池", "inbox": "收件箱", "messages": "邮件",
 		"family": "家庭", "device": "托管设备", "devices": "托管设备", "challenges": "待办验证",
 		"tasks": "计划任务", "batch-jobs": "批量任务", "system": "系统运行状态",
-		"pacing": "主号节律", "operators": "操作员", "audit-logs": "管理操作记录",
+		"pacing": "主号节律", "operators": "操作员",
 		"logs": "运行日志", "auth": "后台登录",
 	}
 	// Account-scoped routes expose their business area in the third segment.

@@ -36,6 +36,16 @@ func aliasActivityTime(alias domain.Alias) *time.Time {
 	return nil
 }
 
+func aliasDTOAccountReceiveMode(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return domain.ReceiveModeNative
+	}
+	if mode := domain.NormalizeReceiveMode(raw); mode != "" {
+		return mode
+	}
+	return domain.ReceiveModeNative
+}
+
 func (s *Server) adminAPIAliasFromDomain(alias domain.Alias, contexts ...*gin.Context) (adminAPIAliasDTO, error) {
 	for _, c := range contexts {
 		if adminAPIAliasSummaryRequested(c) {
@@ -45,10 +55,7 @@ func (s *Server) adminAPIAliasFromDomain(alias domain.Alias, contexts ...*gin.Co
 	for _, c := range contexts {
 		s.rememberPublicationAlias(c, alias)
 	}
-	receiveMode := domain.NormalizeReceiveMode(alias.AccountReceiveMode)
-	if receiveMode == "" {
-		receiveMode = domain.ReceiveModeIMAP
-	}
+	receiveMode := aliasDTOAccountReceiveMode(alias.AccountReceiveMode)
 	dto := adminAPIAliasDTO{
 		ID:                alias.ID,
 		AccountID:         alias.AccountID,
@@ -280,7 +287,6 @@ func adminAPIAutoCreationFromSchedule(schedule domain.AliasCreationSchedule, app
 		LastAliasAddress: schedule.LastAliasAddress,
 		LastError:        schedule.LastError,
 		PendingKeyCount:  count,
-		PendingKeyTotal:  count,
 	}
 }
 
@@ -384,13 +390,13 @@ func adminAPICredentialPublicationRequired(c *gin.Context) bool {
 		switch route {
 		case "/accounts/:id", "/aliases", "/aliases/:id":
 			return !adminAPIAliasSummaryRequested(c)
-		case "/accounts/:id/aliases/auto-create/keys", "/pool/projects/:clientID/mailboxes":
+		case "/pool/projects/:clientID/mailboxes":
 			return true
 		}
 	case http.MethodPost:
 		switch route {
 		case "/accounts/:id/sync", "/accounts/:id/aliases", "/accounts/:id/aliases/create-now",
-			"/accounts/:id/aliases/random", "/accounts/:id/aliases/batch", "/accounts/:id/aliases/generate",
+			"/accounts/:id/aliases/random", "/accounts/:id/aliases/batch",
 			"/accounts/:id/aliases/sync", "/aliases/export-credentials", "/aliases/:id/reveal",
 			"/aliases/:id/rotate-key", "/aliases/:id/rotate-credentials", "/aliases/:id/messages/sync", "/pool/clients", "/pool/clients/:clientID/key":
 			return true

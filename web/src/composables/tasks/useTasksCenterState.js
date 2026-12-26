@@ -1,15 +1,5 @@
-import { tt } from "../../i18n/index.js";
 import { ElMessage } from "element-plus";
-import {
-  computed,
-  getCurrentInstance,
-  onActivated,
-  onBeforeUnmount,
-  onDeactivated,
-  ref,
-  shallowRef,
-  watch,
-} from "vue";
+import { computed, ref, shallowRef, watch } from "vue";
 
 import {
   controlBatchJob as defaultControlBatchJob,
@@ -20,14 +10,17 @@ import {
   getSystemMetrics as defaultGetSystemMetrics,
   listBatchJobs as defaultListBatchJobs,
 } from "../../api/admin.js";
+import { tt } from "../../i18n/index.js";
 import { useAuth } from "../../stores/auth.js";
 import {
   setBatchCenterCounts as defaultSetBatchCenterCounts,
   triggerBatchFlight as defaultTriggerBatchFlight,
 } from "../../stores/batchCenter.js";
-import { createActionLock, createLatestRequestGate } from "../../utils/asyncState.js";
+import { createActionLock } from "../../utils/asyncState.js";
+import { toNonNegInt } from "../../utils/coerce.js";
 import { TASKS_SORT_KEYS, resolveSortQuery } from "../../utils/listSort.js";
-import { createLiveRefresh } from "../../utils/liveRefresh.js";
+import { useAsyncAction } from "../useAsyncAction.js";
+import { useManagedPolling } from "../useManagedPolling.js";
 
 export const TASKS_PAGE_SIZE_OPTIONS = [20, 50, 100, 200];
 export const TASK_ITEMS_PAGE_SIZE_OPTIONS = [20, 50, 100, 200];
@@ -36,11 +29,6 @@ function clampBatchLimit(raw, fallback = 50) {
   const num = Math.trunc(Number(raw));
   if (!Number.isFinite(num) || num < 1) return fallback;
   return Math.min(200, num);
-}
-
-function toNonNegInt(val) {
-  const n = Number(val);
-  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
 }
 
 export function summarizeBackgroundRuntime(metrics) {
@@ -80,7 +68,6 @@ export function summarizeBackgroundRuntime(metrics) {
       metrics.webhook_queue?.pending ??
       metrics.webhook_deliveries?.pending,
   );
-  const unattributedPending = toNonNegInt(metrics.unattributed_pending);
   const rawAcquires = metrics.mail_sync?.total_acquires;
   const imapTotalAcquires =
     rawAcquires != null && Number.isFinite(Number(rawAcquires))
@@ -89,12 +76,6 @@ export function summarizeBackgroundRuntime(metrics) {
   const daemonPending = toNonNegInt(metrics.jobs?.pending);
   const hasSplitSchedule =
     metrics.jobs?.queued_due != null || metrics.jobs?.scheduled_periodic != null;
-  const daemonDuePending = hasSplitSchedule
-    ? toNonNegInt(metrics.jobs?.queued_due)
-    : daemonPending;
-  const daemonScheduledPeriodic = hasSplitSchedule
-    ? toNonNegInt(metrics.jobs?.scheduled_periodic)
-    : 0;
 
   return {
     hasMetrics: true,
@@ -108,13 +89,13 @@ export function summarizeBackgroundRuntime(metrics) {
     autoCreateRunning:
       toNonNegInt(plusJobs.running) + toNonNegInt(bizJobs.running) + toNonNegInt(plusCap.refreshing),
     autoCreatePending: toNonNegInt(plusJobs.pending) + toNonNegInt(bizJobs.pending),
-    webhookAndMailPending: webhookPending + unattributedPending,
+    webhookAndMailPending: webhookPending + toNonNegInt(metrics.unattributed_pending),
     apsConnected: toNonNegInt(metrics.aps?.connected ?? metrics.aps?.connections?.connected),
     openCircuits: toNonNegInt(metrics.egress_open_circuits),
     daemonRunning: toNonNegInt(metrics.jobs?.running),
     daemonPending,
-    daemonDuePending,
-    daemonScheduledPeriodic,
+    daemonDuePending: hasSplitSchedule ? toNonNegInt(metrics.jobs?.queued_due) : daemonPending,
+    daemonScheduledPeriodic: hasSplitSchedule ? toNonNegInt(metrics.jobs?.scheduled_periodic) : 0,
     daemonFailed: toNonNegInt(metrics.jobs?.failed),
   };
 }
@@ -135,13 +116,8 @@ export function useTasksCenterState(options = {}) {
     ...(options.api || {}),
   };
 
-  const notifySuccess =
-    options.notifySuccess || ((msg) => ElMessage.success(msg));
-  const syncBatchCounts =
-    options.setBatchCenterCounts || defaultSetBatchCenterCounts;
-
-  let isAlive = true;
-  let writeOpGeneration = 0;
+  const notifySuccess = options.notifySuccess || ((msg) => ElMessage.success(msg));
+  const syncBatchCounts = options.setBatchCenterCounts || defaultSetBatchCenterCounts;
 
   const loading = ref(false);
   const error = ref(null);
@@ -172,17 +148,29 @@ export function useTasksCenterState(options = {}) {
   const keyRotation = ref(null);
   const metrics = shallowRef(null);
 
-  const loadGate = createLatestRequestGate();
-  const itemsGate = createLatestRequestGate();
-  const pinGate = createLatestRequestGate();
+  const polling = useManagedPolling(() => loadAll({ silent: true }), {
+    intervalMs: options.refreshIntervalMs ?? 6_000,
+  });
+  const loadGate = polling.createGate();
+  const itemsGate = polling.createGate();
+  const pinGate = polling.createGate();
   const actionLock = createActionLock();
 
-  const jobsOffset = computed(
-    () => Math.max(0, (jobsPage.value - 1) * jobsPageSize.value),
-  );
-  const itemsOffset = computed(
-    () => Math.max(0, (itemsPage.value - 1) * itemsPageSize.value),
-  );
+  const controlAction = useAsyncAction({
+    errorRef: error,
+    lock: actionLock,
+    isAlive: polling.isAlive,
+  });
+  const createAction = useAsyncAction({
+    loadingRef: submittingJob,
+    errorRef: error,
+    lock: actionLock,
+    lockKey: "create",
+    isAlive: polling.isAlive,
+  });
+
+  const jobsOffset = computed(() => Math.max(0, (jobsPage.value - 1) * jobsPageSize.value));
+  const itemsOffset = computed(() => Math.max(0, (itemsPage.value - 1) * itemsPageSize.value));
 
   const routeJobIdOverride = ref(0);
   function readRawRouteJobId() {
@@ -191,35 +179,23 @@ export function useTasksCenterState(options = {}) {
   }
   function syncRouteJobId() {
     const latest = readRawRouteJobId();
-    if (routeJobIdOverride.value !== latest) {
-      routeJobIdOverride.value = latest;
-    }
+    if (routeJobIdOverride.value !== latest) routeJobIdOverride.value = latest;
     return latest;
   }
 
-  const highlightedJobId = computed(() => {
-    const fromGetter = readRawRouteJobId();
-    const fromSync = routeJobIdOverride.value;
-    return fromGetter || fromSync || 0;
-  });
-
-  const targetPinnedJobId = computed(
-    () => highlightedJobId.value || Number(expandedJobId.value) || 0,
-  );
-
+  const highlightedJobId = computed(() => readRawRouteJobId() || routeJobIdOverride.value || 0);
+  const targetPinnedJobId = computed(() => highlightedJobId.value || Number(expandedJobId.value) || 0);
   const isJobInCurrentPage = (jobId) => {
     const target = Number(jobId);
-    if (!target) return false;
-    return jobs.value.some((item) => Number(item?.id) === target);
+    return Boolean(target && jobs.value.some((item) => Number(item?.id) === target));
   };
 
   const visibleJobs = computed(() => {
     const pin = pinnedJob.value;
-    const targetId = targetPinnedJobId.value;
     if (
       pin &&
       Number(pin.id) > 0 &&
-      Number(pin.id) === targetId &&
+      Number(pin.id) === targetPinnedJobId.value &&
       !isJobInCurrentPage(pin.id)
     ) {
       return [{ ...pin, _pinnedCrossPage: true }, ...jobs.value];
@@ -247,41 +223,35 @@ export function useTasksCenterState(options = {}) {
     );
   }
 
+  function canAnyPerm(perm) {
+    return Boolean(auth.canAnyAccount ? auth.canAnyAccount(perm) : auth.can?.(perm));
+  }
+
   function canControlJob(job) {
     if (typeof job?.can_control === "boolean") return job.can_control;
     const kind = String(job?.kind || "").trim();
-    if (kind === "alias_create" || kind === "alias_delete") {
-      return Boolean(auth.canAnyAccount ? auth.canAnyAccount("write_hme_family") : auth.can?.("write_hme_family"));
-    }
+    if (kind === "alias_create" || kind === "alias_delete") return canAnyPerm("write_hme_family");
     if (kind === "account_sync" || kind === "mail_sync" || kind === "account_doctor") {
-      return Boolean(auth.canAnyAccount ? auth.canAnyAccount("manage_account") : auth.can?.("manage_account"));
+      return canAnyPerm("manage_account");
     }
-    if (kind === "pool_enroll") {
-      return Boolean(auth.canAnyAccount ? auth.canAnyAccount("manage_pool") : auth.can?.("manage_pool"));
-    }
-    if (kind === "key_reencrypt") {
-      return canGlobalPerm("manage_keys");
-    }
+    if (kind === "pool_enroll") return canAnyPerm("manage_pool");
+    if (kind === "key_reencrypt") return canGlobalPerm("manage_keys");
     return false;
   }
 
   async function fetchPinnedJobOnly(jobId) {
     const normalizedId = Number(jobId);
-    if (!isAlive || !normalizedId || isJobInCurrentPage(normalizedId)) return;
+    if (!polling.isAlive() || !normalizedId || isJobInCurrentPage(normalizedId)) return;
     const reqKey = `pin:${normalizedId}`;
     const ticket = pinGate.begin(reqKey);
     try {
       const res = await api.getBatchJob(normalizedId, { limit: 1, offset: 0 });
-      if (!isAlive || !pinGate.isCurrent(ticket, reqKey)) return;
-      if (res?.job && Number(res.job.id) === normalizedId) {
-        pinnedJob.value = res.job;
-      }
+      if (!polling.isAlive() || !pinGate.isCurrent(ticket, reqKey)) return;
+      if (res?.job && Number(res.job.id) === normalizedId) pinnedJob.value = res.job;
     } catch (err) {
-      if (!isAlive || !pinGate.isCurrent(ticket, reqKey)) return;
+      if (!polling.isAlive() || !pinGate.isCurrent(ticket, reqKey)) return;
       if (err?.status === 404) {
-        if (Number(pinnedJob.value?.id) === normalizedId) {
-          pinnedJob.value = null;
-        }
+        if (Number(pinnedJob.value?.id) === normalizedId) pinnedJob.value = null;
       } else {
         error.value = err;
       }
@@ -290,7 +260,7 @@ export function useTasksCenterState(options = {}) {
 
   async function loadJobItems(jobId) {
     const normalizedId = Number(jobId);
-    if (!isAlive || !normalizedId) return;
+    if (!polling.isAlive() || !normalizedId) return;
     const limit = clampBatchLimit(itemsPageSize.value, 50);
     const offset = itemsOffset.value;
     const key = `${normalizedId}:${deadLetterOnly.value ? "dead" : "all"}:${limit}:${offset}`;
@@ -303,7 +273,7 @@ export function useTasksCenterState(options = {}) {
         offset,
       });
       if (
-        !isAlive ||
+        !polling.isAlive() ||
         !itemsGate.isCurrent(ticket, key) ||
         Number(expandedJobId.value) !== normalizedId
       ) {
@@ -328,29 +298,31 @@ export function useTasksCenterState(options = {}) {
       jobItems.value = nextItems;
       itemsTotal.value = nextTotal;
     } catch (err) {
-      if (!isAlive || !itemsGate.isCurrent(ticket, key)) return;
+      if (!polling.isAlive() || !itemsGate.isCurrent(ticket, key)) return;
       if (err?.status === 404 && Number(pinnedJob.value?.id) === normalizedId) {
         pinnedJob.value = null;
       }
       error.value = err;
     } finally {
-      if (isAlive && itemsGate.isCurrent(ticket, key)) {
+      if (polling.isAlive() && itemsGate.isCurrent(ticket, key)) {
         itemsLoading.value = false;
       }
     }
+  }
+
+  function clearExpandedItems() {
+    expandedJobId.value = null;
+    jobItems.value = [];
+    itemsTotal.value = 0;
+    itemsPage.value = 1;
   }
 
   function toggleJobItems(jobId) {
     const normalizedId = Number(jobId);
     if (Number(expandedJobId.value) === normalizedId) {
       itemsGate.invalidate();
-      expandedJobId.value = null;
-      jobItems.value = [];
-      itemsTotal.value = 0;
-      itemsPage.value = 1;
-      if (highlightedJobId.value !== normalizedId) {
-        pinnedJob.value = null;
-      }
+      clearExpandedItems();
+      if (highlightedJobId.value !== normalizedId) pinnedJob.value = null;
       return;
     }
     expandedJobId.value = normalizedId;
@@ -416,84 +388,69 @@ export function useTasksCenterState(options = {}) {
     const prevFocus = highlightedJobId.value;
     routeJobIdOverride.value = 0;
     if (prevFocus && Number(expandedJobId.value) === prevFocus && !isJobInCurrentPage(prevFocus)) {
-      expandedJobId.value = null;
-      jobItems.value = [];
-      itemsTotal.value = 0;
-      itemsPage.value = 1;
+      clearExpandedItems();
     }
-    if (prevFocus && Number(expandedJobId.value) !== prevFocus) {
-      pinnedJob.value = null;
-    }
+    if (prevFocus && Number(expandedJobId.value) !== prevFocus) pinnedJob.value = null;
     onClearRouteJobId();
   }
 
-  async function runJobAction(jobId, action) {
-    if (!isAlive || !actionLock.acquire()) return false;
-    const opGen = ++writeOpGeneration;
-    actingJobId.value = jobId;
-    error.value = null;
-    try {
-      await api.controlBatchJob(jobId, action, auth.state?.csrfToken || "");
-      if (!isAlive || opGen !== writeOpGeneration) return false;
-      notifySuccess(tt("任务控制指令已生效", "Job action applied"));
-      await loadAll();
-      return true;
-    } catch (err) {
-      if (!isAlive || opGen !== writeOpGeneration) return false;
-      error.value = err;
-      return false;
-    } finally {
-      actionLock.release();
-      if (isAlive && opGen === writeOpGeneration) {
-        actingJobId.value = null;
-      }
-    }
+  function runJobAction(jobId, action) {
+    return controlAction.run(
+      async ({ isCurrent }) => {
+        await api.controlBatchJob(jobId, action, auth.state?.csrfToken || "");
+        if (!isCurrent()) return false;
+        notifySuccess(tt("任务控制指令已生效", "Job action applied"));
+        await loadAll();
+        return true;
+      },
+      {
+        useLock: true,
+        clearError: true,
+        fallbackValue: false,
+        beforeRun: () => {
+          actingJobId.value = jobId;
+        },
+        onFinally: ({ isCurrent }) => {
+          if (isCurrent()) actingJobId.value = null;
+        },
+      },
+    );
   }
 
-  async function submitCreateJob(payload) {
-    if (!isAlive || !actionLock.acquire("create")) return null;
-    const opGen = ++writeOpGeneration;
-    submittingJob.value = true;
-    error.value = null;
-    try {
-      const res = await api.createBatchJob(payload, auth.state?.csrfToken || "");
-      if (!isAlive || opGen !== writeOpGeneration) return null;
-      notifySuccess(
-        res?.reused
-          ? tt("幂等命中已有批量任务", "Reused existing batch job")
-          : tt("已投递分片批量任务", "Batch job queued"),
-      );
-      const count = Array.isArray(payload?.alias_ids)
-        ? payload.alias_ids.length
-        : Array.isArray(payload?.account_ids)
-          ? payload.account_ids.length
-          : 1;
-      (options.triggerBatchFlight || defaultTriggerBatchFlight)({
-        kind: payload?.kind || "batch",
-        count: Math.max(1, count),
-      });
-      jobsPage.value = 1;
-      if (res?.job?.id) {
-        expandedJobId.value = res.job.id;
-        pinnedJob.value = res.job;
-        itemsPage.value = 1;
-      }
-      await loadAll();
-      return res;
-    } catch (err) {
-      if (!isAlive || opGen !== writeOpGeneration) return null;
-      error.value = err;
-      return null;
-    } finally {
-      actionLock.release("create");
-      if (isAlive && opGen === writeOpGeneration) {
-        submittingJob.value = false;
-      }
-    }
+  function submitCreateJob(payload) {
+    return createAction.run(
+      async ({ isCurrent }) => {
+        const res = await api.createBatchJob(payload, auth.state?.csrfToken || "");
+        if (!isCurrent()) return null;
+        notifySuccess(
+          res?.reused
+            ? tt("幂等命中已有批量任务", "Reused existing batch job")
+            : tt("已投递分片批量任务", "Batch job queued"),
+        );
+        const count = Array.isArray(payload?.alias_ids)
+          ? payload.alias_ids.length
+          : Array.isArray(payload?.account_ids)
+            ? payload.account_ids.length
+            : 1;
+        (options.triggerBatchFlight || defaultTriggerBatchFlight)({
+          kind: payload?.kind || "batch",
+          count: Math.max(1, count),
+        });
+        jobsPage.value = 1;
+        if (res?.job?.id) {
+          expandedJobId.value = res.job.id;
+          pinnedJob.value = res.job;
+          itemsPage.value = 1;
+        }
+        await loadAll();
+        return res;
+      },
+      { useLock: true, clearError: true, fallbackValue: null },
+    );
   }
 
   async function loadAll({ silent = false } = {}) {
-    if (!isAlive) return;
+    if (!polling.isAlive()) return;
     syncRouteJobId();
     const limit = clampBatchLimit(jobsPageSize.value, 50);
     const offset = jobsOffset.value;
@@ -508,9 +465,7 @@ export function useTasksCenterState(options = {}) {
       error.value = null;
     }
 
-    const canDeletion = Boolean(
-      auth.canAnyAccount ? auth.canAnyAccount("write_hme_family") : auth.can?.("write_hme_family"),
-    );
+    const canDeletion = canAnyPerm("write_hme_family");
     const canRotation = canGlobalPerm("manage_keys");
     const canMetrics = canGlobalPerm("view");
 
@@ -526,7 +481,7 @@ export function useTasksCenterState(options = {}) {
         canRotation ? api.getKeyRotationStatus() : Promise.resolve(null),
         canMetrics ? api.getSystemMetrics() : Promise.resolve(null),
       ]);
-      if (!isAlive || !loadGate.isCurrent(ticket, reqKey)) return true;
+      if (!polling.isAlive() || !loadGate.isCurrent(ticket, reqKey)) return true;
 
       let hadFailure = false;
       if (batchRes.status === "fulfilled") {
@@ -546,12 +501,8 @@ export function useTasksCenterState(options = {}) {
           deadLetterCount: deadLetterCount.value,
         });
       } else {
-        if (isRetryableError(batchRes)) {
-          hadFailure = true;
-        }
-        if (!silent && batchRes.reason?.status !== 403) {
-          error.value = batchRes.reason;
-        }
+        if (isRetryableError(batchRes)) hadFailure = true;
+        if (!silent && batchRes.reason?.status !== 403) error.value = batchRes.reason;
       }
 
       if (delRes.status === "fulfilled" && delRes.value?.jobId) {
@@ -582,18 +533,14 @@ export function useTasksCenterState(options = {}) {
       }
       return !hadFailure;
     } finally {
-      if (isAlive && loadGate.isCurrent(ticket, reqKey)) {
+      if (polling.isAlive() && loadGate.isCurrent(ticket, reqKey)) {
         loading.value = false;
       }
     }
   }
 
-  const liveRefresh = createLiveRefresh(() => loadAll({ silent: true }), {
-    intervalMs: options.refreshIntervalMs ?? 6_000,
-  });
-
   const stopFocusWatch = watch(highlightedJobId, (jobId, prevId) => {
-    if (!isAlive) return;
+    if (!polling.isAlive()) return;
     if (jobId > 0) {
       expandedJobId.value = jobId;
       itemsPage.value = 1;
@@ -603,43 +550,11 @@ export function useTasksCenterState(options = {}) {
     }
   });
 
-  let resumePollingOnActivate = false;
-
-  function deactivatePolling() {
-    resumePollingOnActivate = resumePollingOnActivate || liveRefresh.isRunning();
-    liveRefresh.stop();
-  }
-
-  function activatePolling({ immediate = false } = {}) {
-    if (!isAlive) return;
-    if (resumePollingOnActivate) {
-      resumePollingOnActivate = false;
-      void liveRefresh.start({ immediate });
-    }
-  }
-
-  function dispose() {
-    if (!isAlive) return;
-    isAlive = false;
-    resumePollingOnActivate = false;
-    writeOpGeneration += 1;
+  polling.onCleanup(() => {
+    controlAction.reset();
+    createAction.reset();
     stopFocusWatch();
-    liveRefresh.stop();
-    loadGate.deactivate();
-    itemsGate.deactivate();
-    pinGate.deactivate();
-  }
-
-  if (getCurrentInstance()) {
-    onDeactivated(() => {
-      resumePollingOnActivate = resumePollingOnActivate || liveRefresh.isRunning();
-      liveRefresh.stop();
-    });
-    onActivated(() => {
-      activatePolling({ immediate: false });
-    });
-    onBeforeUnmount(dispose);
-  }
+  });
 
   return {
     loading,
@@ -674,7 +589,7 @@ export function useTasksCenterState(options = {}) {
     keyRotation,
     metrics,
     highlightedJobId,
-    liveRefresh,
+    liveRefresh: polling.liveRefresh,
     canControlJob,
     loadAll,
     loadJobItems,
@@ -689,8 +604,8 @@ export function useTasksCenterState(options = {}) {
     clearJobFocus,
     runJobAction,
     submitCreateJob,
-    deactivatePolling,
-    activatePolling,
-    dispose,
+    deactivatePolling: polling.pause,
+    activatePolling: polling.resume,
+    dispose: polling.dispose,
   };
 }

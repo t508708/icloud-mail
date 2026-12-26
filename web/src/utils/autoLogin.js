@@ -7,6 +7,10 @@ export function normalizeAutoLoginRegion(value) {
   return "global";
 }
 
+function resolveCodeSource(raw) {
+  return raw === "external_url" ? "external_url" : "trusted_device_local";
+}
+
 export function normalizeAutoLoginConfig(raw) {
   if (
     !raw ||
@@ -27,7 +31,7 @@ export function normalizeAutoLoginConfig(raw) {
   return {
     enabled: raw.enabled,
     region: normalizeAutoLoginRegion(raw.region),
-    codeSource: raw.code_source === "trusted_device_local" ? "trusted_device_local" : "external_url",
+    codeSource: resolveCodeSource(raw.code_source),
     passwordConfigured: raw.password_configured,
     codeURLConfigured: raw.code_url_configured,
     fallbackCodeURLConfigured: Boolean(raw.fallback_code_url_configured),
@@ -61,7 +65,7 @@ export function autoLoginValidation(form, saved = {}) {
   if (!String(form.autoLoginPassword || "").length && !saved.passwordConfigured) {
     errors.autoLoginPassword = tt("请填写 Apple ID 密码", "Enter Apple ID password");
   }
-  const codeSource = form.autoLoginCodeSource === "trusted_device_local" ? "trusted_device_local" : "external_url";
+  const codeSource = resolveCodeSource(form.autoLoginCodeSource ?? form.code_source);
   if (codeSource === "trusted_device_local") {
     const fallbackURL = String(form.autoLoginFallbackCodeURL || "").trim();
     if (fallbackURL && !isValidHTTPURL(fallbackURL)) {
@@ -86,10 +90,7 @@ export function autoLoginValidation(form, saved = {}) {
 
 export function autoLoginPayload(form) {
   const enabled = form.mailboxType !== "custom" && Boolean(form.autoLoginEnabled);
-  const codeSource =
-    form.autoLoginCodeSource === "trusted_device_local"
-      ? "trusted_device_local"
-      : "external_url";
+  const codeSource = resolveCodeSource(form.autoLoginCodeSource ?? form.code_source);
   const payload = {
     enabled,
     region: normalizeAutoLoginRegion(form.autoLoginRegion),
@@ -125,44 +126,26 @@ export function clearAutoLoginSecrets(form) {
   }
 }
 
+const AUTO_LOGIN_STATUS_PAIRS = Object.freeze({
+  idle: ["待重新登录", "Idle (ready to renew)"],
+  disabled: ["已关闭", "Disabled"],
+  ready: ["待重新登录", "Ready to renew"],
+  pending: ["排队登录中", "Queued"],
+  running: ["自动登录中", "Signing in"],
+  authenticating: ["提交登录中", "Submitting sign-in"],
+  logging_in: ["提交登录中", "Submitting sign-in"],
+  waiting_code: ["等待验证码", "Waiting for code"],
+  cooldown: ["等待重试", "Waiting to retry"],
+  retry_wait: ["等待重试", "Waiting to retry"],
+  authenticated: ["登录成功", "Signed in"],
+  needs_action: ["需检查配置", "Check settings"],
+  succeeded: ["登录成功", "Signed in"],
+  success: ["登录成功", "Signed in"],
+  failed: ["登录失败", "Sign-in failed"],
+  needs_attention: ["需检查配置", "Check settings"],
+});
+
 export function autoLoginStatusLabel(status) {
-  const mapZh = {
-    idle: "待重新登录",
-    disabled: "已关闭",
-    ready: "待重新登录",
-    pending: "排队登录中",
-    running: "自动登录中",
-    authenticating: "提交登录中",
-    logging_in: "提交登录中",
-    waiting_code: "等待验证码",
-    cooldown: "等待重试",
-    retry_wait: "等待重试",
-    authenticated: "登录成功",
-    needs_action: "需检查配置",
-    succeeded: "登录成功",
-    success: "登录成功",
-    failed: "登录失败",
-    needs_attention: "需检查配置",
-  };
-  const mapEn = {
-    idle: "Idle (ready to renew)",
-    disabled: "Disabled",
-    ready: "Ready to renew",
-    pending: "Queued",
-    running: "Signing in",
-    authenticating: "Submitting sign-in",
-    logging_in: "Submitting sign-in",
-    waiting_code: "Waiting for code",
-    cooldown: "Waiting to retry",
-    retry_wait: "Waiting to retry",
-    authenticated: "Signed in",
-    needs_action: "Check settings",
-    succeeded: "Signed in",
-    success: "Signed in",
-    failed: "Sign-in failed",
-    needs_attention: "Check settings",
-  };
-  const zh = mapZh[status] || "请查看连接状态";
-  const en = mapEn[status] || "Check connection status";
-  return tt(zh, en);
+  const pair = AUTO_LOGIN_STATUS_PAIRS[status];
+  return pair ? tt(pair[0], pair[1]) : tt("请查看连接状态", "Check connection status");
 }

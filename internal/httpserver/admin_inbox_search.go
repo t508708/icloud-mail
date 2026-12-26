@@ -151,11 +151,10 @@ func (s *Server) adminAPIInboxMessages(c *gin.Context) {
 	scannedFiles, scannedBytes := 0, int64(0)
 	scannedCapped := false
 	for {
-		for _, row := range rows {
-			if err := c.Request.Context().Err(); err != nil {
-				return
-			}
-			if fallback {
+		batchRows := rows
+		if fallback {
+			allowed := 0
+			for _, row := range rows {
 				if scannedFiles >= adminInboxMaxScan || scannedBytes > adminInboxMaxScanBytes-row.ContentBytes {
 					scannedCapped = true
 					break
@@ -164,37 +163,58 @@ func (s *Server) adminAPIInboxMessages(c *gin.Context) {
 				if row.ContentBytes > 0 {
 					scannedBytes += row.ContentBytes
 				}
+				allowed++
 			}
-			preview, err := s.previewFromArchivedMessageContext(c.Request.Context(), row.AliasAddress, row.ArchivedMailboxMessage, nil, false)
+			batchRows = rows[:allowed]
+		}
+		const previewChunk = 32
+		for start := 0; start < len(batchRows); start += previewChunk {
+			if err := c.Request.Context().Err(); err != nil {
+				return
+			}
+			end := min(start+previewChunk, len(batchRows))
+			chunk := batchRows[start:end]
+			tasks := make([]archivedPreviewTask, len(chunk))
+			for i, row := range chunk {
+				tasks[i] = archivedPreviewTask{
+					rootAddress:       row.AliasAddress,
+					msg:               row.ArchivedMailboxMessage,
+					allowRemoteImages: false,
+				}
+			}
+			previews, err := s.buildArchivedPreviewsBatch(c.Request.Context(), tasks)
 			if err != nil {
+				if c.Request.Context().Err() != nil {
+					return
+				}
 				s.writeAdminAPIInternalError(c, err)
 				return
 			}
-			if fallback && filter.hasAttachment != nil && *filter.hasAttachment != (len(preview.Attachments) > 0) {
-				continue
-			}
-			aliasText := strings.ToLower(row.AliasAddress + "\n" + row.AliasLabel)
-			metadata := inboxMessageDTO{Subject: row.Subject, From: row.From, To: row.To, CC: row.CC, OTP: row.OTP}
-			matches := true
-			for _, token := range filter.tokens {
-				if !fallback {
-					break
+			for i, row := range chunk {
+				preview := previews[i]
+				if fallback && filter.hasAttachment != nil && *filter.hasAttachment != (len(preview.Attachments) > 0) {
+					continue
 				}
-				if !strings.Contains(aliasText, token) && !webmailMessageMatchesKeywords(metadata, []string{token}) && !webmailMessageMatchesKeywords(preview, []string{token}) {
-					matches = false
-					break
+				aliasText := strings.ToLower(row.AliasAddress + "\n" + row.AliasLabel)
+				metadata := inboxMessageDTO{Subject: row.Subject, From: row.From, To: row.To, CC: row.CC, OTP: row.OTP}
+				matches := true
+				for _, token := range filter.tokens {
+					if !fallback {
+						break
+					}
+					if !strings.Contains(aliasText, token) && !webmailMessageMatchesKeywords(metadata, []string{token}) && !webmailMessageMatchesKeywords(preview, []string{token}) {
+						matches = false
+						break
+					}
 				}
+				if !matches {
+					continue
+				}
+				matched++
+				items = append(items, adminInboxSearchItem{inboxMessageDTO: preview, MessageID: row.ID, RFCMessageID: preview.MessageID,
+					UID: preview.MailboxUID, ExtractedCode: preview.OTP, HTMLBody: preview.SafeHTML, HasAttachments: len(preview.Attachments) > 0, SizeBytes: preview.ContentBytes,
+					AliasID: row.AliasID, AliasAddress: row.AliasAddress, AliasLabel: row.AliasLabel, AccountID: row.AccountID, AccountEmail: row.AccountEmail})
 			}
-			if !matches {
-				continue
-			}
-			matched++
-			items = append(items, adminInboxSearchItem{inboxMessageDTO: preview, MessageID: row.ID, RFCMessageID: preview.MessageID,
-				UID: preview.MailboxUID, ExtractedCode: preview.OTP, HTMLBody: preview.SafeHTML, HasAttachments: len(preview.Attachments) > 0, SizeBytes: preview.ContentBytes,
-				AliasID: row.AliasID, AliasAddress: row.AliasAddress, AliasLabel: row.AliasLabel, AccountID: row.AccountID, AccountEmail: row.AccountEmail})
-		}
-		if scannedCapped {
-			break
 		}
 		if fallback {
 			sortAdminInboxSearchItems(items, filter)
@@ -204,7 +224,7 @@ func (s *Server) adminAPIInboxMessages(c *gin.Context) {
 			}
 			items = items[:min(keep, len(items))]
 		}
-		if !fallback || len(rows) < query.Limit {
+		if scannedCapped || !fallback || len(rows) < query.Limit {
 			break
 		}
 		last := rows[len(rows)-1]

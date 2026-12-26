@@ -120,6 +120,40 @@ func (snapshot *adminGrantSnapshot) allows(accountID int64, permission string) b
 	return snapshot.permissions[0][permission]
 }
 
+// cacheKey returns a deterministic RBAC visibility signature so short-TTL read
+// caches never mix data across administrators with different account grants.
+func (snapshot *adminGrantSnapshot) cacheKey() string {
+	if snapshot == nil || snapshot.adminID <= 0 {
+		return "none"
+	}
+	if !snapshot.configured {
+		return "unrestricted"
+	}
+	accountIDs := make([]int64, 0, len(snapshot.permissions))
+	for id := range snapshot.permissions {
+		accountIDs = append(accountIDs, id)
+	}
+	sort.Slice(accountIDs, func(i, j int) bool { return accountIDs[i] < accountIDs[j] })
+	var b strings.Builder
+	b.WriteString("rbac:")
+	b.WriteString(strconv.FormatInt(snapshot.adminID, 10))
+	for _, id := range accountIDs {
+		b.WriteByte('|')
+		b.WriteString(strconv.FormatInt(id, 10))
+		b.WriteByte('=')
+		perms := snapshot.permissions[id]
+		names := make([]string, 0, len(perms))
+		for p, allowed := range perms {
+			if allowed {
+				names = append(names, p)
+			}
+		}
+		sort.Strings(names)
+		b.WriteString(strings.Join(names, ","))
+	}
+	return b.String()
+}
+
 func decodeAdminGrantPermissions(raw string) (map[string]bool, error) {
 	var permissions map[string]bool
 	if err := json.Unmarshal([]byte(raw), &permissions); err != nil || permissions == nil {

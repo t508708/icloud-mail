@@ -126,20 +126,27 @@ func (s *Server) adminAPISetAliasAutoCreation(c *gin.Context) {
 			if domain.NormalizeMailboxType(account.MailboxType) == domain.MailboxTypeCustom {
 				return errAutoCreationCustomMailbox
 			}
-			hme := s.hmeSyncSnapshot()
-			if hme == nil {
-				return errAutoCreationUnavailable
+			nativeAuthenticated := false
+			if native, nErr := s.store.GetNativeSession(c.Request.Context(), accountID); nErr == nil && native.Status == "authenticated" {
+				nativeAuthenticated = true
+				appleStatus = hmesync.StatusAuthenticated
 			}
-			info, err := hme.GetSession(c.Request.Context(), accountID)
-			if err != nil {
-				return err
-			}
-			appleStatus = s.effectiveAutoCreateAppleStatus(c.Request.Context(), accountID, info.Status)
-			if appleStatus != hmesync.StatusAuthenticated {
-				if info.Status == hmesync.StatusExpired {
-					return hmesync.ErrSessionExpired
+			if !nativeAuthenticated {
+				hme := s.hmeSyncSnapshot()
+				if hme == nil {
+					return errAutoCreationUnavailable
 				}
-				return hmesync.ErrLoginRequired
+				info, err := hme.GetSession(c.Request.Context(), accountID)
+				if err != nil {
+					return err
+				}
+				appleStatus = s.effectiveAutoCreateAppleStatus(c.Request.Context(), accountID, info.Status)
+				if appleStatus != hmesync.StatusAuthenticated {
+					if info.Status == hmesync.StatusExpired {
+						return hmesync.ErrSessionExpired
+					}
+					return hmesync.ErrLoginRequired
+				}
 			}
 		}
 		var setErr error
@@ -188,81 +195,6 @@ func (s *Server) adminAPISetAliasAutoCreation(c *gin.Context) {
 	session := mustSession(c)
 	s.audit(c, &session.AdminID, session.Username, "alias_auto_create_set", "account", strconv.FormatInt(accountID, 10), "success", strconv.FormatBool(*input.Enabled))
 	writeAdminAPIData(c, http.StatusOK, dto)
-}
-
-// adminAPIGetAliasAutoCreationKeys preserves the v1 administrator workflow:
-// reading the queue is non-destructive, and the raw key remains available
-// until the caller explicitly acknowledges it with the DELETE endpoint.
-func (s *Server) adminAPIGetAliasAutoCreationKeys(c *gin.Context) {
-	accountID, ok := adminAPIParseID(c)
-	if !ok || !s.adminAPIAppleAccountExists(c, accountID) {
-		return
-	}
-	pending, err := s.store.ListPendingAliasAPIKeysByAccount(c.Request.Context(), accountID)
-	if err != nil {
-		s.writeAdminAPIInternalError(c, err)
-		return
-	}
-	created := make([]adminAPIAppleCreatedAliasDTO, 0, len(pending))
-	for _, item := range pending {
-		// The queue envelope contains a raw key even when its nested DTO is a summary.
-		s.rememberPublicationAlias(c, item.Alias)
-		rawKey, decryptErr := s.cipher.DecryptPendingAliasAPIKeyV2(item.Alias.ID, item.APIKeyCiphertext)
-		if decryptErr != nil {
-			s.writeAdminAPIInternalError(c, decryptErr)
-			return
-		}
-		aliasDTO, aliasErr := s.adminAPIAliasFromDomain(item.Alias, c)
-		if aliasErr != nil {
-			s.writeAdminAPIInternalError(c, aliasErr)
-			return
-		}
-		created = append(created, adminAPIAppleCreatedAliasDTO{
-			Alias:             aliasDTO,
-			APIKey:            rawKey,
-			MailAPIDirectLink: aliasDTO.DirectLinkPath,
-		})
-	}
-	c.Header("Cache-Control", "no-store")
-	c.Header("Pragma", "no-cache")
-	session := mustSession(c)
-	s.audit(c, &session.AdminID, session.Username, "alias_auto_create_keys_read", "account", strconv.FormatInt(accountID, 10), "success", strconv.Itoa(len(created)))
-	writeAdminAPIData(c, http.StatusOK, gin.H{"created": created})
-}
-
-func (s *Server) adminAPIAcknowledgeAliasAutoCreationKeys(c *gin.Context) {
-	accountID, ok := adminAPIParseID(c)
-	if !ok || !s.adminAPIAppleAccountExists(c, accountID) {
-		return
-	}
-	var input adminAPIAutoCreationKeysRequest
-	if !decodeAdminAPIJSON(c, &input) {
-		return
-	}
-	if len(input.AliasIDs) == 0 || len(input.AliasIDs) > domain.MaxEnabledAliasesPerAccount {
-		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "请提供要确认保存的隐私邮箱 ID")
-		return
-	}
-	seen := make(map[int64]struct{}, len(input.AliasIDs))
-	ids := make([]int64, 0, len(input.AliasIDs))
-	for _, id := range input.AliasIDs {
-		if id < 1 {
-			writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "隐私邮箱 ID 必须是正整数")
-			return
-		}
-		if _, exists := seen[id]; exists {
-			continue
-		}
-		seen[id] = struct{}{}
-		ids = append(ids, id)
-	}
-	if err := s.store.DeletePendingAliasAPIKeys(c.Request.Context(), accountID, ids); err != nil {
-		s.writeAdminAPIInternalError(c, err)
-		return
-	}
-	session := mustSession(c)
-	s.audit(c, &session.AdminID, session.Username, "alias_auto_create_keys_ack", "account", strconv.FormatInt(accountID, 10), "success", strconv.Itoa(len(ids)))
-	c.Status(http.StatusNoContent)
 }
 
 func (s *Server) adminAPIListAliases(c *gin.Context) {

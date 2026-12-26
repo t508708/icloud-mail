@@ -433,14 +433,6 @@ func nativeExtractICloudAliases(block map[string]any) []string {
 	return out
 }
 
-func nativeExtractICloudAlias(block map[string]any) string {
-	aliases := nativeExtractICloudAliases(block)
-	if len(aliases) == 0 {
-		return ""
-	}
-	return aliases[0]
-}
-
 func nativeCleanAppleServiceURL(raw string, domains ...string) string {
 	clean := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if clean == "" || strings.Contains(clean, "$") {

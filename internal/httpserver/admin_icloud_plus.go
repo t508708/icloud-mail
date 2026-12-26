@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
-	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -326,77 +325,31 @@ func (s *Server) writeAdminICloudPlusError(c *gin.Context, err error) {
 		writeAdminAPIErrorDetails(c, http.StatusConflict, applenative.ErrPurchaseTerms.Error(), "请阅读并确认最新 Store 条款后继续", gin.H{"terms_version": terms.Version})
 		return
 	}
-	for _, mapping := range []struct {
-		kind    error
-		status  int
-		message string
-	}{
-		{applefamily.ErrMemberPurchaseForbidden, http.StatusForbidden, "子号仅支持个人免费或家庭共享存储；如需管理付费订阅，请先将保存角色改为主号"},
-		{applefamily.ErrPurchaseInput, http.StatusBadRequest, "请确认套餐、月价和续费操作"},
-		{applefamily.ErrStoreAuthRequired, http.StatusConflict, "请先登录 Store"},
-		{applefamily.ErrStoreCredentialsRequired, http.StatusConflict, "请填写密码或保存并启用账号登录凭据"},
-		{store.ErrAutoLoginConfigChanged, http.StatusConflict, "账号登录凭据已更新，请重新连接 Store"},
-		{applefamily.ErrPurchaseIdentity, http.StatusConflict, "原生登录和 Store 会话的账号不一致"},
-		{applefamily.ErrAlreadySubscribed, http.StatusConflict, "账号已有有效的 iCloud+ 订阅"},
-		{applefamily.ErrPriceChanged, http.StatusConflict, "实时月价或币种已变化，请刷新报价"},
-		{applefamily.ErrCancelNotActive, http.StatusConflict, "当前订阅未开启自动续费"},
-		{store.ErrApplePurchaseConflict, http.StatusConflict, "该幂等键已用于另一笔操作"},
-		{store.ErrApplePurchasePending, http.StatusConflict, "该账号已有一笔待确认的交易"},
-		{store.ErrApplePurchaseResolution, http.StatusConflict, "仅结果未知的交易可人工处置，已完成的决定请勿覆盖"},
-		{store.ErrApplePurchaseResolutionInput, http.StatusBadRequest, "请填写 completed 或 failed，并说明账单确认依据"},
-		{store.ErrAppleGiftCardInput, http.StatusBadRequest, "请填写有效的 16 位 X 开头礼品卡卡密并确认兑换参数"},
-		{applenative.ErrGiftCardInvalidCode, http.StatusBadRequest, "请填写有效的 16 位 X 开头礼品卡卡密"},
-		{applenative.ErrGiftCardAccountMismatch, http.StatusConflict, "Apple Store 兑换页面显示的账号与当前账号不一致"},
-		{store.ErrAppleGiftCardConflict, http.StatusConflict, "该兑换请求已处理或与预检记录不匹配，请勿重复提交"},
-		{store.ErrAppleGiftCardExpired, http.StatusGone, "礼品卡预检已过期，请重新发起预检"},
-		{store.ErrAppleGiftCardClaimed, http.StatusConflict, "该礼品卡已发起过兑换，系统永久禁止重复提交，请先核实账户余额"},
-		{applenative.ErrStoreRedeemConfirmationRequired, http.StatusConflict, "Apple 需要额外确认，请前往 Apple 核实，切勿重复兑换"},
-		{applenative.ErrStoreRedeemRejected, http.StatusUnprocessableEntity, "Apple Store 拒绝了该礼品卡兑换"},
-		{applenative.ErrStoreRedeemUnconfirmed, http.StatusBadGateway, "兑换结果未确认，请先刷新并核实 Apple 账户余额，切勿重复兑换"},
-		{applenative.ErrStoreRedeemUnavailable, http.StatusBadGateway, "礼品卡兑换签名或前置检查未完成，请稍后重试"},
-		{applenative.ErrStoreExpired, http.StatusUnauthorized, "Store 会话已失效，请重新登录"},
-		{applenative.ErrSignInRestricted, http.StatusUnprocessableEntity, appleSignInRestrictedMessage},
-		{applenative.ErrAccountLocked, http.StatusUnprocessableEntity, "该 Apple ID 因安全保护已被 Apple 临时锁定，请先前往 iforgot.apple.com 解锁或重设密码并在系统中更新密码后再试"},
-		{applenative.ErrAccountRepairRequired, http.StatusUnprocessableEntity, appleAccountRepairRequiredMessage},
-		{applenative.ErrInvalidCredentials, http.StatusUnauthorized, "Apple ID 密码未通过认证"},
-		{applenative.ErrVerificationCode, http.StatusUnprocessableEntity, "验证码无效或已过期，请重新输入或获取验证码"},
-		{applefamily.ErrChallengeExpired, http.StatusGone, "验证会话已过期，请重新发起 Store 登录"},
-		{applenative.ErrPurchaseTerms, http.StatusConflict, "请先在 Apple 确认最新 Store 条款"},
-		{applenative.ErrPurchaseConfirmation, http.StatusConflict, "Apple 返回的订单确认信息与当前操作不一致"},
-		{applenative.ErrPurchaseUnconfirmed, http.StatusBadGateway, "购买结果未确认，请先刷新套餐与余额核实，切勿重复扣款"},
-		{applenative.ErrPurchaseRejected, http.StatusBadGateway, "Apple Store 未接受交易"},
-		{applenative.ErrInsufficientBalance, http.StatusConflict, "账号余额不足，请充值后重新发起操作"},
-		{applenative.ErrPaymentRequired, http.StatusConflict, "请先在 Apple 账号中补充有效付款方式"},
-		{applenative.ErrFamilyBillingRestricted, http.StatusConflict, "当前付款由家庭组织者管理，请使用组织者账号处理"},
-		{applefamily.ErrOverviewBusy, http.StatusTooManyRequests, "当前更新任务较多，请稍后刷新"},
-		{applenative.ErrSubscriptionUnavailable, http.StatusBadGateway, "暂未读到 Apple 返回的订阅状态"},
-		{applenative.ErrPlansUnavailable, http.StatusBadGateway, "暂未读到 Apple 返回的套餐报价"},
-		{applenative.ErrStoreRejected, http.StatusBadGateway, "Apple Store 未完成请求"},
-		{applenative.ErrRateLimited, http.StatusTooManyRequests, "Apple Store 请求较多，请稍后重试"},
-	} {
-		if errors.Is(err, mapping.kind) {
-			var retry *applenative.RetryError
-			if errors.As(err, &retry) && retry.After > 0 {
-				c.Header("Retry-After", strconv.FormatInt(int64((retry.After+time.Second-1)/time.Second), 10))
-			}
-			var upstream *applenative.StoreUpstreamError
-			if errors.As(err, &upstream) {
-				if mapping.status == http.StatusBadGateway && !isUnconfirmedStoreMoneyError(err) && isStoreUpstreamClientRejection(upstream) {
-					mapping.status = http.StatusUnprocessableEntity
-					if mapping.kind == applenative.ErrStoreRejected && upstream.HTTPStatus == http.StatusOK {
-						mapping.message = "Apple Store 未接受本次请求，尚未确认具体原因；请查看请求编号和诊断信息，暂停重试并检查账号代理出口"
-					} else if upstream.HTTPStatus >= http.StatusBadRequest && upstream.HTTPStatus < http.StatusInternalServerError {
-						mapping.message = "Apple Store 拒绝了本次请求（HTTP " + strconv.Itoa(upstream.HTTPStatus) + "），请检查账号地区、付款状态或操作日志后重试"
-					}
+	if rule, target, ok := matchAppleSentinelRule(err, icloudPlusSentinelRules); ok {
+		status := rule.status
+		message := rule.message
+		code := target.Error()
+		var retry *applenative.RetryError
+		if errors.As(err, &retry) && retry.After > 0 {
+			writeRetryAfterSecondsHeader(c, retryAfterSecondsFromDuration(retry.After))
+		}
+		var upstream *applenative.StoreUpstreamError
+		if errors.As(err, &upstream) {
+			if status == http.StatusBadGateway && !isUnconfirmedStoreMoneyError(err) && isStoreUpstreamClientRejection(upstream) {
+				status = http.StatusUnprocessableEntity
+				if target == applenative.ErrStoreRejected && upstream.HTTPStatus == http.StatusOK {
+					message = "Apple Store 未接受本次请求，尚未确认具体原因；请查看请求编号和诊断信息，暂停重试并检查账号代理出口"
+				} else if upstream.HTTPStatus >= http.StatusBadRequest && upstream.HTTPStatus < http.StatusInternalServerError {
+					message = "Apple Store 拒绝了本次请求（HTTP " + strconv.Itoa(upstream.HTTPStatus) + "），请检查账号地区、付款状态或操作日志后重试"
 				}
-				s.logAdminUpstreamError(c, "apple_icloud_plus", mapping.status, mapping.kind.Error(), err)
-				writeAdminAPIErrorDetails(c, mapping.status, mapping.kind.Error(), mapping.message, storeUpstreamDetails(upstream))
-				return
 			}
-			s.logAdminUpstreamError(c, "apple_icloud_plus", mapping.status, mapping.kind.Error(), err)
-			writeAdminAPIError(c, mapping.status, mapping.kind.Error(), mapping.message)
+			s.logAdminUpstreamError(c, "apple_icloud_plus", status, code, err)
+			writeAdminAPIErrorDetails(c, status, code, message, storeUpstreamDetails(upstream))
 			return
 		}
+		s.logAdminUpstreamError(c, "apple_icloud_plus", status, code, err)
+		writeAdminAPIError(c, status, code, message)
+		return
 	}
 	var storeUpstream *applenative.StoreUpstreamError
 	if errors.As(err, &storeUpstream) {

@@ -459,7 +459,7 @@ async function submit() {
     if (!viewActive || submittedRouteKey !== routeKey()) return;
 
     const imapEndpoint = normalizeIMAPEndpoint(form.imapHost, form.imapPort);
-    const effectiveReceiveMode = isCustomMailbox.value ? "imap" : form.receiveMode || "imap";
+    const effectiveReceiveMode = isCustomMailbox.value ? "imap" : form.receiveMode || "apple_native";
     const payload = {
       name: form.name.trim(),
       mailbox_type: form.mailboxType,

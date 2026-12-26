@@ -37,10 +37,6 @@ func scanAccountJob(row deviceFirstScanner) (AccountJob, error) {
 	return j, err
 }
 
-func (s *Store) GetAccountJob(ctx context.Context, id string) (AccountJob, error) {
-	return scanAccountJob(s.queryRowContext(ctx, `SELECT `+accountJobColumns+` FROM account_jobs WHERE id=?`, id))
-}
-
 // Claims update updated_at and handover replaces last_error_code. Keep the
 // original failure time and credential revision independent of both events.
 type StoreMaintenanceFailure struct {
@@ -374,24 +370,6 @@ func (s *Store) ClaimAccountJobs(ctx context.Context, ownerID string, limit int,
 	return jobs, nil
 }
 
-func (s *Store) RescheduleAccountJob(ctx context.Context, j AccountJob) error {
-	lease, err := s.GetAccountLease(ctx, j.AccountID)
-	if err != nil {
-		return err
-	}
-	if j.LockOwner == "" {
-		j.LockOwner = j.LockedBy
-	}
-	if lease.OwnerID != j.LockOwner || lease.OwnerEpoch != j.OwnerEpoch {
-		return ErrAccountLeaseLost
-	}
-	if j.Status == "pending" {
-		// Recurring maintenance jobs retain their row across successful runs.
-		return s.rescheduleRecurringAccountJob(ctx, lease, j)
-	}
-	return s.FinishAccountJob(ctx, lease, j, j.Status, j.ResultJSON)
-}
-
 func (s *Store) rescheduleRecurringAccountJob(ctx context.Context, lease AccountRuntimeLease, j AccountJob) error {
 	return s.RescheduleRuntimeJob(ctx, lease, j, j.NextRunAt, j.LastErrorCode, j.LastErrorMessage)
 }
@@ -399,17 +377,6 @@ func (s *Store) rescheduleRecurringAccountJob(ctx context.Context, lease Account
 // RescheduleRuntimeJob retains a recurring job and resets its retry budget after success.
 func (s *Store) RescheduleRuntimeJob(ctx context.Context, lease AccountRuntimeLease, j AccountJob, next time.Time, code, message string) error {
 	return s.rescheduleRuntimeJob(ctx, lease, j, next, code, message, "{}", false)
-}
-
-func (s *Store) RescheduleStoreMaintenance(ctx context.Context, lease AccountRuntimeLease, j AccountJob, next time.Time, failure StoreMaintenanceFailure, message string, skipped bool) error {
-	if j.JobType != "commerce_maintenance" || failure.Code == "" {
-		return ErrDeviceFirstInput
-	}
-	data, err := json.Marshal(failure)
-	if err != nil {
-		return err
-	}
-	return s.rescheduleRuntimeJob(ctx, lease, j, next, failure.Code, message, string(data), skipped)
 }
 
 func (s *Store) rescheduleRuntimeJob(ctx context.Context, lease AccountRuntimeLease, j AccountJob, next time.Time, code, message, resultJSON string, skipped bool) error {

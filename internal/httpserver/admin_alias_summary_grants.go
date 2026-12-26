@@ -63,10 +63,7 @@ func (s *Server) adminAPIAliasSummary(c *gin.Context, alias domain.Alias) (admin
 	if err != nil {
 		return adminAPIAliasDTO{}, err
 	}
-	receiveMode := domain.NormalizeReceiveMode(alias.AccountReceiveMode)
-	if receiveMode == "" {
-		receiveMode = domain.ReceiveModeIMAP
-	}
+	receiveMode := aliasDTOAccountReceiveMode(alias.AccountReceiveMode)
 	usable := !adminAPIAliasConfirmationPending(alias)
 	v2 := usable && alias.CredentialMode == domain.AliasCredentialModeV2 && alias.CredentialCiphertext != ""
 	linked := usable && len(alias.APIKeyHash) > 0
@@ -86,16 +83,6 @@ func (s *Server) adminAPIAliasSummary(c *gin.Context, alias domain.Alias) (admin
 		CreatedAt:        adminAPITime(alias.CreatedAt), UpdatedAt: adminAPITime(alias.UpdatedAt),
 		AccountReceiveMode: receiveMode, AccountReceiverID: alias.AccountReceiverID,
 	}, nil
-}
-
-// Summary pages use persisted session metadata so loading an account does not
-// ask the Apple service to decrypt its session envelope.
-func (s *Server) adminAPIAppleSessionSummary(ctx context.Context, accountID int64) (*adminAPIAppleSessionDTO, error) {
-	info, err := s.summaryWebKeepaliveSessionInfo(ctx, accountID)
-	if err != nil {
-		return nil, err
-	}
-	return adminAPIAppleSessionFromInfoAt(info, s.now()), nil
 }
 
 func (s *Server) summaryWebKeepaliveSessionInfo(ctx context.Context, accountID int64) (hmesync.SessionInfo, error) {

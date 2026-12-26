@@ -496,6 +496,7 @@ let connectAllRun = 0;
 watch([() => route.name, () => route.params.id, () => account.value?.id], () => {
   connectAllRun++;
   connectAllLoading.value = false;
+  appleLocalCodeFilling.value = false;
 }, { flush: "sync" });
 
 async function connectAllAppleServices(readinessSnapshot = null) {

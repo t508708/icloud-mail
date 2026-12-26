@@ -2,6 +2,7 @@
 package autologincode
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"icloud-api/internal/netproxy"
@@ -26,7 +28,10 @@ var (
 	ErrInvalidURL      = errors.New("AUTO_LOGIN_CODE_INVALID_URL")
 )
 
-const maxResponseBytes = 64 << 10
+const (
+	maxResponseBytes          = 64 << 10
+	defaultProxyTransportPool = 64
+)
 
 type Result struct {
 	Code        string
@@ -34,8 +39,18 @@ type Result struct {
 	Fingerprint string
 }
 
+type proxyTransportEntry struct {
+	key       string
+	transport *http.Transport
+	client    *http.Client
+}
+
 type Client struct {
-	httpClient *http.Client
+	httpClient     *http.Client
+	proxyPoolMu    sync.Mutex
+	proxyPoolLimit int
+	proxyPool      map[string]*list.Element
+	proxyLRU       *list.List
 }
 
 type proxyContextKey struct{}
@@ -91,11 +106,109 @@ func NewClient() *Client {
 		MaxResponseHeaderBytes: 16 << 10,
 		DisableKeepAlives:      true,
 	}
-	return &Client{httpClient: &http.Client{
-		Transport:     transport,
-		Timeout:       10 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	return &Client{
+		httpClient: &http.Client{
+			Transport:     transport,
+			Timeout:       10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		proxyPoolLimit: defaultProxyTransportPool,
+		proxyPool:      make(map[string]*list.Element),
+		proxyLRU:       list.New(),
+	}
+}
+
+func proxyTransportKey(proxy netproxy.Config) string {
+	return strings.TrimSpace(proxy.Endpoint) + "\x00" + strings.TrimSpace(proxy.Upstream)
+}
+
+func (c *Client) proxyHTTPClient(proxy netproxy.Config) *http.Client {
+	key := proxyTransportKey(proxy)
+	var evicted []*http.Transport
+
+	c.proxyPoolMu.Lock()
+	if c.proxyPool == nil {
+		c.proxyPool = make(map[string]*list.Element)
+	}
+	if c.proxyLRU == nil {
+		c.proxyLRU = list.New()
+	}
+	limit := c.proxyPoolLimit
+	if limit <= 0 {
+		limit = defaultProxyTransportPool
+	}
+	if elem, ok := c.proxyPool[key]; ok {
+		c.proxyLRU.MoveToFront(elem)
+		client := elem.Value.(*proxyTransportEntry).client
+		c.proxyPoolMu.Unlock()
+		return client
+	}
+	proxyCopy := proxy
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: func(dialCtx context.Context, network, address string) (net.Conn, error) {
+			return dialThroughProxy(dialCtx, network, address, proxyCopy)
+		},
+		TLSHandshakeTimeout:    5 * time.Second,
+		ResponseHeaderTimeout:  8 * time.Second,
+		MaxResponseHeaderBytes: 16 << 10,
+		MaxIdleConns:           16,
+		MaxIdleConnsPerHost:    4,
+		IdleConnTimeout:        60 * time.Second,
+		DisableKeepAlives:      false,
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	entry := &proxyTransportEntry{key: key, transport: transport, client: client}
+	elem := c.proxyLRU.PushFront(entry)
+	c.proxyPool[key] = elem
+	for c.proxyLRU.Len() > limit {
+		back := c.proxyLRU.Back()
+		if back == nil {
+			break
+		}
+		c.proxyLRU.Remove(back)
+		old := back.Value.(*proxyTransportEntry)
+		delete(c.proxyPool, old.key)
+		if old.transport != nil {
+			evicted = append(evicted, old.transport)
+		}
+	}
+	c.proxyPoolMu.Unlock()
+
+	for _, tr := range evicted {
+		tr.CloseIdleConnections()
+	}
+	return client
+}
+
+// Close closes idle connections across all pooled proxy transports and the default client.
+func (c *Client) Close() {
+	if c == nil {
+		return
+	}
+	var transports []*http.Transport
+	c.proxyPoolMu.Lock()
+	for _, elem := range c.proxyPool {
+		if entry, ok := elem.Value.(*proxyTransportEntry); ok && entry.transport != nil {
+			transports = append(transports, entry.transport)
+		}
+	}
+	c.proxyPool = make(map[string]*list.Element)
+	c.proxyLRU = list.New()
+	c.proxyPoolMu.Unlock()
+
+	for _, tr := range transports {
+		tr.CloseIdleConnections()
+	}
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
 }
 
 // ValidateURL validates syntax without contacting the provider or resolving DNS.
@@ -266,24 +379,7 @@ func (c *Client) Fetch(ctx context.Context, rawURL string) (Result, error) {
 		if err := proxy.Validate(); err != nil {
 			return Result{}, ErrUnavailable
 		}
-		transport := &http.Transport{
-			Proxy: nil,
-			DialContext: func(dialCtx context.Context, network, address string) (net.Conn, error) {
-				return dialThroughProxy(dialCtx, network, address, proxy)
-			},
-			TLSHandshakeTimeout:    5 * time.Second,
-			ResponseHeaderTimeout:  8 * time.Second,
-			MaxResponseHeaderBytes: 16 << 10,
-			DisableKeepAlives:      true,
-		}
-		defer transport.CloseIdleConnections()
-		client = &http.Client{
-			Transport: transport,
-			Timeout:   10 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+		client = c.proxyHTTPClient(proxy)
 	}
 	resp, err := client.Do(req)
 	if err != nil {

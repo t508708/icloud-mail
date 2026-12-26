@@ -63,6 +63,14 @@ func (s *Server) poolCreateIntent(c *gin.Context) {
 		s.poolError(c, store.ErrPoolInput)
 		return
 	}
+	// Cross-tenant isolation: clients may not disable FreshOnly to read
+	// messages that arrived before this intent/lease boundary.
+	input.FreshOnly = true
+	releaseAdmission, ok := s.acquirePickupAdmission(c, input.WaitSeconds > 0)
+	if !ok {
+		return
+	}
+	defer releaseAdmission()
 	var intent store.PoolIntent
 	if !s.mutatePoolIntent(c, func() (err error) {
 		intent, err = s.store.CreatePoolIntent(c.Request.Context(), poolClient(c).ID, input.PoolIntentRequest)
@@ -70,7 +78,8 @@ func (s *Server) poolCreateIntent(c *gin.Context) {
 	}) {
 		return
 	}
-	s.waitPoolIntent(c, intent, time.Duration(input.WaitSeconds)*time.Second)
+	s.invalidateDashboardSummaryCache()
+	s.waitPoolIntent(c, intent, time.Duration(input.WaitSeconds)*time.Second, true)
 }
 
 func (s *Server) poolGetIntent(c *gin.Context) {
@@ -84,10 +93,17 @@ func (s *Server) poolGetIntent(c *gin.Context) {
 		s.poolError(c, err)
 		return
 	}
-	s.waitPoolIntent(c, intent, wait)
+	s.waitPoolIntent(c, intent, wait, false)
 }
 
-func (s *Server) waitPoolIntent(c *gin.Context, intent store.PoolIntent, wait time.Duration) {
+func (s *Server) waitPoolIntent(c *gin.Context, intent store.PoolIntent, wait time.Duration, createdNow bool) {
+	if wait > 0 && intent.Status == "waiting" {
+		releaseAdmission, ok := s.acquirePickupWaitAdmission(c)
+		if !ok {
+			return
+		}
+		defer releaseAdmission()
+	}
 	var aliasID, accountID int64
 	if intent.Status == "waiting" {
 		lease, err := s.store.GetPoolLease(c.Request.Context(), intent.LeaseID, poolClient(c).ID)
@@ -107,11 +123,28 @@ func (s *Server) waitPoolIntent(c *gin.Context, intent store.PoolIntent, wait ti
 		}
 	}
 	if wait > 0 && aliasID > 0 {
-		release, ok := s.beginMailboxPickupMode(c, accountID, aliasID, s.sharedMailboxReceiver)
-		if !ok {
-			return
+		if createdNow {
+			// The intent and lease were just committed for this POST. If the
+			// assigned primary account is already at its pickup concurrency cap
+			// or rate-limited, defer inline waiting and return the created intent
+			// with Retry-After instead of 503/429 so the client never loses intent_id
+			// or leaks the newly created lease.
+			release, reason, retry, ok := s.tryBeginMailboxPickupMode(c, accountID, aliasID, s.sharedMailboxReceiver)
+			if !ok {
+				retry = max(retry, time.Second)
+				c.Header("Retry-After", strconv.FormatInt(int64((retry+time.Second-1)/time.Second), 10))
+				c.Header("X-Pickup-Wait-Deferred", reason)
+				c.JSON(http.StatusOK, intent)
+				return
+			}
+			defer release()
+		} else {
+			release, ok := s.beginMailboxPickupMode(c, accountID, aliasID, s.sharedMailboxReceiver)
+			if !ok {
+				return
+			}
+			defer release()
 		}
-		defer release()
 	}
 	waitCtx := c.Request.Context()
 	if wait > 0 {
@@ -156,6 +189,11 @@ func (s *Server) waitPoolIntent(c *gin.Context, intent store.PoolIntent, wait ti
 		if s.demandAliasSync != nil && aliasID > 0 {
 			if err := s.demandAliasSync(waitCtx, aliasID); err != nil && waitCtx.Err() == nil {
 				c.Header("Retry-After", "3")
+				if createdNow {
+					c.Header("X-Pickup-Wait-Deferred", "sync_unavailable")
+					c.JSON(http.StatusOK, intent)
+					return
+				}
 				s.writeAPIError(c, http.StatusServiceUnavailable, "SYNC_UNAVAILABLE", "取件尚未完成，请稍后读取意图单")
 				return
 			}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -756,6 +757,9 @@ func (s *Server) adminSystemUpdateAntiBanPolicy(c *gin.Context) {
 		s.writeAdminAPIInternalError(c, err)
 		return
 	}
+	if updated.PanicStop {
+		s.triggerPanicStopShutdown(c.Request.Context())
+	}
 	detail := fmt.Sprintf(
 		"panic_stop=%t require_dedicated_proxy=%t threshold=%d window_sec=%d cooldown_sec=%d spacing_ms=%d cross_spacing_ms=%d block_cross_region=%t block_datacenter=%t warmup=%t stage0=%dh/%d stage1=%dh/%d reprovision_limit=%d",
 		updated.PanicStop, updated.RequireDedicatedProxy, updated.EgressCascadeThreshold,
@@ -786,6 +790,71 @@ func (s *Server) adminSystemUpdateAntiBanPolicy(c *gin.Context) {
 		"warmup_stage1_hourly_limit":      updated.WarmupStage1HourlyLimit,
 		"reprovision_daily_limit":         updated.ReprovisionDailyLimit,
 	})
+}
+
+func (s *Server) triggerPanicStopShutdown(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	targets := make([]any, 0, 4)
+	if s.familyService != nil {
+		targets = append(targets, s.familyService)
+	}
+	if s.mailSyncObserver != nil {
+		targets = append(targets, s.mailSyncObserver)
+	}
+	if s.accountSyncReader != nil {
+		targets = append(targets, s.accountSyncReader)
+	}
+	if hme := s.hmeSyncSnapshot(); hme != nil {
+		targets = append(targets, hme)
+	}
+	invokeCancelAPS := func(v any) {
+		switch t := v.(type) {
+		case interface{ CancelAllAPSWorkers() }:
+			t.CancelAllAPSWorkers()
+		case interface{ CancelAllAPSWorkers() int }:
+			t.CancelAllAPSWorkers()
+		case interface{ CancelAllAPSWorkers(context.Context) }:
+			t.CancelAllAPSWorkers(ctx)
+		case interface{ CancelAllAPSWorkers(context.Context) int }:
+			t.CancelAllAPSWorkers(ctx)
+		}
+	}
+	invokeEvictIdle := func(v any) {
+		switch t := v.(type) {
+		case interface{ EvictAllIdleConnections() }:
+			t.EvictAllIdleConnections()
+		case interface{ EvictAllIdleConnections() int }:
+			t.EvictAllIdleConnections()
+		case interface{ EvictAllIdleConnections(context.Context) }:
+			t.EvictAllIdleConnections(ctx)
+		case interface{ EvictAllIdleConnections(context.Context) int }:
+			t.EvictAllIdleConnections(ctx)
+		}
+	}
+	seen := make([]any, 0, len(targets))
+	for _, target := range targets {
+		dup := false
+		if t := reflect.TypeOf(target); t != nil && t.Comparable() {
+			for _, prev := range seen {
+				if pt := reflect.TypeOf(prev); pt != nil && pt.Comparable() && prev == target {
+					dup = true
+					break
+				}
+			}
+		}
+		if dup {
+			continue
+		}
+		seen = append(seen, target)
+		invokeCancelAPS(target)
+		invokeEvictIdle(target)
+	}
+	s.evictDefaultEgressRuntime(ctx)
 }
 
 func (s *Server) adminSystemResetEgressHealth(c *gin.Context) {

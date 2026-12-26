@@ -289,14 +289,6 @@ func (p *DeviceSidecarPool) SelectNode(egressGroup string) (string, error) {
 	return name, nil
 }
 
-func (p *DeviceSidecarPool) ClientFor(accountID int64, egressGroup string) (*DeviceSidecarClient, error) {
-	name, err := p.NodeFor(accountID, egressGroup)
-	if err != nil {
-		return nil, err
-	}
-	return p.Node(name)
-}
-
 // SetAffinity changes routing only; the caller owns snapshot migration.
 func (p *DeviceSidecarPool) SetAffinity(accountID int64, node string) error {
 	if _, err := p.Node(node); err != nil {

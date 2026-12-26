@@ -6,13 +6,6 @@ function isEn() {
 
 export const AUTO_DEVICE_PRESET_VALUE = "auto";
 
-export function maskSerialPreview(serial) {
-  const s = String(serial || "").trim();
-  if (!s) return "-";
-  if (s.length <= 8) return s;
-  return `${s.slice(0, 4)}••••${s.slice(-4)}`;
-}
-
 function buildIntelPreset(presetId, displayLabel, modelIdentifier, osVersion, osBuild, baseName, en) {
   return {
     presetId,

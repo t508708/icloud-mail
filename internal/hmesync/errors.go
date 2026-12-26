@@ -61,12 +61,33 @@ var (
 	ErrPersistence              = errors.New("automatic alias creation persistence failed")
 	ErrCrypto                   = errors.New("automatic alias creation cryptographic operation failed")
 	ErrEgressCircuitOpen        = errors.New("EGRESS_CIRCUIT_OPEN")
+	ErrDedicatedProxyRequired   = errors.New("DEDICATED_PROXY_REQUIRED")
 )
 
-type codedError struct {
-	code  string
-	kind  error
+const CodeDedicatedProxyRequired = "DEDICATED_PROXY_REQUIRED"
+
+type wrappedError struct {
 	cause error
+}
+
+func (e *wrappedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
+func (e *wrappedError) causeErrorOr(fallback string) string {
+	if e == nil || e.cause == nil {
+		return fallback
+	}
+	return e.cause.Error()
+}
+
+type codedError struct {
+	wrappedError
+	code string
+	kind error
 }
 
 func (e *codedError) Error() string { return e.code }
@@ -81,13 +102,6 @@ func (e *codedError) DiagnosticCode() string {
 	return e.code
 }
 
-func (e *codedError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	return e.cause
-}
-
 func (e *codedError) Is(target error) bool {
 	// errors.Is traverses Unwrap (including joined errors) after consulting
 	// this method. Recursing into the cause here would visit the same chain a
@@ -96,7 +110,7 @@ func (e *codedError) Is(target error) bool {
 }
 
 func wrapError(code string, kind, cause error) error {
-	return &codedError{code: code, kind: kind, cause: cause}
+	return &codedError{wrappedError: wrappedError{cause: cause}, code: code, kind: kind}
 }
 
 // wrapPersistenceError gives local confirmation writes a stable diagnostic
@@ -124,21 +138,11 @@ func wrapCryptoError(err error) error {
 }
 
 type pendingConfirmationError struct {
-	cause error
+	wrappedError
 }
 
 func (e *pendingConfirmationError) Error() string {
-	if e == nil || e.cause == nil {
-		return CodeAliasConfirmationPending
-	}
-	return e.cause.Error()
-}
-
-func (e *pendingConfirmationError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	return e.cause
+	return e.causeErrorOr(CodeAliasConfirmationPending)
 }
 
 func (e *pendingConfirmationError) PendingConfirmation() bool { return e != nil }
@@ -151,7 +155,7 @@ func markPendingConfirmation(err error) error {
 	if errors.As(err, &marked) && marked.PendingConfirmation() {
 		return err
 	}
-	return &pendingConfirmationError{cause: err}
+	return &pendingConfirmationError{wrappedError: wrappedError{cause: err}}
 }
 
 // remoteSideEffectError marks a failure that happened after Apple returned a
@@ -159,21 +163,11 @@ func markPendingConfirmation(err error) error {
 // can use the marker to pause automatic creation and avoid issuing another
 // reserve for the same account.
 type remoteSideEffectError struct {
-	cause error
+	wrappedError
 }
 
 func (e *remoteSideEffectError) Error() string {
-	if e == nil || e.cause == nil {
-		return "remote alias side effect may be untracked"
-	}
-	return e.cause.Error()
-}
-
-func (e *remoteSideEffectError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	return e.cause
+	return e.causeErrorOr("remote alias side effect may be untracked")
 }
 
 func (e *remoteSideEffectError) RemoteSideEffectPossible() bool { return e != nil }
@@ -186,7 +180,7 @@ func markRemoteSideEffectPossible(err error) error {
 	if errors.As(err, &marked) && marked.RemoteSideEffectPossible() {
 		return err
 	}
-	return &remoteSideEffectError{cause: err}
+	return &remoteSideEffectError{wrappedError: wrappedError{cause: err}}
 }
 
 func contextOnlyError(err error) bool {

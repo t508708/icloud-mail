@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -12,6 +13,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -44,7 +46,11 @@ func testFakeEncryptor(data []byte) ([17]byte, error) {
 func TestSelectConfiguredIntelHardwarePrefersAccountHardware(t *testing.T) {
 	poolJSON := `[{"serial_number":"C02POOL1JHCC","mlb":"C02901100J9L12345","product_name":"MacBookPro15,1","board_id":"Mac-937A206F2EE63C01","os_build":"22F8"}]`
 	t.Setenv("SIDECAR_NAC_HARDWARE_JSON", poolJSON)
+	t.Setenv("SIDECAR_NAC_HARDWARE_FILE", "")
+	t.Setenv("SIDECAR_NAC_OABS_EXPORT", "")
+	t.Setenv("SIDECAR_NAC_OABS_FILE", "")
 	t.Setenv("NAC_ALLOW_SHARED_HARDWARE_FALLBACK", "")
+	loadEnc := func() (func([]byte) ([17]byte, error), bool) { return testFakeEncryptor, true }
 
 	acct := &nacHardwareJSON{
 		SerialNumber:    "C02ACCT1JHCC",
@@ -55,32 +61,32 @@ func TestSelectConfiguredIntelHardwarePrefersAccountHardware(t *testing.T) {
 		OSBuild:         "23G93",
 		MLB:             deriveOpenCoreMLB("MacBookPro16,2", "C02ACCT1JHCC"),
 	}
-	got := selectConfiguredIntelHardware("account-1", acct)
-	if got == nil {
-		t.Fatal("expected account hardware, got nil")
+	got, err := resolveHardwareForRequest(&nacRequest{AccountKey: "account-1", Hardware: acct}, loadEnc)
+	if err != nil {
+		t.Fatalf("expected account hardware, got err=%v", err)
 	}
-	if got.SerialNumber != acct.SerialNumber || got.ProductName != acct.ProductName {
+	if got.Hardware.Serial != acct.SerialNumber || got.Hardware.ProductName != acct.ProductName || got.Source != "account_xnu" {
 		t.Fatalf("expected account hardware %+v, got %+v", acct, got)
 	}
 
-	// Incomplete non-nil hardware must not fall back to the shared pool.
+	// Incomplete non-nil hardware must not fall back to the shared pool without explicit opt-in.
 	incomplete := &nacHardwareJSON{
 		SerialNumber: "C02ONLY1",
 		ProductName:  "MacBookPro16,2",
 	}
-	if got := selectConfiguredIntelHardware("account-2", incomplete); got != nil {
-		t.Fatalf("expected nil for incomplete non-nil hardware, got %+v", got)
+	if got, err := resolveHardwareForRequest(&nacRequest{AccountKey: "account-2", Hardware: incomplete}, loadEnc); err == nil {
+		t.Fatalf("expected error for incomplete non-nil hardware, got %+v", got)
 	}
 
 	// By default, nil hardware must REFUSE silent fallback to shared hardware_pool.json / env pool.
-	if got := selectConfiguredIntelHardware("account-3", nil); got != nil {
-		t.Fatalf("expected nil without NAC_ALLOW_SHARED_HARDWARE_FALLBACK=1, got %+v", got)
+	if got, err := resolveHardwareForRequest(&nacRequest{AccountKey: "account-3"}, loadEnc); err == nil {
+		t.Fatalf("expected error without NAC_ALLOW_SHARED_HARDWARE_FALLBACK=1, got %+v", got)
 	}
 
 	// Only when compatibility switch NAC_ALLOW_SHARED_HARDWARE_FALLBACK=1 is explicitly enabled.
 	t.Setenv("NAC_ALLOW_SHARED_HARDWARE_FALLBACK", "1")
-	if got := selectConfiguredIntelHardware("account-3", nil); got == nil || got.SerialNumber != "C02POOL1JHCC" {
-		t.Fatalf("expected pool hardware with explicit fallback flag, got %+v", got)
+	if got, err := resolveHardwareForRequest(&nacRequest{AccountKey: "account-3"}, loadEnc); err != nil || got.Hardware.Serial != "C02POOL1JHCC" || got.Source != "shared_pool" {
+		t.Fatalf("expected pool hardware with explicit fallback flag, got %+v err=%v", got, err)
 	}
 }
 
@@ -346,9 +352,13 @@ func TestBuildHTTPClientSupportsSocks5hAndHTTPProxies(t *testing.T) {
 	var seenTarget atomic.Value
 	socksAddr := startMockSOCKS5Server(t, backendAddr, &seenTarget)
 
-	client, err := buildHTTPClient("socks5h://" + socksAddr)
+	client, key, err := buildHTTPClientWithProxyKey("socks5h://" + socksAddr)
 	if err != nil {
-		t.Fatalf("buildHTTPClient(socks5h) failed: %v", err)
+		t.Fatalf("buildHTTPClientWithProxyKey(socks5h) failed: %v", err)
+	}
+	defer client.CloseIdleConnections()
+	if key != "socks5h://"+socksAddr {
+		t.Fatalf("unexpected socks5h proxy key %q", key)
 	}
 	resp, err := client.Get("http://apple-mock.example:80/test")
 	if err != nil {
@@ -363,10 +373,12 @@ func TestBuildHTTPClientSupportsSocks5hAndHTTPProxies(t *testing.T) {
 		t.Fatalf("expected remote DNS target apple-mock.example:80, got %q", got)
 	}
 
-	if _, err := buildHTTPClient("http://127.0.0.1:8080"); err != nil {
+	httpClient, _, err := buildHTTPClientWithProxyKey("http://127.0.0.1:8080")
+	if err != nil {
 		t.Fatalf("expected http proxy to succeed, got %v", err)
 	}
-	if _, err := buildHTTPClient("ftp://127.0.0.1:21"); err == nil {
+	httpClient.CloseIdleConnections()
+	if _, _, err := buildHTTPClientWithProxyKey("ftp://127.0.0.1:21"); err == nil {
 		t.Fatal("expected unsupported scheme error for ftp proxy")
 	}
 }
@@ -1023,5 +1035,219 @@ func TestDialPublicNACContextBlocksPrivateAddresses(t *testing.T) {
 	}
 	if dialCalled {
 		t.Fatal("base dialer was invoked for blocked non-public address")
+	}
+}
+
+func TestNACClientPoolIsolationAndLRUEviction(t *testing.T) {
+	pool := newNACClientPool(2)
+	defer pool.closeAll()
+
+	c1, k1, err := pool.get("http://127.0.0.1:41001", "proxy-a")
+	if err != nil || c1 == nil || k1 == "" {
+		t.Fatalf("first pool.get failed: client=%v key=%q err=%v", c1, k1, err)
+	}
+	// Same proxy_cache_key and endpoint reuses the exact same *http.Client.
+	c1Again, _, err := pool.get("http://127.0.0.1:41001", "proxy-a")
+	if err != nil || c1Again != c1 {
+		t.Fatalf("expected same client reuse for identical key+endpoint, err=%v", err)
+	}
+	// Distinct proxy_cache_key MUST NOT share *http.Client even on same loopback bridge port.
+	c2, k2, err := pool.get("http://127.0.0.1:41001", "proxy-b")
+	if err != nil || c2 == nil || c2 == c1 || k2 == k1 {
+		t.Fatalf("distinct proxy_cache_key must stay isolated: sameClient=%v k1=%q k2=%q err=%v", c2 == c1, k1, k2, err)
+	}
+	// Touch c1 so c2 becomes LRU, then insert c3 to evict c2.
+	if _, _, err := pool.get("http://127.0.0.1:41001", "proxy-a"); err != nil {
+		t.Fatalf("touch c1 failed: %v", err)
+	}
+	c3, _, err := pool.get("http://127.0.0.1:41002", "proxy-c")
+	if err != nil || c3 == nil || c3 == c1 || c3 == c2 {
+		t.Fatalf("third pool.get failed: err=%v", err)
+	}
+	pool.mu.Lock()
+	size := len(pool.items)
+	pool.mu.Unlock()
+	if size != 2 {
+		t.Fatalf("expected bounded pool size 2, got %d", size)
+	}
+	// c1 should still be cached; c2 was evicted and gets a fresh client.
+	c1Still, _, err := pool.get("http://127.0.0.1:41001", "proxy-a")
+	if err != nil || c1Still != c1 {
+		t.Fatalf("expected MRU client c1 to remain cached, err=%v", err)
+	}
+	c2Fresh, _, err := pool.get("http://127.0.0.1:41001", "proxy-b")
+	if err != nil || c2Fresh == c2 {
+		t.Fatalf("expected evicted LRU client c2 to be replaced, err=%v", err)
+	}
+}
+
+func TestServeNACWorkerProtocolConcurrentCacheAndShutdown(t *testing.T) {
+	clearNACEnv(t)
+	_, certDER := makeRSA2048TestCert(t)
+	cert79 := make([]byte, 79)
+	for i := range cert79 {
+		cert79[i] = byte(0x40 + i)
+	}
+	sessionInfo := makeMockSessionInfo(cert79)
+
+	var certHits, initHits atomic.Int32
+	client := newTrustedAppleMockClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cert":
+			certHits.Add(1)
+			raw, _ := plist.Marshal(map[string]any{"cert": certDER}, plist.XMLFormat)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+		case "/init":
+			initHits.Add(1)
+			raw, _ := plist.Marshal(map[string]any{"session-info": sessionInfo}, plist.XMLFormat)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+
+	state := &nacWorkerState{
+		certCache:  newCertBagCache(filepath.Join(t.TempDir(), "cert-cache"), 10*time.Minute),
+		clientPool: newNACClientPool(4),
+		binCache:   newNACBinaryCache(),
+		xnuCache:   newNACXNUCache(),
+		maxConc:    4,
+	}
+	defer state.close()
+
+	baseOpts := &nacRuntimeOptions{
+		HTTPClient: client,
+		ProxyKey:   "worker-proxy-key",
+		CertURL:    "https://static.ess.apple.com/cert",
+		IDSBagURL:  "https://init.ess.apple.com/bag",
+		InitURL:    "https://identity.ess.apple.com/init",
+	}
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		serveNACWorker(inR, outW, state, baseOpts)
+		_ = outW.Close()
+	}()
+
+	reader := bufio.NewReader(outR)
+	readLine := func() nacRPCResponse {
+		t.Helper()
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("read worker reply: %v", err)
+		}
+		var resp nacRPCResponse
+		if err := json.Unmarshal(bytes.TrimSpace(line), &resp); err != nil {
+			t.Fatalf("unmarshal worker reply %q: %v", string(line), err)
+		}
+		return resp
+	}
+
+	// 1. Worker emits ready banner immediately.
+	banner := readLine()
+	if !banner.Ready {
+		t.Fatalf("expected ready=true banner, got %+v", banner)
+	}
+
+	// 2. Malformed JSON yields safe error code without killing worker.
+	_, _ = inW.Write([]byte("{not-json\n"))
+	badResp := readLine()
+	if badResp.OK || badResp.Error != "nac_invalid_request_json" {
+		t.Fatalf("unexpected bad-json response: %+v", badResp)
+	}
+
+	// 3. Send 1st valid OABS request sequentially to warm in-memory certBagCache.
+	hwA := makeSyntheticHardwareConfig("C02WK01AA123", "C02901100J9L11111", "000000000001")
+	oabsA := makeSyntheticOABSExport(t, hwA, "TestWorkerUA/1.0", "14.6.1", "ACT-1")
+	req1, _ := json.Marshal(nacRPCRequest{
+		ID:        1,
+		TimeoutMS: 10000,
+		nacRequest: nacRequest{
+			AccountKey: "acct-w1",
+			NACMode:    "pure",
+			OABSExport: oabsA,
+			OABSCode:   "ACT-1",
+		},
+	})
+	_, _ = inW.Write(append(req1, '\n'))
+	resp1 := readLine()
+	if resp1.ID != 1 || !resp1.OK || resp1.Available == nil || !*resp1.Available || resp1.ValidationB64 == "" {
+		t.Fatalf("unexpected resp1: %+v", resp1)
+	}
+	if certHits.Load() != 1 || initHits.Load() != 1 {
+		t.Fatalf("expected certHits=1 initHits=1 after warmup, got cert=%d init=%d", certHits.Load(), initHits.Load())
+	}
+
+	// 4. Send 3 concurrent requests (valid pure hit, invalid mode, missing hardware) and match by ID.
+	hwB := makeSyntheticHardwareConfig("C02WK02BB456", "C02901100J9L22222", "000000000002")
+	oabsB := makeSyntheticOABSExport(t, hwB, "TestWorkerUA/1.0", "14.6.1", "ACT-2")
+	batch := []nacRPCRequest{
+		{
+			ID:        2,
+			TimeoutMS: 10000,
+			nacRequest: nacRequest{
+				AccountKey: "acct-w2",
+				NACMode:    "pure",
+				OABSExport: oabsB,
+				OABSCode:   "ACT-2",
+			},
+		},
+		{
+			ID:        3,
+			TimeoutMS: 10000,
+			nacRequest: nacRequest{
+				AccountKey: "acct-w3",
+				NACMode:    "bogus-mode",
+			},
+		},
+		{
+			ID:        4,
+			TimeoutMS: 10000,
+			nacRequest: nacRequest{
+				AccountKey: "acct-w4",
+				NACMode:    "pure",
+			},
+		},
+	}
+	for _, r := range batch {
+		raw, _ := json.Marshal(r)
+		_, _ = inW.Write(append(raw, '\n'))
+	}
+
+	byID := make(map[int64]nacRPCResponse, 3)
+	for range 3 {
+		r := readLine()
+		byID[r.ID] = r
+	}
+	if r2 := byID[2]; !r2.OK || r2.Available == nil || !*r2.Available || r2.ValidationB64 == "" || r2.Engine != "pure" {
+		t.Fatalf("unexpected concurrent valid resp2: %+v", r2)
+	}
+	if r3 := byID[3]; !r3.OK || r3.Available == nil || *r3.Available || r3.Reason != "nac_mode_invalid" {
+		t.Fatalf("unexpected concurrent invalid-mode resp3: %+v", r3)
+	}
+	if r4 := byID[4]; !r4.OK || r4.Available == nil || *r4.Available || r4.Reason != "nac_hardware_enc_unavailable" {
+		t.Fatalf("unexpected concurrent missing-hw resp4: %+v", r4)
+	}
+	// Cert cache inside persistent worker MUST be reused (still only 1 cert fetch, 2 session inits).
+	if certHits.Load() != 1 || initHits.Load() != 2 {
+		t.Fatalf("expected worker cert cache reuse (cert=1, init=2), got cert=%d init=%d", certHits.Load(), initHits.Load())
+	}
+
+	// 5. Graceful shutdown.
+	_, _ = inW.Write([]byte(`{"id":99,"op":"shutdown"}` + "\n"))
+	sd := readLine()
+	if sd.ID != 99 || !sd.OK {
+		t.Fatalf("unexpected shutdown reply: %+v", sd)
+	}
+	_ = inW.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveNACWorker did not exit promptly after shutdown")
 	}
 }

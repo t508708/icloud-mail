@@ -275,7 +275,7 @@ func (s *Store) ListAliasOTPsFiltered(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cached, epoch := s.cachedMailbox(key)
+	cached, token := s.cachedMailbox(key)
 	if cached != nil {
 		return slices.Clone(cached.([]domain.OTPRecord)), nil
 	}
@@ -345,7 +345,7 @@ func (s *Store) ListAliasOTPsFiltered(
 		return nil, err
 	}
 	if s.mailboxCache.cacheable(key) {
-		s.mailboxCache.put(key, epoch, slices.Clone(result))
+		s.mailboxCache.put(key, token, slices.Clone(result))
 	}
 	return result, nil
 }
@@ -521,7 +521,7 @@ func (s *Store) ListRecentArchivedMailboxMessages(
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
-	cached, epoch := s.cachedMailbox(key)
+	cached, token := s.cachedMailbox(key)
 	if cached != nil {
 		page := cached.(recentMailboxPage)
 		return copyRecentMailbox(page.items), page.total, nil
@@ -552,7 +552,7 @@ func (s *Store) ListRecentArchivedMailboxMessages(
 		return nil, 0, err
 	}
 	if s.mailboxCache.cacheable(key) {
-		s.mailboxCache.put(key, epoch, recentMailboxPage{items: copyRecentMailbox(items), total: total})
+		s.mailboxCache.put(key, token, recentMailboxPage{items: copyRecentMailbox(items), total: total})
 	}
 	return items, total, nil
 }
@@ -592,7 +592,6 @@ func (s *Store) OpenArchivedContentForPreview(message domain.ArchivedMailboxMess
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() != message.ContentBytes {
 		_ = file.Close()
-		s.markArchivedContentMissing(message)
 		return nil, ErrNotFound
 	}
 	return file, nil

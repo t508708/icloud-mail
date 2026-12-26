@@ -1,6 +1,7 @@
 package applefamily
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"icloud-api/internal/apple"
@@ -570,7 +572,59 @@ func appendProxyDNSObservation(detail, observation string) string {
 	return strings.TrimSpace(detail) + "；" + note
 }
 
-func defaultProxyGeoFetch(ctx context.Context, proxy netproxy.Config, endpoint string) (int, []byte, error) {
+const (
+	proxyGeoTransportPoolLimit   = 128
+	proxyGeoTransportIdleTimeout = 45 * time.Second
+)
+
+type proxyGeoTransportEntry struct {
+	key       string
+	transport *http.Transport
+}
+
+type proxyGeoTransportPool struct {
+	mu      sync.Mutex
+	limit   int
+	entries map[string]*list.Element
+	order   *list.List
+}
+
+func newProxyGeoTransportPool(limit int) *proxyGeoTransportPool {
+	if limit <= 0 {
+		limit = proxyGeoTransportPoolLimit
+	}
+	return &proxyGeoTransportPool{
+		limit:   limit,
+		entries: make(map[string]*list.Element),
+		order:   list.New(),
+	}
+}
+
+var defaultProxyGeoTransports = newProxyGeoTransportPool(proxyGeoTransportPoolLimit)
+
+func proxyGeoTransportKey(proxy netproxy.Config) (string, error) {
+	endpointKey := "direct"
+	upstreamKey := ""
+	if strings.TrimSpace(proxy.Endpoint) != "" {
+		ep, err := netproxy.Parse(proxy.Endpoint)
+		if err != nil {
+			return "", err
+		}
+		endpointKey = ep.URL().String()
+	}
+	if strings.TrimSpace(proxy.Upstream) != "" {
+		up, err := netproxy.Parse(proxy.Upstream)
+		if err != nil {
+			return "", err
+		}
+		upstreamKey = up.URL().String()
+	}
+	raw := fmt.Sprintf("geo\x00%s\x00%s\x00tls=%s", endpointKey, upstreamKey, familyTLSConfigKey(proxy.TLSConfig))
+	sum := sha256.Sum256([]byte(raw))
+	return fmt.Sprintf("%x", sum), nil
+}
+
+func buildProxyGeoTransport(proxy netproxy.Config) (*http.Transport, error) {
 	var (
 		tr  *http.Transport
 		err error
@@ -578,13 +632,68 @@ func defaultProxyGeoFetch(ctx context.Context, proxy netproxy.Config, endpoint s
 	if strings.TrimSpace(proxy.Endpoint) != "" {
 		tr, err = proxy.HTTPTransport()
 		if err != nil {
-			return 0, nil, err
+			return nil, err
 		}
 	} else {
 		tr = http.DefaultTransport.(*http.Transport).Clone()
 		tr.Proxy = nil
 	}
-	defer tr.CloseIdleConnections()
+	tr.DisableKeepAlives = false
+	tr.MaxIdleConns = 16
+	tr.MaxIdleConnsPerHost = 4
+	tr.IdleConnTimeout = proxyGeoTransportIdleTimeout
+	return tr, nil
+}
+
+func (p *proxyGeoTransportPool) get(proxy netproxy.Config) (*http.Transport, error) {
+	key, err := proxyGeoTransportKey(proxy)
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	if elem := p.entries[key]; elem != nil {
+		p.order.MoveToFront(elem)
+		tr := elem.Value.(proxyGeoTransportEntry).transport
+		p.mu.Unlock()
+		return tr, nil
+	}
+	p.mu.Unlock()
+
+	tr, err := buildProxyGeoTransport(proxy)
+	if err != nil {
+		return nil, err
+	}
+
+	var retired *http.Transport
+	p.mu.Lock()
+	if elem := p.entries[key]; elem != nil {
+		p.order.MoveToFront(elem)
+		existing := elem.Value.(proxyGeoTransportEntry).transport
+		p.mu.Unlock()
+		tr.CloseIdleConnections()
+		return existing, nil
+	}
+	p.entries[key] = p.order.PushFront(proxyGeoTransportEntry{key: key, transport: tr})
+	if len(p.entries) > p.limit {
+		back := p.order.Back()
+		if back != nil {
+			entry := p.order.Remove(back).(proxyGeoTransportEntry)
+			delete(p.entries, entry.key)
+			retired = entry.transport
+		}
+	}
+	p.mu.Unlock()
+	if retired != nil {
+		retired.CloseIdleConnections()
+	}
+	return tr, nil
+}
+
+func defaultProxyGeoFetch(ctx context.Context, proxy netproxy.Config, endpoint string) (int, []byte, error) {
+	tr, err := defaultProxyGeoTransports.get(proxy)
+	if err != nil {
+		return 0, nil, err
+	}
 
 	client := &http.Client{
 		Transport: tr,

@@ -246,7 +246,7 @@ func (c *StoreClient) commerceRequestWithHeaders(ctx context.Context, identity S
 	}
 	identity.Persona = persona
 	applyPersonaRouteHeaders(req, persona.Route)
-	applyStoreConfigurator221Headers(req, persona)
+	applyStoreConfiguratorHeaders(req, persona)
 	req.Header.Set("Accept", "application/json, application/x-apple-plist, text/html")
 	req.Header.Set("X-Dsid", identity.Secrets.DSID)
 	req.Header.Set("iCloud-DSID", identity.Secrets.DSID)

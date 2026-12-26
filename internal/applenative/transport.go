@@ -26,6 +26,10 @@ var errNativeRequestBuild = errors.New("native request build failed")
 // connection lifetime below Apple edge idle close, and enables HTTP/2 ping
 // liveness checks when HTTP/2 is allowed.
 func hardenHTTPTransport(tr *http.Transport, http1Only bool) {
+	hardenHTTPTransportWithIsolation(tr, http1Only, false)
+}
+
+func hardenHTTPTransportWithIsolation(tr *http.Transport, http1Only, singleUse bool) {
 	if tr == nil {
 		return
 	}
@@ -47,8 +51,16 @@ func hardenHTTPTransport(tr *http.Transport, http1Only bool) {
 		tr.TLSClientConfig = tr.TLSClientConfig.Clone()
 		tr.TLSClientConfig.MinVersion = max(tr.TLSClientConfig.MinVersion, tls.VersionTLS12)
 	}
-	tr.TLSClientConfig.SessionTicketsDisabled = true
-	tr.TLSClientConfig.ClientSessionCache = nil
+	if singleUse {
+		tr.TLSClientConfig.SessionTicketsDisabled = true
+		tr.TLSClientConfig.ClientSessionCache = nil
+	} else {
+		// Always allocate an isolated per-transport LRU cache so cloned transports
+		// reuse TLS sessions within one account pool without ever sharing tickets
+		// across accounts or with the caller's base transport.
+		tr.TLSClientConfig.SessionTicketsDisabled = false
+		tr.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(16)
+	}
 }
 
 func isTransientNativeTransportError(err error) bool {
@@ -134,7 +146,19 @@ type TransportWrapper interface {
 }
 
 // ForceHTTP1Transport isolates protocol and connection settings from shared clients.
+// When singleUse is false, outer wrappers that already expose an account-isolated
+// pooled HTTP/1.1 transport are reused directly to avoid cold TCP/TLS handshakes.
 func ForceHTTP1Transport(rt http.RoundTripper, singleUse bool) http.RoundTripper {
+	if !singleUse && rt != nil {
+		if h1Check, ok := rt.(interface{ IsHTTP1Only() bool }); ok && h1Check.IsHTTP1Only() {
+			return rt
+		}
+		if factory, ok := rt.(interface{ NewHTTP1Transport() http.RoundTripper }); ok {
+			if h1 := factory.NewHTTP1Transport(); h1 != nil {
+				return h1
+			}
+		}
+	}
 	var wrappers []TransportWrapper
 	for {
 		wrapper, ok := rt.(TransportWrapper)
@@ -192,19 +216,19 @@ func ForceHTTP1Transport(rt http.RoundTripper, singleUse bool) http.RoundTripper
 	clone.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 	clone.Protocols = new(http.Protocols)
 	clone.Protocols.SetHTTP1(true)
-	hardenHTTPTransport(clone, true)
+	hardenHTTPTransportWithIsolation(clone, true, singleUse)
 	if clone.TLSClientConfig == nil {
 		clone.TLSClientConfig = new(tls.Config)
 	}
 	cfg := clone.TLSClientConfig
 	cfg.MinVersion = max(cfg.MinVersion, tls.VersionTLS12)
-	cfg.SessionTicketsDisabled = true
-	cfg.ClientSessionCache = nil
 	cfg.NextProtos = []string{"http/1.1"}
 	if cfg.RootCAs == nil {
 		cfg.RootCAs = AppleRootCertPool()
 	}
 	if singleUse {
+		cfg.SessionTicketsDisabled = true
+		cfg.ClientSessionCache = nil
 		clone.DisableKeepAlives = true
 	}
 	rt = clone
@@ -212,4 +236,25 @@ func ForceHTTP1Transport(rt http.RoundTripper, singleUse bool) http.RoundTripper
 		rt = wrappers[i].WithBaseTransport(rt)
 	}
 	return rt
+}
+
+// isPooledRoundTripper reports whether rt explicitly marks itself as a shared
+// account-isolated pool whose idle connections must not be torn down per call.
+func isPooledRoundTripper(rt http.RoundTripper) bool {
+	if p, ok := rt.(interface{ IsPooled() bool }); ok && p.IsPooled() {
+		return true
+	}
+	return false
+}
+
+// closeIdleIfUnpooled closes idle connections only when client owns a freshly
+// allocated non-pooled transport rather than a caller-managed pooled transport.
+func closeIdleIfUnpooled(client *http.Client, _ http.RoundTripper) {
+	if client == nil {
+		return
+	}
+	if isPooledRoundTripper(client.Transport) {
+		return
+	}
+	client.CloseIdleConnections()
 }

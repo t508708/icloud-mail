@@ -1,4 +1,5 @@
 import { ref, shallowRef } from "vue";
+import { toNonNegInt } from "../../utils/coerce.js";
 import { isApprovalStreamSignal } from "../useApprovalRealtimeSync.js";
 
 import {
@@ -15,10 +16,7 @@ import {
 
 const MAX_LOCAL_HISTORY = 512;
 
-export function toNonNegInt(v, fb = 0) {
-  const n = Number(v);
-  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : fb;
-}
+export { toNonNegInt };
 
 export function mergeDedupEvents(incoming = [], existing = [], limit = 36) {
   const seen = new Set();

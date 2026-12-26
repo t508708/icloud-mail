@@ -81,8 +81,7 @@ type NativeLoginOptions struct {
 }
 
 type nativeChallenge struct {
-	users                  int
-	retired                bool
+	challengeLifecycle
 	initializing           bool
 	syncDeviceRegistration bool
 	source                 domain.NativeSession
@@ -116,9 +115,6 @@ type nativeChallenge struct {
 	verifyAfter            time.Time
 	expiresAt              time.Time
 	invalidCodes           int
-	lifetime               context.Context
-	cancel                 context.CancelFunc
-	stopExpiry             func() bool
 	onboarding             bool
 	authCompleted          *NativeAuthResult
 	authCiphertext         string

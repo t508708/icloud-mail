@@ -67,15 +67,13 @@ func (s *Service) replaceDeviceIdentityOnce(ctx context.Context, accountID int64
 		if err != nil {
 			return err
 		}
-		if old.DeviceCiphertext == "" && aps.AccountID == 0 && !old.HasAPSCredential {
-			identity.ProfileVersion = 2
-		}
+		identity.IdentityVersion = 3
+		identity.ProfileVersion = 3
 		if old.DeviceCiphertext != "" {
 			previous, err := s.cipher.DecryptNativeDevice(accountID, old.DeviceCiphertext, accountAppleLoginID(account))
 			if err != nil {
 				return ErrAuthRequired
 			}
-			identity.ProfileVersion = previous.ProfileVersion
 			oldID, err = base64.StdEncoding.DecodeString(previous.IdentifierB64)
 			if err != nil || len(oldID) != 16 {
 				return ErrAuthRequired
@@ -91,10 +89,11 @@ func (s *Service) replaceDeviceIdentityOnce(ctx context.Context, accountID int64
 				}
 			}
 		}
-		provider := "remote_v3"
+		provider := "sidecar_adi"
 		if s.sidecar != nil {
-			provider = "sidecar_adi"
 			identity.AdiPBB64 = ""
+		} else if old.Provider == "remote_v3" && len(s.cfg.AnisetteServers) > 0 {
+			provider = "remote_v3"
 		}
 		ciphertext, err := s.cipher.EncryptNativeDevice(accountID, identity, accountAppleLoginID(account))
 		if err != nil {

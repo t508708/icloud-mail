@@ -39,12 +39,34 @@ func sameAccountProxy(left, right *domain.AccountProxyConfig) bool {
 		left.UpstreamCiphertext == right.UpstreamCiphertext
 }
 
+func (s *Service) requiresDedicatedProxy(ctx context.Context) bool {
+	guard := s.antiBan()
+	if guard == nil {
+		return false
+	}
+	if provider, ok := guard.(interface {
+		AntiBanPolicy(context.Context) domain.AntiBanPolicy
+	}); ok {
+		return provider.AntiBanPolicy(ctx).RequireDedicatedProxy
+	}
+	if checker, ok := guard.(interface {
+		RequireDedicatedProxy(context.Context) bool
+	}); ok {
+		return checker.RequireDedicatedProxy(ctx)
+	}
+	return false
+}
+
 func (s *Service) accountProxyForAccount(ctx context.Context, account domain.Account) (context.Context, error) {
 	ctx, err := s.accountDevicePersona(ctx, account)
 	if err != nil {
 		return nil, err
 	}
+	requireDedicated := s.requiresDedicatedProxy(ctx)
 	if account.Proxy == nil || !account.Proxy.Enabled {
+		if requireDedicated {
+			return nil, wrapError(CodeDedicatedProxyRequired, ErrDedicatedProxyRequired, nil)
+		}
 		fallback := netproxy.DefaultEgress()
 		if strings.TrimSpace(fallback.Endpoint) == "" {
 			return ctx, nil
@@ -53,6 +75,9 @@ func (s *Service) accountProxyForAccount(ctx context.Context, account domain.Acc
 			return nil, fmt.Errorf("invalid Apple default proxy configuration")
 		}
 		return apple.WithAccountProxy(ctx, account.ID, fallback), nil
+	}
+	if requireDedicated && strings.TrimSpace(account.Proxy.EndpointCiphertext) == "" {
+		return nil, wrapError(CodeDedicatedProxyRequired, ErrDedicatedProxyRequired, nil)
 	}
 	ownerID := account.Proxy.AccountID
 	if ownerID <= 0 {
@@ -72,6 +97,9 @@ func (s *Service) accountProxyForAccount(ctx context.Context, account domain.Acc
 	endpoint, err := decryptField("endpoint", account.Proxy.EndpointCiphertext)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt Apple proxy endpoint: %w", err)
+	}
+	if requireDedicated && strings.TrimSpace(endpoint) == "" {
+		return nil, wrapError(CodeDedicatedProxyRequired, ErrDedicatedProxyRequired, nil)
 	}
 	upstream := ""
 	if account.Proxy.UpstreamCiphertext != "" {

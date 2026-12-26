@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import contextmanager
 import gzip
 import hashlib
@@ -13,7 +13,6 @@ import json
 import os
 import pathlib
 import re
-import select
 import selectors
 import shutil
 import signal
@@ -35,10 +34,18 @@ from bridge import (
     device_hardware_uuids,
     expected_linux_sha256,
     fsync_directory,
+    get_verified_library_fingerprint,
     hardware_profile_binding_tuple,
     merge_hardware_profile_overrides,
     normalize_hardware_profile,
     verify_library_sha256,
+)
+from common_proc import (
+    readline_fd_with_timeout,
+    terminate_and_wait_proc,
+    validate_optional_text,
+    wait_process_exit,
+    write_all_fd_with_deadline,
 )
 from store_http import (
     DEFAULT_SOCKS_BRIDGE_POOL,
@@ -96,10 +103,33 @@ ACCOUNT_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 MIN_TOKEN_LENGTH = 16
 NAC_TIMEOUT_SECONDS = max(3.0, float(os.environ.get("SIDECAR_NAC_TIMEOUT_SECONDS", "38")))
 NAC_MAX_CONCURRENCY = max(1, min(64, int(os.environ.get("SIDECAR_NAC_MAX_CONCURRENCY", "4"))))
+DEFAULT_NAC_MAX_WORKERS = max(1, min(8, int(os.environ.get("SIDECAR_NAC_MAX_WORKERS", "2"))))
+NAC_INIT_TIMEOUT_SECONDS = max(3.0, float(os.environ.get("SIDECAR_NAC_INIT_TIMEOUT_SECONDS", "15")))
+NAC_WORKER_MAX_LINE_BYTES = 1024 * 1024  # 1 MiB cap for persistent NAC NDJSON responses
 
 _REAL_SUBPROCESS_RUN = subprocess.run
 MAX_SUBPROCESS_STDOUT_BYTES = 1024 * 1024  # 1 MiB cap for short-lived helper stdout
 MAX_SUBPROCESS_STDERR_BYTES = 256 * 1024   # 256 KiB cap for short-lived helper stderr
+
+_VERIFIED_LIBRARY_META_LOCK = threading.Lock()
+_VERIFIED_LIBRARY_META: dict[str, tuple[str, int, int, int, int, str]] = {}
+
+
+def verify_and_record_library(
+    library_path: str = LIBRARY_PATH,
+    *,
+    expected_sha256: str | None = None,
+) -> tuple[str, int, int, int, int, str]:
+    """Verify shared library SHA-256 and record its file-stat fingerprint metadata."""
+    resolved_expected = expected_sha256 if expected_sha256 is not None else expected_linux_sha256()
+    if not str(resolved_expected).strip():
+        raise RuntimeError("expected SHA-256 digest is required")
+    if expected_sha256 is None:
+        verify_library_sha256(library_path)
+    fingerprint = get_verified_library_fingerprint(library_path, expected_sha256=resolved_expected)
+    with _VERIFIED_LIBRARY_META_LOCK:
+        _VERIFIED_LIBRARY_META[fingerprint[0]] = fingerprint
+    return fingerprint
 
 
 def _kill_process_group(proc: subprocess.Popen) -> None:
@@ -298,13 +328,11 @@ def _nac_slot(account_key: str, deadline: float):
 def _validate_optional_string_field(body: dict | None, field: str, max_len: int = 512) -> str:
     if not isinstance(body, dict) or body.get(field) is None:
         return ""
-    val = body.get(field)
-    if not isinstance(val, str):
-        raise ValueError(f"invalid {field}")
-    cleaned = val.strip()
-    if len(cleaned) > max_len or "\r" in cleaned or "\n" in cleaned or "\x00" in cleaned:
-        raise ValueError(f"invalid {field}")
-    return cleaned
+    return validate_optional_text(
+        body.get(field),
+        max_len=max_len,
+        exc_factory=lambda: ValueError(f"invalid {field}"),
+    )
 
 
 def resolve_proxy_chain(
@@ -340,12 +368,6 @@ def resolve_proxy_chain(
     if raw_upstream:
         parse_proxy_url(raw_upstream)
     return raw_proxy, raw_upstream
-
-
-def resolve_proxy_requirement(body: dict | None, default_proxy: str = "") -> str:
-    """Resolve effective proxy URL and enforce fail-closed semantics when require_proxy=true."""
-    raw_proxy, _ = resolve_proxy_chain(body, default_proxy=default_proxy, default_upstream_proxy=UPSTREAM_PROXY)
-    return raw_proxy
 
 
 def _is_loopback_proxy_url(proxy_url: str) -> bool:
@@ -404,6 +426,14 @@ _NAC_SAFE_STDERR_CODES = _NAC_UNAVAILABLE_REASONS | frozenset({
     "nac_native_establish_failed",
     "nac_native_sign_failed",
     "nac_xnu_encrypt_failed",
+    "nac_worker_busy",
+    "nac_worker_mode_busy",
+    "nac_pool_closed",
+    "nac_fence_missing",
+    "nac_worker_spawn_failed",
+    "nac_worker_init_failed",
+    "nac_worker_bad_banner",
+    "nac_worker_io_failed",
     "nac_helper_failed",
 })
 _NAC_SAFE_REASON_RE = re.compile(r"^[a-z0-9_]{1,48}$")
@@ -602,12 +632,419 @@ def _extract_nac_unavailable_reason(stdout: str, stderr: str) -> tuple[str | Non
     return None, ""
 
 
+def _nac_worker_pool_enabled() -> bool:
+    raw = os.environ.get("SIDECAR_NAC_WORKER_POOL", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+class NACSignerWorker:
+    """Thread-safe persistent NDJSON subprocess client for a single `nac-signer --worker` process."""
+
+    def __init__(
+        self,
+        *,
+        max_concurrent_per_worker: int | None = None,
+        popen_factory=None,
+        fence_path: str | None = None,
+    ) -> None:
+        raw_conc = NAC_MAX_CONCURRENCY if max_concurrent_per_worker is None else int(max_concurrent_per_worker)
+        self.max_concurrent_per_worker = max(1, min(32, raw_conc))
+        self._popen_factory = popen_factory or subprocess.Popen
+        self.fence_path = fence_path
+        self._lock = threading.Lock()
+        self._pending: dict[int, Future] = {}
+        self._proc: subprocess.Popen | None = None
+        self._proc_mode_key: tuple | None = None
+        self._next_id = 1
+
+    def alive(self) -> bool:
+        proc = self._proc
+        return proc is not None and proc.poll() is None
+
+    def _detach_proc_locked(self, target_proc: subprocess.Popen | None = None) -> subprocess.Popen | None:
+        proc = self._proc
+        if proc is None:
+            return None
+        if target_proc is not None and proc is not target_proc:
+            return None
+        self._proc = None
+        self._proc_mode_key = None
+        for pending in self._pending.values():
+            if not pending.done():
+                pending.set_exception(RuntimeError("nac_worker_io_failed"))
+        self._pending.clear()
+        return proc
+
+    def _ensure_started_locked(
+        self,
+        *,
+        exec_path: str,
+        worker_key: tuple,
+        env: dict[str, str],
+        deadline: float,
+        require_fence: bool = False,
+    ) -> tuple[subprocess.Popen | None, subprocess.Popen | None]:
+        detached_old: subprocess.Popen | None = None
+        if self._proc is not None and self._proc.poll() is None:
+            if self._proc_mode_key == worker_key:
+                return self._proc, None
+            if not self._pending:
+                detached_old = self._detach_proc_locked()
+            else:
+                raise PoolBusyError("nac_worker_mode_busy")
+        else:
+            detached_old = self._detach_proc_locked()
+
+        if deadline - time.monotonic() <= 0:
+            return None, detached_old
+
+        effective_fence = self.fence_path if self.fence_path is not None else FENCE_PATH
+        if require_fence and (not effective_fence or not os.path.isfile(effective_fence)):
+            if detached_old is not None:
+                threading.Thread(target=terminate_and_wait_proc, args=(detached_old,), daemon=True).start()
+            raise RuntimeError("nac_fence_missing")
+
+        spawn_env = dict(env)
+        if spawn_env.get("LD_PRELOAD") and self.fence_path is not None:
+            spawn_env["LD_PRELOAD"] = self.fence_path
+        if spawn_env.get("LD_PRELOAD") and not os.path.isfile(spawn_env["LD_PRELOAD"]):
+            if require_fence:
+                if detached_old is not None:
+                    threading.Thread(target=terminate_and_wait_proc, args=(detached_old,), daemon=True).start()
+                raise RuntimeError("nac_fence_missing")
+            spawn_env.pop("LD_PRELOAD", None)
+            spawn_env.pop("SIDECAR_FENCE_BLOCK_NON_LOOPBACK", None)
+            spawn_env.pop("SIDECAR_FENCE_ALLOW_ADDRS", None)
+
+        try:
+            proc = self._popen_factory(
+                [exec_path, "--worker"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=spawn_env,
+                close_fds=True,
+            )
+        except OSError as exc:
+            if detached_old is not None:
+                threading.Thread(target=terminate_and_wait_proc, args=(detached_old,), daemon=True).start()
+            raise RuntimeError("nac_worker_spawn_failed") from exc
+
+        self._proc = proc
+        self._proc_mode_key = worker_key
+        init_deadline = min(deadline, time.monotonic() + NAC_INIT_TIMEOUT_SECONDS)
+        init_timeout = max(0.05, init_deadline - time.monotonic())
+        try:
+            line = readline_fd_with_timeout(
+                proc.stdout,
+                init_timeout,
+                deadline=init_deadline,
+                max_bytes=NAC_WORKER_MAX_LINE_BYTES,
+                strip_newline=True,
+                decode_errors="strict",
+                timeout_exc_factory=lambda: TimeoutError(f"NAC worker startup timed out after {init_timeout:.1f}s"),
+                oversize_exc_factory=lambda: RuntimeError("nac_worker_bad_banner"),
+                eof_exc_factory=lambda: RuntimeError("nac_worker_init_failed"),
+            )
+            banner = json.loads(line)
+            if not isinstance(banner, dict) or banner.get("ready") is not True:
+                raise RuntimeError("nac_worker_bad_banner")
+            os.set_blocking(proc.stdin.fileno(), False)
+            threading.Thread(target=self._read_replies, args=(proc,), daemon=True).start()
+        except TimeoutError as exc:
+            failed = self._detach_proc_locked(proc)
+            if failed is not None:
+                threading.Thread(target=terminate_and_wait_proc, args=(failed,), daemon=True).start()
+            if detached_old is not None:
+                threading.Thread(target=terminate_and_wait_proc, args=(detached_old,), daemon=True).start()
+            raise WorkerTimeoutError("NAC helper timed out") from exc
+        except Exception as exc:
+            failed = self._detach_proc_locked(proc)
+            if failed is not None:
+                threading.Thread(target=terminate_and_wait_proc, args=(failed,), daemon=True).start()
+            if detached_old is not None:
+                threading.Thread(target=terminate_and_wait_proc, args=(detached_old,), daemon=True).start()
+            if isinstance(exc, RuntimeError) and str(exc) in _NAC_SAFE_STDERR_CODES:
+                raise
+            raise RuntimeError("nac_worker_init_failed") from exc
+        return proc, detached_old
+
+    def _read_replies(self, proc: subprocess.Popen) -> None:
+        detached: subprocess.Popen | None = None
+        try:
+            while True:
+                line = proc.stdout.readline(NAC_WORKER_MAX_LINE_BYTES + 1)
+                if not line.endswith(b"\n"):
+                    break
+                reply = json.loads(line)
+                if not isinstance(reply, dict):
+                    break
+                req_id = reply.get("id")
+                with self._lock:
+                    if self._proc is not proc:
+                        return
+                    if type(req_id) is not int:
+                        break
+                    fut = self._pending.pop(req_id, None)
+                    if fut is None:
+                        continue
+                    if not fut.done():
+                        fut.set_result(reply)
+        except (OSError, AttributeError, ValueError, RecursionError):
+            pass
+        finally:
+            with self._lock:
+                detached = self._detach_proc_locked(proc)
+            if detached is not None:
+                terminate_and_wait_proc(detached)
+
+    def call(
+        self,
+        req_payload: dict,
+        *,
+        exec_path: str,
+        worker_key: tuple,
+        env: dict[str, str],
+        deadline: float,
+        require_fence: bool = False,
+    ) -> dict:
+        if not self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise WorkerTimeoutError("NAC helper timed out")
+        detached_old: subprocess.Popen | None = None
+        detached_to_reap: subprocess.Popen | None = None
+        try:
+            proc, detached_old = self._ensure_started_locked(
+                exec_path=exec_path,
+                worker_key=worker_key,
+                env=env,
+                deadline=deadline,
+                require_fence=require_fence,
+            )
+            if proc is None:
+                raise WorkerTimeoutError("NAC helper timed out")
+            remaining_sec = deadline - time.monotonic()
+            if remaining_sec <= 0:
+                raise WorkerTimeoutError("NAC helper timed out")
+            req_id = self._next_id
+            self._next_id += 1
+            rpc_body = dict(req_payload)
+            rpc_body["id"] = req_id
+            rpc_body["timeout_ms"] = max(100, min(60000, int(remaining_sec * 1000)))
+            rpc_req = json.dumps(rpc_body, separators=(",", ":")).encode("utf-8") + b"\n"
+            if len(rpc_req) > _NAC_MAX_STDIN_BYTES:
+                return {"available": False, "reason": "nac_oabs_invalid"}
+            pending = self._pending[req_id] = Future()
+            try:
+                write_all_fd_with_deadline(
+                    proc.stdin.fileno(),
+                    rpc_req,
+                    deadline=deadline,
+                    timeout_exc_factory=lambda: WorkerTimeoutError("NAC helper timed out"),
+                    closed_msg="nac_worker_io_failed",
+                )
+            except WorkerTimeoutError:
+                detached_to_reap = self._detach_proc_locked(proc)
+                raise
+            except OSError as exc:
+                detached_to_reap = self._detach_proc_locked(proc)
+                raise RuntimeError("nac_worker_io_failed") from exc
+        finally:
+            self._lock.release()
+            if detached_old is not None:
+                terminate_and_wait_proc(detached_old)
+            if detached_to_reap is not None:
+                terminate_and_wait_proc(detached_to_reap)
+
+        try:
+            resp = pending.result(timeout=max(0.0, deadline - time.monotonic()))
+        except FutureTimeout as exc:
+            kill_proc: subprocess.Popen | None = None
+            with self._lock:
+                self._pending.pop(req_id, None)
+                if self._proc is proc and (not self._pending or proc.poll() is not None):
+                    kill_proc = self._detach_proc_locked(proc)
+            if kill_proc is not None:
+                terminate_and_wait_proc(kill_proc)
+            raise WorkerTimeoutError("NAC helper timed out") from exc
+
+        if not isinstance(resp, dict):
+            raise RuntimeError("NAC helper returned malformed JSON")
+        if not resp.get("ok"):
+            err_code = _sanitize_nac_stderr(str(resp.get("error") or ""))
+            if err_code in _NAC_UNAVAILABLE_REASONS:
+                return {"available": False, "reason": err_code}
+            if err_code in ("nac_worker_busy", "nac_pool_closed"):
+                raise PoolBusyError(err_code)
+            raise RuntimeError(f"NAC helper failed: {err_code}")
+        return resp
+
+    def close(self) -> None:
+        proc: subprocess.Popen | None = None
+        with self._lock:
+            proc = self._detach_proc_locked()
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                if proc.stdin:
+                    try:
+                        os.set_blocking(proc.stdin.fileno(), True)
+                    except Exception:
+                        pass
+                    proc.stdin.write(b'{"id":0,"op":"shutdown"}\n')
+                    proc.stdin.flush()
+                proc.wait(timeout=1.5)
+            except Exception:
+                pass
+        terminate_and_wait_proc(proc)
+
+
+class _NACWorkerSlot:
+    __slots__ = ("worker", "busy", "reserved_mode")
+
+    def __init__(self, worker: NACSignerWorker) -> None:
+        self.worker = worker
+        self.busy = 0
+        self.reserved_mode: tuple | None = None
+
+
+class NACSignerPool:
+    """Bounded pool of persistent `nac-signer --worker` processes with strict fence/mode isolation."""
+
+    def __init__(
+        self,
+        *,
+        max_workers: int | None = None,
+        max_concurrent_per_worker: int | None = None,
+        popen_factory=None,
+        fence_path: str | None = None,
+    ) -> None:
+        raw_workers = DEFAULT_NAC_MAX_WORKERS if max_workers is None else int(max_workers)
+        self.max_workers = max(1, min(8, raw_workers))
+        raw_conc = NAC_MAX_CONCURRENCY if max_concurrent_per_worker is None else int(max_concurrent_per_worker)
+        self.max_concurrent_per_worker = max(1, min(32, raw_conc))
+        self._guard = threading.Lock()
+        self._cond = threading.Condition(self._guard)
+        self._closed = False
+        self._slots: list[_NACWorkerSlot] = [
+            _NACWorkerSlot(
+                NACSignerWorker(
+                    max_concurrent_per_worker=self.max_concurrent_per_worker,
+                    popen_factory=popen_factory,
+                    fence_path=fence_path,
+                )
+            )
+            for _ in range(self.max_workers)
+        ]
+
+    def _pick_slot_locked(self, worker_key: tuple) -> _NACWorkerSlot | None:
+        def eligible(slot: _NACWorkerSlot) -> bool:
+            if slot.busy >= self.max_concurrent_per_worker:
+                return False
+            if slot.busy > 0 and slot.reserved_mode is not None and slot.reserved_mode != worker_key:
+                return False
+            if slot.busy > 0 and slot.worker.alive() and slot.worker._proc_mode_key != worker_key:
+                return False
+            return True
+
+        def priority(slot: _NACWorkerSlot):
+            alive = slot.worker.alive()
+            if slot.busy > 0 and slot.reserved_mode is not None:
+                mode_match = slot.reserved_mode == worker_key
+            else:
+                mode_match = alive and (slot.worker._proc_mode_key == worker_key)
+            # Prefer live same-mode slots (least busy first), then unstarted cold slots over evicting another live mode.
+            return (not mode_match, slot.busy, (not alive) if mode_match else alive)
+
+        return min(
+            (s for s in self._slots if eligible(s)),
+            key=priority,
+            default=None,
+        )
+
+    def execute(
+        self,
+        req_payload: dict,
+        *,
+        exec_path: str,
+        worker_key: tuple,
+        env: dict[str, str],
+        deadline: float,
+        require_fence: bool = False,
+    ) -> dict:
+        queue_deadline = min(deadline, time.monotonic() + QUEUE_TIMEOUT_SECONDS)
+        chosen_slot: _NACWorkerSlot | None = None
+        with self._cond:
+            while True:
+                if self._closed:
+                    raise PoolBusyError("nac_pool_closed")
+                chosen_slot = self._pick_slot_locked(worker_key)
+                if chosen_slot is not None:
+                    if chosen_slot.busy == 0:
+                        chosen_slot.reserved_mode = worker_key
+                    chosen_slot.busy += 1
+                    break
+                now_loop = time.monotonic()
+                if deadline - now_loop <= 0:
+                    raise WorkerTimeoutError("NAC helper timed out")
+                rem_queue = queue_deadline - now_loop
+                if rem_queue <= 0:
+                    raise PoolBusyError("nac_worker_busy")
+                self._cond.wait(timeout=rem_queue)
+
+        try:
+            return chosen_slot.worker.call(
+                req_payload,
+                exec_path=exec_path,
+                worker_key=worker_key,
+                env=env,
+                deadline=deadline,
+                require_fence=require_fence,
+            )
+        finally:
+            with self._cond:
+                chosen_slot.busy -= 1
+                if chosen_slot.busy == 0:
+                    chosen_slot.reserved_mode = None
+                self._cond.notify_all()
+
+    def diagnostics(self) -> dict[str, int]:
+        with self._guard:
+            return {
+                "nac_workers_max": self.max_workers,
+                "nac_workers_alive": sum(1 for s in self._slots if s.worker.alive()),
+                "nac_workers_busy": sum(1 for s in self._slots if s.busy),
+            }
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+            while any(s.busy for s in self._slots):
+                self._cond.wait()
+            for s in self._slots:
+                s.busy = 1
+        try:
+            for s in self._slots:
+                s.worker.close()
+        finally:
+            with self._cond:
+                for s in self._slots:
+                    s.busy = 0
+                    s.reserved_mode = None
+                self._cond.notify_all()
+
+
+NAC_WORKER_POOL = NACSignerPool()
+
+
 def generate_account_nac(
     account_key: str,
     body: dict | None = None,
     *,
     timeout: float | None = None,
     bridge_pool: SocksBridgePool | None = None,
+    nac_pool: NACSignerPool | None = None,
 ) -> dict:
     """Optional NAC attestation hook supporting pure Go and native IMDAppleServices modes."""
     if not ACCOUNT_KEY_RE.match(account_key):
@@ -638,6 +1075,10 @@ def generate_account_nac(
         return {"available": False, "reason": input_err, "engine": effective_engine}
 
     nac_bin = os.environ.get("SIDECAR_NAC_BINARY_PATH", "").strip() if effective_engine == "native" else ""
+    use_worker_pool = (
+        nac_pool is not None
+        or (_nac_worker_pool_enabled() and subprocess.run is _REAL_SUBPROCESS_RUN)
+    )
 
     run_timeout = NAC_TIMEOUT_SECONDS if timeout is None else max(1.0, min(NAC_TIMEOUT_SECONDS, timeout))
     wait_start = time.monotonic()
@@ -682,6 +1123,7 @@ def generate_account_nac(
             oabs_reserved_by_me = False
 
         try:
+            resp: dict | None = None
             try:
                 if raw_proxy or raw_upstream:
                     pool = bridge_pool or DEFAULT_SOCKS_BRIDGE_POOL
@@ -689,12 +1131,14 @@ def generate_account_nac(
                         bridge_lease = pool.acquire(
                             raw_proxy,
                             upstream_proxy_url=raw_upstream or None,
+                            force_bridge=use_worker_pool,
                         )
                     except StoreBusyError as exc:
                         raise PoolBusyError(str(exc)) from exc
                 effective_proxy = bridge_lease.proxy_url if bridge_lease is not None else ""
                 if (
-                    effective_proxy
+                    not use_worker_pool
+                    and effective_proxy
                     and not _is_loopback_proxy_url(effective_proxy)
                     and not _proxy_target_addresses(effective_proxy)
                 ):
@@ -713,13 +1157,13 @@ def generate_account_nac(
                     effective_proxy = bridge_lease.proxy_url if bridge_lease is not None else ""
 
                 use_fence = bool(effective_proxy)
+                require_fence = bool(isinstance(body, dict) and body.get("require_proxy"))
                 env = build_worker_env(
                     with_fence=use_fence,
-                    proxy_url=effective_proxy,
+                    proxy_url="" if use_worker_pool else effective_proxy,
                     block_non_loopback=use_fence,
                 )
                 env["XDG_CACHE_HOME"] = os.environ.get("XDG_CACHE_HOME", "/app/sap-cache")
-                env["NAC_ACCOUNT_KEY"] = account_key
                 env["SIDECAR_NAC_MODE"] = effective_engine
                 xnu_lib = ""
                 if effective_engine == "native":
@@ -764,36 +1208,60 @@ def generate_account_nac(
                     }
 
                 run_timeout = max(1.0, run_timeout - (time.monotonic() - wait_start))
-                try:
-                    proc = _run_bounded_subprocess(
-                        [str(exec_file)],
-                        input_text=payload_json,
-                        env=env,
-                        timeout=run_timeout,
+                if use_worker_pool:
+                    active_pool = nac_pool or NAC_WORKER_POOL
+                    env["SIDECAR_NAC_MAX_CONCURRENCY"] = str(active_pool.max_concurrent_per_worker)
+                    worker_key = (
+                        str(exec_file),
+                        use_fence,
+                        require_fence,
+                        effective_engine,
+                        nac_bin,
+                        xnu_lib,
+                        allow_shared_hw_val,
                     )
-                except subprocess.TimeoutExpired as exc:
-                    raise WorkerTimeoutError("NAC helper timed out") from exc
+                    resp = active_pool.execute(
+                        req_payload,
+                        exec_path=str(exec_file),
+                        worker_key=worker_key,
+                        env=env,
+                        deadline=time.monotonic() + run_timeout,
+                        require_fence=require_fence,
+                    )
+                else:
+                    env["NAC_ACCOUNT_KEY"] = account_key
+                    try:
+                        proc = _run_bounded_subprocess(
+                            [str(exec_file)],
+                            input_text=payload_json,
+                            env=env,
+                            timeout=run_timeout,
+                        )
+                    except subprocess.TimeoutExpired as exc:
+                        raise WorkerTimeoutError("NAC helper timed out") from exc
+                    if proc.returncode != 0:
+                        unavail_code, parsed_engine = _extract_nac_unavailable_reason(
+                            proc.stdout or "", proc.stderr or ""
+                        )
+                        if unavail_code is not None:
+                            if unavail_code == "nac_hardware_enc_unavailable" and oabs_blocked_reason:
+                                unavail_code = oabs_blocked_reason
+                            return {
+                                "available": False,
+                                "reason": unavail_code,
+                                "engine": parsed_engine or effective_engine,
+                            }
+                        err_tail = _sanitize_nac_stderr(proc.stderr or "")
+                        raise RuntimeError(f"NAC helper exited with status {proc.returncode}: {err_tail}")
+
+                    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+                    if not lines:
+                        raise RuntimeError("NAC helper returned empty output")
+                    resp = json.loads(lines[-1])
             finally:
                 if bridge_lease is not None:
                     bridge_lease.release()
 
-            if proc.returncode != 0:
-                unavail_code, parsed_engine = _extract_nac_unavailable_reason(proc.stdout or "", proc.stderr or "")
-                if unavail_code is not None:
-                    if unavail_code == "nac_hardware_enc_unavailable" and oabs_blocked_reason:
-                        unavail_code = oabs_blocked_reason
-                    return {
-                        "available": False,
-                        "reason": unavail_code,
-                        "engine": parsed_engine or effective_engine,
-                    }
-                err_tail = _sanitize_nac_stderr(proc.stderr or "")
-                raise RuntimeError(f"NAC helper exited with status {proc.returncode}: {err_tail}")
-
-            lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
-            if not lines:
-                raise RuntimeError("NAC helper returned empty output")
-            resp = json.loads(lines[-1])
             if not isinstance(resp, dict):
                 raise RuntimeError("NAC helper returned malformed JSON")
             resp_engine = str(resp.get("engine") or "").strip().lower()
@@ -921,63 +1389,21 @@ def _readline_with_timeout(
     rx_buf: bytearray | None = None,
 ) -> str:
     """Read one newline-terminated line using 4KB buffered os.read chunks and monotonic deadline."""
-    fd = stream.fileno()
-    effective_deadline = deadline if deadline is not None else (time.monotonic() + timeout)
-    buf = rx_buf if rx_buf is not None else bytearray()
-    poller = select.poll()
-    poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
-
-    while True:
-        nl = buf.find(b"\n")
-        if nl != -1:
-            if nl + 1 > MAX_WORKER_LINE_BYTES:
-                buf.clear()
-                raise RuntimeError("worker response exceeded 256KiB line limit")
-            line_bytes = bytes(buf[: nl + 1])
-            del buf[: nl + 1]
-            return line_bytes.decode("utf-8", errors="replace")
-
-        if len(buf) > MAX_WORKER_LINE_BYTES:
-            buf.clear()
-            raise RuntimeError("worker response exceeded 256KiB line limit")
-
-        remaining = effective_deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(f"worker response timed out after {timeout:.1f}s")
-        timeout_ms = max(1, int(remaining * 1000))
-        if not poller.poll(timeout_ms):
-            raise TimeoutError(f"worker response timed out after {timeout:.1f}s")
-        chunk = os.read(fd, 4096)
-        if not chunk:
-            if len(buf) > MAX_WORKER_LINE_BYTES:
-                buf.clear()
-                raise RuntimeError("worker response exceeded 256KiB line limit")
-            line_bytes = bytes(buf)
-            buf.clear()
-            return line_bytes.decode("utf-8", errors="replace")
-        buf.extend(chunk)
+    return readline_fd_with_timeout(
+        stream,
+        timeout,
+        deadline=deadline,
+        rx_buf=rx_buf,
+        max_bytes=MAX_WORKER_LINE_BYTES,
+        strip_newline=False,
+        decode_errors="replace",
+        eof_returns_partial=True,
+        oversize_exc_factory=lambda: RuntimeError("worker response exceeded 256KiB line limit"),
+    )
 
 
 def _wait_proc_exit(proc: subprocess.Popen, graceful_timeout: float = 0.0) -> None:
-    if graceful_timeout > 0:
-        try:
-            proc.wait(timeout=graceful_timeout)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-        except Exception:
-            return
-    while True:
-        try:
-            if proc.poll() is not None:
-                return
-            proc.kill()
-            proc.wait(timeout=1.0)
-            return
-        except subprocess.TimeoutExpired:
-            continue
-        except Exception:
-            return
+    wait_process_exit(proc, graceful_timeout=graceful_timeout)
 
 
 def _process_rss_bytes(pid: int) -> int:
@@ -2290,6 +2716,45 @@ class Handler(BaseHTTPRequestHandler):
         self._body_consumed = True
         return json.loads(raw.decode("utf-8"))
 
+    def _handle_route_error(
+        self,
+        exc: Exception,
+        *,
+        allow_not_found: bool = False,
+        allow_key_error: bool = False,
+        key_error_prefix: str = "",
+        allow_value_error: bool = True,
+        allow_timeout: bool = True,
+        fallback_error: str | None = None,
+        sanitize_nac: bool = False,
+    ) -> None:
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+            self.close_connection = True
+            return
+        if allow_not_found and isinstance(exc, FileNotFoundError):
+            self._send_json(404, {"error": "profile not found"})
+            return
+        if allow_key_error and isinstance(exc, KeyError):
+            msg = f"{key_error_prefix}{exc}" if key_error_prefix else str(exc)
+            self._send_json(400, {"error": msg})
+            return
+        if allow_value_error and isinstance(exc, (StoreRequestRejectedError, ValueError)):
+            self._send_json(400, {"error": str(exc)})
+            return
+        if isinstance(exc, (PoolBusyError, StoreBusyError)):
+            self._send_json(503, {"error": str(exc)})
+            return
+        if allow_timeout and isinstance(exc, (WorkerTimeoutError, StoreTimeoutError, TimeoutError)):
+            self._send_json(504, {"error": str(exc)})
+            return
+        if isinstance(exc, StoreTransportError):
+            self._send_json(502, {"error": str(exc)})
+            return
+        if sanitize_nac:
+            self._send_json(502, {"error": _sanitize_nac_stderr(str(exc))})
+            return
+        self._send_json(502, {"error": fallback_error if fallback_error is not None else str(exc)})
+
     def do_GET(self):
         req_start = time.monotonic()
         if self.path == "/healthz":
@@ -2316,17 +2781,8 @@ class Handler(BaseHTTPRequestHandler):
             snap_deadline = req_start + QUEUE_TIMEOUT_SECONDS + HTTP_IO_TIMEOUT_SECONDS
             try:
                 self._send_json(200, MANAGER.export_snapshot(parts[2], deadline=snap_deadline))
-            except (BrokenPipeError, ConnectionResetError):
-                self.close_connection = True
-                return
-            except FileNotFoundError:
-                self._send_json(404, {"error": "profile not found"})
-            except PoolBusyError as exc:
-                self._send_json(503, {"error": str(exc)})
-            except ValueError as exc:
-                self._send_json(400, {"error": str(exc)})
             except Exception as exc:
-                self._send_json(502, {"error": str(exc)})
+                self._handle_route_error(exc, allow_not_found=True, allow_timeout=False)
             return
         self._send_json(404, {"error": "not found"})
 
@@ -2340,17 +2796,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 body = self._read_body(limit=MAX_REQUEST_BODY_BYTES, deadline=snap_deadline)
                 self._send_json(200, MANAGER.restore_snapshot(parts[2], body, deadline=snap_deadline))
-            except (BrokenPipeError, ConnectionResetError):
-                self.close_connection = True
-                return
-            except (KeyError, ValueError) as exc:
-                self._send_json(400, {"error": str(exc)})
-            except PoolBusyError as exc:
-                self._send_json(503, {"error": str(exc)})
-            except TimeoutError as exc:
-                self._send_json(504, {"error": str(exc)})
             except Exception as exc:
-                self._send_json(502, {"error": str(exc)})
+                self._handle_route_error(exc, allow_key_error=True)
             return
         self._send_json(404, {"error": "not found"})
 
@@ -2373,19 +2820,8 @@ class Handler(BaseHTTPRequestHandler):
                         deadline=store_deadline,
                     ),
                 )
-            except (BrokenPipeError, ConnectionResetError):
-                self.close_connection = True
-                return
-            except (StoreRequestRejectedError, ValueError) as exc:
-                self._send_json(400, {"error": str(exc)})
-            except StoreBusyError as exc:
-                self._send_json(503, {"error": str(exc)})
-            except (StoreTimeoutError, TimeoutError) as exc:
-                self._send_json(504, {"error": str(exc)})
-            except StoreTransportError as exc:
-                self._send_json(502, {"error": str(exc)})
-            except Exception:
-                self._send_json(502, {"error": "store_transport_failed"})
+            except Exception as exc:
+                self._handle_route_error(exc, fallback_error="store_transport_failed")
             return
         if parts == ["v1", "store", "sap-sign"]:
             sap_deadline = req_start + HTTP_IO_TIMEOUT_SECONDS + 45.0
@@ -2401,19 +2837,8 @@ class Handler(BaseHTTPRequestHandler):
                         deadline=sap_deadline,
                     ),
                 )
-            except (BrokenPipeError, ConnectionResetError):
-                self.close_connection = True
-                return
-            except (StoreRequestRejectedError, ValueError) as exc:
-                self._send_json(400, {"error": str(exc)})
-            except StoreBusyError as exc:
-                self._send_json(503, {"error": str(exc)})
-            except (StoreTimeoutError, TimeoutError) as exc:
-                self._send_json(504, {"error": str(exc)})
-            except StoreTransportError as exc:
-                self._send_json(502, {"error": str(exc)})
-            except Exception:
-                self._send_json(502, {"error": "sap_sign_failed"})
+            except Exception as exc:
+                self._handle_route_error(exc, fallback_error="sap_sign_failed")
             return
         if len(parts) == 4 and parts[0] == "v1" and parts[1] == "accounts" and parts[3] == "nac":
             account_key = parts[2]
@@ -2426,17 +2851,8 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._read_body(deadline=nac_deadline) if content_len > 0 else {}
                 rem = max(1.0, nac_deadline - time.monotonic())
                 self._send_json(200, generate_account_nac(account_key, body, timeout=rem))
-            except (BrokenPipeError, ConnectionResetError):
-                self.close_connection = True
-                return
-            except ValueError as exc:
-                self._send_json(400, {"error": str(exc)})
-            except PoolBusyError as exc:
-                self._send_json(503, {"error": str(exc)})
-            except (WorkerTimeoutError, TimeoutError) as exc:
-                self._send_json(504, {"error": str(exc)})
             except Exception as exc:
-                self._send_json(502, {"error": _sanitize_nac_stderr(str(exc))})
+                self._handle_route_error(exc, sanitize_nac=True)
             return
         if len(parts) != 4 or parts[0] != "v1" or parts[1] != "profiles" or not PROFILE_KEY_RE.match(parts[2]):
             self._send_json(404, {"error": "not found"})
@@ -2459,19 +2875,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"device_id": resp["device_id"], "code": resp["code"]})
             else:
                 self._send_json(404, {"error": "not found"})
-        except (BrokenPipeError, ConnectionResetError):
-            self.close_connection = True
-            return
-        except KeyError as exc:
-            self._send_json(400, {"error": f"missing field: {exc}"})
-        except ValueError as exc:
-            self._send_json(400, {"error": str(exc)})
-        except PoolBusyError as exc:
-            self._send_json(503, {"error": str(exc)})
-        except (WorkerTimeoutError, TimeoutError) as exc:
-            self._send_json(504, {"error": str(exc)})
         except Exception as exc:
-            self._send_json(502, {"error": str(exc)})
+            self._handle_route_error(exc, allow_key_error=True, key_error_prefix="missing field: ")
 
     def do_DELETE(self):
         req_start = time.monotonic()
@@ -2484,11 +2889,8 @@ class Handler(BaseHTTPRequestHandler):
         del_deadline = req_start + QUEUE_TIMEOUT_SECONDS
         try:
             MANAGER.delete_profile(parts[2], deadline=del_deadline)
-        except PoolBusyError as exc:
-            self._send_json(503, {"error": str(exc)})
-            return
         except Exception as exc:
-            self._send_json(502, {"error": str(exc)})
+            self._handle_route_error(exc, allow_value_error=False, allow_timeout=False)
             return
         try:
             self.send_response(204)
@@ -2504,7 +2906,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     global MANAGER
-    verify_library_sha256(LIBRARY_PATH)
+    verify_and_record_library(LIBRARY_PATH)
     if not pathlib.Path(FENCE_PATH).is_file():
         raise RuntimeError("libfence.so missing")
     MANAGER = SidecarManager()
@@ -2519,6 +2921,7 @@ def main():
     try:
         server.serve_forever()
     finally:
+        NAC_WORKER_POOL.close()
         SAP_WORKER.close()
         MANAGER.close_all()
         DEFAULT_SOCKS_BRIDGE_POOL.close_all()

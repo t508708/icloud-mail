@@ -151,24 +151,6 @@ func (s *Store) SaveCapabilitySession(ctx context.Context, session CapabilitySes
 	return tx.Commit()
 }
 
-func (s *Store) UpsertCapabilitySession(ctx context.Context, lease AccountRuntimeLease, session CapabilitySession) error {
-	if session.AccountID != lease.AccountID {
-		return ErrDeviceFirstInput
-	}
-	tx, err := s.beginDeviceFirstTx(ctx, session.AccountID)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if err := s.fenceAccountLeaseTx(ctx, tx, lease); err != nil {
-		return err
-	}
-	if err := s.saveCapabilitySessionTx(ctx, tx, session); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
 func (s *Store) saveCapabilitySessionTx(ctx context.Context, tx *sql.Tx, c CapabilitySession) error {
 	if strings.TrimSpace(c.Capability) == "" || strings.TrimSpace(c.Status) == "" || c.SessionRevision < 0 || c.DeviceGeneration < 0 {
 		return ErrDeviceFirstInput

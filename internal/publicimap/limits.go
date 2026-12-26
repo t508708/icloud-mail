@@ -86,10 +86,9 @@ func (l *authFailureLimiter) reset(host, address string) {
 	keys := authKeys(host, address)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	// Only clear the per-account bucket; never reset the IP-wide aggregate bucket
+	// so a single valid login cannot zero out ongoing IP brute-force counters.
 	delete(l.entries, keys[1])
-	if e, ok := l.entries[keys[0]]; ok && e.failures < authFailureLimit {
-		delete(l.entries, keys[0])
-	}
 }
 
 func (l *authFailureLimiter) record(host, address string, now time.Time) {
@@ -305,14 +304,22 @@ func (c *budgetConn) Close() error {
 type demandLimiter struct {
 	mu        sync.Mutex
 	syncAlias func(context.Context, int64) error
+	now       func() time.Time
 	next      map[int64]time.Time
 	active    int
+}
+
+func (l *demandLimiter) currentTime() time.Time {
+	if l != nil && l.now != nil {
+		return l.now()
+	}
+	return time.Now()
 }
 
 func (l *demandLimiter) wake(ctx context.Context, aliasID int64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now := time.Now()
+	now := l.currentTime()
 	fn := l.syncAlias
 	if fn == nil || aliasID < 1 || ctx.Err() != nil || l.active >= 32 {
 		return
@@ -341,7 +348,7 @@ func (l *demandLimiter) wake(ctx context.Context, aliasID int64) {
 		_ = fn(work, aliasID)
 		l.mu.Lock()
 		l.active--
-		l.next[aliasID] = now.Add(demandInterval)
+		l.next[aliasID] = l.currentTime().Add(demandInterval)
 		l.mu.Unlock()
 	}()
 }

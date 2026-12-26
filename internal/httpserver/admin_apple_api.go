@@ -593,145 +593,57 @@ func classifyAdminAPIAppleErrorAt(err error, now time.Time) (result adminAPIAppl
 			RetryAfterSeconds: secs,
 		}
 	}
-	if errors.Is(err, applenative.ErrCodeCooldown) {
-		return adminAPIAppleError{Status: http.StatusTooManyRequests, Code: "APPLE_CODE_COOLDOWN", Message: "验证码请求处于冷却期，请稍后再试"}
-	}
-	if errors.Is(err, applenative.ErrRateLimited) {
-		return adminAPIAppleError{Status: http.StatusTooManyRequests, Code: hmesync.CodeRateLimited, Message: "Apple 上游触发频率限制，请稍后再试"}
-	}
-	if errors.Is(err, applenative.ErrNativeSessionExpired) {
-		return adminAPIAppleError{Status: http.StatusConflict, Code: hmesync.CodeSessionExpired, Message: "Apple 原生会话已过期，请刷新或重新登录"}
-	}
-	if errors.Is(err, applenative.ErrRiskBlocked) {
-		return adminAPIAppleError{Status: http.StatusUnprocessableEntity, Code: hmesync.CodeSignInRestricted, Message: appleSignInRestrictedMessage}
+	if rule, _, ok := matchAppleSentinelRule(err, adminApplePreCodeRules); ok {
+		return adminAPIAppleError{Status: rule.status, Code: rule.code, Message: rule.message}
 	}
 	code := hmesync.Code(err)
 	if code == "" {
-		switch {
-		case errors.Is(err, hmesync.ErrLoginRequired):
-			code = hmesync.CodeLoginRequired
-		case errors.Is(err, hmesync.ErrSessionExpired), errors.Is(err, apple.ErrInvalidSession):
-			code = hmesync.CodeSessionExpired
-		case errors.Is(err, hmesync.ErrCredentialsInvalid):
-			code = hmesync.CodeCredentialsInvalid
-		case errors.Is(err, hmesync.ErrVerificationInvalid):
-			code = hmesync.CodeVerificationInvalid
-		case errors.Is(err, hmesync.ErrFlowExpired):
-			code = hmesync.CodeFlowExpired
-		case errors.Is(err, apple.ErrSignInRestricted), errors.Is(err, applenative.ErrSignInRestricted):
-			code = hmesync.CodeSignInRestricted
-		case errors.Is(err, apple.ErrAccountLocked), errors.Is(err, applenative.ErrAccountLocked):
-			code = hmesync.CodeAccountLocked
-		case errors.Is(err, applenative.ErrAccountRepairRequired):
-			code = hmesync.CodeAccountActionRequired
-		case errors.Is(err, apple.ErrHMEAuthentication):
-			code = hmesync.CodeHMEAuthentication
-		case errors.Is(err, hmesync.ErrAccountActionRequired):
-			code = hmesync.CodeAccountActionRequired
-		case errors.Is(err, hmesync.ErrHMEConnectionRetryWait):
-			code = hmesync.CodeConnectionRetryWait
-		case errors.Is(err, hmesync.ErrRateLimited), errors.Is(err, apple.ErrRateLimited), apple.IsRateLimited(err):
-			code = hmesync.CodeRateLimited
-		case errors.Is(err, hmesync.ErrAliasCapacity):
-			code = hmesync.CodeAliasCapacity
-		case errors.Is(err, hmesync.ErrCreationNotAllowed):
-			code = hmesync.CodeCreationNotAllowed
-		case errors.Is(err, hmesync.ErrAccountMismatch):
-			code = hmesync.CodeAccountMismatch
-		case errors.Is(err, hmesync.ErrAccountChanged):
-			code = hmesync.CodeAccountChanged
-		case errors.Is(err, hmesync.ErrAliasOwnershipConflict), errors.Is(err, store.ErrAliasOwnershipConflict):
-			code = hmesync.CodeAliasOwnershipConflict
-		case errors.Is(err, hmesync.ErrUpstream):
-			code = hmesync.CodeUpstreamError
-		case errors.Is(err, store.ErrNotFound):
-			return adminAPIAppleError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "主号不存在"}
-		default:
+		code = resolveHMESentinelCode(err)
+		if code == "" {
+			if errors.Is(err, store.ErrNotFound) {
+				return adminAPIAppleError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "主号不存在"}
+			}
 			return adminAPIAppleError{Status: http.StatusInternalServerError, Code: "INTERNAL_ERROR", Message: "请求处理失败，请稍后重试"}
 		}
 	}
-	switch code {
-	case hmesync.CodeHMEAuthentication:
-		status := ""
-		var upstream *apple.Error
-		if errors.As(err, &upstream) && upstream.StatusCode > 0 {
-			status = "（HTTP " + strconv.Itoa(upstream.StatusCode) + "）"
-		}
-		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "Apple 账户验证已通过，但隐藏邮箱目录服务未接受此会话" + status + "。登录状态已保留，请先在对应区域的 iCloud 网页确认隐藏邮箱可以打开，再同步目录；区域与认证信息的诊断见该请求编号的操作日志"}
-	case hmesync.CodeHMEUnavailable:
-		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "Apple 登录已完成，但该账户当前未返回隐藏邮箱服务入口；请检查此账户是否已开通 iCloud+（或已加入共享 iCloud+ 家庭组）并启用隐藏邮箱。登录状态已保留"}
-	case hmesync.CodeLoginRequired:
-		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "请先连接 Apple 账户"}
-	case hmesync.CodeAccountLoginRequired:
-		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "请先登录 Apple Account 新通道"}
-	case hmesync.CodeAccountSessionExpired:
-		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "Apple Account 管理会话已过期，请重新登录新通道"}
-	case hmesync.CodeSessionExpired:
-		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "Apple 会话已过期，请重新登录"}
-	case hmesync.CodeCredentialsInvalid:
-		return adminAPIAppleError{Status: http.StatusUnprocessableEntity, Code: code, Message: "Apple ID 或密码不正确"}
-	case hmesync.CodeSignInRestricted:
-		return adminAPIAppleError{Status: http.StatusUnprocessableEntity, Code: code, Message: appleSignInRestrictedMessage}
-	case hmesync.CodeAccountLocked:
-		return adminAPIAppleError{Status: http.StatusUnprocessableEntity, Code: code, Message: "该 Apple ID 因安全保护已被 Apple 临时锁定（错误码 -20209/-20210），系统已自动暂停重试；请先前往 iforgot.apple.com 或 appleid.apple.com 解锁后再试"}
-	case hmesync.CodeVerificationInvalid:
-		return adminAPIAppleError{Status: http.StatusUnprocessableEntity, Code: code, Message: "验证码不正确，请重新输入"}
-	case hmesync.CodePhoneSelectionRequired:
-		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "Apple 返回多个受信任手机号，请在目录连接登录页选择接收短信的手机号后继续"}
-	case hmesync.CodeVerificationMethodUnavailable:
-		return adminAPIAppleError{Status: http.StatusUnprocessableEntity, Code: code, Message: "所选验证方式或手机号未出现在本次 Apple 登录选项中，请重新选择"}
-	case hmesync.CodeFlowExpired:
-		return adminAPIAppleError{Status: http.StatusGone, Code: code, Message: "验证流程已过期，请重新登录"}
-	case hmesync.CodeAccountActionRequired:
-		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "Apple 账户需要完成条款确认或其他账户操作，请前往 Apple 官网处理后重试"}
-	case hmesync.CodeConnectionRetryWait:
-		return adminAPIAppleError{Status: http.StatusTooManyRequests, Code: code, Message: "本地自动连接冷却中，将在稍后自动重试"}
-	case hmesync.CodeRateLimited:
-		return adminAPIAppleError{Status: http.StatusTooManyRequests, Code: code, Message: "Apple 上游触发频率限制，请稍后再试"}
-	case hmesync.CodeAliasCapacity:
-		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "Apple 已明确返回隐藏邮箱数量达到上限，请先在 Apple 端整理不再使用的地址后再试；重新登录不会增加容量"}
-	case hmesync.CodeCreationNotAllowed:
-		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "Apple 暂未允许创建隐藏邮箱（HTTP 412），返回信息未明确说明原因；这不代表需要处理账户条款，请结合请求编号查看操作日志"}
-	case hmesync.CodeAccountMismatch:
-		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "Apple 登录账户或转发邮箱与该主号不匹配"}
-	case hmesync.CodeAccountChanged:
-		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "主号信息已发生变化，请重新操作"}
-	case hmesync.CodeAliasOwnershipConflict:
-		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: "隐私邮箱已属于其他主号"}
-	default:
-		var upstream *apple.Error
-		if errors.As(err, &upstream) && (upstream.StatusCode == http.StatusServiceUnavailable || upstream.StatusCode == http.StatusTooManyRequests) {
-			return adminAPIAppleError{
-				Status:  http.StatusTooManyRequests,
-				Code:    hmesync.CodeRateLimited,
-				Message: "Apple 登录认证服务暂时繁忙或触发临时频率保护（HTTP " + strconv.Itoa(upstream.StatusCode) + "），请间隔几分钟后再试",
-			}
-		}
-		if errors.As(err, &upstream) && strings.HasPrefix(upstream.Op, "request sms two-factor code") {
-			return adminAPIAppleError{Status: http.StatusBadGateway, Code: hmesync.CodeUpstreamError, Message: "Apple 未确认短信验证码发送成功，请稍后重试；本次不会自动重复发送"}
-		}
-		if errors.As(err, &upstream) && strings.HasPrefix(upstream.Op, "request device two-factor code") {
-			return adminAPIAppleError{Status: http.StatusBadGateway, Code: hmesync.CodeUpstreamError, Message: "Apple 未确认设备验证码发送成功，请检查受信任设备或使用手机号短信验证"}
-		}
-		if errors.As(err, &upstream) && upstream != nil {
-			if upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError &&
-				upstream.StatusCode != http.StatusRequestTimeout && upstream.StatusCode != http.StatusTooManyRequests {
-				return adminAPIAppleError{
-					Status:  http.StatusUnprocessableEntity,
-					Code:    hmesync.CodeUpstreamError,
-					Message: "Apple 拒绝了本次请求（HTTP " + strconv.Itoa(upstream.StatusCode) + "），请检查账号状态或操作日志",
-				}
-			}
-			if upstream.StatusCode == http.StatusOK && upstream.Kind == apple.ErrService && adminAppleServiceCode(upstream.ServiceCode) != "" {
-				return adminAPIAppleError{
-					Status:  http.StatusUnprocessableEntity,
-					Code:    hmesync.CodeUpstreamError,
-					Message: "Apple 未接受此次操作，请检查账号状态或操作日志",
-				}
-			}
-		}
-		return adminAPIAppleError{Status: http.StatusBadGateway, Code: hmesync.CodeUpstreamError, Message: "Apple 服务暂时异常，请稍后再试"}
+	if code == hmesync.CodeHMEAuthentication {
+		return adminAPIAppleError{Status: http.StatusConflict, Code: code, Message: formatHMEAuthenticationErrorMessage(err)}
 	}
+	if spec, ok := hmeCodeErrorSpecs[code]; ok {
+		return adminAPIAppleError{Status: spec.status, Code: code, Message: spec.message}
+	}
+	var upstream *apple.Error
+	if errors.As(err, &upstream) && (upstream.StatusCode == http.StatusServiceUnavailable || upstream.StatusCode == http.StatusTooManyRequests) {
+		return adminAPIAppleError{
+			Status:  http.StatusTooManyRequests,
+			Code:    hmesync.CodeRateLimited,
+			Message: "Apple 登录认证服务暂时繁忙或触发临时频率保护（HTTP " + strconv.Itoa(upstream.StatusCode) + "），请间隔几分钟后再试",
+		}
+	}
+	if errors.As(err, &upstream) && strings.HasPrefix(upstream.Op, "request sms two-factor code") {
+		return adminAPIAppleError{Status: http.StatusBadGateway, Code: hmesync.CodeUpstreamError, Message: "Apple 未确认短信验证码发送成功，请稍后重试；本次不会自动重复发送"}
+	}
+	if errors.As(err, &upstream) && strings.HasPrefix(upstream.Op, "request device two-factor code") {
+		return adminAPIAppleError{Status: http.StatusBadGateway, Code: hmesync.CodeUpstreamError, Message: "Apple 未确认设备验证码发送成功，请检查受信任设备或使用手机号短信验证"}
+	}
+	if errors.As(err, &upstream) && upstream != nil {
+		if upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError &&
+			upstream.StatusCode != http.StatusRequestTimeout && upstream.StatusCode != http.StatusTooManyRequests {
+			return adminAPIAppleError{
+				Status:  http.StatusUnprocessableEntity,
+				Code:    hmesync.CodeUpstreamError,
+				Message: "Apple 拒绝了本次请求（HTTP " + strconv.Itoa(upstream.StatusCode) + "），请检查账号状态或操作日志",
+			}
+		}
+		if upstream.StatusCode == http.StatusOK && upstream.Kind == apple.ErrService && adminAppleServiceCode(upstream.ServiceCode) != "" {
+			return adminAPIAppleError{
+				Status:  http.StatusUnprocessableEntity,
+				Code:    hmesync.CodeUpstreamError,
+				Message: "Apple 未接受此次操作，请检查账号状态或操作日志",
+			}
+		}
+	}
+	return adminAPIAppleError{Status: http.StatusBadGateway, Code: hmesync.CodeUpstreamError, Message: "Apple 服务暂时异常，请稍后再试"}
 }
 
 func (s *Server) adminAPIFinishAppleFailure(
@@ -760,21 +672,11 @@ func (s *Server) adminAPIFinishAppleFailure(
 		)
 	}
 	s.audit(c, &adminSession.AdminID, adminSession.Username, action, "account", strconv.FormatInt(accountID, 10), "failed", apiErr.Code)
-	if apiErr.RetryAfterSeconds > 0 && c != nil && c.Writer.Header().Get("Retry-After") == "" {
-		writeRetryAfterSecondsHeader(c, apiErr.RetryAfterSeconds)
-	}
+	var accountAction any
 	if apiErr.AccountActionDiagnostics != nil {
-		writeErrorEnvelopeEx(c, apiErr.Status, apiErr.Code, apiErr.Message, errorEnvelopeOptions{
-			Details:    apiErr.Details,
-			ErrorExtra: gin.H{"account_action": apiErr.AccountActionDiagnostics},
-		})
-		return
+		accountAction = apiErr.AccountActionDiagnostics
 	}
-	if len(apiErr.Details) > 0 {
-		writeAdminAPIErrorDetails(c, apiErr.Status, apiErr.Code, apiErr.Message, apiErr.Details)
-		return
-	}
-	writeAdminAPIError(c, apiErr.Status, apiErr.Code, apiErr.Message)
+	writeMappedAppleError(c, apiErr.Status, apiErr.Code, apiErr.Message, apiErr.Details, apiErr.RetryAfterSeconds, accountAction)
 }
 
 func (s *Server) auditAppleAliasDeleteFailure(
@@ -800,14 +702,7 @@ func (s *Server) adminAPIFinishAppleAliasDeleteFailure(
 ) {
 	apiErr = adminAPIAppleAliasDeleteFailure(apiErr)
 	s.auditAppleAliasDeleteFailure(c, adminSession, aliasID, apiErr)
-	if apiErr.RetryAfterSeconds > 0 && c != nil && c.Writer.Header().Get("Retry-After") == "" {
-		writeRetryAfterSecondsHeader(c, apiErr.RetryAfterSeconds)
-	}
-	if len(apiErr.Details) > 0 {
-		writeAdminAPIErrorDetails(c, apiErr.Status, apiErr.Code, apiErr.Message, apiErr.Details)
-		return
-	}
-	writeAdminAPIError(c, apiErr.Status, apiErr.Code, apiErr.Message)
+	writeMappedAppleError(c, apiErr.Status, apiErr.Code, apiErr.Message, apiErr.Details, apiErr.RetryAfterSeconds, nil)
 }
 
 func adminAPIAppleAliasDeleteFailure(apiErr adminAPIAppleError) adminAPIAppleError {

@@ -42,30 +42,47 @@ func eventCursor(c *gin.Context) (uint64, bool) {
 }
 
 func (s *Server) finishEventAuthChange() {
-	s.eventAuthRevision++
+	s.eventAuthRevision.Add(1)
+	s.getEventAuthCache().Clear()
+	s.invalidateAdminReadCaches()
 	s.eventPublicationMu.Unlock()
 }
 
-// A data frame always requires a fresh session and grant read.
-func (s *Server) eventAuthorization(c *gin.Context, previous *adminGrantSnapshot) (*adminGrantSnapshot, domain.Session, error) {
+// cachedEventAuthorization validates the caller's session and grant snapshot
+// outside eventPublicationMu / credentialRotationMu using a short-TTL cache
+// bound to s.eventAuthRevision. Local logout/password/grant mutations bump
+// eventAuthRevision and clear the cache immediately.
+func (s *Server) cachedEventAuthorization(c *gin.Context, previous *adminGrantSnapshot) (*adminGrantSnapshot, domain.Session, uint64, error) {
 	raw, err := c.Cookie(sessionCookie)
 	if err != nil {
-		return nil, domain.Session{}, err
+		return nil, domain.Session{}, 0, err
+	}
+	initial := mustSession(c)
+	sessionHash := secure.HashToken(raw)
+	sessionKey := string(sessionHash)
+	now := s.now()
+	rev := s.eventAuthRevision.Load()
+	cache := s.getEventAuthCache()
+	if cachedSession, cachedGrants, ok := cache.Get(sessionKey, rev, initial.AdminID, initial.PasswordVersion, now); ok {
+		return cachedGrants, cachedSession, rev, nil
 	}
 	ctx := c.Request.Context()
-	initial := mustSession(c)
 	grants, err := refreshAdminGrantSnapshot(ctx, s.store, initial.AdminID, previous)
 	if err != nil {
-		return nil, domain.Session{}, err
+		return nil, domain.Session{}, 0, err
 	}
-	session, err := s.store.GetSessionByHash(ctx, secure.HashToken(raw))
+	session, err := s.store.GetSessionByHash(ctx, sessionHash)
 	if err != nil {
-		return nil, domain.Session{}, err
+		return nil, domain.Session{}, 0, err
 	}
-	if session.AdminID != initial.AdminID || session.PasswordVersion != initial.PasswordVersion || !session.ExpiresAt.After(s.now()) {
-		return nil, domain.Session{}, fmt.Errorf("session expired or changed")
+	now = s.now()
+	if session.AdminID != initial.AdminID || session.PasswordVersion != initial.PasswordVersion || !session.ExpiresAt.After(now) {
+		return nil, domain.Session{}, 0, fmt.Errorf("session expired or changed")
 	}
-	return grants, session, nil
+	if s.eventAuthRevision.Load() == rev {
+		cache.Set(sessionKey, rev, session, grants, now)
+	}
+	return grants, session, rev, nil
 }
 
 func eventsAllowed(grants *adminGrantSnapshot, accountID int64) bool {
@@ -94,21 +111,48 @@ func (s *Server) adminEventsRecent(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := s.credentialRotationMu.RLockContext(c.Request.Context()); err != nil {
-		return
+	ctx := c.Request.Context()
+	var (
+		grants  *adminGrantSnapshot
+		snap    events.Snapshot
+		snapOK  bool
+		authRev uint64
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		var err error
+		grants, _, authRev, err = s.cachedEventAuthorization(c, grants)
+		if err != nil {
+			writeAdminAPIError(c, http.StatusUnauthorized, "SESSION_EXPIRED", "登录会话已失效")
+			return
+		}
+		if !eventsHasView(grants) {
+			writeAdminAPIError(c, http.StatusForbidden, "FORBIDDEN", "缺少查看权限")
+			return
+		}
+		if err := s.credentialRotationMu.RLockContext(ctx); err != nil {
+			return
+		}
+		if err := s.eventPublicationMu.RLockContext(ctx); err != nil {
+			s.credentialRotationMu.RUnlock()
+			return
+		}
+		revMatched := s.eventAuthRevision.Load() == authRev
+		if revMatched {
+			snap = s.operationalEvents.Snapshot(since, limit, s.now(), func(id int64) bool { return eventsAllowed(grants, id) })
+			snapOK = true
+		}
+		s.eventPublicationMu.RUnlock()
+		s.credentialRotationMu.RUnlock()
+		if revMatched {
+			break
+		}
 	}
-	defer s.credentialRotationMu.RUnlock()
-	grants, _, err := s.eventAuthorization(c, nil)
-	if err != nil {
+	if !snapOK {
 		writeAdminAPIError(c, http.StatusUnauthorized, "SESSION_EXPIRED", "登录会话已失效")
 		return
 	}
-	if !eventsHasView(grants) {
-		writeAdminAPIError(c, http.StatusForbidden, "FORBIDDEN", "缺少查看权限")
-		return
-	}
 	c.Header("Cache-Control", "no-store")
-	writeAdminAPIData(c, http.StatusOK, s.operationalEvents.Snapshot(since, limit, s.now(), func(id int64) bool { return eventsAllowed(grants, id) }))
+	writeAdminAPIData(c, http.StatusOK, snap)
 }
 
 func (s *Server) adminEventsStream(c *gin.Context) {
@@ -137,80 +181,92 @@ func (s *Server) adminEventsStreamWithHeartbeat(c *gin.Context, heartbeat <-chan
 			errCode   string
 			errMsg    string
 		)
-		// Hold the two read locks only while validating authorization and
-		// assembling the in-memory SSE frame buffer. Release them before any
-		// network write or Flush so slow clients cannot block credential
-		// rotation or grant revocation writers.
-		lockOK := func() bool {
-			if err := s.credentialRotationMu.RLockContext(ctx); err != nil {
-				return false
-			}
-			defer s.credentialRotationMu.RUnlock()
-			if err := s.eventPublicationMu.RLockContext(ctx); err != nil {
-				return false
-			}
-			defer s.eventPublicationMu.RUnlock()
-			var current *adminGrantSnapshot
-			var err error
-			// Heartbeats carry no account data. Local revocations invalidate the
-			// cached session immediately. Bound its age for external changes.
+		// Perform all DB session/grant refreshes OUTSIDE the publication and
+		// credential-rotation read locks. Inside the read locks we only check
+		// the atomic eventAuthRevision and assemble the in-memory SSE frame
+		// buffer, preventing high-frequency streams from starving writers.
+		lockOK := false
+		for attempt := 0; attempt < 2; attempt++ {
 			now := s.now()
-			if idle && authRevision == s.eventAuthRevision && session.ExpiresAt.After(now) && now.Before(checkedAt.Add(time.Minute)) {
-				if grants.configured {
-					current, err = refreshAdminGrantSnapshot(ctx, s.store, session.AdminID, grants)
-				} else {
-					var configured bool
-					configured, err = s.store.AccountGrantsConfigured(ctx, session.AdminID)
-					if err == nil && !configured {
-						current = grants
-					} else if err == nil {
-						current, err = loadAdminGrantSnapshot(ctx, s.store, session.AdminID)
+			curRev := s.eventAuthRevision.Load()
+			if grants == nil || authRevision != curRev || !session.ExpiresAt.After(now) || !now.Before(checkedAt.Add(eventAuthCacheTTL)) {
+				current, currentSession, loadedRev, err := s.cachedEventAuthorization(c, grants)
+				if err != nil || !eventsHasView(current) {
+					if sub == nil {
+						if err != nil {
+							errStatus, errCode, errMsg = http.StatusUnauthorized, "SESSION_EXPIRED", "登录会话已失效"
+						} else {
+							errStatus, errCode, errMsg = http.StatusForbidden, "FORBIDDEN", "缺少查看权限"
+						}
 					}
+					return false
 				}
-			} else {
-				current, session, err = s.eventAuthorization(c, grants)
-				checkedAt, authRevision = now, s.eventAuthRevision
+				grants = current
+				session = currentSession
+				authRevision = loadedRev
+				checkedAt = s.now()
 			}
-			if err != nil || !eventsHasView(current) {
-				if sub == nil {
-					if err != nil {
+			frameBuf.Reset()
+			retryAuth := false
+			stepOK := func() bool {
+				if err := s.credentialRotationMu.RLockContext(ctx); err != nil {
+					return false
+				}
+				defer s.credentialRotationMu.RUnlock()
+				if err := s.eventPublicationMu.RLockContext(ctx); err != nil {
+					return false
+				}
+				defer s.eventPublicationMu.RUnlock()
+				if s.eventAuthRevision.Load() != authRevision {
+					retryAuth = true
+					return false
+				}
+				if !session.ExpiresAt.After(s.now()) {
+					if sub == nil {
 						errStatus, errCode, errMsg = http.StatusUnauthorized, "SESSION_EXPIRED", "登录会话已失效"
-					} else {
-						errStatus, errCode, errMsg = http.StatusForbidden, "FORBIDDEN", "缺少查看权限"
+					}
+					return false
+				}
+				initial = sub == nil
+				if initial {
+					var err error
+					sub, err = s.operationalEvents.Subscribe()
+					if err != nil {
+						errStatus, errCode, errMsg = http.StatusServiceUnavailable, "UNAVAILABLE", "事件订阅已满，请稍后重试"
+						return false
+					}
+					frameBuf.WriteString(": connected\n\n")
+				}
+				if idle {
+					return appendOperationalFrame(&frameBuf, "heartbeat", 0, struct {
+						Time time.Time `json:"time"`
+					}{s.now().UTC()}) == nil
+				}
+				snapshot := s.operationalEvents.Replay(since, func(id int64) bool { return eventsAllowed(grants, id) })
+				since = snapshot.LatestSeq
+				if snapshot.Resync {
+					return appendOperationalFrame(&frameBuf, "resync", 0, gin.H{"resync": true}) == nil
+				}
+				for _, event := range snapshot.Items {
+					if ctx.Err() != nil || !session.ExpiresAt.After(s.now()) {
+						return false
+					}
+					if err := appendOperationalFrame(&frameBuf, "cockpit_event", event.Seq, event); err != nil {
+						return false
 					}
 				}
-				return false
+				return true
+			}()
+			if stepOK {
+				lockOK = true
+				break
 			}
-			grants = current
-			initial = sub == nil
-			if initial {
-				sub, err = s.operationalEvents.Subscribe()
-				if err != nil {
-					errStatus, errCode, errMsg = http.StatusServiceUnavailable, "UNAVAILABLE", "事件订阅已满，请稍后重试"
-					return false
-				}
-				frameBuf.WriteString(": connected\n\n")
+			if retryAuth {
+				checkedAt = time.Time{}
+				continue
 			}
-			if idle {
-				return appendOperationalFrame(&frameBuf, "heartbeat", 0, struct {
-					Time time.Time `json:"time"`
-				}{s.now().UTC()}) == nil
-			}
-			snapshot := s.operationalEvents.Replay(since, func(id int64) bool { return eventsAllowed(grants, id) })
-			since = snapshot.LatestSeq
-			if snapshot.Resync {
-				return appendOperationalFrame(&frameBuf, "resync", 0, gin.H{"resync": true}) == nil
-			}
-			for _, event := range snapshot.Items {
-				if ctx.Err() != nil || !session.ExpiresAt.After(s.now()) {
-					return false
-				}
-				if err = appendOperationalFrame(&frameBuf, "cockpit_event", event.Seq, event); err != nil {
-					return false
-				}
-			}
-			return true
-		}()
+			break
+		}
 		if !lockOK {
 			if errStatus != 0 {
 				writeAdminAPIError(c, errStatus, errCode, errMsg)

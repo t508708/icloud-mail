@@ -7,12 +7,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
-	"fmt"
-	"maps"
 	"math/rand/v2"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -29,95 +26,7 @@ const (
 	apsKeepaliveJitterRatio  = 0.20
 )
 
-type anisetteHeadersCacheState struct {
-	mu            sync.Mutex
-	profileEpochs map[string]uint64
-	accountEpochs map[int64]uint64
-}
-
-var (
-	anisetteHeadersCache  anisetteHeadersCacheState
-	anisetteHeadersNow    = time.Now
-	apsKeepaliveRandFloat = rand.Float64
-)
-
-func invalidateAnisetteHeadersCache(profileKey string) {
-	if profileKey == "" {
-		return
-	}
-	anisetteHeadersCache.mu.Lock()
-	if anisetteHeadersCache.profileEpochs == nil {
-		anisetteHeadersCache.profileEpochs = make(map[string]uint64)
-	}
-	anisetteHeadersCache.profileEpochs[profileKey]++
-	anisetteHeadersCache.mu.Unlock()
-}
-
-// anisetteAccountEpoch 返回账号级失效纪元；用于在登出/换新/换代理时标记状态变更。
-func anisetteAccountEpoch(accountID int64) uint64 {
-	anisetteHeadersCache.mu.Lock()
-	defer anisetteHeadersCache.mu.Unlock()
-	return anisetteHeadersCache.accountEpochs[accountID]
-}
-
-func invalidateAnisetteHeadersCacheByAccount(accountID int64) {
-	if accountID < 1 {
-		return
-	}
-	anisetteHeadersCache.mu.Lock()
-	if anisetteHeadersCache.accountEpochs == nil {
-		anisetteHeadersCache.accountEpochs = make(map[int64]uint64)
-	}
-	anisetteHeadersCache.accountEpochs[accountID]++
-	anisetteHeadersCache.mu.Unlock()
-}
-
-func (s *Service) invalidateAnisetteHeadersCacheForAccount(ctx context.Context, accountID int64) {
-	invalidateAnisetteHeadersCacheByAccount(accountID)
-	if s == nil || s.repo == nil || s.cipher == nil || accountID < 1 {
-		return
-	}
-	account, err := s.repo.GetAccount(ctx, accountID)
-	if err != nil {
-		return
-	}
-	device, err := s.repo.GetNativeDevice(ctx, accountID)
-	if err != nil || device.DeviceCiphertext == "" {
-		return
-	}
-	identity, err := s.cipher.DecryptNativeDevice(accountID, device.DeviceCiphertext, accountAppleLoginID(account))
-	if err != nil || identity.IdentifierB64 == "" {
-		return
-	}
-	rawID, err := base64.StdEncoding.DecodeString(identity.IdentifierB64)
-	if err != nil || len(rawID) != 16 {
-		return
-	}
-	defer clear(rawID)
-	invalidateAnisetteHeadersCache(applenative.DeriveDeviceProfileKey(rawID))
-}
-
-// loadAnisetteHeadersCached 绝不缓存或跨请求复用含一次性 X-Apple-I-MD OTP 的头，
-// 每次调用均强制铸造新鲜 OTP 头，彻底消除 OTP 缓存重放风险。
-func loadAnisetteHeadersCached(ctx context.Context, _ string, _ int64, _ string, _ bool, fetch func() (map[string]string, error)) (map[string]string, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-	}
-	headers, err := fetch()
-	if err != nil {
-		return nil, err
-	}
-	return maps.Clone(headers), nil
-}
-
-func anisetteRegionKey(ctx context.Context) string {
-	if region, ok := ctx.Value(nativeRegionContextKey{}).(string); ok {
-		return strings.ToLower(strings.TrimSpace(region))
-	}
-	return ""
-}
+var apsKeepaliveRandFloat = rand.Float64
 
 type TrustedDeviceRegisterResult struct {
 	Registered           bool                        `json:"registered"`
@@ -258,15 +167,10 @@ func (s *Service) ensureDeviceIdentityOnce(ctx context.Context, account domain.A
 			return identity, err
 		}
 		identity = generated
+		identity.IdentityVersion = 3
+		identity.ProfileVersion = 3
 		if !hasAPS {
-			_, apsErr := s.repo.GetAppleAPSDevice(ctx, account.ID)
-			if readinessMissing(apsErr) {
-				if identity.IdentityVersion >= 3 {
-					identity.ProfileVersion = 3
-				} else {
-					identity.ProfileVersion = 2
-				}
-			} else if apsErr != nil {
+			if _, apsErr := s.repo.GetAppleAPSDevice(ctx, account.ID); apsErr != nil && !readinessMissing(apsErr) {
 				return identity, apsErr
 			}
 		}
@@ -308,7 +212,10 @@ func (s *Service) ensureDeviceIdentityOnce(ctx context.Context, account domain.A
 	}
 	digest := sha256.Sum256(raw)
 	if provider == "" {
-		provider = "remote_v3"
+		provider = "sidecar_adi"
+		if s.sidecar == nil && len(s.cfg.AnisetteServers) > 0 {
+			provider = "remote_v3"
+		}
 	}
 	if previousErr == nil && (!hasAPS || provider == "") && previous.Provider != "" {
 		provider = previous.Provider
@@ -342,7 +249,6 @@ func (s *Service) resolveAnisetteHeaders(ctx context.Context, accountID int64, i
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	region := anisetteRegionKey(ctx)
 	useSidecar := device.Provider == "sidecar_adi" || errors.Is(err, sql.ErrNoRows) && s.sidecar != nil
 	if useSidecar {
 		if s.sidecar == nil {
@@ -357,23 +263,11 @@ func (s *Service) resolveAnisetteHeaders(ctx context.Context, accountID int64, i
 			if err != nil {
 				return nil, err
 			}
-			proxy, err := s.accountProxy(account)
-			if err != nil {
-				return nil, err
-			}
-			routeKey, _, _, err := normalizeFamilyProxyRoute(account, proxy)
-			if err != nil {
-				return nil, err
-			}
 			client, err := s.accountSidecar(ctx, account, identity)
 			if err != nil {
 				return nil, err
 			}
-			profileKey := applenative.DeriveDeviceProfileKey(rawID)
-			cacheKey := fmt.Sprintf("%s\x00acct=%d\x00provider=sidecar_adi\x00region=%s\x00route=%s", profileKey, accountID, region, routeKey)
-			rawHeaders, err := loadAnisetteHeadersCached(ctx, profileKey, accountID, cacheKey, true, func() (map[string]string, error) {
-				return client.GetHeaders(ctx, rawID, identity.SerialNumber, pushToken, applenative.ResolveDeviceHardwareProfile(identity))
-			})
+			rawHeaders, err := client.GetHeaders(ctx, rawID, identity.SerialNumber, pushToken, applenative.ResolveDeviceHardwareProfile(identity))
 			if err != nil {
 				return nil, err
 			}
@@ -386,30 +280,7 @@ func (s *Service) resolveAnisetteHeaders(ctx context.Context, accountID int64, i
 	}
 	s.attachReprovisionPersistence()
 	anisetteCtx := WithAnisetteAccountID(ctx, accountID)
-	profileKey := fmt.Sprintf("acct-%d", accountID)
-	if rawID, decErr := base64.StdEncoding.DecodeString(identity.IdentifierB64); decErr == nil && len(rawID) == 16 {
-		profileKey = applenative.DeriveDeviceProfileKey(rawID)
-		clear(rawID)
-	}
-	routeKey := "unknown"
-	cacheable := false
-	if account, accErr := s.repo.GetAccount(ctx, accountID); accErr == nil {
-		if proxy, pErr := s.accountProxy(account); pErr == nil {
-			if rk, _, _, rkErr := normalizeFamilyProxyRoute(account, proxy); rkErr == nil {
-				routeKey = rk
-				cacheable = true
-			}
-		}
-	}
-	var rawHeaders map[string]string
-	if cacheable {
-		cacheKey := fmt.Sprintf("%s\x00acct=%d\x00provider=remote_v3\x00region=%s\x00route=%s", profileKey, accountID, region, routeKey)
-		rawHeaders, err = loadAnisetteHeadersCached(anisetteCtx, profileKey, accountID, cacheKey, false, func() (map[string]string, error) {
-			return s.headers.Headers(anisetteCtx, accountID, identity, transport)
-		})
-	} else {
-		rawHeaders, err = s.headers.Headers(anisetteCtx, accountID, identity, transport)
-	}
+	rawHeaders, err := s.headers.Headers(anisetteCtx, accountID, identity, transport)
 	if err != nil {
 		return nil, err
 	}
@@ -436,9 +307,9 @@ func (s *Service) loadOrCreateNamedDeviceSecrets(ctx context.Context, account do
 		}
 		identity.PreferredDeviceName = strings.TrimSpace(name)
 	}
-	provider := "remote_v3"
-	if s.sidecar != nil {
-		provider = "sidecar_adi"
+	provider := "sidecar_adi"
+	if s.sidecar == nil && (rec.Provider == "remote_v3" || len(s.cfg.AnisetteServers) > 0) {
+		provider = "remote_v3"
 	}
 	identity, err = s.ensureDeviceIdentity(ctx, account, identity, provider, false)
 	if err != nil {

@@ -3,6 +3,7 @@ package domain
 import (
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const SystemSettingKeyAntiBanPolicy = "antiban_policy"
@@ -128,11 +129,26 @@ func DefaultAntiBanPolicy() AntiBanPolicy {
 	}
 }
 
-func (p AntiBanPolicy) Normalize() AntiBanPolicy {
-	p.PanicStopReason = strings.TrimSpace(p.PanicStopReason)
-	if len(p.PanicStopReason) > maxPanicStopReasonLen {
-		p.PanicStopReason = p.PanicStopReason[:maxPanicStopReasonLen]
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
 	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := 0
+	for n < len(s) {
+		_, size := utf8.DecodeRuneInString(s[n:])
+		if size <= 0 || n+size > maxBytes {
+			break
+		}
+		n += size
+	}
+	return s[:n]
+}
+
+func (p AntiBanPolicy) Normalize() AntiBanPolicy {
+	p.PanicStopReason = truncateUTF8Bytes(strings.TrimSpace(p.PanicStopReason), maxPanicStopReasonLen)
 
 	switch {
 	case p.EgressCascadeThreshold <= 0:

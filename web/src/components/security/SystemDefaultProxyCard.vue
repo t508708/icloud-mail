@@ -173,6 +173,7 @@
 
     <div class="sdp-footnote">
       <span>{{ t("securitySec.antiBan.defaultProxy.runtimeHint") }}</span>
+      <span v-if="state.anisette_env_only"> {{ t("securitySec.antiBan.defaultProxy.runtimeHintLegacyAnisette") }}</span>
     </div>
   </section>
 </template>
@@ -222,7 +223,7 @@ const state = reactive({
   updated_by: "",
   updated_at: "",
   sidecar_synced: true,
-  anisette_env_only: true,
+  anisette_env_only: false,
 });
 
 const form = reactive({
@@ -260,7 +261,7 @@ function applyServerState(data) {
   state.updated_by = String(data?.updated_by || "");
   state.updated_at = String(data?.updated_at || "");
   state.sidecar_synced = data?.sidecar_synced !== false;
-  state.anisette_env_only = data?.anisette_env_only !== false;
+  state.anisette_env_only = data?.anisette_env_only === true;
   form.enabled = state.enabled;
 }
 

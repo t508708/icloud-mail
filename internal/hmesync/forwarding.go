@@ -278,7 +278,7 @@ func (s *Service) LoadForwardingTargets(ctx context.Context, id int64) (forward 
 		if targets == nil {
 			targets = []string{}
 		}
-		if !s.rememberNativeHMEUnavailable(ctx, id, err) {
+		if !s.allowNativeWebFallback(ctx, id) || !s.rememberNativeHMEUnavailable(ctx, id, err) {
 			return forward, targets, err
 		}
 		forward, targets = "", nil
@@ -518,7 +518,7 @@ func (s *Service) UpdateAccountForwardTo(ctx context.Context, id int64, target s
 				return s.saveSyncForwardingSnapshot(readCtx, account, syncDirectory{list: confirmed, fromNative: true})
 			})
 		})
-		if !allowFallback || !s.rememberNativeHMEUnavailable(ctx, id, nativeErr) {
+		if !allowFallback || !s.allowNativeWebFallback(ctx, id) || !s.rememberNativeHMEUnavailable(ctx, id, nativeErr) {
 			return nativeErr
 		}
 	}

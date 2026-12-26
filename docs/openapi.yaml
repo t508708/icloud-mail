@@ -2626,83 +2626,6 @@ paths:
         "403": {$ref: "#/components/responses/AdminCSRFForbidden"}
         "404": {$ref: "#/components/responses/AdminAccountNotFound"}
 
-  /api/v1/accounts/{id}/apple-app-passwords:
-    servers: *icloudPlusAdminServers
-    get:
-      tags: [Apple Device]
-      operationId: listAdminAppleAppPasswords
-      summary: 列出 Apple 账号应用专用密码的脱敏记录
-      description: &appleAppPasswordListDescription >-
-        需要目标账号的 manage_account 权限。有未确定记录时自动尝试远端对账。
-        显式请求对账时会返回对账错误。列表始终省略密码明文。
-      security: [{adminSession: []}]
-      parameters: &appleAppPasswordListParameters
-        - {$ref: "#/components/parameters/AdminAccountID"}
-        - name: reconcile
-          in: query
-          description: true 或 1 表示显式请求对账
-          schema: {type: boolean, default: false}
-      responses: &appleAppPasswordListResponses
-        "200": {description: 本地记录及可选对账结果, content: {application/json: {schema: {$ref: "#/components/schemas/AdminAppleAppPasswordsEnvelope"}}}}
-        "400": {$ref: "#/components/responses/AdminBadRequest"}
-        "401": {$ref: "#/components/responses/AdminAuthUnauthorized"}
-        "403": {description: 缺少目标账号的 manage_account 权限}
-        "404": {$ref: "#/components/responses/AdminAccountNotFound"}
-        "409": {description: 非 iCloud 主号、对账会话未就绪或账号身份已变化（ACCOUNT_CHANGED）}
-        "429": {description: Apple 请求频率受限}
-        "500": {$ref: "#/components/responses/AdminInternalError"}
-        "502": {description: APP_PASSWORD_INVALID_RESPONSE，对账响应无效或过大}
-        "503": {description: 加密组件未就绪}
-    post:
-      tags: [Apple Device]
-      operationId: createAdminAppleAppPassword
-      summary: 创建 Apple 账号应用专用密码
-      description: &appleAppPasswordCreateDescription >-
-        需要目标账号的 manage_account 权限和 CSRF。密码仅在创建成功时返回一次。
-        创建结果未确定时暂停新建，先通过列表对账。
-      security: [{adminSession: []}]
-      parameters: &appleAppPasswordCreateParameters
-        - {$ref: "#/components/parameters/AdminAccountID"}
-        - {$ref: "#/components/parameters/AdminCSRFToken"}
-      requestBody: &appleAppPasswordCreateBody
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [label]
-              properties:
-                label: {type: string, minLength: 1, maxLength: 64, description: 去除首尾空白后为 1 至 64 个字符，禁止控制字符}
-                account_password: {type: string, format: password, writeOnly: true}
-      responses: &appleAppPasswordCreateResponses
-        "201": {description: 创建成功, content: {application/json: {schema: {$ref: "#/components/schemas/AdminAppleAppPasswordCreatedEnvelope"}}}}
-        "400": {$ref: "#/components/responses/AdminBadRequest"}
-        "401": {description: 管理会话失效或 Apple 复验未通过}
-        "403": {description: 缺少目标账号的 manage_account 权限或 CSRF 无效}
-        "404": {$ref: "#/components/responses/AdminAccountNotFound"}
-        "409": {description: 非 iCloud 主号、需登录或复验、存在待对账记录或账号身份已变化（ACCOUNT_CHANGED）}
-        "429": {description: Apple 请求频率受限}
-        "500": {$ref: "#/components/responses/AdminInternalError"}
-        "502": {description: 创建结果未确定（APP_PASSWORD_CREATION_UNCERTAIN）或上游响应无效（APP_PASSWORD_INVALID_RESPONSE）}
-        "503": {description: 加密组件未就绪}
-  /api/v1/admin/accounts/{id}/apple-app-passwords:
-    servers: *icloudPlusAdminServers
-    get:
-      tags: [Apple Device]
-      operationId: listAdminAppleAppPasswordsAlias
-      description: *appleAppPasswordListDescription
-      security: [{adminSession: []}]
-      parameters: *appleAppPasswordListParameters
-      responses: *appleAppPasswordListResponses
-    post:
-      tags: [Apple Device]
-      operationId: createAdminAppleAppPasswordAlias
-      description: *appleAppPasswordCreateDescription
-      security: [{adminSession: []}]
-      parameters: *appleAppPasswordCreateParameters
-      requestBody: *appleAppPasswordCreateBody
-      responses: *appleAppPasswordCreateResponses
   /api/v1/accounts/{id}/device/app-passwords:
     servers: *icloudPlusAdminServers
     get:
@@ -4753,7 +4676,7 @@ paths:
         拼接已保存的邮箱后缀；不会调用 Apple 或 iCloud 每小时自动创建计划。单次最多 1000 个，
         可多次分批请求，`custom` 主号的累计数量不设上限。响应返回完整凭证，并禁止缓存；管理端详情仍可在授权后查看。
         规范路径和数量字段分别为本路径与 `count`；为兼容早期客户端，也接受同一主号下的
-        `/aliases/batch`、`/aliases/generate` 路径以及 `quantity`、`number` 数量字段。
+        `/aliases/batch` 路径以及 `quantity`、`number` 数量字段。
       security:
         - adminSession: []
       parameters:
@@ -4796,74 +4719,6 @@ paths:
           $ref: "#/components/responses/AdminNotFound"
         "409":
           $ref: "#/components/responses/AdminRandomAliasConflict"
-        "413":
-          $ref: "#/components/responses/AdminRequestTooLarge"
-        "415":
-          $ref: "#/components/responses/AdminUnsupportedMediaType"
-        "500":
-          $ref: "#/components/responses/AdminInternalError"
-
-  /api/v1/accounts/{id}/aliases/auto-create/keys:
-    servers:
-      - url: https://HOST/{admin_path}
-        description: 首选的安装级随机管理 API 前缀；将 admin_path 替换为 keys 卷中值去掉首尾斜杠后的形式
-        variables:
-          admin_path:
-            default: 00000000000000000000000000000000/admin
-            description: 首次启动生成并持久化的管理路径，替换时去掉文件值的开头和结尾斜杠
-      - url: https://HOST/admin
-        description: 升级前客户端使用的固定兼容入口；认证、CSRF 和限流规则相同
-    get:
-      tags:
-        - Legacy Compatibility
-      operationId: getPendingAliasAutoCreationKeys
-      summary: 读取待领取自动创建 API Key
-      description: 读取不会删除队列；只有随后提交 alias ID 的 DELETE 确认才会删除对应 pending Key。
-      security:
-        - adminSession: []
-      parameters:
-        - $ref: "#/components/parameters/AdminAccountID"
-      responses:
-        "200":
-          description: 当前待领取 Key 列表
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AdminPendingAliasKeysResponse"
-        "401":
-          $ref: "#/components/responses/AdminUnauthorized"
-        "404":
-          $ref: "#/components/responses/AdminNotFound"
-        "500":
-          $ref: "#/components/responses/AdminInternalError"
-    delete:
-      tags:
-        - Legacy Compatibility
-      operationId: acknowledgePendingAliasAutoCreationKeys
-      summary: 确认已保存待领取 API Key
-      description: 仅删除请求列出的 alias ID；重复确认幂等，未列出的 pending Key 保留。
-      security:
-        - adminSession: []
-      parameters:
-        - $ref: "#/components/parameters/AdminAccountID"
-        - $ref: "#/components/parameters/AdminCSRFToken"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/AdminPendingAliasKeysRequest"
-      responses:
-        "204":
-          description: 指定 Key 已确认并从队列删除
-        "400":
-          $ref: "#/components/responses/AdminBadRequest"
-        "401":
-          $ref: "#/components/responses/AdminUnauthorized"
-        "403":
-          $ref: "#/components/responses/AdminForbidden"
-        "404":
-          $ref: "#/components/responses/AdminNotFound"
         "413":
           $ref: "#/components/responses/AdminRequestTooLarge"
         "415":

@@ -439,7 +439,7 @@ func (s *Store) ReleaseWebhookDeliveryClaim(ctx context.Context, id int64, claim
 func (s *Store) CancelWebhookDelivery(ctx context.Context, id int64, claimToken, reason string) error {
 	reason = strings.TrimSpace(sanitizePostgresText(reason))
 	if len(reason) > 240 {
-		reason = reason[:240]
+		reason = truncateUTF8(reason, 240)
 	}
 	query := `
 		UPDATE pool_webhook_deliveries
@@ -460,7 +460,7 @@ func (s *Store) CompleteWebhookDelivery(ctx context.Context, id int64, claimToke
 	dayUTC := now.Format("2006-01-02")
 	lastErr = strings.TrimSpace(sanitizePostgresText(lastErr))
 	if len(lastErr) > 240 {
-		lastErr = lastErr[:240]
+		lastErr = truncateUTF8(lastErr, 240)
 	}
 	if maxAttempts < 1 {
 		maxAttempts = 4

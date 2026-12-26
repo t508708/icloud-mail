@@ -1,4 +1,6 @@
 import { computed, ref, watch } from "vue";
+
+import { tt } from "../../i18n/index.js";
 import {
   computeAccountRoiDispositionCounts,
   filterAndSortAccountRoiItems,
@@ -8,8 +10,8 @@ import {
   normalizeRoiSortKey,
   resolveNextRoiDisposition,
 } from "../../utils/accountRoi.js";
-import { tt } from "../../i18n/index.js";
 import { createLatestRequestGate } from "../../utils/asyncState.js";
+import { useAbortableSlot } from "../useAsyncAction.js";
 
 export const ROI_DISPOSITION_PILLS = Object.freeze([
   { get label() { return tt("全部资产", "All"); }, value: "all" },
@@ -28,22 +30,23 @@ export function useAccountRoiPanel({
   openBatch,
   loadGate = createLatestRequestGate(),
 } = {}) {
-  const initialDisposition = normalizeRoiDispositionFilter(
-    route?.query?.disposition ?? route?.query?.roi ?? route?.query?.tier,
-    "all",
+  const dispositionFilter = ref(
+    normalizeRoiDispositionFilter(
+      route?.query?.disposition ?? route?.query?.roi ?? route?.query?.tier,
+      "all",
+    ),
   );
-  const dispositionFilter = ref(initialDisposition);
   const roleFilter = ref(normalizeRoiRoleFilter(route?.query?.role, "all"));
   const searchQuery = ref(String(route?.query?.q || ""));
   const sortBy = ref(normalizeRoiSortKey(route?.query?.sort, "roi_score_asc"));
-  const loading = ref(false);
   const loadError = ref(null);
   const rawPayload = ref(null);
   const loadedScope = ref(null);
   const baselineByRole = ref({});
   const selectedIds = ref([]);
 
-  let abortCtrl = null;
+  const roiSlot = useAbortableSlot({ errorRef: loadError });
+  const loading = roiSlot.loading;
   let routeSyncDepth = 0;
 
   const model = computed(() =>
@@ -54,21 +57,13 @@ export function useAccountRoiPanel({
     if (!model.value) return [];
     const scope = loadedScope.value;
     const currentQ = searchQuery.value.trim().toLowerCase();
-    const scopeCoversDisposition =
-      scope && (scope.disposition === "all" || scope.disposition === dispositionFilter.value);
-    const scopeCoversRole =
-      scope && (scope.role === "all" || scope.role === roleFilter.value);
-    const scopeCoversQ =
-      scope && (!scope.q || (currentQ && currentQ.includes(scope.q.toLowerCase())));
-
-    if (scopeCoversDisposition && scopeCoversRole && scopeCoversQ) {
-      return model.value.items;
-    }
-    return (
-      baselineByRole.value[roleFilter.value] ||
-      baselineByRole.value.all ||
-      model.value.items
-    );
+    const covers =
+      scope &&
+      (scope.disposition === "all" || scope.disposition === dispositionFilter.value) &&
+      (scope.role === "all" || scope.role === roleFilter.value) &&
+      (!scope.q || (currentQ && currentQ.includes(scope.q.toLowerCase())));
+    if (covers) return model.value.items;
+    return baselineByRole.value[roleFilter.value] || baselineByRole.value.all || model.value.items;
   });
 
   const filteredItems = computed(() =>
@@ -86,12 +81,8 @@ export function useAccountRoiPanel({
       return computeAccountRoiDispositionCounts(model.value?.summary, roleBaseline);
     }
     if (roleFilter.value !== "all" && Array.isArray(baselineByRole.value.all)) {
-      const scoped = baselineByRole.value.all.filter(
-        (item) => item.accountRole === roleFilter.value,
-      );
-      if (scoped.length > 0) {
-        return computeAccountRoiDispositionCounts(model.value?.summary, scoped);
-      }
+      const scoped = baselineByRole.value.all.filter((item) => item.accountRole === roleFilter.value);
+      if (scoped.length > 0) return computeAccountRoiDispositionCounts(model.value?.summary, scoped);
     }
     return computeAccountRoiDispositionCounts(model.value?.summary, null);
   });
@@ -116,36 +107,26 @@ export function useAccountRoiPanel({
   );
   const candidateLowIds = computed(() =>
     filteredItems.value
-      .filter(
-        (item) =>
-          item.disposition === "action_required" ||
-          item.disposition === "idle" ||
-          item.disposition === "low_yield",
-      )
+      .filter((item) => ["action_required", "idle", "low_yield"].includes(item.disposition))
       .map((item) => item.accountId),
   );
 
   watch(filteredItems, (visibleItems) => {
-    if (selectedIds.value.length === 0) return;
+    if (!selectedIds.value.length) return;
     const visibleSet = new Set(visibleItems.map((item) => item.accountId));
     const pruned = selectedIds.value.filter((id) => visibleSet.has(id));
-    if (pruned.length !== selectedIds.value.length) {
-      selectedIds.value = pruned;
-    }
+    if (pruned.length !== selectedIds.value.length) selectedIds.value = pruned;
   });
 
   async function syncDispositionToRoute(nextDisposition, { clearSearchAndRole = false } = {}) {
     if (!router || typeof router.replace !== "function") return;
     const normalized = normalizeRoiDispositionFilter(nextDisposition, "all");
     const targetQueryDisp = normalized !== "all" ? normalized : undefined;
-    const currentQueryDisp = route?.query?.disposition
-      ? String(route.query.disposition)
-      : undefined;
-    const hasRouteSearchOrRole = Boolean(route?.query?.q || route?.query?.role);
+    const currentQueryDisp = route?.query?.disposition ? String(route.query.disposition) : undefined;
     if (
       route?.query?.tab === "roi" &&
       currentQueryDisp === targetQueryDisp &&
-      !(clearSearchAndRole && hasRouteSearchOrRole)
+      !(clearSearchAndRole && Boolean(route?.query?.q || route?.query?.role))
     ) {
       return;
     }
@@ -166,7 +147,7 @@ export function useAccountRoiPanel({
     }
   }
 
-  async function loadRoi() {
+  function loadRoi() {
     const reqDisp = normalizeRoiDispositionFilter(dispositionFilter.value, "all");
     const reqRole = normalizeRoiRoleFilter(roleFilter.value, "all");
     const reqQ = searchQuery.value.trim();
@@ -177,46 +158,27 @@ export function useAccountRoiPanel({
 
     const key = `${reqDisp}|${reqRole}|${reqQ}|${reqSort}`;
     const ticket = loadGate.begin(key);
-    abortCtrl?.abort();
-    const ctrl = new AbortController();
-    abortCtrl = ctrl;
-    loading.value = true;
-    loadError.value = null;
-    try {
-      const data = await fetchRoi(
-        { disposition: reqDisp, role: reqRole, q: reqQ, sort: reqSort },
-        { signal: ctrl.signal },
-      );
-      if (!loadGate.isCurrent(ticket, key)) return;
-      const normalized = normalizeAccountRoiPayload(data);
-      rawPayload.value = data;
-      loadedScope.value = {
-        disposition: reqDisp,
-        role: reqRole,
-        q: reqQ,
-        sort: reqSort,
-      };
-      const containsUnfilteredMix =
-        !reqQ &&
-        (reqDisp === "all" ||
-          normalized.items.some((item) => item.disposition !== reqDisp));
-      if (containsUnfilteredMix) {
-        baselineByRole.value = {
-          ...baselineByRole.value,
-          [reqRole]: normalized.items,
-        };
-      }
-      const visibleSet = new Set(filteredItems.value.map((item) => item.accountId));
-      selectedIds.value = selectedIds.value.filter((id) => visibleSet.has(id));
-    } catch (err) {
-      if (err?.name !== "AbortError" && loadGate.isCurrent(ticket, key)) {
-        loadError.value = err;
-      }
-    } finally {
-      if (loadGate.isCurrent(ticket, key)) {
-        loading.value = false;
-      }
-    }
+    return roiSlot.run(
+      async ({ signal, isCurrent }) => {
+        const data = await fetchRoi(
+          { disposition: reqDisp, role: reqRole, q: reqQ, sort: reqSort },
+          { signal },
+        );
+        if (!isCurrent()) return;
+        const normalized = normalizeAccountRoiPayload(data);
+        rawPayload.value = data;
+        loadedScope.value = { disposition: reqDisp, role: reqRole, q: reqQ, sort: reqSort };
+        if (
+          !reqQ &&
+          (reqDisp === "all" || normalized.items.some((item) => item.disposition !== reqDisp))
+        ) {
+          baselineByRole.value = { ...baselineByRole.value, [reqRole]: normalized.items };
+        }
+        const visibleSet = new Set(filteredItems.value.map((item) => item.accountId));
+        selectedIds.value = selectedIds.value.filter((id) => visibleSet.has(id));
+      },
+      { guard: () => loadGate.isCurrent(ticket, key) },
+    );
   }
 
   function selectDisposition(clickedVal, { toggle = true, forceReload = false } = {}) {
@@ -224,12 +186,10 @@ export function useAccountRoiPanel({
       ? resolveNextRoiDisposition(dispositionFilter.value, clickedVal)
       : normalizeRoiDispositionFilter(clickedVal, "all");
     const changed = nextVal !== dispositionFilter.value;
-    const currentRole = normalizeRoiRoleFilter(roleFilter.value, "all");
-    const currentQ = searchQuery.value.trim();
     const scopeMatches =
       loadedScope.value?.disposition === nextVal &&
-      loadedScope.value?.role === currentRole &&
-      loadedScope.value?.q === currentQ;
+      loadedScope.value?.role === normalizeRoiRoleFilter(roleFilter.value, "all") &&
+      loadedScope.value?.q === searchQuery.value.trim();
     dispositionFilter.value = nextVal;
     void syncDispositionToRoute(nextVal);
     if (!forceReload && !changed && scopeMatches && rawPayload.value && !loadError.value) {
@@ -248,9 +208,7 @@ export function useAccountRoiPanel({
 
   function toggleRow(accountId, checked) {
     if (checked) {
-      if (!selectedSet.value.has(accountId)) {
-        selectedIds.value = [...selectedIds.value, accountId];
-      }
+      if (!selectedSet.value.has(accountId)) selectedIds.value = [...selectedIds.value, accountId];
     } else {
       selectedIds.value = selectedIds.value.filter((id) => id !== accountId);
     }
@@ -265,13 +223,11 @@ export function useAccountRoiPanel({
   }
 
   function launchBatch(kind) {
-    if (typeof openBatch === "function") {
-      openBatch({
-        kind,
-        accountIds: selectedIds.value,
-        autoHeal: kind === "account_doctor" && canSyncSelected.value,
-      });
-    }
+    openBatch?.({
+      kind,
+      accountIds: selectedIds.value,
+      autoHeal: kind === "account_doctor" && canSyncSelected.value,
+    });
   }
 
   if (route) {
@@ -289,7 +245,7 @@ export function useAccountRoiPanel({
   }
 
   function dispose() {
-    abortCtrl?.abort();
+    roiSlot.abort();
     loadGate.deactivate();
   }
 

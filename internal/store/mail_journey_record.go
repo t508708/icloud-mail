@@ -123,11 +123,11 @@ func (s *Store) RecordMailJourneyOTPPicked(aliasID int64, records []domain.OTPRe
 	}
 	records = append([]domain.OTPRecord(nil), records...)
 	s.enqueueMailJourney(func(ctx context.Context) {
+		var accountID int64
+		if err := s.queryRowContext(ctx, `SELECT account_id FROM aliases WHERE id=?`, aliasID).Scan(&accountID); err != nil {
+			return
+		}
 		for _, record := range records {
-			var accountID int64
-			if err := s.queryRowContext(ctx, `SELECT m.account_id FROM archived_messages m JOIN alias_messages am ON am.message_id=m.id WHERE am.alias_id=? AND m.id=?`, aliasID, record.MessageID).Scan(&accountID); err != nil {
-				continue
-			}
 			_ = s.RecordMailJourneyEvent(ctx, MailJourneyEvent{MessageID: record.MessageID, AccountID: accountID, AliasID: aliasID, Stage: JourneyStageClientPicked, OccurredAt: at, Detail: "public OTP pickup"})
 		}
 	})

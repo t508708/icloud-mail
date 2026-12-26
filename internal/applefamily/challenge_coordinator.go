@@ -256,14 +256,6 @@ func (s *Service) BeginLocalSignInWindowWithContext(accountID int64, windowID, e
 	}
 }
 
-// Called under apsMu after worker, queue and transaction checks.
-func (s *Service) claimLocalSignInApproval(accountID int64, upstreamTxn string) (challengeID string, duplicate bool) {
-	return s.claimLocalSignInApprovalForNotice(accountID, applenative.APSNotice{
-		Command:     100,
-		Transaction: upstreamTxn,
-	})
-}
-
 func (s *Service) claimLocalSignInApprovalForNotice(accountID int64, notice applenative.APSNotice) (challengeID string, duplicate bool) {
 	if s == nil || s.coordinator == nil || accountID < 1 {
 		return "", false

@@ -1,16 +1,11 @@
-import { ElMessageBox } from "element-plus";
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 
 import { t, tt } from "../../i18n/index.js";
 import { deleteAccount, setAccountWarmupExempt } from "../../api/admin.js";
 import { invalidateApiCache } from "../../api/client.js";
 import { emitApprovalChanged } from "../useApprovalRealtimeSync.js";
-import { createActionLock } from "../../utils/asyncState.js";
-import {
-  confirmationCancelled,
-  showRequestError,
-  successMessage,
-} from "../../utils/feedback.js";
+import { useAsyncAction } from "../useAsyncAction.js";
+import { successMessage } from "../../utils/feedback.js";
 import { DEFAULT_PAGE_SIZE } from "../../utils/pagination.js";
 import { useAccountAliases } from "./useAccountAliases.js";
 import {
@@ -51,12 +46,13 @@ export function useAccountDetailWorkspace({
   const hmeConnection = shallowRef(null);
   const autoCreation = shallowRef(null);
   const accountWarmup = shallowRef(null);
-  const warmupExemptLoading = ref(false);
   const aliasSyncSummary = shallowRef(null);
-  const accountDeleteLoading = ref(false);
   const appleConnectionLoading = ref(false);
   const inboxDrawer = ref({ open: false, aliasId: null, address: "" });
-  const accountDeleteLock = createActionLock();
+  const warmupExemptAction = useAsyncAction();
+  const accountDeleteAction = useAsyncAction();
+  const warmupExemptLoading = warmupExemptAction.loading;
+  const accountDeleteLoading = accountDeleteAction.loading;
 
   const isCustomMailbox = computed(() => account.value?.mailboxType === "custom");
   const syncActive = computed(() => Boolean(account.value?.syncProgress?.active));
@@ -294,40 +290,27 @@ export function useAccountDetailWorkspace({
     if (!accountId || warmupExemptLoading.value || !canManageWarmup.value) return;
     const current = accountWarmup.value || account.value?.warmup || null;
     const nextExempt = !Boolean(current?.exempt);
-    warmupExemptLoading.value = true;
-    let shouldSilentRefresh = false;
-    try {
-      const updated = await setAccountWarmupExempt(
-        accountId,
-        { exempt: nextExempt },
-        auth.state.csrfToken,
-      );
-      if (!polling.isCurrentAccount(accountId)) return;
-      invalidateApiCache({ path: `/accounts/${encodeURIComponent(accountId)}` });
-      if (updated && typeof updated === "object") {
-        accountWarmup.value = updated;
-        if (account.value) {
-          account.value = { ...account.value, warmup: updated };
+    const refreshed = await warmupExemptAction.run(
+      async ({ isCurrent }) => {
+        const updated = await setAccountWarmupExempt(accountId, { exempt: nextExempt }, auth.state.csrfToken);
+        if (!isCurrent()) return false;
+        invalidateApiCache({ path: `/accounts/${encodeURIComponent(accountId)}` });
+        if (updated && typeof updated === "object") {
+          accountWarmup.value = updated;
+          if (account.value) account.value = { ...account.value, warmup: updated };
         }
-      }
-      successMessage(
-        nextExempt
+        return true;
+      },
+      {
+        guard: () => polling.isCurrentAccount(accountId),
+        fallbackValue: false,
+        successText: nextExempt
           ? t("accountsSec.detail.warmupExemptedToast", {}, "已豁免该账号预热限速")
           : t("accountsSec.detail.warmupRestoredToast", {}, "已恢复该账号预热节奏"),
-      );
-      shouldSilentRefresh = true;
-    } catch (error) {
-      if (!polling.isCurrentAccount(accountId)) return;
-      showRequestError(
-        error,
-        t("accountsSec.detail.warmupToggleFailedToast", {}, "更新预热豁免状态失败，请稍后重试"),
-      );
-    } finally {
-      if (polling.isCurrentAccount(accountId)) {
-        warmupExemptLoading.value = false;
-      }
-    }
-    if (shouldSilentRefresh && polling.isCurrentAccount(accountId)) {
+        errorFallback: t("accountsSec.detail.warmupToggleFailedToast", {}, "更新预热豁免状态失败，请稍后重试"),
+      },
+    );
+    if (refreshed && polling.isCurrentAccount(accountId)) {
       await polling.loadDetail({ silent: true });
     }
   }
@@ -336,43 +319,43 @@ export function useAccountDetailWorkspace({
     router.push({ name: "account-edit", params: { id: account.value.id } });
   }
 
-  async function removeAccount(options) {
-    if (!accountDeleteLock.acquire()) return;
-    polling.beginDetailMutation();
-    const accountId = account.value.id;
+  function removeAccount(options) {
+    const accountId = account.value?.id;
+    if (!accountId) return;
     const accountIdentity = isCustomMailbox.value
       ? `@${account.value.emailSuffix}`
       : account.value.email;
-    accountDeleteLoading.value = true;
-    try {
-      if (!options?.skipConfirm) {
-        await ElMessageBox.confirm(
-          tt("确定删除主号 {id} 及其全部数据吗？", "Delete account {id} and all its data?", { id: accountIdentity }),
-          tt("删除主号", "Delete Account"),
-          {
-            type: "warning",
-            confirmButtonText: tt("删除主号", "Delete Account"),
-            cancelButtonText: tt("取消", "Cancel"),
-            confirmButtonClass: "el-button--danger",
-            autofocus: false,
-          },
-        );
-      }
-      if (!polling.isCurrentAccount(accountId)) return;
-      await deleteAccount(accountId, auth.state.csrfToken);
-      if (!polling.isCurrentAccount(accountId)) return;
-      invalidateApiCache({ path: "/accounts" });
-      emitApprovalChanged({ source: "account-delete", accountId });
-      successMessage(tt("主号及其全部数据已删除。", "Account and all its data deleted."));
-      await router.replace({ name: "accounts" });
-    } catch (error) {
-      if (confirmationCancelled(error)) return;
-      if (!polling.isCurrentAccount(accountId)) return;
-      showRequestError(error, tt("主号删除失败，请稍后重试。", "Failed to delete account. Please retry."));
-    } finally {
-      accountDeleteLoading.value = false;
-      accountDeleteLock.release();
-    }
+    return accountDeleteAction.run(
+      async ({ isCurrent }) => {
+        await deleteAccount(accountId, auth.state.csrfToken);
+        if (!isCurrent()) return;
+        invalidateApiCache({ path: "/accounts" });
+        emitApprovalChanged({ source: "account-delete", accountId });
+        successMessage(tt("主号及其全部数据已删除。", "Account and all its data deleted."));
+        await router.replace({ name: "accounts" });
+      },
+      {
+        useLock: true,
+        guard: () => polling.isCurrentAccount(accountId),
+        beforeRun: polling.beginDetailMutation,
+        confirm: options?.skipConfirm
+          ? null
+          : {
+              message: tt("确定删除主号 {id} 及其全部数据吗？", "Delete account {id} and all its data?", {
+                id: accountIdentity,
+              }),
+              title: tt("删除主号", "Delete Account"),
+              options: {
+                type: "warning",
+                confirmButtonText: tt("删除主号", "Delete Account"),
+                cancelButtonText: tt("取消", "Cancel"),
+                confirmButtonClass: "el-button--danger",
+                autofocus: false,
+              },
+            },
+        errorFallback: tt("主号删除失败，请稍后重试。", "Failed to delete account. Please retry."),
+      },
+    );
   }
 
   const receptionProps = computed(() => ({
@@ -539,7 +522,8 @@ export function useAccountDetailWorkspace({
       hmeConnection.value = null;
       autoCreation.value = null;
       accountWarmup.value = null;
-      warmupExemptLoading.value = false;
+      warmupExemptAction.reset();
+      accountDeleteAction.reset();
       aliasSyncSummary.value = null;
       appleConnectionLoading.value = false;
       autoCreationDomain.resetGenerationState();

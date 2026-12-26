@@ -5,16 +5,12 @@ import (
 )
 
 func adminResourceAccountPolicy(method, suffix string) adminResourcePolicy {
-	// Listing may reconcile uncertain records with Apple even without a query flag.
-	if suffix == "/apple-app-passwords" && (method == http.MethodGet || method == http.MethodPost) {
-		return adminPolicy(adminPermissionManageAccount)
-	}
 	read := method == http.MethodGet || method == http.MethodHead
 	if read {
 		switch suffix {
 		case "":
 			return adminResourcePolicy{permissions: []string{adminPermissionView, adminPermissionManageKeys}}
-		case "/auto-login", "/aliases/auto-create/keys":
+		case "/auto-login":
 			return adminResourcePolicy{permissions: []string{adminPermissionView, adminPermissionManageAccount}, anyPermission: true}
 		case "/apple-native-auth", "/apple-account-auth", "/family", "/aliases/creation-job", "/apple-device/devices", "/apple-native-auth/circle/:circle_id", "/readiness", "/doctor", "/hme-connection", "/onboard", "/challenges", "/challenges/:challenge_id":
 			return adminPolicy(adminPermissionView)
@@ -61,18 +57,16 @@ func adminResourceAccountPolicy(method, suffix string) adminResourcePolicy {
 	case "POST /icloud-plus/store-session", "POST /icloud-plus/store-session/code", "POST /icloud-plus/store-session/verify", "DELETE /icloud-plus/store-session", "POST /icloud-plus/subscribe", "POST /icloud-plus/cancel-auto-renew", "POST /icloud-plus/resume-auto-renew", "POST /icloud-plus/purchases/:key/resolve",
 		"POST /icloud-plus/gift-card/prepare", "POST /icloud-plus/gift-card/redeem":
 		return adminPolicy(adminPermissionManageBilling)
-	case "DELETE /aliases/auto-create/keys":
-		return adminPolicy(adminPermissionManageKeys)
-	case "POST /family/members", "POST /family/members/add", "POST /family/members/remove", "POST /family/invitations":
+	case "POST /family/members/add", "POST /family/members/remove", "POST /family/invitations":
 		return adminResourcePolicy{permissions: []string{adminPermissionWriteHMEFamily}, target: true}
 	case "POST /family/members/add/code", "POST /family/members/add/verify":
 		return adminPolicy(adminPermissionWriteHMEFamily)
 	case "POST /family/invitations/accept":
 		// The invitation hides its target account in service memory.
 		return adminResourcePolicy{permissions: []string{adminPermissionWriteHMEFamily}, global: true}
-	case "POST /aliases", "POST /aliases/random", "POST /aliases/batch", "POST /aliases/generate", "POST /aliases/create-now", "POST /aliases/sync":
+	case "POST /aliases", "POST /aliases/random", "POST /aliases/batch", "POST /aliases/create-now", "POST /aliases/sync":
 		return adminResourcePolicy{permissions: []string{adminPermissionWriteHMEFamily, adminPermissionManageKeys}}
-	case "POST /family/refresh", "POST /family/create", "POST /family/share-storage", "POST /family/join-storage", "POST /family/leave-storage", "POST /family/leave", "POST /family/enable-storage-sharing", "POST /family/join-organizer", "PUT /family/storage-source", "PUT /aliases/auto-create", "POST /aliases/creation-job", "POST /aliases/creation-job/stop":
+	case "POST /family/refresh", "POST /family/create", "POST /family/share-storage", "POST /family/join-storage", "POST /family/leave", "POST /family/enable-storage-sharing", "POST /family/join-organizer", "PUT /family/storage-source", "PUT /aliases/auto-create", "POST /aliases/creation-job", "POST /aliases/creation-job/stop":
 		return adminPolicy(adminPermissionWriteHMEFamily)
 	case "POST /reachable-emails/begin", "POST /reachable-emails/verify", "POST /forward-routes/switch":
 		return adminPolicy(adminPermissionManageAccount)

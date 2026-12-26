@@ -51,13 +51,13 @@ func (s *Store) mailboxByAPIKeyHash(ctx context.Context, apiKeyHash []byte, incl
 	if err := ctx.Err(); err != nil {
 		return domain.MailboxBinding{}, err
 	}
-	cached, epoch := s.cachedMailbox(key)
+	cached, token := s.cachedMailbox(key)
 	if cached != nil {
 		return copyMailboxBinding(cached.(domain.MailboxBinding)), nil
 	}
 	binding, err := s.readMailboxBinding(ctx, query, apiKeyHash, includeMessage)
 	if err == nil && s.mailboxCache.cacheable(key) && (binding.Message == nil || len(binding.Message.HTMLBody)+len(binding.Message.TextBody) <= 64<<10) {
-		s.mailboxCache.put(key, epoch, copyMailboxBinding(binding))
+		s.mailboxCache.put(key, token, copyMailboxBinding(binding))
 	}
 	return binding, err
 }

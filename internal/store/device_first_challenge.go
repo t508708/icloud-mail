@@ -264,29 +264,6 @@ func (s *Store) SaveAuthChallenge(ctx context.Context, c AuthChallenge) error {
 	return nil
 }
 
-func (s *Store) InsertAuthChallenge(ctx context.Context, lease AccountRuntimeLease, c AuthChallenge) (AuthChallenge, error) {
-	if c.AccountID != lease.AccountID {
-		return AuthChallenge{}, ErrDeviceFirstInput
-	}
-	tx, err := s.beginDeviceFirstTx(ctx, c.AccountID)
-	if err != nil {
-		return AuthChallenge{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if err := s.fenceAccountLeaseTx(ctx, tx, lease); err != nil {
-		return AuthChallenge{}, err
-	}
-	c.OwnerEpoch = lease.OwnerEpoch
-	if err := s.saveAuthChallengeTx(ctx, tx, c); err != nil {
-		return AuthChallenge{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return AuthChallenge{}, err
-	}
-	s.PublishOperationalEvent("auth_challenge", "warn", c.AccountID, s.now())
-	return s.GetAuthChallenge(ctx, c.ChallengeID)
-}
-
 func (s *Store) challengeCurrentTx(ctx context.Context, tx *sql.Tx, c AuthChallenge) error {
 	if c.OwnerEpoch > 0 {
 		lease, err := s.accountLeaseTx(ctx, tx, c.AccountID)

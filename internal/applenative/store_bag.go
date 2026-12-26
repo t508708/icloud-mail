@@ -10,7 +10,7 @@ import (
 	"icloud-api/internal/domain"
 )
 
-var storeBagAgent = personaStoreUserAgent(domain.DevicePersona{}, storeConfigurator221Product)
+var storeBagAgent = personaStoreUserAgent(domain.DevicePersona{}, storeConfiguratorProduct)
 
 type StoreSAPBag struct {
 	AuthEndpoint   string
@@ -49,7 +49,7 @@ func loadStoreSAPBagWithPersona(ctx context.Context, httpClient *http.Client, gu
 		return fail(0, nil, ErrStoreRejected)
 	}
 	applyPersonaRouteHeaders(req, persona.Route)
-	applyStoreConfigurator221Headers(req, persona)
+	applyStoreConfiguratorHeaders(req, persona)
 	req.Header.Set("Accept", "application/xml, text/xml, */*")
 	client := *httpClient
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

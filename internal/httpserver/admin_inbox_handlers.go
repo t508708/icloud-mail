@@ -19,6 +19,11 @@ import (
 )
 
 func (s *Server) adminAPIDashboardSummary(c *gin.Context) {
+	grants, err := s.adminAPIGrantSnapshot(c)
+	if err != nil {
+		s.writeAdminAPIInternalError(c, err)
+		return
+	}
 	now := s.now().UTC()
 	recentSince := now.Add(-time.Hour)
 	loc := s.cfg.Timezone
@@ -28,26 +33,36 @@ func (s *Server) adminAPIDashboardSummary(c *gin.Context) {
 	localNow := now.In(loc)
 	todayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc).UTC()
 
-	summary, err := s.store.GetDashboardSummary(c.Request.Context(), now, todayStart, recentSince)
+	cache := s.getDashboardSummaryCache()
+	key := dashboardSummaryCacheKey{
+		version:        cache.Version(),
+		todayStartUnix: todayStart.Unix(),
+		grantsKey:      grants.cacheKey(),
+	}
+	resp, err := cache.GetOrLoad(c.Request.Context(), key, now, func(ctx context.Context) (dashboardSummaryResponse, error) {
+		summary, err := s.store.GetDashboardSummary(ctx, now, todayStart, recentSince)
+		if err != nil {
+			return dashboardSummaryResponse{}, err
+		}
+		standby, err := s.store.StandbyCapabilityStates(ctx, now)
+		if err != nil {
+			return dashboardSummaryResponse{}, err
+		}
+		sla, err := s.systemDaySLA(ctx, now)
+		if err != nil {
+			return dashboardSummaryResponse{}, err
+		}
+		return dashboardSummaryResponse{
+			DashboardSummary:     summary,
+			StandbyDegradedCount: standbyWarnings(standby),
+			SLASummary:           sla,
+		}, nil
+	})
 	if err != nil {
 		s.writeAdminAPIInternalError(c, err)
 		return
 	}
-	standby, err := s.store.StandbyCapabilityStates(c.Request.Context(), now)
-	if err != nil {
-		s.writeAdminAPIInternalError(c, err)
-		return
-	}
-	sla, err := s.systemDaySLA(c.Request.Context(), now)
-	if err != nil {
-		s.writeAdminAPIInternalError(c, err)
-		return
-	}
-	writeAdminAPIData(c, http.StatusOK, struct {
-		store.DashboardSummary
-		StandbyDegradedCount int          `json:"standby_degraded_count"`
-		SLASummary           dashboardSLA `json:"sla_summary"`
-	}{summary, standbyWarnings(standby), sla})
+	writeAdminAPIData(c, http.StatusOK, resp)
 }
 
 func (s *Server) adminAPIRunArchiveGC(c *gin.Context) {
@@ -366,17 +381,31 @@ func (s *Server) loadInboxPreviewMessages(
 		return []inboxMessageDTO{dto}, 1, nil
 	}
 
-	result := make([]inboxMessageDTO, 0, min(len(archived), limit))
-	picked := make([]int64, 0, cap(result))
-	for _, msg := range archived {
-		dto, err := s.previewFromArchivedMessageContext(ctx, alias.Address, msg, latestFallback, allowRemoteImages)
-		if err != nil {
-			return nil, 0, err
+	target := archived
+	if normalizedTag == "" && len(target) > limit {
+		target = target[:limit]
+	}
+	tasks := make([]archivedPreviewTask, len(target))
+	for i, msg := range target {
+		tasks[i] = archivedPreviewTask{
+			rootAddress:       alias.Address,
+			msg:               msg,
+			latestFallback:    latestFallback,
+			allowRemoteImages: allowRemoteImages,
 		}
+	}
+	previews, err := s.buildArchivedPreviewsBatch(ctx, tasks)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	result := make([]inboxMessageDTO, 0, min(len(previews), limit))
+	picked := make([]int64, 0, cap(result))
+	for i, dto := range previews {
 		if normalizedTag != "" && !sliceContainsFold(dto.PlusTags, normalizedTag) {
 			continue
 		}
-		picked = append(picked, msg.ID)
+		picked = append(picked, target[i].ID)
 		result = append(result, dto)
 		if len(result) >= limit {
 			break

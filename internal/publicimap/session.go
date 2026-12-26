@@ -245,6 +245,14 @@ func (server *xoauth2Server) Next(response []byte) ([]byte, bool, error) {
 	return nil, true, nil
 }
 
+type publicMailboxSnapshotRepository interface {
+	ListPublicMailboxMessagesSnapshot(ctx context.Context, aliasID int64, limit int) ([]domain.ArchivedMailboxMessage, map[uint32]bool, uint32, uint32, error)
+}
+
+type publicMailboxStatusCountsRepository interface {
+	GetPublicMailboxStatusCounts(ctx context.Context, aliasID int64) (total int, unseen int, uidValidity uint32, uidNext uint32, totalBytes int64, err error)
+}
+
 func (s *Session) Select(mailbox string, _ *imap.SelectOptions) (*imap.SelectData, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -254,11 +262,11 @@ func (s *Session) Select(mailbox string, _ *imap.SelectOptions) (*imap.SelectDat
 	if !isInbox(mailbox) {
 		return nil, noSuchMailbox()
 	}
-	messages, seen, err := s.loadMailbox()
+	messages, seen, uidNext, err := s.loadMailbox()
 	if err != nil {
 		return nil, err
 	}
-	s.applyMailbox(messages, seen)
+	s.applyMailbox(messages, seen, uidNext)
 	s.selectedUIDValidity = s.binding.Alias.MailboxUIDValidity
 	s.selected = true
 	s.wakeMailbox()
@@ -266,7 +274,7 @@ func (s *Session) Select(mailbox string, _ *imap.SelectOptions) (*imap.SelectDat
 		Flags:          []imap.Flag{imap.FlagSeen},
 		PermanentFlags: []imap.Flag{},
 		NumMessages:    uint32(len(messages)),
-		UIDNext:        imap.UID(s.binding.Alias.MailboxUIDNext),
+		UIDNext:        imap.UID(s.loadedUIDNext),
 		UIDValidity:    s.selectedUIDValidity,
 	}
 	for i, message := range s.messages {
@@ -278,33 +286,51 @@ func (s *Session) Select(mailbox string, _ *imap.SelectOptions) (*imap.SelectDat
 	return data, nil
 }
 
-func (s *Session) loadMailbox() ([]domain.ArchivedMailboxMessage, map[uint32]bool, error) {
+func (s *Session) loadMailbox() ([]domain.ArchivedMailboxMessage, map[uint32]bool, uint32, error) {
 	var messages []domain.ArchivedMailboxMessage
 	var seen map[uint32]bool
+	uidNext := s.binding.Alias.MailboxUIDNext
 	var err error
-	if repo, ok := s.repo.(publicMailboxRepository); ok {
+	if repo, ok := s.repo.(publicMailboxSnapshotRepository); ok {
+		var snapshotUIDValidity, snapshotUIDNext uint32
+		messages, seen, snapshotUIDValidity, snapshotUIDNext, err = repo.ListPublicMailboxMessagesSnapshot(s.ctx, s.binding.Alias.ID, maxMailboxMessages+1)
+		if err == nil {
+			if snapshotUIDValidity != 0 && snapshotUIDValidity != s.binding.Alias.MailboxUIDValidity {
+				return nil, nil, 0, s.endSession("UIDVALIDITY changed")
+			}
+			if snapshotUIDNext > 0 {
+				uidNext = snapshotUIDNext
+			}
+		}
+	} else if repo, ok := s.repo.(publicMailboxRepository); ok {
 		messages, seen, err = repo.ListPublicMailboxMessages(s.ctx, s.binding.Alias.ID, maxMailboxMessages+1)
 	} else {
 		messages, err = s.repo.ListArchivedMailboxMessages(s.ctx, s.binding.Alias.ID)
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	if len(messages) > maxMailboxMessages {
-		return nil, nil, limitError("Mailbox message limit exceeded")
+		return nil, nil, 0, limitError("Mailbox message limit exceeded")
 	}
 	for _, msg := range messages {
 		if msg.UIDValidity != 0 && msg.UIDValidity != s.binding.Alias.MailboxUIDValidity {
-			return nil, nil, s.endSession("UIDVALIDITY changed")
+			return nil, nil, 0, s.endSession("UIDVALIDITY changed")
 		}
 	}
-	return messages, seen, nil
+	return messages, seen, uidNext, nil
 }
 
-func (s *Session) applyMailbox(messages []domain.ArchivedMailboxMessage, seen map[uint32]bool) {
+func (s *Session) applyMailbox(messages []domain.ArchivedMailboxMessage, seen map[uint32]bool, uidNext uint32) {
 	s.setMessages(messages)
 	s.seen = seen
-	s.loadedUIDNext = s.binding.Alias.MailboxUIDNext
+	if uidNext == 0 {
+		uidNext = s.binding.Alias.MailboxUIDNext
+	}
+	if uidNext > s.binding.Alias.MailboxUIDNext {
+		s.binding.Alias.MailboxUIDNext = uidNext
+	}
+	s.loadedUIDNext = uidNext
 	s.refreshFlagsAt = s.now().Add(time.Minute)
 }
 
@@ -373,20 +399,63 @@ func (s *Session) inboxStatus(options *imap.StatusOptions) (*imap.StatusData, er
 	if options == nil {
 		return data, nil
 	}
+	zero := uint32(0)
 	var messages []domain.ArchivedMailboxMessage
 	var seen map[uint32]bool
+	uidNext := s.binding.Alias.MailboxUIDNext
 	if options.NumMessages || options.NumUnseen || options.Size {
 		if s.selected && s.loadedUIDNext == s.binding.Alias.MailboxUIDNext && s.now().Before(s.refreshFlagsAt) {
 			messages, seen = s.messages, s.seen
+		} else if !options.Size {
+			if statusRepo, ok := s.repo.(publicMailboxStatusCountsRepository); ok {
+				total, unseen, statusUIDValidity, statusUIDNext, _, err := statusRepo.GetPublicMailboxStatusCounts(s.ctx, s.binding.Alias.ID)
+				if err != nil {
+					return nil, err
+				}
+				if statusUIDValidity != 0 && statusUIDValidity != s.binding.Alias.MailboxUIDValidity {
+					return nil, s.endSession("UIDVALIDITY changed")
+				}
+				if total > maxMailboxMessages {
+					return nil, limitError("Mailbox message limit exceeded")
+				}
+				if statusUIDNext > 0 {
+					uidNext = statusUIDNext
+				}
+				if options.NumMessages {
+					count := uint32(max(total, 0))
+					data.NumMessages = &count
+				}
+				if options.NumRecent {
+					data.NumRecent = &zero
+				}
+				if options.UIDNext {
+					data.UIDNext = imap.UID(uidNext)
+				}
+				if options.UIDValidity {
+					data.UIDValidity = s.binding.Alias.MailboxUIDValidity
+				}
+				if options.NumUnseen {
+					unseenCount := uint32(max(unseen, 0))
+					data.NumUnseen = &unseenCount
+				}
+				if options.NumDeleted {
+					data.NumDeleted = &zero
+				}
+				return data, nil
+			}
+			var err error
+			messages, seen, uidNext, err = s.loadMailbox()
+			if err != nil {
+				return nil, err
+			}
 		} else {
 			var err error
-			messages, seen, err = s.loadMailbox()
+			messages, seen, uidNext, err = s.loadMailbox()
 			if err != nil {
 				return nil, err
 			}
 		}
 	}
-	zero := uint32(0)
 	if options.NumMessages {
 		count := uint32(len(messages))
 		data.NumMessages = &count
@@ -395,7 +464,7 @@ func (s *Session) inboxStatus(options *imap.StatusOptions) (*imap.StatusData, er
 		data.NumRecent = &zero
 	}
 	if options.UIDNext {
-		data.UIDNext = imap.UID(s.binding.Alias.MailboxUIDNext)
+		data.UIDNext = imap.UID(uidNext)
 	}
 	if options.UIDValidity {
 		data.UIDValidity = s.binding.Alias.MailboxUIDValidity
@@ -415,11 +484,7 @@ func (s *Session) inboxStatus(options *imap.StatusOptions) (*imap.StatusData, er
 	if options.Size {
 		var total int64
 		for _, message := range messages {
-			if message.ContentState == domain.ArchiveContentAvailable && message.ContentBytes > 0 {
-				total += message.ContentBytes
-			} else {
-				total += int64(len(placeholderMIME(message, s.binding.Alias.Address)))
-			}
+			total += s.messageSize(message)
 		}
 		data.Size = &total
 	}
@@ -565,20 +630,16 @@ func (s *Session) Search(kind imapserver.NumKind, criteria *imap.SearchCriteria,
 	var sequenceSet imap.SeqSet
 	var uidSet imap.UIDSet
 	data := &imap.SearchData{}
-	var candidates imap.NumSet = imap.SeqSet{{Start: 1, Stop: uint32(len(s.messages))}}
-	if criteria != nil && len(criteria.UID) > 0 {
-		candidates = criteria.UID[0]
-	} else if criteria != nil && len(criteria.SeqNum) > 0 {
-		candidates = criteria.SeqNum[0]
-	}
-	for _, index := range s.messageIndexes(candidates) {
+	candidates := s.searchCandidateIndexes(criteria)
+	compiled := s.compileSearchCriteria(criteria)
+	for _, index := range candidates {
 		if err := s.ctx.Err(); err != nil {
 			return nil, err
 		}
 		message := s.messages[index]
 		sequence := uint32(index + 1)
 		content := searchContent{session: s, message: message, remaining: &remaining}
-		matched, err := s.messageMatches(&content, sequence, criteria)
+		matched, err := s.messageMatchesCompiled(&content, sequence, criteria, compiled, true)
 		if content.file != nil {
 			_ = content.file.Close()
 		}
@@ -648,6 +709,10 @@ func checkSearchCriteriaNodes(criteria *imap.SearchCriteria, depth int, nodes *i
 }
 
 func (s *Session) messageMatches(content *searchContent, sequence uint32, criteria *imap.SearchCriteria) (bool, error) {
+	return s.messageMatchesCompiled(content, sequence, criteria, nil, false)
+}
+
+func (s *Session) messageMatchesCompiled(content *searchContent, sequence uint32, criteria *imap.SearchCriteria, compiled *compiledSearchCriteria, skipTopRanges bool) (bool, error) {
 	if err := s.ctx.Err(); err != nil {
 		return false, err
 	}
@@ -655,18 +720,36 @@ func (s *Session) messageMatches(content *searchContent, sequence uint32, criter
 		return true, nil
 	}
 	message := content.message
-	for _, set := range criteria.SeqNum {
-		if !numericRangeContains(set, sequence, uint32(len(s.messages))) {
-			return false, nil
+	if !skipTopRanges {
+		if compiled != nil && len(compiled.seqRanges[criteria]) > 0 {
+			for _, ranges := range compiled.seqRanges[criteria] {
+				if !sortedRangesContain(ranges, sequence) {
+					return false, nil
+				}
+			}
+		} else {
+			for _, set := range criteria.SeqNum {
+				if !numericRangeContains(set, sequence, uint32(len(s.messages))) {
+					return false, nil
+				}
+			}
 		}
-	}
-	for _, set := range criteria.UID {
-		maximum := uint32(0)
-		if len(s.uids) > 0 {
-			maximum = s.uids[len(s.uids)-1]
-		}
-		if !numericRangeContains(set, message.MailboxUID, maximum) {
-			return false, nil
+		if compiled != nil && len(compiled.uidRanges[criteria]) > 0 {
+			for _, ranges := range compiled.uidRanges[criteria] {
+				if !sortedRangesContain(ranges, message.MailboxUID) {
+					return false, nil
+				}
+			}
+		} else {
+			for _, set := range criteria.UID {
+				maximum := uint32(0)
+				if len(s.uids) > 0 {
+					maximum = s.uids[len(s.uids)-1]
+				}
+				if !numericRangeContains(set, message.MailboxUID, maximum) {
+					return false, nil
+				}
+			}
 		}
 	}
 	if !dateMatches(message.InternalDate, criteria.Since, criteria.Before) {
@@ -719,21 +802,21 @@ func (s *Session) messageMatches(content *searchContent, sequence uint32, criter
 		}
 	}
 	for i := range criteria.Not {
-		matched, err := s.messageMatches(content, sequence, &criteria.Not[i])
+		matched, err := s.messageMatchesCompiled(content, sequence, &criteria.Not[i], compiled, false)
 		if err != nil || matched {
 			return false, err
 		}
 	}
 	for i := range criteria.Or {
 		pair := &criteria.Or[i]
-		left, err := s.messageMatches(content, sequence, &pair[0])
+		left, err := s.messageMatchesCompiled(content, sequence, &pair[0], compiled, false)
 		if err != nil {
 			return false, err
 		}
 		if left {
 			continue
 		}
-		right, err := s.messageMatches(content, sequence, &pair[1])
+		right, err := s.messageMatchesCompiled(content, sequence, &pair[1], compiled, false)
 		if err != nil || !right {
 			return false, err
 		}
@@ -899,18 +982,21 @@ func (c *searchContent) containsDecodedMIME(offset int64, pattern string) (bool,
 	if !needsDecode {
 		return false, nil
 	}
-	decodeLimit := min(c.message.ContentBytes-c.bodyOffset, int64(maxSearchDecodeBytes))
-	if decodeLimit <= 0 {
+	rawBudget := min(c.message.ContentBytes-c.bodyOffset, *c.remaining)
+	if rawBudget <= 0 {
 		return false, nil
 	}
-	// Enforce decode budget without consuming beyond remaining search bytes.
-	budget := min(decodeLimit, *c.remaining)
-	if budget <= 0 {
+	decodeBudget := min(int64(maxSearchDecodeBytes), *c.remaining)
+	if decodeBudget <= 0 {
 		return false, nil
 	}
-	section := io.NewSectionReader(c, c.bodyOffset, budget)
+	// Separate raw MIME stream budget (charged once at the outermost reader) from
+	// decoded text budget (charged once per decoded leaf stream) so nested
+	// multipart containers never double-deduct a single budget.
+	section := io.NewSectionReader(c, c.bodyOffset, rawBudget)
+	rawLimited := &budgetedReader{r: section, remaining: &rawBudget}
 	partsVisited := 0
-	return c.matchDecodedPart(section, c.header, pattern, 0, &partsVisited, &budget)
+	return c.matchDecodedPart(rawLimited, c.header, pattern, 0, &partsVisited, &decodeBudget)
 }
 
 func decodeTransferEncoding(r io.Reader, cte string) io.Reader {
@@ -967,7 +1053,7 @@ func (c *searchContent) matchDecodedPart(
 		params = nil
 	}
 	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
-	decoded := decodeTransferEncoding(io.LimitReader(body, *decodeBudget), header.Get("Content-Transfer-Encoding"))
+	decoded := decodeTransferEncoding(body, header.Get("Content-Transfer-Encoding"))
 	if strings.HasPrefix(mediaType, "multipart/") {
 		boundary := strings.TrimSpace(params["boundary"])
 		if boundary == "" {
@@ -986,8 +1072,7 @@ func (c *searchContent) matchDecodedPart(
 				}
 				return false, nil
 			}
-			partLimited := &budgetedReader{r: part, remaining: decodeBudget}
-			matched, matchErr := c.matchDecodedPart(partLimited, part.Header, pattern, depth+1, partsVisited, decodeBudget)
+			matched, matchErr := c.matchDecodedPart(part, part.Header, pattern, depth+1, partsVisited, decodeBudget)
 			_ = part.Close()
 			if matchErr != nil || matched {
 				return matched, matchErr
@@ -1051,16 +1136,18 @@ func (s *Session) poll(writer *imapserver.UpdateWriter, triggerWake bool) error 
 	}
 	// Consumption alone doesn't advance UIDNEXT. Bound how often it triggers
 	// a snapshot read, even on busy connections.
-	_, hasFlags := s.repo.(publicMailboxRepository)
+	_, hasSnapshot := s.repo.(publicMailboxSnapshotRepository)
+	_, hasPublicFlags := s.repo.(publicMailboxRepository)
+	hasFlags := hasSnapshot || hasPublicFlags
 	if s.binding.Alias.MailboxUIDNext == s.loadedUIDNext && (!hasFlags || s.now().Before(s.refreshFlagsAt)) {
 		return nil
 	}
-	messages, seen, err := s.loadMailbox()
+	messages, seen, uidNext, err := s.loadMailbox()
 	if err != nil {
 		return err
 	}
 	oldUIDs, oldSeen := s.uids, s.seen
-	s.applyMailbox(messages, seen)
+	s.applyMailbox(messages, seen, uidNext)
 	// Never silently renumber an existing selection after archive removal.
 	for i, uid := range oldUIDs {
 		if i >= len(s.uids) || s.uids[i] != uid {

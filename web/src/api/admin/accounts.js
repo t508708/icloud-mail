@@ -621,14 +621,6 @@ export async function submitAccountCirclePairing(accountId, payload, csrfToken) 
   };
 }
 
-export async function getAccountAPSStatus(accountId, options = {}) {
-  const data = await apiRequest(
-    `/accounts/${encodeURIComponent(accountId)}/apple-aps`,
-    { method: "GET", signal: options.signal, bypassCache: Boolean(options.bypassCache) },
-  );
-  return normalizeAPSStatus(data?.data || data || {});
-}
-
 export async function importAccountAPSCredential(accountId, payload, csrfToken) {
   const body = {
     certificate_pem: String(payload?.certificate_pem ?? payload?.certificatePem ?? ""),

@@ -1,16 +1,14 @@
 package apple
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
 
-	"golang.org/x/net/html"
+	"icloud-api/internal/applerepair"
 )
 
 // validWidgetKeys checks that widgetKey appears at least once and every value matches widget.
@@ -28,27 +26,11 @@ func validWidgetKeys(vals []string, widget string) bool {
 
 // stripDefaultHTTPSPort rejects non-443 or empty-colon ports and strips :443 from u.Host.
 func stripDefaultHTTPSPort(u *url.URL) (string, bool) {
-	if port := u.Port(); port != "" {
-		if port != "443" {
-			return "", false
-		}
-		host := strings.ToLower(u.Hostname())
-		u.Host = host
-		return host, true
-	}
-	if strings.Contains(u.Host, ":") {
-		return "", false
-	}
-	return strings.ToLower(u.Host), true
+	return applerepair.StripDefaultHTTPSPort(u)
 }
 
 func isAllowedRepairWidgetHost(host string) bool {
-	switch host {
-	case "appleid.apple.com", "appleid.apple.com.cn", "account.apple.com", "account.apple.com.cn":
-		return true
-	default:
-		return false
-	}
+	return applerepair.IsAllowedWidgetHost(host)
 }
 
 func canonicalRepairQuery(q url.Values) url.Values {
@@ -247,294 +229,40 @@ type repairBoot struct {
 }
 
 func decodeRepairBoot(body []byte, widget string) (repairBoot, bool) {
-	z := html.NewTokenizer(bytes.NewReader(body))
-	var boot repairBoot
-	found := false
-	for {
-		switch z.Next() {
-		case html.ErrorToken:
-			return boot, found && z.Err() == io.EOF
-		case html.StartTagToken:
-			token := z.Token()
-			if token.Data != "script" {
-				continue
-			}
-			id, mime := "", ""
-			for _, attr := range token.Attr {
-				if attr.Key == "id" {
-					id = attr.Val
-				}
-				if attr.Key == "type" {
-					mime = attr.Val
-				}
-			}
-			if id != "boot_args" || mime != "application/json" {
-				continue
-			}
-			if found || z.Next() != html.TextToken || json.Unmarshal(z.Text(), &boot) != nil {
-				return repairBoot{}, false
-			}
-			if boot.Direct.SessionID == "" || boot.Direct.SCNT == "" || boot.Direct.Origin != "https://idmsa.apple.com" || boot.Direct.WidgetKey != widget {
-				return repairBoot{}, false
-			}
-			found = true
-		}
+	raw, ok := applerepair.ExtractBootArgsJSON(body, true)
+	if !ok {
+		return repairBoot{}, false
 	}
-}
-
-type phoneRepairOptions struct {
-	RepairType                       string   `json:"repairType"`
-	PhoneNumberRepair                bool     `json:"phoneNumberRepair"`
-	AllowSkipPhoneNumberVerification bool     `json:"allowSkipPhoneNumberVerification"`
-	RequiredSteps                    []string `json:"requiredSteps"`
-	CurrentSteps                     []string `json:"currentSteps"`
-	RemainingSteps                   []string `json:"remainingSteps"`
-	RequiresPassword                 bool     `json:"requiresPassword"`
-	RequiresTerms                    *bool    `json:"requiresTerms"`
-	PrivacyConsentRepair             bool     `json:"privacyConsentRepair"`
-	PrivacyConsentRequired           bool     `json:"privacyConsentRequired"`
-	CountrySpecificConsentRequired   bool     `json:"countrySpecificPrivacyConsentRequired"`
-	CrossBorderConsentRequired       bool     `json:"appleCrossBorderPrivacyConsentRequired"`
-	GCBDConsentRequired              bool     `json:"gcbdCrossBorderPrivacyConsentRequired"`
-	ADIConsentRequired               bool     `json:"adiToAspPrivacyConsentRequired"`
-	RequiredConsentCount             int      `json:"requiredConsentCount"`
-}
-
-func (options phoneRepairOptions) hasOtherActions() bool {
-	return options.RequiresPassword || options.RequiresTerms != nil && *options.RequiresTerms || options.PrivacyConsentRepair || options.PrivacyConsentRequired || options.CountrySpecificConsentRequired || options.CrossBorderConsentRequired || options.GCBDConsentRequired || options.ADIConsentRequired || options.RequiredConsentCount != 0
+	var boot repairBoot
+	if json.Unmarshal(raw, &boot) != nil {
+		return repairBoot{}, false
+	}
+	if boot.Direct.SessionID == "" || boot.Direct.SCNT == "" || boot.Direct.Origin != "https://idmsa.apple.com" || boot.Direct.WidgetKey != widget {
+		return repairBoot{}, false
+	}
+	return boot, true
 }
 
 func maySkipPhoneRepair(body []byte) bool {
-	var options phoneRepairOptions
-	if json.Unmarshal(body, &options) != nil || options.RepairType != "phone_number_requirement" || !options.PhoneNumberRepair || !options.AllowSkipPhoneNumberVerification || options.hasOtherActions() {
-		return false
-	}
-	phoneRequired := false
-	for _, step := range options.RequiredSteps {
-		phoneRequired = phoneRequired || step == "phoneNumber"
-	}
-	for _, steps := range [][]string{options.RequiredSteps, options.CurrentSteps, options.RemainingSteps} {
-		for _, step := range steps {
-			if step != "phoneNumber" && step != "phoneNumberVerification" {
-				return false
-			}
-		}
-	}
-	return phoneRequired
+	return applerepair.MaySkipPhoneRepair(body)
 }
 
 func repairIsComplete(r responseData) bool {
-	var result struct {
-		phoneRepairOptions
-		Type       string `json:"type"`
-		Attribute  string `json:"repairAttribute"`
-		GraceEnded *bool  `json:"phoneNumberRequirementGracePeriodEnded"`
-	}
-	if json.Unmarshal(r.body, &result) != nil {
-		return false
-	}
-	completeSignal := result.Attribute == "complete" ||
-		strings.EqualFold(strings.TrimSpace(r.header.Get("X-Apple-AK-Action")), "complete")
-	return completeSignal &&
-		(result.GraceEnded == nil || !*result.GraceEnded) &&
-		len(result.RequiredSteps) == 0 &&
-		len(result.CurrentSteps) == 0 &&
-		len(result.RemainingSteps) == 0 &&
-		!result.hasOtherActions()
+	return applerepair.IsComplete(r.body, r.header, false)
 }
 
-type privacyConsentPlan struct {
-	RepairType    string
-	RequiredSteps []string
-	RepairItems   json.RawMessage
-	PrivacyPrefs  map[string]any
-}
-
-type privacySignals struct {
-	crossBorder           bool
-	appleCrossBorder      bool
-	gcbdCrossBorder       bool
-	countrySpecific       bool
-	adiConsent            bool
-	privacyRequired       bool
-	mentionsGCBD          bool
-	mentionsPrivacyNotice bool
-	mentionsADI           bool
-}
-
-func isPrivacyStepName(step string) bool {
-	s := strings.ToLower(strings.TrimSpace(step))
-	return s == "crossborderprivacyconsent" ||
-		s == "privacyconsent" ||
-		s == "gcbdcrossborderprivacyconsent" ||
-		s == "applecrossborderprivacyconsent" ||
-		s == "countryspecificprivacyconsent" ||
-		s == "aditoaspprivacyconsent" ||
-		strings.Contains(s, "privacy")
-}
-
-func scanNestedPrivacySignals(v any, depth int, sig *privacySignals) {
-	if depth > 8 || v == nil {
-		return
-	}
-	switch typed := v.(type) {
-	case map[string]any:
-		for k, child := range typed {
-			kl := strings.ToLower(strings.TrimSpace(k))
-			if strings.Contains(kl, "gcbd") {
-				if b, ok := child.(bool); !ok || b {
-					sig.mentionsGCBD = true
-				}
-			}
-			if kl == "privacynoticeaccepted" {
-				sig.mentionsPrivacyNotice = true
-			}
-			if b, ok := child.(bool); ok && b {
-				switch kl {
-				case "crossborderprivacyconsentrequired":
-					sig.crossBorder = true
-				case "applecrossborderprivacyconsentrequired":
-					sig.appleCrossBorder = true
-				case "gcbdcrossborderprivacyconsentrequired":
-					sig.gcbdCrossBorder = true
-					sig.mentionsGCBD = true
-				case "countryspecificprivacyconsentrequired":
-					sig.countrySpecific = true
-				case "aditoaspprivacyconsentrequired":
-					sig.adiConsent = true
-				case "privacyconsentrequired", "privacyconsentrepair":
-					sig.privacyRequired = true
-				}
-			}
-			scanNestedPrivacySignals(child, depth+1, sig)
-		}
-	case []any:
-		for _, child := range typed {
-			scanNestedPrivacySignals(child, depth+1, sig)
-		}
-	case string:
-		sl := strings.ToLower(strings.TrimSpace(typed))
-		if strings.Contains(sl, "gcbd") {
-			sig.mentionsGCBD = true
-		}
-		if sl == "privacynoticeaccepted" {
-			sig.mentionsPrivacyNotice = true
-		}
-		if sl == "aditoaspprivacyconsent" {
-			sig.mentionsADI = true
-		}
-	}
-}
-
-func parsePrivacyConsentRepair(body []byte) (privacyConsentPlan, bool) {
-	var rawMap map[string]any
-	if json.Unmarshal(body, &rawMap) != nil || rawMap == nil {
-		return privacyConsentPlan{}, false
-	}
-	var opts struct {
-		phoneRepairOptions
-		CrossBorderGeneric bool            `json:"crossBorderPrivacyConsentRequired"`
-		RepairItems        json.RawMessage `json:"repairItems"`
-	}
-	if json.Unmarshal(body, &opts) != nil {
-		return privacyConsentPlan{}, false
-	}
-	if opts.RequiresPassword || (opts.RequiresTerms != nil && *opts.RequiresTerms) {
-		return privacyConsentPlan{}, false
-	}
-	hasPrivacyStep := false
-	for _, step := range opts.RequiredSteps {
-		if isPrivacyStepName(step) {
-			hasPrivacyStep = true
-			continue
-		}
-		if step != "phoneNumber" && step != "phoneNumberVerification" {
-			return privacyConsentPlan{}, false
-		}
-	}
-	var sig privacySignals
-	scanNestedPrivacySignals(rawMap, 0, &sig)
-	rtLower := strings.ToLower(strings.TrimSpace(opts.RepairType))
-	isPrivacyType := rtLower == "crossborderprivacyconsent" ||
-		rtLower == "privacyconsent" ||
-		rtLower == "gcbdcrossborderprivacyconsent" ||
-		rtLower == "applecrossborderprivacyconsent" ||
-		rtLower == "countryspecificprivacyconsent" ||
-		rtLower == "aditoaspprivacyconsent"
-	needsConsent := isPrivacyType ||
-		hasPrivacyStep ||
-		opts.CrossBorderGeneric ||
-		opts.CrossBorderConsentRequired ||
-		opts.GCBDConsentRequired ||
-		opts.CountrySpecificConsentRequired ||
-		opts.ADIConsentRequired ||
-		opts.PrivacyConsentRequired ||
-		opts.PrivacyConsentRepair ||
-		sig.crossBorder ||
-		sig.appleCrossBorder ||
-		sig.gcbdCrossBorder ||
-		sig.countrySpecific ||
-		sig.adiConsent ||
-		sig.privacyRequired
-	if !needsConsent {
-		return privacyConsentPlan{}, false
-	}
-	prefs := map[string]any{
-		"appleCrossBorderPrivacyNoticeAccepted": true,
-	}
-	if opts.GCBDConsentRequired || sig.gcbdCrossBorder || sig.mentionsGCBD {
-		prefs["gcbdCrossBorderPrivacyNoticeAccepted"] = true
-	}
-	if opts.PrivacyConsentRequired || sig.privacyRequired || sig.mentionsPrivacyNotice || rtLower == "privacyconsent" {
-		prefs["privacyNoticeAccepted"] = true
-	}
-	if opts.CountrySpecificConsentRequired || sig.countrySpecific || rtLower == "countryspecificprivacyconsent" {
-		prefs["countrySpecificPrivacyNoticeAccepted"] = true
-	}
-	if opts.ADIConsentRequired || sig.adiConsent || sig.mentionsADI || rtLower == "aditoaspprivacyconsent" {
-		prefs["adiToAspPrivacyNoticeAccepted"] = true
-	}
-	reqSteps := append([]string(nil), opts.RequiredSteps...)
-	if reqSteps == nil {
-		reqSteps = []string{}
-	}
-	return privacyConsentPlan{
-		RepairType:    opts.RepairType,
-		RequiredSteps: reqSteps,
-		RepairItems:   opts.RepairItems,
-		PrivacyPrefs:  prefs,
-	}, true
+func parsePrivacyConsentRepair(body []byte) (applerepair.PrivacyConsentPlan, bool) {
+	plan, _, ok := applerepair.ParsePrivacyConsentPlan(body, applerepair.PrivacyConsentOptions{
+		AllowSubstringStep: true,
+		ScanMode:           applerepair.ScanModeWeb,
+	})
+	return plan, ok
 }
 
 func privacyRepairSettled(body []byte) bool {
-	var rawMap map[string]any
-	if json.Unmarshal(body, &rawMap) != nil || rawMap == nil {
-		return false
-	}
-	if maySkipPhoneRepair(body) {
-		return false
-	}
-	var result struct {
-		phoneRepairOptions
-		CrossBorderGeneric bool   `json:"crossBorderPrivacyConsentRequired"`
-		Attribute          string `json:"repairAttribute"`
-		GraceEnded         *bool  `json:"phoneNumberRequirementGracePeriodEnded"`
-	}
-	if json.Unmarshal(body, &result) != nil {
-		return false
-	}
-	if result.PhoneNumberRepair || result.CrossBorderGeneric || result.hasOtherActions() {
-		return false
-	}
-	if result.GraceEnded != nil && *result.GraceEnded {
-		return false
-	}
-	if len(result.RequiredSteps) != 0 || len(result.CurrentSteps) != 0 || len(result.RemainingSteps) != 0 {
-		return false
-	}
-	var sig privacySignals
-	scanNestedPrivacySignals(rawMap, 0, &sig)
-	return !sig.crossBorder && !sig.appleCrossBorder && !sig.gcbdCrossBorder && !sig.countrySpecific && !sig.adiConsent && !sig.privacyRequired
+	return applerepair.PrivacySettled(body, nil, applerepair.SettledOptions{
+		ScanMode: applerepair.ScanModeWeb,
+	})
 }
 
 func (c *Client) repairPhoneRequirement(ctx context.Context, auth AccountSession, challenge responseData, authHeaders http.Header) (AccountSession, responseData, error) {
@@ -616,23 +344,7 @@ func (c *Client) repairPhoneRequirement(ctx context.Context, auth AccountSession
 		if widgetSession.SCNT == "" || widgetSession.SessionToken == "" {
 			return auth, r, r.operationError("Apple repair privacy options checkpoint", ErrInvalidResponse, nil)
 		}
-		var repairItems any = []any{}
-		if trimmed := bytes.TrimSpace(plan.RepairItems); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-			repairItems = plan.RepairItems
-		}
-		consentPayload := map[string]any{
-			"requiredSteps":  plan.RequiredSteps,
-			"completedSteps": []string{},
-			"repairContext": map[string]any{
-				"repairType":  plan.RepairType,
-				"repairItems": repairItems,
-			},
-			"account": map[string]any{
-				"preferences": map[string]any{
-					"privacyPreferences": plan.PrivacyPrefs,
-				},
-			},
-		}
+		consentPayload := applerepair.BuildConsentPayload(plan, false)
 		r, err = c.accountCall(ctx, &widgetSession, http.MethodPost, manageBase+"/account/manage/repair/privacy/consent", consentPayload, repairAPIHeaders("[]"), false)
 		if err != nil {
 			return auth, r, err

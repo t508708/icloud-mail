@@ -225,21 +225,6 @@ func (s *Store) ApplyForwardDrain(ctx context.Context, route domain.ForwardRoute
 	return s.EnforceMailArchiveLimit(ctx)
 }
 
-func (s *Store) ListForwardDrainSeenTasks(ctx context.Context, accountID, receiverID, sourceVersion int64, limit int) ([]domain.SeenTask, error) {
-	if accountID < 1 || receiverID < 1 || sourceVersion < 1 || limit < 1 {
-		return nil, fmt.Errorf("invalid drain Seen request")
-	}
-	rows, err := s.queryContext(ctx, `SELECT t.account_id,t.uid_validity,t.uid,t.created_at FROM receiver_seen_tasks t
-		JOIN mail_receivers r ON r.id=t.receiver_id AND r.source_version=t.source_version
-		WHERE t.account_id=? AND t.receiver_id=? AND t.source_version=? AND r.enabled=TRUE AND r.receiver_type='imap'
-		AND EXISTS(SELECT 1 FROM forward_routes f WHERE f.account_id=t.account_id AND f.receiver_id=t.receiver_id AND f.state='draining' AND f.drain_until>?)
-		ORDER BY t.created_at,t.uid_validity,t.uid LIMIT ?`, accountID, receiverID, sourceVersion, timestamp(s.now()), limit)
-	if err != nil {
-		return nil, err
-	}
-	return scanSeenTasks(rows, "forward drain")
-}
-
 func (s *Store) DeleteForwardDrainSeenTasks(ctx context.Context, accountID, receiverID, sourceVersion int64, uidValidity uint32, uids []uint32) error {
 	if accountID < 1 || receiverID < 1 || sourceVersion < 1 || uidValidity == 0 {
 		return fmt.Errorf("invalid drain Seen identity")

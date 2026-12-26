@@ -1,5 +1,4 @@
 import { t, tt } from "../../i18n/index.js";
-import { formatTime } from "../../utils/format.js";
 
 export const BYTES_50GB = 50 * 1024 ** 3;
 
@@ -165,27 +164,6 @@ export function resolveBillingStatusDisplay({
     type: "info",
     label: t("accountsSec.icloudPlus.billingFree"),
   };
-}
-
-export function resolveNextBillingDisplay(overview) {
-  const raw = String(
-    overview?.subscription?.nextBillingAt ||
-      overview?.nextBillingAt ||
-      overview?.subscription?.expirationDate ||
-      "",
-  ).trim();
-  if (raw) {
-    if (/^\d{4}-\d{2}-\d{2}T/.test(raw)) {
-      return formatTime(raw, { seconds: false });
-    }
-    return raw;
-  }
-  const dayZh = String(overview?.billingDayLabel || "").trim();
-  const dayEn = String(overview?.billingDayLabelEn || "").trim();
-  if (dayZh || dayEn) {
-    return tt(dayZh || dayEn, dayEn || dayZh);
-  }
-  return tt("Apple 自动续费（上游未公开扣款日）", "Managed by Apple (billing date not exposed)");
 }
 
 export function attemptActionLabel(action) {

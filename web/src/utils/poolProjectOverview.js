@@ -1,7 +1,4 @@
-function toNonNegInt(value) {
-  const num = Number(value);
-  return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : 0;
-}
+import { toNonNegInt } from "./coerce.js";
 
 export function normalizeProjectOverview(raw = {}) {
   const src = raw && typeof raw === "object" ? raw : {};
@@ -117,28 +114,24 @@ export function summarizePoolProjects(clients = [], overviewMap = new Map(), poo
   const highlighted = [];
   const seen = new Set();
 
-  for (const row of safeClients) {
-    const ov = resolveClientOverview(row, overviewMap, poolAvailable);
-    if (ov.clientId) seen.add(ov.clientId);
-    if (row?.enabled !== false) enabledProjects += 1;
+  const accumulate = (ov, fallbackName = "") => {
     totalUsedActive += ov.usedActive;
     totalUsedSuspended += ov.usedSuspended;
     totalLeasingNow += ov.leasingNow;
     totalSharedAliases += ov.sharedAliases;
     totalClaimsInWindow += ov.claimsInWindow;
     totalUsedAllTime += ov.totalUsedAllTime;
-
-    const hasSignal =
+    if (
       ov.usedActive > 0 ||
       ov.usedSuspended > 0 ||
       ov.leasingNow > 0 ||
       ov.sharedAliases > 0 ||
-      ov.claimsInWindow > 0;
-    if (hasSignal) {
+      ov.claimsInWindow > 0
+    ) {
       activeProjects += 1;
       highlighted.push({
         clientId: ov.clientId,
-        project: ov.project || String(row?.project ?? row?.name ?? ""),
+        project: ov.project || fallbackName,
         usedActive: ov.usedActive,
         usedSuspended: ov.usedSuspended,
         leasingNow: ov.leasingNow,
@@ -147,30 +140,18 @@ export function summarizePoolProjects(clients = [], overviewMap = new Map(), poo
         score: ov.claimsInWindow * 100000 + ov.leasingNow * 10000 + ov.usedActive * 10 + ov.sharedAliases,
       });
     }
+  };
+
+  for (const row of safeClients) {
+    const ov = resolveClientOverview(row, overviewMap, poolAvailable);
+    if (ov.clientId) seen.add(ov.clientId);
+    if (row?.enabled !== false) enabledProjects += 1;
+    accumulate(ov, String(row?.project ?? row?.name ?? ""));
   }
 
   if (overviewMap instanceof Map) {
     for (const [id, ov] of overviewMap.entries()) {
-      if (seen.has(id)) continue;
-      totalUsedActive += ov.usedActive;
-      totalUsedSuspended += ov.usedSuspended;
-      totalLeasingNow += ov.leasingNow;
-      totalSharedAliases += ov.sharedAliases;
-      totalClaimsInWindow += ov.claimsInWindow;
-      totalUsedAllTime += ov.totalUsedAllTime;
-      if (ov.usedActive > 0 || ov.usedSuspended > 0 || ov.leasingNow > 0 || ov.sharedAliases > 0 || ov.claimsInWindow > 0) {
-        activeProjects += 1;
-        highlighted.push({
-          clientId: ov.clientId,
-          project: ov.project,
-          usedActive: ov.usedActive,
-          usedSuspended: ov.usedSuspended,
-          leasingNow: ov.leasingNow,
-          sharedAliases: ov.sharedAliases,
-          claimsInWindow: ov.claimsInWindow,
-          score: ov.claimsInWindow * 100000 + ov.leasingNow * 10000 + ov.usedActive * 10 + ov.sharedAliases,
-        });
-      }
+      if (!seen.has(id)) accumulate(ov);
     }
   }
 

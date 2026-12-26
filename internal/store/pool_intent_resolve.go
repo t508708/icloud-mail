@@ -114,7 +114,7 @@ func (s *Store) ResolvePoolIntent(ctx context.Context, clientID, id string) (Poo
 		return v, err
 	}
 	if lease.AliasID > 0 && (v.AutoReleased || v.Status != "fulfilled") {
-		s.invalidateAliasCache(lease.AliasID)
+		s.invalidateAllMailboxCache()
 	}
 	return v, nil
 }
@@ -161,10 +161,10 @@ func (s *Store) matchPoolIntentTx(ctx context.Context, tx *sql.Tx, v PoolIntent,
 	if err := s.txQueryRowContext(ctx, tx, `SELECT sender_filter,subject_filter FROM pool_clients WHERE id=?`, v.ClientID).Scan(&projectSender, &projectSubject); err != nil {
 		return "", nil, err
 	}
-	after := int64(0)
-	if v.Options.FreshOnly {
-		after = timestamp(v.CreatedAt)
-	}
+	// An intent may only consume mail published during its own lease window.
+	// FreshOnly controls the API option, not the lower bound: allowing a zero
+	// bound lets a new tenant reuse historical OTPs from the shared pool.
+	after := timestamp(v.CreatedAt)
 	rows, err := s.txQueryContext(ctx, tx, `SELECT am.otp,m.from_json,m.subject,m.internal_date
 	 FROM alias_messages am JOIN archived_messages m ON m.id=am.message_id
 	 WHERE am.alias_id=? AND am.otp<>'' AND m.internal_date>? AND m.internal_date<=?

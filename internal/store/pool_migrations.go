@@ -44,6 +44,9 @@ func (s *Store) migratePool(ctx context.Context, tx *sql.Tx) error {
 		`CREATE UNIQUE INDEX IF NOT EXISTS pool_one_live_lease ON pool_leases(alias_id) WHERE state IN ('leased','used','retiring')`,
 		`CREATE INDEX IF NOT EXISTS pool_lease_expiry ON pool_leases(state, expires_at)`,
 		`CREATE INDEX IF NOT EXISTS pool_lease_request ON pool_leases(client_id, request_id)`,
+		`CREATE INDEX IF NOT EXISTS pool_webhook_pending_client_idx ON pool_webhook_deliveries(client_id) WHERE status IN ('pending', 'sending')`,
+		`CREATE INDEX IF NOT EXISTS pool_leases_client_created_desc_idx ON pool_leases(client_id, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS pool_leases_client_live_expiry_idx ON pool_leases(client_id, state, expires_at) WHERE state IN ('used', 'leased')`,
 	} {
 		if _, err := s.txExecContext(ctx, tx, query); err != nil {
 			return fmt.Errorf("migrate mailbox pool: %w", err)

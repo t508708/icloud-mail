@@ -118,9 +118,30 @@ func (s *Service) legacyHMEReady(ctx context.Context, id int64) bool {
 	return err == nil && managed.Status == StatusAuthenticated
 }
 
+// hasAuthenticatedNativeSession reports whether the account already holds an
+// authenticated native device session. Under Native-First, such accounts do
+// not automatically probe or silently fall back to legacy Web HME channels.
+func (s *Service) hasAuthenticatedNativeSession(ctx context.Context, id int64) bool {
+	if id < 1 || s == nil || s.repo == nil {
+		return false
+	}
+	repo, ok := s.repo.(interface {
+		GetNativeSession(context.Context, int64) (domain.NativeSession, error)
+	})
+	if !ok {
+		return false
+	}
+	sess, err := repo.GetNativeSession(ctx, id)
+	return err == nil && sess.Status == "authenticated"
+}
+
+func (s *Service) allowNativeWebFallback(ctx context.Context, id int64) bool {
+	return !s.hasAuthenticatedNativeSession(ctx, id)
+}
+
 func (s *Service) nativeHMEForOperation(ctx context.Context, id int64) (bool, error) {
 	ready, err := s.HasNativeHME(ctx, id)
-	if nativeHMEAuthFailure(err) && s.legacyHMERecoverable(ctx, id) {
+	if nativeHMEAuthFailure(err) && s.allowNativeWebFallback(ctx, id) && s.legacyHMERecoverable(ctx, id) {
 		return false, nil
 	}
 	return ready, err
@@ -230,6 +251,9 @@ func (s *Service) coalesceNativeHMEOmittedError(ctx context.Context, id int64, f
 }
 
 func (s *Service) rememberNativeHMEUnavailable(ctx context.Context, id int64, err error) bool {
+	if !s.allowNativeWebFallback(ctx, id) {
+		return false
+	}
 	if nativeHMEAuthFailure(err) && s.legacyHMERecoverable(ctx, id) {
 		version, versionErr := s.nativeHMEVersion(ctx, id)
 		if versionErr == nil {
@@ -468,15 +492,9 @@ func (s *Service) createNativeAlias(ctx context.Context, id int64, channel strin
 	domain.ReportAliasCreationProgress(ctx, domain.AliasCreationPhasePreparing, autoCreatePreparingPercent, 0)
 	defer func() {
 		resultErr = s.observePacing503(ctx, id, resultErr, probe)
-		if !probe && (errors.Is(resultErr, ErrRateLimited) || apple.IsRateLimited(resultErr)) {
-			if budget, ok := s.repo.(appleCreationBudgetRepository); ok {
-				persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
-				err := budget.PauseAppleCreation(persistCtx, id, s.now().Add(max(domain.AppleCreationRateLimitCooldown, apple.RetryDelay(resultErr))))
-				cancel()
-				if err != nil {
-					resultErr = errors.Join(resultErr, wrapPersistenceError(err))
-				}
-			}
+		if !probe {
+			budget, _ := s.repo.(appleCreationBudgetRepository)
+			resultErr = s.pauseCreationOnRateLimit(ctx, budget, id, resultErr)
 		}
 		if resultErr == nil {
 			domain.ReportAliasCreationProgress(ctx, domain.AliasCreationPhaseCompleted, 100, 0)
@@ -612,14 +630,8 @@ func (s *Service) createNativeAlias(ctx context.Context, id int64, channel strin
 		nativeBudgetClaimed := false
 		nativeRemoteStarted := false
 		defer func() {
-			if !nativeRemoteStarted && !nativeClaimedAt.IsZero() {
-				if releaser, ok := s.repo.(interface {
-					ReleaseAppleCreationAttempt(context.Context, int64, time.Time) error
-				}); ok {
-					releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
-					_ = releaser.ReleaseAppleCreationAttempt(releaseCtx, id, nativeClaimedAt)
-					cancel()
-				}
+			if !nativeRemoteStarted {
+				s.releaseCreationAttemptDetached(ctx, id, nativeClaimedAt)
 			}
 		}()
 		claimNativeBudget := func() error {
@@ -646,28 +658,15 @@ func (s *Service) createNativeAlias(ctx context.Context, id int64, channel strin
 				return err
 			}
 		}
-		label, note, err := newAliasCreationMetadata()
+		preparedIntent, err := s.prepareCreationIntent(ctx, account, domain.ReceiveModeNative, list.Aliases, listedAt)
 		if err != nil {
 			return err
 		}
-		raw, digest, prefix, err := secure.NewAPIKey()
-		if err != nil {
-			return err
-		}
-		key, err := s.encryptHMEIntentAPIKey(account.ID, raw)
-		if err != nil {
-			return wrapCryptoError(err)
-		}
-		recovery, err := s.reconcileCreationIntent(ctx, account, store.HMECreationIntent{
-			AccountID: id, Channel: domain.ReceiveModeNative, Label: label, Note: note,
-			APIKeyHash: digest, APIKeyPrefix: prefix, APIKeyCiphertext: key,
-		}, list.Aliases, listedAt)
-		if err != nil {
-			return err
-		}
+		label, note := preparedIntent.label, preparedIntent.note
+		digest, prefix, key := preparedIntent.apiKeyHash, preparedIntent.apiKeyPrefix, preparedIntent.apiKeyCiphertext
+		recovery := preparedIntent.recovery
 		intent := recovery.intent
 		if intent != nil {
-			label, note, digest, prefix, key = intent.Label, intent.Note, intent.APIKeyHash, intent.APIKeyPrefix, intent.APIKeyCiphertext
 			ctx = creationIntentContext(ctx, intent)
 		}
 		generated := recovery.alias

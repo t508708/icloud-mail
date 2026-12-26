@@ -68,10 +68,6 @@ type AutomaticLoginCodeFetcher interface {
 	Fetch(context.Context, string) (autologincode.Result, error)
 }
 
-func WithAutomaticLoginCodeFetcher(fetcher AutomaticLoginCodeFetcher) Option {
-	return func(s *Service) { s.autoLoginCodeFetcher = fetcher }
-}
-
 // WithAutoLoginSettingsLock serializes credential changes with password/code
 // submission. Waiting for a provider's new code never holds this lock.
 func (s *Service) WithAutoLoginSettingsLock(ctx context.Context, id int64, update func() error) error {
@@ -81,15 +77,6 @@ func (s *Service) WithAutoLoginSettingsLock(ctx context.Context, id int64, updat
 	}
 	defer release()
 	return update()
-}
-
-func (s *Service) automaticLoginDue(ctx context.Context, config domain.AccountAutoLoginConfig) bool {
-	for _, channel := range []string{"apple_account", "icloud_web"} {
-		if s.automaticChannelDue(ctx, config, channel) {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Service) automaticChannelDue(ctx context.Context, config domain.AccountAutoLoginConfig, channel string) bool {

@@ -1,25 +1,26 @@
-import { onBeforeUnmount, ref, toRaw, watch } from "vue";
+import { ref, toRaw, watch } from "vue";
 
-import { tt } from "../../i18n/index.js";
 import { getAccount, getAccountPage, getAliasPage, getAllAliases } from "../../api/admin.js";
+import { tt } from "../../i18n/index.js";
 import { setPageHeader } from "../../stores/page.js";
-import { createLatestRequestGate } from "../../utils/asyncState.js";
-import { createKeepaliveDueTracker, KEEPALIVE_IDLE_POLL_MS } from "../../utils/accountKeepaliveRefresh.js";
-import { extractKeepaliveScheduleMeta } from "../../utils/keepaliveScheduleFormat.js";
-import { createLiveRefresh } from "../../utils/liveRefresh.js";
 import {
-  ALL_PAGE_SIZE,
-  normalizePageSize,
-} from "../../utils/pagination.js";
+  KEEPALIVE_IDLE_POLL_MS,
+  createKeepaliveDueTracker,
+} from "../../utils/accountKeepaliveRefresh.js";
+import { extractKeepaliveScheduleMeta } from "../../utils/keepaliveScheduleFormat.js";
+import { ALL_PAGE_SIZE, normalizePageSize } from "../../utils/pagination.js";
+import { useManagedPolling } from "../useManagedPolling.js";
 
-// normalizeAlias returns flat rows. Compare every field, including locally revealed values.
 function sameAliasPage(previous, next) {
   if (previous.length !== next.length) return false;
   return next.every((row, index) => {
     const old = toRaw(previous[index]);
     if (!old || old.id !== row.id) return false;
     const keys = Object.keys(row);
-    return keys.length === Object.keys(old).length && keys.every((key) => Object.is(old[key], row[key]));
+    return (
+      keys.length === Object.keys(old).length &&
+      keys.every((key) => Object.is(old[key], row[key]))
+    );
   });
 }
 
@@ -44,8 +45,22 @@ export function isAccountNotFoundError(error) {
   if (code === "NOT_FOUND" || code === "ACCOUNT_NOT_FOUND" || code === "RESOURCE_NOT_FOUND") {
     return true;
   }
-  const message = String(error?.message || "");
-  return /资源不存在|账号不存在|主号不存在|account\s+not\s+found|\b404\b/i.test(message);
+  return /资源不存在|账号不存在|主号不存在|account\s+not\s+found|\b404\b/i.test(
+    String(error?.message || ""),
+  );
+}
+
+function fetchAccountSnapshot(accountId, { limit, offset, signal }) {
+  return getAccount(accountId, {
+    limit,
+    offset,
+    view: "summary",
+    bypassCache: true,
+    signal,
+  }).catch((err) => {
+    if (err && typeof err === "object") err.__fromAccountFetch = true;
+    throw err;
+  });
 }
 
 export function useAccountDetailPolling({
@@ -79,23 +94,57 @@ export function useAccountDetailPolling({
   const availableAccounts = ref([]);
   const isMobileViewport = ref(
     typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia('(max-width: 960px)').matches
+      ? window.matchMedia("(max-width: 960px)").matches
       : false,
   );
 
-  const detailGate = createLatestRequestGate();
   const keepaliveDueTracker = createKeepaliveDueTracker();
-  let detailAbortController = null;
   let viewportMediaQuery = null;
-  let viewActive = true;
+
+  function isHmeConnecting() {
+    const info = hmeConnection.value;
+    return (
+      info?.state === "connecting" ||
+      Object.values(info?.channels || {}).some((channel) => {
+        if (!channel || channel.status === "authenticated") return false;
+        const status = channel.autoLoginStatus ?? channel.auto_login_status ?? channel.status;
+        return (
+          ["connecting", "logging_in", "waiting_code"].includes(status) ||
+          (status === "idle" && Boolean(channel.demandedAt ?? channel.demanded_at))
+        );
+      })
+    );
+  }
+
+  const polling = useManagedPolling(() => loadDetail({ silent: true, rethrowOnSilentError: true }), {
+    keepAlive: false,
+    getIntervalMs: () => {
+      if (account.value && (account.value.enabled === false || account.value.enabled === 0)) {
+        return KEEPALIVE_IDLE_POLL_MS;
+      }
+      if (
+        syncActive.value ||
+        isHmeConnecting() ||
+        Boolean(
+          deletionState.value?.job && ["queued", "running"].includes(deletionState.value.job.status),
+        )
+      ) {
+        return 5_000;
+      }
+      return keepaliveDueTracker.computeIntervalMs(account.value ? [account.value] : []);
+    },
+  });
+  const detailGate = polling.createGate();
+  const detailAbort = polling.createAbortSlot();
 
   function handleViewportChange(event) {
     isMobileViewport.value = Boolean(event?.matches);
   }
 
-  function isViewActive() {
-    return viewActive;
-  }
+  polling.onCleanup(() => {
+    viewportMediaQuery?.removeEventListener?.("change", handleViewportChange);
+    viewportMediaQuery = null;
+  });
 
   function detailRouteKey(id = route.params.id) {
     return String(id || "");
@@ -103,7 +152,7 @@ export function useAccountDetailPolling({
 
   function isCurrentAccount(accountId) {
     return (
-      viewActive &&
+      polling.isAlive() &&
       route.name === "account-detail" &&
       detailRouteKey() === String(accountId || "")
     );
@@ -120,7 +169,7 @@ export function useAccountDetailPolling({
 
   function invalidateDetailRequests() {
     detailGate.invalidate();
-    detailAbortController?.abort();
+    detailAbort.abort();
   }
 
   function beginDetailMutation() {
@@ -133,7 +182,6 @@ export function useAccountDetailPolling({
     const selected = selectedAliasRecords.value;
     if (!selected.size) return;
 
-    // Refresh only selections on this page, keeping selections from other pages intact.
     const validIds = new Set(selectableAliases.value.map((alias) => alias.id));
     let updated;
     for (const alias of aliases.value) {
@@ -148,7 +196,9 @@ export function useAccountDetailPolling({
   }
 
   async function loadAvailableAccountsHint(missingId, ticket) {
-    const current = () => isCurrentAccount(missingId) && isAccountNotFound.value &&
+    const current = () =>
+      isCurrentAccount(missingId) &&
+      isAccountNotFound.value &&
       detailGate.isCurrent(ticket, detailRequestKey());
     try {
       const page = await getAccountPage({ limit: 8, offset: 0 });
@@ -162,130 +212,96 @@ export function useAccountDetailPolling({
     }
   }
 
-  // 静默刷新遇到加载中/变更忙锁时不丢弃，记为待刷新，锁释放后补刷。
   let pendingSilentRefresh = false;
   function flushPendingRefresh() {
-    if (!pendingSilentRefresh || !viewActive) return;
+    if (!pendingSilentRefresh || !polling.isAlive()) return;
     if (loading.value || getDetailMutationPending()) return;
     pendingSilentRefresh = false;
     void loadDetail({ silent: true });
   }
 
   async function loadDetail({ silent = false, rethrowOnSilentError = false } = {}) {
-    if (!viewActive) return false;
-    if (silent && isAccountNotFound.value) return rethrowOnSilentError ? true : false;
-    if (silent && aliasSelectionActive.value) return rethrowOnSilentError ? true : false;
-    if (
-      silent &&
-      (loading.value || getDetailMutationPending())
-    ) {
-      pendingSilentRefresh = true;
-      return rethrowOnSilentError ? true : false;
+    if (!polling.isAlive()) return false;
+    if (silent && (isAccountNotFound.value || aliasSelectionActive.value)) {
+      return Boolean(rethrowOnSilentError);
     }
+    if (silent && (loading.value || getDetailMutationPending())) {
+      pendingSilentRefresh = true;
+      return Boolean(rethrowOnSilentError);
+    }
+
     const accountId = detailRouteKey();
     const page = currentPage.value;
     const selectedPageSize = pageSize.value;
     const query = appliedAliasQuery.value;
-    const enabled = aliasEnabledFilter.value === "" ? undefined : aliasEnabledFilter.value === "true";
+    const enabled =
+      aliasEnabledFilter.value === "" ? undefined : aliasEnabledFilter.value === "true";
     const requestKey = detailRequestKey(accountId, page, selectedPageSize, query);
     const ticket = detailGate.begin(requestKey);
-    detailAbortController?.abort();
-    const abortController = new AbortController();
-    detailAbortController = abortController;
+    const abortController = detailAbort.next();
+
     if (!silent) {
       loading.value = true;
       detailLoadedOnce.value = true;
       if (isAccountNotFound.value) {
         isAccountNotFound.value = false;
         availableAccounts.value = [];
-        liveRefresh.start({ immediate: false });
+        polling.start({ immediate: false });
       }
       loadError.value = null;
     }
+
     try {
       let detail;
       let nextAliases;
       let aliasPage;
+      const { signal } = abortController;
       if (selectedPageSize === ALL_PAGE_SIZE) {
         [detail, nextAliases] = await Promise.all([
-          getAccount(accountId, {
-            limit: 1,
-            offset: 0,
-            view: "summary",
-            bypassCache: true,
-            signal: abortController.signal,
-          }).catch((err) => {
-            if (err && typeof err === "object") err.__fromAccountFetch = true;
-            throw err;
-          }),
-          getAllAliases(accountId, {
-            signal: abortController.signal,
-            query,
-            enabled,
-            view: "summary",
-          }),
+          fetchAccountSnapshot(accountId, { limit: 1, offset: 0, signal }),
+          getAllAliases(accountId, { signal, query, enabled, view: "summary" }),
         ]);
       } else if (query || enabled !== undefined) {
         [detail, aliasPage] = await Promise.all([
-          // Keep the account request focused on metadata. Its alias count is
-          // the unfiltered total used by the automatic-creation panel.
-          getAccount(accountId, {
-            limit: 1,
-            offset: 0,
-            view: "summary",
-            bypassCache: true,
-            signal: abortController.signal,
-          }).catch((err) => {
-            if (err && typeof err === "object") err.__fromAccountFetch = true;
-            throw err;
-          }),
+          fetchAccountSnapshot(accountId, { limit: 1, offset: 0, signal }),
           getAliasPage(accountId, {
             limit: selectedPageSize,
             offset: (page - 1) * selectedPageSize,
             query,
             enabled,
             view: "summary",
-            signal: abortController.signal,
+            signal,
           }),
         ]);
         nextAliases = Array.isArray(aliasPage?.items) ? aliasPage.items : [];
       } else {
-        detail = await getAccount(accountId, {
+        detail = await fetchAccountSnapshot(accountId, {
           limit: selectedPageSize,
           offset: (page - 1) * selectedPageSize,
-          view: "summary",
-          bypassCache: true,
-          signal: abortController.signal,
-        }).catch((err) => {
-          if (err && typeof err === "object") err.__fromAccountFetch = true;
-          throw err;
+          signal,
         });
         nextAliases = Array.isArray(detail?.aliases) ? detail.aliases : [];
       }
-      if (
-        !viewActive ||
-        !detailGate.isCurrent(ticket, detailRequestKey())
-      ) {
-        return rethrowOnSilentError ? true : false;
+
+      if (!polling.isAlive() || !detailGate.isCurrent(ticket, detailRequestKey())) {
+        return Boolean(rethrowOnSilentError);
       }
+
       const allItems = selectedPageSize === ALL_PAGE_SIZE;
-      const reportedTotal = Number(
-        aliasPage?.total ?? detail?.pagination?.total,
-      );
+      const reportedTotal = Number(aliasPage?.total ?? detail?.pagination?.total);
       const resolvedTotal = allItems
         ? nextAliases.length
         : Number.isFinite(reportedTotal) && reportedTotal >= 0
           ? Math.trunc(reportedTotal)
           : Math.max(Number(detail?.account?.aliasCount) || 0, nextAliases.length);
-      const lastPage = allItems
-        ? 1
-        : Math.max(1, Math.ceil(resolvedTotal / selectedPageSize));
+      const lastPage = allItems ? 1 : Math.max(1, Math.ceil(resolvedTotal / selectedPageSize));
       if (!allItems && page > lastPage) {
         currentPage.value = lastPage;
         aliases.value = [];
         total.value = resolvedTotal;
         return await loadDetail({ silent, rethrowOnSilentError });
       }
+
       const firstSnapshot = !account.value;
       account.value = detail.account;
       keepaliveDueTracker.syncRows(detail.account ? [detail.account] : [], (row) =>
@@ -296,19 +312,15 @@ export function useAccountDetailPolling({
       if (!silent || firstSnapshot) void loadMailGroups({ silent });
       appleSession.value = detail.appleSession;
       autoCreation.value = detail.autoCreation || null;
-      if (accountWarmup) {
-        accountWarmup.value = detail.account?.warmup ?? detail.warmup ?? null;
-      }
-      if (detail.account.mailboxType !== "custom") {
-        void loadHMEConnection(detail.account.id);
-      } else {
-        hmeConnection.value = null;
-      }
+      if (accountWarmup) accountWarmup.value = detail.account?.warmup ?? detail.warmup ?? null;
+      if (detail.account.mailboxType !== "custom") void loadHMEConnection(detail.account.id);
+      else hmeConnection.value = null;
+
       detailLoadedOnce.value = true;
       if (isAccountNotFound.value) {
         isAccountNotFound.value = false;
         availableAccounts.value = [];
-        liveRefresh.start({ immediate: false });
+        polling.start({ immediate: false });
       }
       loadError.value = null;
       const isCustom = detail.account.mailboxType === "custom";
@@ -329,15 +341,12 @@ export function useAccountDetailPolling({
       abortController.abort();
       if (
         error?.name === "AbortError" ||
-        !viewActive ||
+        !polling.isAlive() ||
         !detailGate.isCurrent(ticket, detailRequestKey())
       ) {
-        return rethrowOnSilentError ? true : false;
+        return Boolean(rethrowOnSilentError);
       }
-      const confirmedAccountMissing =
-        isAccountNotFoundError(error) &&
-        (Boolean(error?.__fromAccountFetch) || !account.value);
-      if (confirmedAccountMissing) {
+      if (isAccountNotFoundError(error) && (Boolean(error?.__fromAccountFetch) || !account.value)) {
         account.value = null;
         keepaliveDueTracker.clear();
         aliases.value = [];
@@ -349,7 +358,7 @@ export function useAccountDetailPolling({
         detailLoadedOnce.value = true;
         isAccountNotFound.value = true;
         loadError.value = error;
-        liveRefresh.stop();
+        polling.stop();
         onAccountNotFound?.(accountId);
         setPageHeader(
           tt("账号 #{id}", "Account #{id}", { id: accountId || "-" }),
@@ -359,9 +368,7 @@ export function useAccountDetailPolling({
         return false;
       }
       if (silent) {
-        if (rethrowOnSilentError) {
-          throw error;
-        }
+        if (rethrowOnSilentError) throw error;
         return false;
       }
       detailLoadedOnce.value = true;
@@ -371,14 +378,12 @@ export function useAccountDetailPolling({
     } finally {
       if (
         !silent &&
-        detailAbortController === abortController &&
+        detailAbort.isCurrent(abortController) &&
         detailGate.isCurrent(ticket, detailRequestKey())
       ) {
         loading.value = false;
       }
-      if (detailAbortController === abortController) {
-        detailAbortController = null;
-      }
+      detailAbort.release(abortController);
       flushPendingRefresh();
     }
   }
@@ -407,41 +412,12 @@ export function useAccountDetailPolling({
     void loadDetail();
   }
 
-  function isHmeConnecting() {
-    const info = hmeConnection.value;
-    return info?.state === "connecting" || Object.values(info?.channels || {}).some((channel) => {
-      if (!channel || channel.status === "authenticated") return false;
-      const status = channel.autoLoginStatus ?? channel.auto_login_status ?? channel.status;
-      return ["connecting", "logging_in", "waiting_code"].includes(status) ||
-        (status === "idle" && Boolean(channel.demandedAt ?? channel.demanded_at));
-    });
-  }
-
-  const liveRefresh = createLiveRefresh(() => loadDetail({ silent: true, rethrowOnSilentError: true }), {
-    getIntervalMs: () => {
-      if (account.value && (account.value.enabled === false || account.value.enabled === 0)) {
-        return KEEPALIVE_IDLE_POLL_MS;
-      }
-      if (
-        syncActive.value ||
-        isHmeConnecting() ||
-        Boolean(deletionState.value?.job && ["queued", "running"].includes(deletionState.value.job.status))
-      ) {
-        return 5_000;
-      }
-      return keepaliveDueTracker.computeIntervalMs(account.value ? [account.value] : []);
-    },
+  watch(isHmeConnecting, (next, prev) => {
+    if (next !== prev && polling.isAlive() && polling.isRunning()) {
+      polling.stop();
+      polling.start({ immediate: false });
+    }
   });
-
-  watch(
-    isHmeConnecting,
-    (next, prev) => {
-      if (next !== prev && viewActive && liveRefresh.isRunning()) {
-        liveRefresh.stop();
-        liveRefresh.start({ immediate: false });
-      }
-    },
-  );
 
   function resetNotFoundState() {
     detailLoadedOnce.value = false;
@@ -449,30 +425,19 @@ export function useAccountDetailPolling({
     availableAccounts.value = [];
     if (isAccountNotFound.value) {
       isAccountNotFound.value = false;
-      if (viewActive) liveRefresh.start({ immediate: false });
+      if (polling.isAlive()) polling.start({ immediate: false });
     }
   }
 
   function startPolling() {
     if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-      viewportMediaQuery = window.matchMedia('(max-width: 960px)');
+      viewportMediaQuery = window.matchMedia("(max-width: 960px)");
       isMobileViewport.value = viewportMediaQuery.matches;
       viewportMediaQuery.addEventListener?.("change", handleViewportChange);
     }
     loadDetail();
-    liveRefresh.start({ immediate: false });
+    polling.start({ immediate: false });
   }
-
-  function disposePolling() {
-    viewActive = false;
-    viewportMediaQuery?.removeEventListener?.("change", handleViewportChange);
-    viewportMediaQuery = null;
-    liveRefresh.stop();
-    detailGate.deactivate();
-    detailAbortController?.abort();
-  }
-
-  onBeforeUnmount(disposePolling);
 
   return {
     loading,
@@ -481,7 +446,7 @@ export function useAccountDetailPolling({
     isAccountNotFound,
     availableAccounts,
     isMobileViewport,
-    isViewActive,
+    isViewActive: polling.isAlive,
     detailRouteKey,
     isCurrentAccount,
     detailRequestKey,
@@ -493,6 +458,6 @@ export function useAccountDetailPolling({
     handlePageChange,
     handlePageSizeChange,
     startPolling,
-    disposePolling,
+    disposePolling: polling.dispose,
   };
 }

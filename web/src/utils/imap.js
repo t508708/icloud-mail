@@ -2,8 +2,8 @@ import { tt } from "../i18n/index.js";
 
 export const DEFAULT_IMAP_HOST = "imap.mail.me.com";
 export const DEFAULT_IMAP_PORT = 993;
-export const MIN_IMAP_PORT = 1;
-export const MAX_IMAP_PORT = 65535;
+const MIN_IMAP_PORT = 1;
+const MAX_IMAP_PORT = 65535;
 
 // Match Go's strings.TrimSpace/unicode.IsSpace contract. JavaScript's trim()
 // differs for U+0085 and U+FEFF, which could make client validation disagree
@@ -99,12 +99,12 @@ function canonicalHost(value) {
 }
 
 /** Return a canonical host, falling back to the iCloud host for bad/missing data. */
-export function normalizeIMAPHost(value, fallback = DEFAULT_IMAP_HOST) {
+function normalizeIMAPHost(value, fallback = DEFAULT_IMAP_HOST) {
   return canonicalHost(value) || canonicalHost(fallback) || DEFAULT_IMAP_HOST;
 }
 
 /** Return an integer TCP port, falling back to the default for bad/missing data. */
-export function normalizeIMAPPort(value, fallback = DEFAULT_IMAP_PORT) {
+function normalizeIMAPPort(value, fallback = DEFAULT_IMAP_PORT) {
   const number = numericPort(value);
   if (
     Number.isInteger(number) &&
@@ -134,7 +134,7 @@ export function normalizeIMAPEndpoint(host, port) {
 // third-party IMAP source that receives iCloud's forwarding. Keep this
 // inference in one place so the form and detail views describe the same rule
 // used by the server's mailbox classifier.
-export function isDirectICloudIMAPHost(host) {
+function isDirectICloudIMAPHost(host) {
   const normalized = String(host || "").trim().toLowerCase();
   return (
     normalized === DEFAULT_IMAP_HOST ||
@@ -142,7 +142,7 @@ export function isDirectICloudIMAPHost(host) {
   );
 }
 
-export function isForwardedICloudIMAP(input = {}) {
+function isForwardedICloudIMAP(input = {}) {
   const mailboxType = String(
     input.mailboxType ?? input.mailbox_type ?? input.provider ?? "icloud",
   )
@@ -209,14 +209,6 @@ export function validateIMAPPort(value) {
   return null;
 }
 
-export function isValidIMAPHost(value) {
-  return validateIMAPHost(value) === null;
-}
-
-export function isValidIMAPPort(value) {
-  return validateIMAPPort(value) === null;
-}
-
 /** Format an endpoint with brackets where required by an IPv6 host. */
 export function formatIMAPEndpoint(hostOrEndpoint, port) {
   const input =
@@ -232,6 +224,3 @@ export function formatIMAPEndpoint(hostOrEndpoint, port) {
     : endpoint.host;
   return `${displayHost}:${endpoint.port}`;
 }
-
-// Keep a camel-case alias convenient for callers that use Imap in identifiers.
-export const formatImapEndpoint = formatIMAPEndpoint;

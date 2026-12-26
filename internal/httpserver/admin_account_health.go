@@ -1,10 +1,14 @@
 package httpserver
 
 import (
+	"cmp"
+	"context"
 	"encoding/json"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"icloud-api/internal/apple"
@@ -217,47 +221,100 @@ func (s *Server) accountHealth(account domain.Account, signals store.AccountHeal
 	return result
 }
 
-func (s *Server) visibleAccountHealth(c *gin.Context) ([]adminAccountHealth, *adminGrantSnapshot, time.Time, error) {
-	now := s.now().UTC()
-	grants, err := s.adminAPIGrantSnapshot(c)
-	if err != nil {
-		return nil, nil, now, err
-	}
-	accounts, err := s.store.ListAccounts(c.Request.Context())
-	if err != nil {
-		return nil, nil, now, err
-	}
-	signals, err := s.store.ListAccountHealthSignals(c.Request.Context(), now)
-	if err != nil {
-		return nil, nil, now, err
-	}
-	items := make([]adminAccountHealth, 0, len(accounts))
-	for _, account := range accounts {
-		if grants.allows(account.ID, adminPermissionView) {
-			items = append(items, s.accountHealth(account, signals[account.ID], now))
-		}
-	}
-	return items, grants, now, nil
-}
-
 func (s *Server) adminAPIAccountHealthSummary(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
-	items, grants, now, err := s.visibleAccountHealth(c)
+	grants, err := s.adminAPIGrantSnapshot(c)
 	if err != nil {
 		s.writeAdminAPIInternalError(c, err)
 		return
 	}
-	summary := adminAccountHealthSummary{Total: len(items), Counts: make(map[string]int), InspectableAccountIDs: []int64{}, CheckedAt: now}
-	for _, bucket := range accountHealthBuckets {
-		summary.Counts[bucket] = 0
+	now := s.now().UTC()
+	cache := s.getAccountHealthSummaryCache()
+	key := accountHealthSummaryCacheKey{
+		version:   cache.Version(),
+		grantsKey: grants.cacheKey(),
 	}
-	for _, item := range items {
-		summary.Counts[item.bucket]++
-		if item.account.Enabled && item.bucket != "healthy" && grants.allows(item.account.ID, adminPermissionManageAccount) {
-			summary.InspectableAccountIDs = append(summary.InspectableAccountIDs, item.account.ID)
+	summary, err := cache.GetOrLoad(c.Request.Context(), key, now, func(ctx context.Context) (adminAccountHealthSummary, error) {
+		accounts, err := s.store.ListAccounts(ctx)
+		if err != nil {
+			return adminAccountHealthSummary{}, err
 		}
+		signals, err := s.store.ListAccountHealthSignals(ctx, now)
+		if err != nil {
+			return adminAccountHealthSummary{}, err
+		}
+		res := adminAccountHealthSummary{
+			Counts:                make(map[string]int, len(accountHealthBuckets)),
+			InspectableAccountIDs: []int64{},
+			CheckedAt:             now,
+		}
+		for _, bucket := range accountHealthBuckets {
+			res.Counts[bucket] = 0
+		}
+		for _, account := range accounts {
+			if !grants.allows(account.ID, adminPermissionView) {
+				continue
+			}
+			item := s.accountHealth(account, signals[account.ID], now)
+			res.Total++
+			res.Counts[item.bucket]++
+			if item.account.Enabled && item.bucket != "healthy" && grants.allows(item.account.ID, adminPermissionManageAccount) {
+				res.InspectableAccountIDs = append(res.InspectableAccountIDs, item.account.ID)
+			}
+		}
+		return res, nil
+	})
+	if err != nil {
+		s.writeAdminAPIInternalError(c, err)
+		return
 	}
 	writeAdminAPIData(c, http.StatusOK, summary)
+}
+
+func isASCIIWithoutNull(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == 0 || s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func sortAccountsByMetadata(accounts []domain.Account, spec store.SortSpec) {
+	if spec.Key == "" {
+		return
+	}
+	sort.Slice(accounts, func(i, j int) bool {
+		a, b := accounts[i], accounts[j]
+		var comparison int
+		switch spec.Key {
+		case "email":
+			comparison = cmp.Compare(a.Email, b.Email)
+		case "alias_count":
+			comparison = cmp.Compare(a.AliasCount, b.AliasCount)
+		case "created_at":
+			comparison = a.CreatedAt.Compare(b.CreatedAt)
+		case "updated_at":
+			comparison = a.UpdatedAt.Compare(b.UpdatedAt)
+		}
+		return sortedLess(spec, comparison, cmp.Compare(a.ID, b.ID))
+	})
+}
+
+func accountMatchesBasicFilters(a domain.Account, role, mailboxType, normalizedQuery string) bool {
+	if role != "" && domain.NormalizeAccountRole(a.AccountRole) != role {
+		return false
+	}
+	if mailboxType != "" && effectiveMailboxType(a.MailboxType) != mailboxType {
+		return false
+	}
+	if normalizedQuery != "" &&
+		!strings.Contains(strings.ToLower(a.Email), normalizedQuery) &&
+		!strings.Contains(strings.ToLower(a.Name), normalizedQuery) &&
+		!strings.Contains(strings.ToLower(a.EmailSuffix), normalizedQuery) {
+		return false
+	}
+	return true
 }
 
 func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType, query string, limit, offset int) {
@@ -276,6 +333,11 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", capErrMsg)
 		return
 	}
+	grants, err := s.adminAPIGrantSnapshot(c)
+	if err != nil {
+		s.writeAdminAPIInternalError(c, err)
+		return
+	}
 	var capSessions map[int64]map[string]store.CapabilitySession
 	if capability != "" {
 		s.reconcileStaleCapabilities(c.Request.Context())
@@ -286,43 +348,172 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 			return
 		}
 	}
-	items, grants, now, err := s.visibleAccountHealth(c)
-	if err != nil {
-		s.writeAdminAPIInternalError(c, err)
-		return
-	}
-	query = strings.ToLower(strings.ReplaceAll(strings.ToValidUTF8(query, "\uFFFD"), "\x00", "\uFFFD"))
-	sortAccountHealth(items, spec)
-	page, total := make([]adminAPIAccountDTO, 0, limit), 0
-	pageAccounts := make([]domain.Account, 0, limit)
-	pageIDs := make([]int64, 0, limit)
-	for _, item := range items {
-		a := item.account
-		if role != "" && domain.NormalizeAccountRole(a.AccountRole) != role || mailboxType != "" && effectiveMailboxType(a.MailboxType) != mailboxType || bucket != "" && item.bucket != bucket {
-			continue
+	now := s.now().UTC()
+	normalizedQuery := strings.ToLower(strings.ReplaceAll(strings.ToValidUTF8(query, "\uFFFD"), "\x00", "\uFFFD"))
+
+	var (
+		page         []adminAPIAccountDTO
+		pageAccounts []domain.Account
+		pageIDs      []int64
+		total        int
+	)
+
+	healthFilteringOrSorting := bucket != "" || apsExpiring || spec.Key == "health_bucket" || spec.Key == "credential_expires_at"
+
+	switch {
+	case !healthFilteringOrSorting && capability == "" && spec.Key == "" && grants.allows(0, adminPermissionView) && isASCIIWithoutNull(query):
+		// Fast path 1: default listing/search without health filters uses SQL
+		// pagination directly and only evaluates/decrypts health signals for
+		// the accounts on the current page.
+		accountPage, pageErr := s.store.ListAccountsPage(c.Request.Context(), store.AccountListFilter{
+			AccountRole: role,
+			MailboxType: mailboxType,
+			Query:       query,
+			Limit:       limit,
+			Offset:      offset,
+		})
+		if pageErr != nil {
+			s.writeAdminAPIInternalError(c, pageErr)
+			return
 		}
-		if apsExpiring && (!a.Enabled && bucket != "disabled" || item.apsCertNotAfter == nil || item.apsCertNotAfter.After(now.Add(30*24*time.Hour))) {
-			continue
+		total = accountPage.Total
+		page = make([]adminAPIAccountDTO, 0, len(accountPage.Items))
+		pageAccounts = make([]domain.Account, 0, len(accountPage.Items))
+		pageIDs = make([]int64, 0, len(accountPage.Items))
+		if len(accountPage.Items) > 0 {
+			signals, sigErr := s.store.ListAccountHealthSignals(c.Request.Context(), now)
+			if sigErr != nil {
+				s.writeAdminAPIInternalError(c, sigErr)
+				return
+			}
+			for _, a := range accountPage.Items {
+				item := s.accountHealth(a, signals[a.ID], now)
+				dto := s.accountMetadataFromSnapshot(a, domain.FamilySnapshot{})
+				pageIDs = append(pageIDs, a.ID)
+				dto.HealthBucket = item.bucket
+				if a.Enabled && item.expiresAt != nil {
+					value := item.expiresAt.UTC().Format(time.RFC3339)
+					dto.CredentialExpiresAt = &value
+				}
+				page = append(page, dto)
+				if effectiveMailboxType(a.MailboxType) != domain.MailboxTypeCustom {
+					pageAccounts = append(pageAccounts, a)
+				}
+			}
 		}
-		var capFocus *adminAPIAccountCapabilityDTO
-		if capability != "" {
-			if !accountSupportsCapabilities(a) || (!a.Enabled && bucket != "disabled") {
+
+	case !healthFilteringOrSorting:
+		// Fast path 2: filter/sort metadata first and evaluate/decrypt health
+		// signals ONLY for the sliced page (<= limit accounts).
+		accounts, listErr := s.store.ListAccounts(c.Request.Context())
+		if listErr != nil {
+			s.writeAdminAPIInternalError(c, listErr)
+			return
+		}
+		filtered := make([]domain.Account, 0, len(accounts))
+		capByAccount := make(map[int64]*adminAPIAccountCapabilityDTO)
+		for _, a := range accounts {
+			if !grants.allows(a.ID, adminPermissionView) || !accountMatchesBasicFilters(a, role, mailboxType, normalizedQuery) {
 				continue
 			}
-			sess, present := capSessions[a.ID][capability]
-			capFocus = buildAccountCapabilityFocusDTO(capability, sess, present)
-			if !matchesCapabilityStateFilter(capFocus.Bucket, capabilityState) {
-				continue
+			if capability != "" {
+				if !accountSupportsCapabilities(a) || !a.Enabled {
+					continue
+				}
+				sess, present := capSessions[a.ID][capability]
+				capFocus := buildAccountCapabilityFocusDTO(capability, sess, present)
+				if !matchesCapabilityStateFilter(capFocus.Bucket, capabilityState) {
+					continue
+				}
+				capByAccount[a.ID] = capFocus
+			}
+			filtered = append(filtered, a)
+		}
+		sortAccountsByMetadata(filtered, spec)
+		total = len(filtered)
+		start := min(offset, total)
+		end := min(start+limit, total)
+		window := filtered[start:end]
+		page = make([]adminAPIAccountDTO, 0, len(window))
+		pageAccounts = make([]domain.Account, 0, len(window))
+		pageIDs = make([]int64, 0, len(window))
+		if len(window) > 0 {
+			signals, sigErr := s.store.ListAccountHealthSignals(c.Request.Context(), now)
+			if sigErr != nil {
+				s.writeAdminAPIInternalError(c, sigErr)
+				return
+			}
+			for _, a := range window {
+				item := s.accountHealth(a, signals[a.ID], now)
+				dto := s.accountMetadataFromSnapshot(a, domain.FamilySnapshot{})
+				pageIDs = append(pageIDs, a.ID)
+				dto.HealthBucket = item.bucket
+				dto.CapabilityFocus = capByAccount[a.ID]
+				if a.Enabled && item.expiresAt != nil {
+					value := item.expiresAt.UTC().Format(time.RFC3339)
+					dto.CredentialExpiresAt = &value
+				}
+				page = append(page, dto)
+				if effectiveMailboxType(a.MailboxType) != domain.MailboxTypeCustom {
+					pageAccounts = append(pageAccounts, a)
+				}
 			}
 		}
-		if query != "" && !strings.Contains(strings.ToLower(a.Email), query) && !strings.Contains(strings.ToLower(a.Name), query) && !strings.Contains(strings.ToLower(a.EmailSuffix), query) {
-			continue
+
+	default:
+		// Health bucket / expiry filtering or sorting requires health evaluation
+		// on all metadata-matching visible accounts. Pre-filter metadata first to
+		// avoid unnecessary session decryption on excluded accounts.
+		accounts, listErr := s.store.ListAccounts(c.Request.Context())
+		if listErr != nil {
+			s.writeAdminAPIInternalError(c, listErr)
+			return
 		}
-		if total >= offset && len(page) < limit {
+		signals, sigErr := s.store.ListAccountHealthSignals(c.Request.Context(), now)
+		if sigErr != nil {
+			s.writeAdminAPIInternalError(c, sigErr)
+			return
+		}
+		items := make([]adminAccountHealth, 0, len(accounts))
+		capByAccount := make(map[int64]*adminAPIAccountCapabilityDTO)
+		for _, a := range accounts {
+			if !grants.allows(a.ID, adminPermissionView) || !accountMatchesBasicFilters(a, role, mailboxType, normalizedQuery) {
+				continue
+			}
+			if capability != "" {
+				if !accountSupportsCapabilities(a) || (!a.Enabled && bucket != "disabled") {
+					continue
+				}
+				sess, present := capSessions[a.ID][capability]
+				capFocus := buildAccountCapabilityFocusDTO(capability, sess, present)
+				if !matchesCapabilityStateFilter(capFocus.Bucket, capabilityState) {
+					continue
+				}
+				capByAccount[a.ID] = capFocus
+			}
+			item := s.accountHealth(a, signals[a.ID], now)
+			if bucket != "" && item.bucket != bucket {
+				continue
+			}
+			if apsExpiring && (!a.Enabled && bucket != "disabled" || item.apsCertNotAfter == nil || item.apsCertNotAfter.After(now.Add(30*24*time.Hour))) {
+				continue
+			}
+			items = append(items, item)
+		}
+		sortAccountHealth(items, spec)
+		total = len(items)
+		start := min(offset, total)
+		end := min(start+limit, total)
+		window := items[start:end]
+		page = make([]adminAPIAccountDTO, 0, len(window))
+		pageAccounts = make([]domain.Account, 0, len(window))
+		pageIDs = make([]int64, 0, len(window))
+		for _, item := range window {
+			a := item.account
 			dto := s.accountMetadataFromSnapshot(a, domain.FamilySnapshot{})
 			pageIDs = append(pageIDs, a.ID)
 			dto.HealthBucket = item.bucket
-			dto.CapabilityFocus = capFocus
+			dto.CapabilityFocus = capByAccount[a.ID]
 			if a.Enabled && item.expiresAt != nil {
 				value := item.expiresAt.UTC().Format(time.RFC3339)
 				dto.CredentialExpiresAt = &value
@@ -332,8 +523,8 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 				pageAccounts = append(pageAccounts, a)
 			}
 		}
-		total++
 	}
+
 	states, err := s.store.AccountPageStates(c.Request.Context(), pageIDs)
 	if err != nil {
 		s.writeAdminAPIInternalError(c, err)

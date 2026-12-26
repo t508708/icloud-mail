@@ -515,7 +515,7 @@ func TestSidecarDeviceOptions_ForwardsOptionalFields(t *testing.T) {
 	}
 }
 
-func TestStoreBag_UsesUnifiedConfigurator221UA(t *testing.T) {
+func TestStoreBag_UsesUnifiedConfiguratorUA(t *testing.T) {
 	var seenUA, seenApp string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seenUA = r.Header.Get("User-Agent")
@@ -903,8 +903,8 @@ func TestStoreFrameworkState_DiscardsLegacyConfigurator221AndAuthHost(t *testing
 			LastAuthHost:        "auth.itunes.apple.com",
 			ConfiguratorProfile: "Configurator/2.21",
 		})
-		if c.sapBag != nil || c.Configurator221 || c.lastAuthHost != "" {
-			t.Fatalf("legacy Configurator/2.21 state must be discarded: sapBag=%+v c221=%v host=%q", c.sapBag, c.Configurator221, c.lastAuthHost)
+		if c.sapBag != nil || c.ConfiguratorProfileActive || c.lastAuthHost != "" {
+			t.Fatalf("legacy Configurator/2.21 state must be discarded: sapBag=%+v active=%v host=%q", c.sapBag, c.ConfiguratorProfileActive, c.lastAuthHost)
 		}
 	})
 
@@ -921,7 +921,7 @@ func TestStoreFrameworkState_DiscardsLegacyConfigurator221AndAuthHost(t *testing
 		if c.sapBag != nil {
 			t.Fatalf("auth.itunes.apple.com bag endpoint must be discarded, got %+v", c.sapBag)
 		}
-		if !c.Configurator221 {
+		if !c.ConfiguratorProfileActive {
 			t.Fatal("Configurator/2.18 profile should remain active")
 		}
 	})
@@ -937,8 +937,8 @@ func TestStoreFrameworkState_DiscardsLegacyConfigurator221AndAuthHost(t *testing
 			LastAuthHost:        "p25-buy.itunes.apple.com",
 			ConfiguratorProfile: "Configurator/2.18",
 		})
-		if c.sapBag == nil || c.sapBag.AuthEndpoint != "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate" || !c.Configurator221 || c.lastAuthHost != "p25-buy.itunes.apple.com" {
-			t.Fatalf("valid Configurator/2.18 buy host snapshot was not preserved: sapBag=%+v c221=%v host=%q", c.sapBag, c.Configurator221, c.lastAuthHost)
+		if c.sapBag == nil || c.sapBag.AuthEndpoint != "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate" || !c.ConfiguratorProfileActive || c.lastAuthHost != "p25-buy.itunes.apple.com" {
+			t.Fatalf("valid Configurator/2.18 buy host snapshot was not preserved: sapBag=%+v active=%v host=%q", c.sapBag, c.ConfiguratorProfileActive, c.lastAuthHost)
 		}
 	})
 }

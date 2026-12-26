@@ -258,15 +258,6 @@ func (s *Service) fillReadyCommerceSuccess(capabilities map[string]CapabilityRea
 	}
 }
 
-func idleStoreExpiry(code string) bool {
-	switch code {
-	case "", "STORE_SESSION_EXPIRED", "STORE_SESSION_REQUIRED", "PLUS_SESSION_REQUIRED":
-		return true
-	default:
-		return false
-	}
-}
-
 func (s *Service) deriveAccountReadiness(account domain.Account, device domain.NativeDevice, native domain.NativeSession,
 	aps store.AppleAPSDevice, commerce store.AppleStoreSession, web, managed domain.AppleWebSession, generation store.DeviceGeneration) AccountReadiness {
 	result := AccountReadiness{AccountID: account.ID, AppleLoginID: accountAppleLoginID(account),

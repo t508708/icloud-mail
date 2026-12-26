@@ -1214,20 +1214,16 @@ func tripCircuit(c *egressCircuit, now time.Time, cooldown time.Duration, reason
 func recordAccountEvent(events []egressAccountEvent, accountID int64, now time.Time, window time.Duration) ([]egressAccountEvent, int) {
 	cutoff := now.Add(-window)
 	filtered := events[:0]
-	updated := false
 	for _, ev := range events {
 		if !ev.at.After(cutoff) {
 			continue
 		}
 		if accountID > 0 && ev.accountID == accountID {
-			ev.at = now
-			updated = true
+			continue
 		}
 		filtered = append(filtered, ev)
 	}
-	if !updated {
-		filtered = append(filtered, egressAccountEvent{accountID: accountID, at: now})
-	}
+	filtered = append(filtered, egressAccountEvent{accountID: accountID, at: now})
 	if len(filtered) > maxTrackedEventsPerCircuit {
 		drop := len(filtered) - maxTrackedEventsPerCircuit
 		copy(filtered, filtered[drop:])

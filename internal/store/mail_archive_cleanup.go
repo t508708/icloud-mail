@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"icloud-api/internal/domain"
@@ -26,7 +27,7 @@ const (
 // search never degrades to ErrInboxSearchPending or triggers backfill loops.
 func (s *Store) ClearEvictedSearchBody(ctx context.Context, before time.Time) error {
 	cutoff := timestamp(before.UTC())
-	for round := 0; round < evictedSearchBodyMaxRounds; round++ {
+	return runPruneBatches(evictedSearchBodyMaxRounds, func() (int64, error) {
 		result, err := s.execContext(ctx, `WITH batch AS (
 			SELECT id FROM archived_messages
 			WHERE content_state='evicted' AND search_body<>'' AND synced_at<?
@@ -34,14 +35,10 @@ func (s *Store) ClearEvictedSearchBody(ctx context.Context, before time.Time) er
 		) UPDATE archived_messages SET search_body=''
 		WHERE id IN (SELECT id FROM batch)`, cutoff, evictedSearchBodyBatchLimit)
 		if err != nil {
-			return err
+			return 0, err
 		}
-		n, err := result.RowsAffected()
-		if err != nil || n == 0 {
-			return err
-		}
-	}
-	return nil
+		return result.RowsAffected()
+	})
 }
 
 // PruneArchivedMetadata deletes old alias_messages links in bounded batches
@@ -58,41 +55,15 @@ func (s *Store) PruneArchivedMetadata(ctx context.Context, days, keepLatest int)
 	}
 	cutoff := timestamp(s.now().AddDate(0, 0, -days))
 	totalDeleted := 0
-	for round := 0; round < metadataPruneMaxRounds; round++ {
+	err := runPruneBatches(metadataPruneMaxRounds, func() (int64, error) {
 		rows, err := s.queryContext(ctx, `SELECT m.account_id, am.alias_id, am.message_id
 			FROM alias_messages am
 			JOIN archived_messages m ON m.id = am.message_id
-			WHERE am.created_at < ?
-			  AND NOT EXISTS (
-				SELECT 1 FROM latest_messages lm
-				WHERE lm.alias_id = am.alias_id
-				  AND lm.source_receiver_id = m.source_receiver_id
-				  AND lm.source_version = m.source_version
-				  AND lm.uid_validity = m.uid_validity
-				  AND lm.uid = m.upstream_uid
-				  AND lm.message_id = m.message_id
-				  AND lm.internal_date = m.internal_date
-			  )
-			  AND NOT EXISTS (
-				SELECT 1 FROM pool_webhook_deliveries wd
-				WHERE wd.alias_id = am.alias_id
-				  AND wd.message_id = am.message_id
-				  AND wd.status IN ('pending', 'sending')
-			  )
-			  AND NOT EXISTS (
-				SELECT 1 FROM (
-					SELECT am2.message_id
-					FROM alias_messages am2
-					WHERE am2.alias_id = am.alias_id
-					ORDER BY am2.created_at DESC, am2.message_id DESC
-					LIMIT ?
-				) kept
-				WHERE kept.message_id = am.message_id
-			  )
+			WHERE am.created_at < ?`+archivedMetadataProtectionSQL("?")+`
 			ORDER BY m.account_id, am.alias_id, am.message_id
 			LIMIT ?`, cutoff, keepLatest, metadataPruneBatchLimit)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		type accountCandidates struct {
 			aliasIDs   []int64
@@ -100,10 +71,9 @@ func (s *Store) PruneArchivedMetadata(ctx context.Context, days, keepLatest int)
 		}
 		byAccount := make(map[int64]*accountCandidates)
 		var accountOrder []int64
-		for rows.Next() {
+		if err := consumeStoreRows(rows, func(rows rowScanner) error {
 			var accountID, aliasID, messageID int64
 			if err := rows.Scan(&accountID, &aliasID, &messageID); err != nil {
-				_ = rows.Close()
 				return err
 			}
 			group := byAccount[accountID]
@@ -114,17 +84,12 @@ func (s *Store) PruneArchivedMetadata(ctx context.Context, days, keepLatest int)
 			}
 			group.aliasIDs = append(group.aliasIDs, aliasID)
 			group.messageIDs = append(group.messageIDs, messageID)
-		}
-		readErr := rows.Err()
-		closeErr := rows.Close()
-		if readErr != nil {
-			return readErr
-		}
-		if closeErr != nil {
-			return closeErr
+			return nil
+		}); err != nil {
+			return 0, err
 		}
 		if len(accountOrder) == 0 {
-			break
+			return 0, nil
 		}
 		sort.Slice(accountOrder, func(i, j int) bool { return accountOrder[i] < accountOrder[j] })
 		roundDeleted := 0
@@ -132,7 +97,7 @@ func (s *Store) PruneArchivedMetadata(ctx context.Context, days, keepLatest int)
 			group := byAccount[accountID]
 			deletedAliases, deletedCount, err := s.pruneArchivedMetadataAccount(ctx, accountID, group.aliasIDs, group.messageIDs, cutoff, keepLatest)
 			if err != nil {
-				return err
+				return 0, err
 			}
 			for _, aliasID := range deletedAliases {
 				s.invalidateAliasCache(aliasID)
@@ -140,9 +105,10 @@ func (s *Store) PruneArchivedMetadata(ctx context.Context, days, keepLatest int)
 			roundDeleted += deletedCount
 		}
 		totalDeleted += roundDeleted
-		if roundDeleted == 0 {
-			break
-		}
+		return int64(roundDeleted), nil
+	})
+	if err != nil {
+		return err
 	}
 	if totalDeleted > 0 {
 		s.InvalidateArchiveGovernance()
@@ -179,33 +145,7 @@ func (s *Store) pruneArchivedMetadataAccount(
 			FROM alias_messages am
 			JOIN candidates c ON c.alias_id = am.alias_id AND c.message_id = am.message_id
 			JOIN archived_messages m ON m.id = am.message_id AND m.account_id = $3
-			WHERE am.created_at < $4
-			  AND NOT EXISTS (
-				SELECT 1 FROM latest_messages lm
-				WHERE lm.alias_id = am.alias_id
-				  AND lm.source_receiver_id = m.source_receiver_id
-				  AND lm.source_version = m.source_version
-				  AND lm.uid_validity = m.uid_validity
-				  AND lm.uid = m.upstream_uid
-				  AND lm.message_id = m.message_id
-				  AND lm.internal_date = m.internal_date
-			  )
-			  AND NOT EXISTS (
-				SELECT 1 FROM pool_webhook_deliveries wd
-				WHERE wd.alias_id = am.alias_id
-				  AND wd.message_id = am.message_id
-				  AND wd.status IN ('pending', 'sending')
-			  )
-			  AND NOT EXISTS (
-				SELECT 1 FROM (
-					SELECT am2.message_id
-					FROM alias_messages am2
-					WHERE am2.alias_id = am.alias_id
-					ORDER BY am2.created_at DESC, am2.message_id DESC
-					LIMIT $5
-				) kept
-				WHERE kept.message_id = am.message_id
-			  )
+			WHERE am.created_at < $4`+archivedMetadataProtectionSQL("$5")+`
 			ORDER BY am.alias_id, am.message_id
 			FOR UPDATE OF am SKIP LOCKED
 		)
@@ -219,25 +159,19 @@ func (s *Store) pruneArchivedMetadataAccount(
 	seen := make(map[int64]struct{})
 	var invalidated []int64
 	deletedCount := 0
-	for rows.Next() {
+	if err := consumeStoreRows(rows, func(rows rowScanner) error {
 		var aliasID int64
 		if err := rows.Scan(&aliasID); err != nil {
-			_ = rows.Close()
-			return nil, 0, err
+			return err
 		}
 		deletedCount++
 		if _, ok := seen[aliasID]; !ok {
 			seen[aliasID] = struct{}{}
 			invalidated = append(invalidated, aliasID)
 		}
-	}
-	readErr := rows.Err()
-	closeErr := rows.Close()
-	if readErr != nil {
-		return nil, 0, readErr
-	}
-	if closeErr != nil {
-		return nil, 0, closeErr
+		return nil
+	}); err != nil {
+		return nil, 0, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, 0, err
@@ -253,7 +187,7 @@ func (s *Store) PruneTerminalBatchJobs(ctx context.Context, days int) error {
 		return nil
 	}
 	cutoff := timestamp(s.now().AddDate(0, 0, -days))
-	for round := 0; round < batchJobPruneMaxRounds; round++ {
+	return runPruneBatches(batchJobPruneMaxRounds, func() (int64, error) {
 		result, err := s.execContext(ctx, `WITH batch AS (
 			SELECT j.id FROM batch_jobs j
 			WHERE j.status IN ('completed','partial_failed','dead_letter','cancelled')
@@ -275,14 +209,10 @@ func (s *Store) PruneTerminalBatchJobs(ctx context.Context, days int) error {
 			WHERE i.job_id = j.id AND i.status IN ('pending','running','retry_wait')
 		  )`, cutoff, cutoff, batchJobPruneBatchLimit, cutoff, cutoff)
 		if err != nil {
-			return err
+			return 0, err
 		}
-		n, err := result.RowsAffected()
-		if err != nil || n == 0 {
-			return err
-		}
-	}
-	return nil
+		return result.RowsAffected()
+	})
 }
 
 // PruneUnattributedMessages deletes resolved (assigned/discarded) rows older
@@ -293,10 +223,10 @@ func (s *Store) PruneUnattributedMessages(ctx context.Context, days int) error {
 		return nil
 	}
 	cutoff := timestamp(s.now().AddDate(0, 0, -days))
-	for round := 0; round < unattributedPruneMaxRounds; round++ {
+	return runPruneBatches(unattributedPruneMaxRounds, func() (int64, error) {
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		rows, err := s.txQueryContext(ctx, tx, `WITH batch AS (
 			SELECT id FROM unattributed_messages
@@ -315,16 +245,14 @@ func (s *Store) PruneUnattributedMessages(ctx context.Context, days int) error {
 		RETURNING u.raw_content_path`, cutoff, unattributedPruneBatchLimit, cutoff)
 		if err != nil {
 			_ = tx.Rollback()
-			return err
+			return 0, err
 		}
 		deleted := 0
 		seenPaths := make(map[string]struct{})
 		var paths []string
-		for rows.Next() {
+		if err := consumeStoreRows(rows, func(rows rowScanner) error {
 			var rawPath string
 			if err := rows.Scan(&rawPath); err != nil {
-				_ = rows.Close()
-				_ = tx.Rollback()
 				return err
 			}
 			deleted++
@@ -334,32 +262,26 @@ func (s *Store) PruneUnattributedMessages(ctx context.Context, days int) error {
 					paths = append(paths, rawPath)
 				}
 			}
-		}
-		readErr := rows.Err()
-		closeErr := rows.Close()
-		if readErr != nil {
+			return nil
+		}); err != nil {
 			_ = tx.Rollback()
-			return readErr
-		}
-		if closeErr != nil {
-			_ = tx.Rollback()
-			return closeErr
+			return 0, err
 		}
 		if deleted == 0 {
 			_ = tx.Rollback()
-			return nil
+			return 0, nil
 		}
 		if err := tx.Commit(); err != nil {
-			return err
+			return 0, err
 		}
 		if len(paths) > 0 {
 			s.archiveUsageKnown.Store(false)
 			if err := s.removeUnreferencedUnattributedFiles(ctx, paths); err != nil {
-				return err
+				return 0, err
 			}
 		}
-	}
-	return nil
+		return int64(deleted), nil
+	})
 }
 
 func (s *Store) removeUnreferencedUnattributedFiles(ctx context.Context, paths []string) error {
@@ -381,21 +303,15 @@ func (s *Store) removeUnreferencedUnattributedFiles(ctx context.Context, paths [
 		return err
 	}
 	referenced := make(map[string]bool, len(paths))
-	for rows.Next() {
+	if err := consumeStoreRows(rows, func(rows rowScanner) error {
 		var p string
 		if err := rows.Scan(&p); err != nil {
-			_ = rows.Close()
 			return err
 		}
 		referenced[p] = true
-	}
-	readErr := rows.Err()
-	closeErr := rows.Close()
-	if readErr != nil {
-		return readErr
-	}
-	if closeErr != nil {
-		return closeErr
+		return nil
+	}); err != nil {
+		return err
 	}
 	for _, relative := range paths {
 		if referenced[relative] {
@@ -408,4 +324,34 @@ func (s *Store) removeUnreferencedUnattributedFiles(ctx context.Context, paths [
 		}
 	}
 	return nil
+}
+
+func archivedMetadataProtectionSQL(keepLatestPlaceholder string) string {
+	return strings.ReplaceAll(`
+	  AND NOT EXISTS (
+		SELECT 1 FROM latest_messages lm
+		WHERE lm.alias_id = am.alias_id
+		  AND lm.source_receiver_id = m.source_receiver_id
+		  AND lm.source_version = m.source_version
+		  AND lm.uid_validity = m.uid_validity
+		  AND lm.uid = m.upstream_uid
+		  AND lm.message_id = m.message_id
+		  AND lm.internal_date = m.internal_date
+	  )
+	  AND NOT EXISTS (
+		SELECT 1 FROM pool_webhook_deliveries wd
+		WHERE wd.alias_id = am.alias_id
+		  AND wd.message_id = am.message_id
+		  AND wd.status IN ('pending', 'sending')
+	  )
+	  AND NOT EXISTS (
+		SELECT 1 FROM (
+			SELECT am2.message_id
+			FROM alias_messages am2
+			WHERE am2.alias_id = am.alias_id
+			ORDER BY am2.created_at DESC, am2.message_id DESC
+			LIMIT ?
+		) kept
+		WHERE kept.message_id = am.message_id
+	  )`, "LIMIT ?", "LIMIT "+keepLatestPlaceholder)
 }

@@ -1,4 +1,5 @@
 import { isEnglishLocale, tt } from "../i18n/index.js";
+import { createLocalizedMap } from "./coerce.js";
 import { detectAdminBasePath } from "./runtimePath.js";
 
 export const MAX_RECENT_PALETTE_VISITS = 5;
@@ -7,35 +8,14 @@ export const RECENT_PALETTE_STORAGE_PREFIX = "icloud_admin_cmdk_recent_v1";
 
 const knownRecentStorageKeys = new Set();
 
-const ADMIN_NAV_DOMAINS_ZH = Object.freeze({
-  operations: "运营",
-  assets: "资产",
-  business: "业务",
-  system: "系统",
+const ADMIN_NAV_DOMAIN_PAIRS = Object.freeze({
+  operations: ["运营", "Ops"],
+  assets: ["资产", "Assets"],
+  business: ["业务", "Mail"],
+  system: ["系统", "System"],
 });
 
-const ADMIN_NAV_DOMAINS_EN = Object.freeze({
-  operations: "Ops",
-  assets: "Assets",
-  business: "Mail",
-  system: "System",
-});
-
-export const ADMIN_NAV_DOMAINS = Object.freeze(
-  Object.defineProperties(
-    {},
-    Object.fromEntries(
-      Object.keys(ADMIN_NAV_DOMAINS_ZH).map((key) => [
-        key,
-        {
-          enumerable: true,
-          configurable: false,
-          get: () => tt(ADMIN_NAV_DOMAINS_ZH[key], ADMIN_NAV_DOMAINS_EN[key]),
-        },
-      ]),
-    ),
-  ),
-);
+export const ADMIN_NAV_DOMAINS = createLocalizedMap(ADMIN_NAV_DOMAIN_PAIRS);
 
 const RAW_ENTRY_TEXT = new WeakMap();
 
@@ -88,8 +68,7 @@ export function canAccessPaletteEntry(entry, canFn) {
 }
 
 function buildCatalogEntry(id, section, domain, title, titleEn, subtitle, subtitleEn, to, permissions, extra = {}) {
-  const domainLabelZh = ADMIN_NAV_DOMAINS_ZH[domain];
-  const domainLabelEn = ADMIN_NAV_DOMAINS_EN[domain];
+  const [domainLabelZh, domainLabelEn] = ADMIN_NAV_DOMAIN_PAIRS[domain] || [undefined, undefined];
   const entry = {
     id, section, domain,
     domainLabelEn,

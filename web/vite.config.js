@@ -16,7 +16,7 @@ export default defineConfig({
         handler(html) {
           // Let Vite resolve public files before it expands the relative base.
           return html
-            .replace(/src="%BASE_URL%(assets\/(?:theme-init-v[2345]|startup-recovery-v2)\.js)"/g, 'src="/$1"')
+            .replace(/src="%BASE_URL%(assets\/(?:theme-init-v5|startup-recovery-v2)\.js)"/g, 'src="/$1"')
             .replace(/href="%BASE_URL%(favicon\.(?:ico|svg)|apple-touch-icon\.png)"/g, 'href="/$1"');
         },
       },

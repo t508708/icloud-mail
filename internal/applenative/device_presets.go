@@ -8,7 +8,7 @@ import (
 	"icloud-api/internal/domain"
 )
 
-const DefaultDevicePresetID = "mbp_15_intel_2019"
+const DefaultDevicePresetID = "mba_13_intel_2020"
 
 const legacyDevicePresetID = "legacy_mbp_2018"
 

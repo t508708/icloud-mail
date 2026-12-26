@@ -42,20 +42,15 @@ func (s *Service) removeNativeChallenge(accountID int64, id string) {
 
 func (s *Service) retireNativeChallenge(accountID int64, id string, expire bool) {
 	s.challengeMu.Lock()
-	old := s.challenges[accountID]
-	if old == nil || id != "" && old.id != id {
-		s.challengeMu.Unlock()
+	old, removed, dispose := s.challenges.retireLocked(accountID, func(ch *nativeChallenge) bool {
+		return id == "" || ch.id == id
+	})
+	s.challengeMu.Unlock()
+	if !removed {
 		return
 	}
-	delete(s.challenges, accountID)
-	old.retired = true
-	old.cancel()
-	// The last borrower may dispose and zero the challenge after unlock.
-	adminID, challengeID := old.adminID, old.id
-	dispose := old.users == 0
-	s.challengeMu.Unlock()
 	if expire {
-		s.expireRemovedChallenge(accountID, adminID, challengeID, "native_login", "device_onboard")
+		s.expireRemovedChallenge(accountID, old.adminID, old.id, "native_login", "device_onboard")
 	}
 	if dispose {
 		old.dispose()
@@ -65,18 +60,14 @@ func (s *Service) retireNativeChallenge(accountID int64, id string, expire bool)
 func (s *Service) borrowNativeChallenge(accountID, adminID int64, id string, initializing bool) (*nativeChallenge, error) {
 	s.challengeMu.Lock()
 	defer s.challengeMu.Unlock()
-	ch := s.challenges[accountID]
-	if ch == nil || ch.id != id || ch.adminID != adminID || ch.retired || ch.initializing && !initializing {
-		return nil, ErrChallengeExpired
-	}
-	ch.users++
-	return ch, nil
+	return s.challenges.borrowLocked(accountID, func(ch *nativeChallenge) bool {
+		return ch.id == id && ch.adminID == adminID && (!ch.initializing || initializing)
+	})
 }
 
 func (s *Service) releaseNativeChallenge(ch *nativeChallenge) {
 	s.challengeMu.Lock()
-	ch.users--
-	dispose := ch.retired && ch.users == 0
+	dispose := s.challenges.releaseLocked(ch)
 	s.challengeMu.Unlock()
 	if dispose {
 		ch.dispose()
@@ -121,18 +112,15 @@ func (s *Service) keepChallenge(ch *nativeChallenge, borrow ...bool) (err error)
 		return ErrAccountUnavailable
 	}
 	accountID, challengeID := ch.account.ID, ch.id
-	if s.challenges[accountID] == nil && !s.challengeCapacityLocked() {
-		s.challengeMu.Unlock()
-		return ErrNativeAuthBusy
-	}
-	ch.lifetime, ch.cancel = context.WithTimeout(context.Background(), ch.expiresAt.Sub(s.now()))
-	if len(borrow) > 0 && borrow[0] {
-		ch.users++
-	}
-	s.challenges[accountID] = ch
-	ch.stopExpiry = context.AfterFunc(ch.lifetime, func() { s.removeNativeChallenge(accountID, challengeID) })
+	shouldBorrow := len(borrow) > 0 && borrow[0]
+	replaced, shouldDispose, err := s.challenges.keepLocked(accountID, ch, ch.expiresAt.Sub(s.now()), shouldBorrow, s.challengeCapacityLocked, func() {
+		s.removeNativeChallenge(accountID, challengeID)
+	})
 	s.challengeMu.Unlock()
-	return nil
+	if shouldDispose && replaced != nil {
+		replaced.dispose()
+	}
+	return err
 }
 
 func (s *Service) Close() {
@@ -144,37 +132,17 @@ func (s *Service) Close() {
 	// 在请求 lifecycle 写锁之前先取消所有在途 APS worker，防止 worker 内部任务与 Close 互卡。
 	s.cancelAllAPSWorkers()
 	s.challengeMu.Lock()
-	for _, ch := range s.challenges {
-		if ch.stopExpiry != nil {
-			ch.stopExpiry()
-		}
-		ch.cancel()
-	}
-	for _, ch := range s.addChallenges {
-		if ch.stopExpiry != nil {
-			ch.stopExpiry()
-		}
-		ch.cancel()
-	}
-	for _, ch := range s.storeChallenges {
-		if ch.stopExpiry != nil {
-			ch.stopExpiry()
-		}
-		if ch.cancel != nil {
-			ch.cancel()
-		}
-	}
+	s.challenges.cancelAllLocked()
+	s.addChallenges.cancelAllLocked()
+	s.storeChallenges.cancelAllLocked()
 	s.challengeMu.Unlock()
 	s.lifecycle.Lock()
 	s.challengeMu.Lock()
 	s.closed = true
-	challenges := s.challenges
-	addChallenges := s.addChallenges
-	storeChallenges := s.storeChallenges
+	challenges := s.challenges.drainAllLocked()
+	addChallenges := s.addChallenges.drainAllLocked()
+	storeChallenges := s.storeChallenges.drainAllLocked()
 	forwardFlows := s.forwardFlows
-	s.challenges = make(map[int64]*nativeChallenge)
-	s.addChallenges = make(map[int64]*memberAddChallenge)
-	s.storeChallenges = make(map[int64]*storeChallenge)
 	s.forwardFlows = make(map[int64]*forwardingFlow)
 	s.challengeMu.Unlock()
 	s.lifecycle.Unlock()
@@ -204,23 +172,24 @@ func (s *Service) EvictAccountTransport(accountID int64) {
 	account, err := s.repo.GetAccount(ctx, accountID)
 	s.evictAPS(accountID, account, err)
 	s.evictRecoveryMailboxBootstrap(accountID, account, err)
+	staleAccount := func(bound domain.Account) bool {
+		return errors.Is(err, store.ErrNotFound) || err == nil && !sameNativeAccount(bound, account)
+	}
 	s.challengeMu.Lock()
 	defer s.challengeMu.Unlock()
-	if ch := s.challenges[accountID]; ch != nil && (errors.Is(err, store.ErrNotFound) || err == nil && !sameNativeAccount(ch.account, account)) {
+	if ch := s.challenges[accountID]; ch != nil && staleAccount(ch.account) {
 		ch.cancel()
 	}
-	if ch := s.storeChallenges[accountID]; ch != nil && (errors.Is(err, store.ErrNotFound) || err == nil && !sameNativeAccount(ch.account, account)) {
+	if ch := s.storeChallenges[accountID]; ch != nil && staleAccount(ch.account) {
 		ch.cancel()
 	}
-	for _, ch := range s.addChallenges {
+	s.addChallenges.cancelWhereLocked(func(ch *memberAddChallenge) bool {
 		bound := ch.organizer
 		if ch.target.ID == accountID {
 			bound = ch.target
 		}
-		if bound.ID == accountID && (errors.Is(err, store.ErrNotFound) || err == nil && !sameNativeAccount(bound, account)) {
-			ch.cancel()
-		}
-	}
+		return bound.ID == accountID && staleAccount(bound)
+	})
 }
 
 func sameNativeAccount(before, now domain.Account) bool {
@@ -543,9 +512,9 @@ func (s *Service) prepareStoreSidecarDevice(ctx context.Context, account domain.
 }
 
 func (s *Service) ensureDevice(ctx context.Context, account domain.Account, transport http.RoundTripper) (domain.NativeDeviceSecrets, map[string]string, error) {
-	defaultProvider := "remote_v3"
-	if s.sidecar != nil {
-		defaultProvider = "sidecar_adi"
+	defaultProvider := "sidecar_adi"
+	if s.sidecar == nil && len(s.cfg.AnisetteServers) > 0 {
+		defaultProvider = "remote_v3"
 	}
 	var identity domain.NativeDeviceSecrets
 	rec, err := s.repo.GetNativeDevice(ctx, account.ID)

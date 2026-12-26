@@ -231,6 +231,7 @@ func (s *Server) poolClaim(c *gin.Context) {
 		}
 		result = append(result, v)
 	}
+	s.invalidateDashboardSummaryCache()
 	s.audit(c, nil, poolClient(c).Project, "pool_claim", "pool_request", input.RequestID, "success", "")
 	c.Set(publicationCommittedKey, true)
 	c.JSON(200, gin.H{"data": gin.H{"leases": result}})
@@ -350,6 +351,7 @@ func (s *Server) poolLeaseAction(action string, admin bool) gin.HandlerFunc {
 		if admin && action == "release" && v.State == "retired" {
 			auditAction = "retire"
 		}
+		s.invalidateDashboardSummaryCache()
 		s.audit(c, adminID, actor, "pool_"+auditAction, "pool_lease", v.ID, "success", "")
 		c.JSON(200, gin.H{"data": v})
 	}

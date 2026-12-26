@@ -143,14 +143,45 @@ function anchorContainsExpectedLinks(el, expectedHrefs) {
   return expectedHrefs.every((target) => links.has(target));
 }
 
+function resolveObserveRoots(observeRoots, rules) {
+  const resolved = new Set();
+  const addNode = (item) => {
+    if (!item) return;
+    const target = typeof item === "function" ? item() : item;
+    if (typeof target === "string") {
+      for (const el of document.querySelectorAll(target)) {
+        if (el && el.nodeType === 1) resolved.add(el);
+      }
+      return;
+    }
+    if (target && target.nodeType === 1) resolved.add(target);
+  };
+  if (Array.isArray(observeRoots)) {
+    for (const root of observeRoots) addNode(root);
+  }
+  if (resolved.size === 0) {
+    for (const rule of rules) {
+      for (const sel of rule.selectors) {
+        for (const el of document.querySelectorAll(sel)) {
+          const container = el.closest?.(".admin-topbar, aside.admin-sidebar, .admin-sidebar, .login-card") || el.parentElement || el;
+          if (container && container.nodeType === 1) resolved.add(container);
+        }
+      }
+    }
+  }
+  return Array.from(resolved);
+}
+
 /**
  * 安装轻量级 DOM 可见性护盾：
- * 只要给定的 selectors 中存在至少一个可见且链接完整的官方社区锚点即放行；
- * 若所有锚点均被移除、篡改 href 或通过外挂 CSS/代理隐藏，则触发 onViolation。
+ * 支持单规则（selectors/expectedHrefs/shouldEnforce）或多规则（rules）单实例合并守卫，
+ * 并将 MutationObserver 观测范围精确收窄至目标容器及祖先链，避免工作区表格滚动/SSE 刷新触发无谓重排。
  */
 export function installCommunityDomGuard({
   selectors = [],
   expectedHrefs = [],
+  rules = null,
+  observeRoots = null,
   onViolation = () => {},
   onRestore = () => {},
   shouldEnforce = () => true,
@@ -160,24 +191,88 @@ export function installCommunityDomGuard({
   if (typeof window === "undefined" || typeof document === "undefined") {
     return () => {};
   }
-  if (!Array.isArray(selectors) || selectors.length === 0) {
+  const normalizedRules = Array.isArray(rules) && rules.length > 0
+    ? rules
+        .filter((rule) => Array.isArray(rule?.selectors) && rule.selectors.length > 0)
+        .map((rule) => ({
+          selectors: rule.selectors,
+          expectedHrefs: Array.isArray(rule.expectedHrefs) ? rule.expectedHrefs : [],
+          shouldEnforce: typeof rule.shouldEnforce === "function" ? rule.shouldEnforce : () => true,
+          consecutiveFailures: 0,
+        }))
+    : Array.isArray(selectors) && selectors.length > 0
+      ? [{ selectors, expectedHrefs, shouldEnforce, consecutiveFailures: 0 }]
+      : [];
+  if (normalizedRules.length === 0) {
     return () => {};
   }
 
   let stopped = false;
-  let consecutiveFailures = 0;
   let violated = false;
   let observer = null;
+  let observedContainerCount = 0;
   let initTimer = null;
   let pollTimer = null;
   let debounceTimer = null;
   let confirmTimer = null;
 
   const markRestored = () => {
-    consecutiveFailures = 0;
+    for (const rule of normalizedRules) rule.consecutiveFailures = 0;
     if (violated) {
       violated = false;
       onRestore();
+    }
+  };
+
+  const attachScopedObservers = () => {
+    if (!observer) return;
+    observer.disconnect();
+    const roots = resolveObserveRoots(observeRoots, normalizedRules);
+    observedContainerCount = roots.length;
+    if (roots.length === 0) {
+      if (document.body) {
+        observer.observe(document.body, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["style", "class", "hidden", "href"],
+        });
+      }
+      return;
+    }
+    const parentSet = new Set();
+    const ancestorSet = new Set();
+    for (const root of roots) {
+      observer.observe(root, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["style", "class", "hidden", "href"],
+      });
+      if (root.parentElement && root.parentElement !== root) {
+        parentSet.add(root.parentElement);
+      }
+      let cur = root.parentElement;
+      let depth = 0;
+      while (cur && cur.nodeType === 1 && depth < 12) {
+        ancestorSet.add(cur);
+        cur = cur.parentElement;
+        depth += 1;
+      }
+    }
+    for (const parent of parentSet) {
+      if (!roots.includes(parent)) {
+        observer.observe(parent, { childList: true, subtree: false });
+      }
+    }
+    for (const ancestor of ancestorSet) {
+      if (!roots.includes(ancestor)) {
+        observer.observe(ancestor, {
+          attributes: true,
+          subtree: false,
+          attributeFilter: ["style", "class", "hidden"],
+        });
+      }
     }
   };
 
@@ -193,31 +288,42 @@ export function installCommunityDomGuard({
       return;
     }
 
-    if (typeof shouldEnforce === "function" && !shouldEnforce()) {
-      markRestored();
-      return;
+    if (observer && observedContainerCount === 0) {
+      attachScopedObservers();
     }
 
-    let anyValid = false;
-    for (const sel of selectors) {
-      const nodes = document.querySelectorAll(sel);
-      for (const node of nodes) {
-        if (isElementVisiblyRendered(node) && anchorContainsExpectedLinks(node, expectedHrefs)) {
-          anyValid = true;
-          break;
+    let anyViolated = false;
+    let anySoftFailure = false;
+    for (const rule of normalizedRules) {
+      if (!rule.shouldEnforce()) {
+        rule.consecutiveFailures = 0;
+        continue;
+      }
+      let anyValid = false;
+      for (const sel of rule.selectors) {
+        const nodes = document.querySelectorAll(sel);
+        for (const node of nodes) {
+          if (isElementVisiblyRendered(node) && anchorContainsExpectedLinks(node, rule.expectedHrefs)) {
+            anyValid = true;
+            break;
+          }
         }
+        if (anyValid) break;
       }
-      if (anyValid) break;
+      if (anyValid) {
+        rule.consecutiveFailures = 0;
+      } else {
+        rule.consecutiveFailures += 1;
+        if (rule.consecutiveFailures >= 2) anyViolated = true;
+        else anySoftFailure = true;
+      }
     }
 
-    if (anyValid) {
+    if (anyViolated) {
+      violated = true;
+      onViolation("anchor_missing_or_hidden");
+    } else if (!anySoftFailure) {
       markRestored();
-    } else {
-      consecutiveFailures += 1;
-      if (consecutiveFailures >= 2) {
-        violated = true;
-        onViolation("anchor_missing_or_hidden");
-      }
     }
   };
 
@@ -232,7 +338,7 @@ export function installCommunityDomGuard({
   initTimer = setTimeout(() => {
     check();
     // 二次确认避免首帧过渡动画抖动误伤
-    if (!stopped && consecutiveFailures === 1) {
+    if (!stopped && normalizedRules.some((rule) => rule.consecutiveFailures === 1)) {
       confirmTimer = setTimeout(() => {
         confirmTimer = null;
         check();
@@ -244,14 +350,9 @@ export function installCommunityDomGuard({
   window.addEventListener("resize", scheduleCheck, { passive: true });
   document.addEventListener("visibilitychange", scheduleCheck);
 
-  if (typeof MutationObserver === "function" && document.body) {
+  if (typeof MutationObserver === "function") {
     observer = new MutationObserver(scheduleCheck);
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["style", "class", "hidden", "href"],
-    });
+    attachScopedObservers();
   }
 
   return () => {

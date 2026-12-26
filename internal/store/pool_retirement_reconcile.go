@@ -269,7 +269,11 @@ func (s *Store) FinalizeReconciledPoolAliasRetirement(ctx context.Context, clien
 		return err
 	}
 	if item.State == "retired" {
-		return tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		s.invalidateAllMailboxCache()
+		return nil
 	}
 	if item.State == "used" && lease.State != "used" || item.State == "retiring" && lease.State != "retiring" {
 		return ErrPoolRetirementConflict
@@ -317,7 +321,11 @@ func (s *Store) FinalizeReconciledPoolAliasRetirement(ctx context.Context, clien
 	if _, err := s.txExecContext(ctx, tx, `UPDATE pool_alias_retirement_job_items SET state='retired',result_code='',result_message='',updated_at=? WHERE operation_id=? AND ordinal=?`, now, operationID, ordinal); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateAllMailboxCache()
+	return nil
 }
 
 // RecordPoolAliasRetirementReconcileReview records read uncertainty without

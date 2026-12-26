@@ -6,7 +6,7 @@
 
 @media (max-width: 900px) {
   /* Release secondary page toolbars from sticky stacking on <=900px viewports so table headers are never clipped by topbar */
-  .admin-shell .admin-content :is(.list-sticky-toolbar, .pool-toolbar, .family-filter-bar, .inbox-toolbar-panel) {
+  .admin-shell .admin-content :is(.list-sticky-toolbar, .pool-toolbar, .family-filter-bar) {
     position: relative !important;
     top: auto !important;
     z-index: 4 !important;
@@ -21,9 +21,7 @@
     .el-table__body-wrapper,
     .obs-table-scroll,
     .pacing-table-wrap,
-    .gov-table-wrap,
-    .tasks-table-wrap,
-    .records-table-wrap
+    .gov-table-wrap
   ) {
     overflow-x: auto !important;
     -webkit-overflow-scrolling: touch;
@@ -37,29 +35,8 @@
     max-width: 124px;
   }
 
-  .admin-shell .admin-content :is(.list-table-card, .lg-table-shell) {
-    position: relative;
-  }
-
-  .admin-shell .admin-content :is(.list-table-card, .lg-table-shell)::after {
-    content: "";
-    position: absolute;
-    top: 42px;
-    right: 0;
-    bottom: 0;
-    width: 14px;
-    pointer-events: none;
-    background: linear-gradient(90deg, rgba(15, 23, 42, 0), rgba(15, 23, 42, 0.06));
-    border-top-right-radius: inherit;
-    border-bottom-right-radius: inherit;
-  }
-
-  html:is(.dark, [data-theme="dark"]) .admin-shell .admin-content :is(.list-table-card, .lg-table-shell)::after {
-    background: linear-gradient(90deg, rgba(0, 0, 0, 0), rgba(2, 6, 23, 0.34));
-  }
-
   /* 3. #47: Compress oversized empty states & redundant vertical dead zones */
-  .admin-shell .admin-content :is(.empty-state, .el-empty, .challenges-empty-card) {
+  .admin-shell .admin-content :is(.empty-state, .el-empty) {
     min-height: 0 !important;
     padding: 20px 16px !important;
   }
@@ -80,19 +57,6 @@
     justify-content: center !important;
     row-gap: 8px !important;
     max-width: 100%;
-  }
-
-  /* iCloud+ plan & Observability headings: balanced CJK line-breaks */
-  .admin-shell .admin-content :is(
-    .apple-icloud-plus-panel h2,
-    .apple-icloud-plus-panel h3,
-    .obs-header h1,
-    .obs-header h2,
-    .page-header h1
-  ) {
-    word-break: keep-all;
-    overflow-wrap: anywhere;
-    text-wrap: balance;
   }
 
   /* Family panel member action alignment */
@@ -120,7 +84,7 @@
   }
 
   /* Security view 3-segment tabs: prevent '密钥环退役驾驶舱' truncation on 390px */
-  .admin-shell .admin-content :is(.security-tabs, .security-mode-switch, .el-radio-group) .el-radio-button__inner {
+  .admin-shell .admin-content .el-radio-group .el-radio-button__inner {
     padding: 8px 10px !important;
     font-size: 12px !important;
     white-space: nowrap;

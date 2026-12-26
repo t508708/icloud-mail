@@ -13,10 +13,61 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"icloud-api/internal/domain"
 )
+
+type archiveHashCacheEntry struct {
+	size            int64
+	modTimeUnixNano int64
+	inode           uint64
+	sha256          string
+}
+
+func archiveHashFileInfo(info os.FileInfo) archiveHashCacheEntry {
+	entry := archiveHashCacheEntry{size: info.Size(), modTimeUnixNano: info.ModTime().UnixNano()}
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+		entry.inode = stat.Ino
+	}
+	return entry
+}
+
+func (s *Store) archivedContentHashCached(path string, info os.FileInfo) (string, bool) {
+	if info == nil {
+		return "", false
+	}
+	current := archiveHashFileInfo(info)
+	s.archiveHashMu.Lock()
+	entry, ok := s.archiveHashCache[path]
+	s.archiveHashMu.Unlock()
+	if !ok || entry.size != current.size || entry.modTimeUnixNano != current.modTimeUnixNano || entry.inode != current.inode {
+		return "", false
+	}
+	return entry.sha256, true
+}
+
+func (s *Store) cacheArchivedContentHash(path string, info os.FileInfo, sum string) {
+	if info == nil {
+		return
+	}
+	entry := archiveHashFileInfo(info)
+	entry.sha256 = sum
+	s.archiveHashMu.Lock()
+	defer s.archiveHashMu.Unlock()
+	if s.archiveHashCache == nil {
+		s.archiveHashCache = make(map[string]archiveHashCacheEntry)
+	}
+	if _, exists := s.archiveHashCache[path]; !exists {
+		if len(s.archiveHashOrder) >= 2048 {
+			delete(s.archiveHashCache, s.archiveHashOrder[0])
+			s.archiveHashOrder = s.archiveHashOrder[1:]
+		}
+		s.archiveHashOrder = append(s.archiveHashOrder, path)
+	}
+	s.archiveHashCache[path] = entry
+}
 
 // Only committed publications may use the estimate. Maintenance always reads
 // both tables, including content published by other processes.
@@ -81,12 +132,12 @@ func (s *Store) enforceMailArchiveLimitLocked(ctx context.Context) error {
 		}
 		rows, err := s.queryContext(ctx, `
 			SELECT id, account_id, content_path, content_bytes, kind, content_version, content_sha256, synced_at, alias_links FROM (
-			 SELECT id, account_id, content_path, content_bytes, internal_date, 0 AS kind, content_version, content_sha256, synced_at,
+			 (SELECT id, account_id, content_path, content_bytes, internal_date, 0 AS kind, content_version, content_sha256, synced_at,
 			        (SELECT COUNT(*) FROM alias_messages am WHERE am.message_id = archived_messages.id) AS alias_links
-			 FROM archived_messages WHERE content_state='available'
+			 FROM archived_messages WHERE content_state='available' ORDER BY internal_date, id LIMIT 128)
 			 UNION ALL
-			 SELECT id, 0 AS account_id, raw_content_path, raw_content_bytes, internal_date, 1 AS kind, 0 AS content_version, raw_content_sha256 AS content_sha256, 0 AS synced_at, 0 AS alias_links
-			 FROM unattributed_messages WHERE raw_content_path<>''
+			 (SELECT id, 0 AS account_id, raw_content_path, raw_content_bytes, internal_date, 1 AS kind, 0 AS content_version, raw_content_sha256 AS content_sha256, 0 AS synced_at, 0 AS alias_links
+			 FROM unattributed_messages WHERE raw_content_path<>'' ORDER BY internal_date, id LIMIT 128)
 			) candidates ORDER BY internal_date, id, kind
 			LIMIT 128`)
 		if err != nil {
@@ -356,25 +407,6 @@ func (s *Store) safeArchivePath(relative string) (string, bool) {
 	return path, true
 }
 
-func (s *Store) ReadArchivedContent(message domain.ArchivedMailboxMessage) ([]byte, error) {
-	file, err := s.openArchiveFile(message)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	buf := make([]byte, message.ContentBytes)
-	if _, err := io.ReadFull(file, buf); err != nil {
-		s.markArchivedContentMissing(message)
-		return nil, fmt.Errorf("read archived message: %w", err)
-	}
-	sum := sha256.Sum256(buf)
-	if hex.EncodeToString(sum[:]) != message.ContentSHA256 {
-		s.markArchivedContentMissing(message)
-		return nil, errors.New("archived message content checksum mismatch")
-	}
-	return buf, nil
-}
-
 func (s *Store) openArchiveFile(message domain.ArchivedMailboxMessage) (*os.File, error) {
 	path, ok := s.safeArchivePath(message.ContentPath)
 	if !ok || message.ContentState != archiveContentAvailable {
@@ -391,7 +423,6 @@ func (s *Store) openArchiveFile(message domain.ArchivedMailboxMessage) (*os.File
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() != message.ContentBytes {
 		_ = file.Close()
-		s.markArchivedContentMissing(message)
 		return nil, errors.New("archived message content size mismatch")
 	}
 	return file, nil
@@ -403,11 +434,29 @@ func (s *Store) OpenArchivedContent(message domain.ArchivedMailboxMessage) (*os.
 		return nil, err
 	}
 	digest := sha256.New()
-	if _, err := io.Copy(digest, file); err != nil || hex.EncodeToString(digest.Sum(nil)) != message.ContentSHA256 {
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	if cached, ok := s.archivedContentHashCached(message.ContentPath, info); ok && cached == message.ContentSHA256 {
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			_ = file.Close()
+			return nil, err
+		}
+		return file, nil
+	}
+	if _, err := io.Copy(digest, file); err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("read archived message: %w", err)
+	}
+	computed := hex.EncodeToString(digest.Sum(nil))
+	if computed != message.ContentSHA256 {
 		_ = file.Close()
 		s.markArchivedContentMissing(message)
 		return nil, errors.New("archived message content checksum mismatch")
 	}
+	s.cacheArchivedContentHash(message.ContentPath, info, computed)
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		_ = file.Close()
 		return nil, err
@@ -477,16 +526,6 @@ func (s *Store) listArchivedMailboxMessagesAfter(ctx context.Context, aliasID in
 	return result, rows.Err()
 }
 
-func (s *Store) GetArchivedMailboxMessage(ctx context.Context, aliasID int64, mailboxUID uint32) (domain.ArchivedMailboxMessage, error) {
-	return scanArchivedMailboxMessage(s.queryRowContext(ctx, `
-		SELECT `+archivedMailboxColumns+`
-		FROM alias_messages am
-		JOIN aliases al ON al.id = am.alias_id
-		JOIN archived_messages m ON m.id = am.message_id
-		WHERE am.alias_id = ? AND am.mailbox_uid = ?`, aliasID, int64(mailboxUID),
-	))
-}
-
 func scanArchivedMailboxMessage(scanner rowScanner) (domain.ArchivedMailboxMessage, error) {
 	var message domain.ArchivedMailboxMessage
 	var mailboxUID, uidValidity int64
@@ -523,37 +562,6 @@ func scanArchivedMailboxMessage(scanner rowScanner) (domain.ArchivedMailboxMessa
 		return domain.ArchivedMailboxMessage{}, err
 	}
 	return message, nil
-}
-
-func (s *Store) ListAliasOTPs(ctx context.Context, aliasID int64, limit int) ([]domain.OTPRecord, error) {
-	if limit < 1 || limit > maxOTPHistory {
-		limit = maxOTPHistory
-	}
-	rows, err := s.queryContext(ctx, `
-		SELECT am.otp, m.internal_date, m.id
-		FROM alias_messages am
-		JOIN archived_messages m ON m.id = am.message_id
-		WHERE am.alias_id = ? AND am.otp <> ''
-		ORDER BY am.created_at DESC, am.message_id DESC LIMIT ?`, aliasID, min(limit+8, maxOTPHistory),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("list alias OTP history: %w", err)
-	}
-	defer rows.Close()
-	result := make([]domain.OTPRecord, 0, limit)
-	for rows.Next() {
-		var record domain.OTPRecord
-		var timestampValue int64
-		if err := rows.Scan(&record.OTP, &timestampValue, &record.MessageID); err != nil {
-			return nil, fmt.Errorf("scan alias OTP history: %w", err)
-		}
-		if !domain.IsSixDigitOTP(record.OTP) || len(result) >= limit {
-			continue
-		}
-		record.Time = timeFromTimestamp(timestampValue)
-		result = append(result, record)
-	}
-	return result, rows.Err()
 }
 
 // GetLatestAliasOTPAfter returns the newest valid OTP strictly after after.

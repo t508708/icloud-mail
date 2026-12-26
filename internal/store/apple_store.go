@@ -197,20 +197,6 @@ func (s *Store) SaveAppleStoreFrameworkState(ctx context.Context, accountID int6
 	}, accountEmail)
 }
 
-func (s *Store) GetAppleStoreFrameworkState(ctx context.Context, accountID int64) (string, error) {
-	var appleID string
-	var fwEnc sql.NullString
-	err := s.queryRowContext(ctx, `SELECT apple_id,store_framework_state_enc FROM apple_store_sessions WHERE account_id=?`, accountID).
-		Scan(&appleID, &fwEnc)
-	if err != nil {
-		return "", err
-	}
-	if !fwEnc.Valid || fwEnc.String == "" {
-		return "", nil
-	}
-	return s.decryptStoreFrameworkState(accountID, appleID, fwEnc.String)
-}
-
 func (s *Store) ExpireAppleStoreSession(ctx context.Context, session AppleStoreSession) error {
 	_, err := s.execContext(ctx, `UPDATE apple_store_sessions SET status='expired',encrypted_payload='',
 		last_error_code='STORE_SESSION_EXPIRED',updated_at=? WHERE account_id=? AND encrypted_payload=?`,

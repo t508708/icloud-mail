@@ -1,12 +1,14 @@
 import { computed, nextTick, ref, watch } from "vue";
-import { tt } from "../../i18n/index.js";
+
 import { getAliasPage, getAllAliases } from "../../api/admin.js";
+import { tt } from "../../i18n/index.js";
 import { createCheckboxDragSelection } from "../../utils/checkboxDragSelection.js";
 import {
   mergePoolPageSelection,
   poolAliasSelectable,
   submitPoolEnrollment,
 } from "../../utils/poolEnrollment.js";
+import { useAbortableSlot } from "../useAsyncAction.js";
 
 export function usePoolEnrollment({ busy, error, request, onEnrolled }) {
   const enrollOpen = ref(false);
@@ -32,10 +34,11 @@ export function usePoolEnrollment({ busy, error, request, onEnrolled }) {
       enrollSubmitting.value,
   );
 
-  let enrollTicket = 0;
   let restoringEnrollSelection = false;
-  let enrollAbortController;
   let enrollRestoreQueued = false;
+  let submitSeq = 0;
+
+  const readSlot = useAbortableSlot({ errorRef: error });
 
   function isSelectable(row) {
     return poolAliasSelectable(row);
@@ -88,24 +91,39 @@ export function usePoolEnrollment({ busy, error, request, onEnrolled }) {
     },
   });
 
-  function beginEnrollRead() {
+  function runEnrollRead(flagRef, task) {
     enrollDrag.stop();
-    enrollAbortController?.abort();
-    const ticket = ++enrollTicket;
-    enrollAbortController = new AbortController();
-    return {
-      signal: enrollAbortController.signal,
-      current: () => enrollOpen.value && ticket === enrollTicket,
-    };
+    submitSeq += 1;
+    flagRef.value = true;
+    return readSlot
+      .run(
+        async ({ signal, isCurrent }) => {
+          const check = () => enrollOpen.value && isCurrent();
+          try {
+            await task({ signal, isCurrent: check });
+          } finally {
+            if (check()) flagRef.value = false;
+          }
+        },
+        { guard: () => enrollOpen.value },
+      )
+      .finally(() => {
+        if (!enrollOpen.value) flagRef.value = false;
+      });
   }
 
-  async function loadEnroll() {
-    const scope = beginEnrollRead();
-    enrollLoading.value = true;
-    error.value = null;
-    try {
-      const result = await getAliasPage("", { query: enrollSearch.value, enabled: true, limit: enrollPageSize, offset: (enrollPage.value - 1) * enrollPageSize, poolEnrollable: true, view: "summary", signal: scope.signal });
-      if (!scope.current()) return;
+  function loadEnroll() {
+    return runEnrollRead(enrollLoading, async ({ signal, isCurrent }) => {
+      const result = await getAliasPage("", {
+        query: enrollSearch.value,
+        enabled: true,
+        limit: enrollPageSize,
+        offset: (enrollPage.value - 1) * enrollPageSize,
+        poolEnrollable: true,
+        view: "summary",
+        signal,
+      });
+      if (!isCurrent()) return;
       restoringEnrollSelection = true;
       enrollItems.value = result.items;
       enrollTotal.value = result.total;
@@ -114,11 +132,7 @@ export function usePoolEnrollment({ busy, error, request, onEnrolled }) {
       );
       selected.value = selected.value.filter((id) => !stale.has(id));
       await restoreEnrollSelection();
-    } catch (e) {
-      if (scope.current() && e.name !== "AbortError") error.value = e;
-    } finally {
-      if (scope.current()) enrollLoading.value = false;
-    }
+    });
   }
 
   async function openEnroll() {
@@ -140,8 +154,8 @@ export function usePoolEnrollment({ busy, error, request, onEnrolled }) {
 
   function resetEnroll() {
     enrollDrag.stop();
-    ++enrollTicket;
-    enrollAbortController?.abort();
+    submitSeq += 1;
+    readSlot.abort();
     selected.value = [];
     enrollItems.value = [];
     enrollLoading.value = false;
@@ -211,27 +225,20 @@ export function usePoolEnrollment({ busy, error, request, onEnrolled }) {
     await loadEnroll();
   }
 
-  async function selectAllResults() {
+  function selectAllResults() {
     if (enrollLocked.value) return;
-    const scope = beginEnrollRead();
-    enrollSelectingAll.value = true;
-    error.value = null;
-    try {
+    return runEnrollRead(enrollSelectingAll, async ({ signal, isCurrent }) => {
       const items = await getAllAliases("", {
         query: enrollSearch.value,
         enabled: true,
         poolEnrollable: true,
         view: "summary",
-        signal: scope.signal,
+        signal,
       });
-      if (!scope.current()) return;
+      if (!isCurrent()) return;
       selected.value = [...new Set(items.filter(isSelectable).map((row) => row.id))];
       await restoreEnrollSelection();
-    } catch (e) {
-      if (scope.current() && e.name !== "AbortError") error.value = e;
-    } finally {
-      if (scope.current()) enrollSelectingAll.value = false;
-    }
+    });
   }
 
   async function changeEnrollPage(page) {
@@ -243,8 +250,8 @@ export function usePoolEnrollment({ busy, error, request, onEnrolled }) {
   async function enroll() {
     if (enrollLocked.value || !selected.value.length) return;
     enrollDrag.stop();
-    const ticket = enrollTicket;
-    const current = () => enrollOpen.value && ticket === enrollTicket;
+    const ticket = submitSeq;
+    const current = () => enrollOpen.value && ticket === submitSeq;
     enrollSubmitting.value = true;
     error.value = null;
     try {
@@ -253,7 +260,10 @@ export function usePoolEnrollment({ busy, error, request, onEnrolled }) {
         (ids) => request("/pool/members", "POST", { alias_ids: ids }),
         async ({ done, total, remaining }) => {
           selected.value = remaining;
-          enrollProgress.value = tt("已完成 {done}/{total}", "Completed {done}/{total}", { done, total });
+          enrollProgress.value = tt("已完成 {done}/{total}", "Completed {done}/{total}", {
+            done,
+            total,
+          });
           await restoreEnrollSelection();
         },
         current,

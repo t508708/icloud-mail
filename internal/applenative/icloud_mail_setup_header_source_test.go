@@ -293,9 +293,10 @@ func TestSanitizeRateLimitEndpointPathRedactsEmailAndDynamicSegments(t *testing.
 	}
 }
 
-func TestSetupWebEmailSuggestionsEmptyReturnsBridgeRequired(t *testing.T) {
-	t.Run("empty_suggestions_with_usernameErrorCode_minus_one_requires_bridge", func(t *testing.T) {
+func TestEmailSuggestionsNeverCallsLegacyActivateEmailProbe(t *testing.T) {
+	t.Run("missing_mcc_gateway_returns_bridge_required_without_legacy_probe", func(t *testing.T) {
 		secrets := testNativeSecrets()
+		var legacyCalls atomic.Int32
 		tr := trackARedirectTransport(func(r *http.Request) (*http.Response, error) {
 			switch r.URL.Path {
 			case "/setup/get_account_settings":
@@ -306,6 +307,7 @@ func TestSetupWebEmailSuggestionsEmptyReturnsBridgeRequired(t *testing.T) {
 					Request:    r,
 				}, nil
 			case "/setup/web/activate_email/_":
+				legacyCalls.Add(1)
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": {"application/json"}},
@@ -324,56 +326,21 @@ func TestSetupWebEmailSuggestionsEmptyReturnsBridgeRequired(t *testing.T) {
 		if !errors.Is(err, ErrNativeSetupBridgeRequired) {
 			t.Fatalf("expected ErrNativeSetupBridgeRequired, got sugs=%v err=%v", sugs, err)
 		}
-	})
-
-	t.Run("empty_suggestions_with_extra_error_text_still_requires_bridge", func(t *testing.T) {
-		secrets := testNativeSecrets()
-		tr := trackARedirectTransport(func(r *http.Request) (*http.Response, error) {
-			switch r.URL.Path {
-			case "/setup/get_account_settings":
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": {"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"appleAccountInfo":{"statusCode":2,"termsUpdateNeeded":false,"primaryEmail":"user@example.com"}}`)),
-					Request:    r,
-				}, nil
-			case "/setup/web/activate_email/_":
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": {"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"success":false,"usernameErrorCode":-1,"suggestions":[],"error":"INVALID_REQUEST"}`)),
-					Request:    r,
-				}, nil
-			default:
-				t.Fatalf("unexpected path: %s", r.URL.Path)
-				return nil, nil
-			}
-		})
-		client := NewICloudMailSetupClient(tr, 5*time.Second, secrets, nil)
-		defer client.Close()
-
-		sugs, err := client.EmailSuggestions(context.Background())
-		if !errors.Is(err, ErrNativeSetupBridgeRequired) {
-			t.Fatalf("expected ErrNativeSetupBridgeRequired even with extra error text, got sugs=%v err=%v", sugs, err)
+		if legacyCalls.Load() != 0 {
+			t.Fatalf("must not probe legacy /setup/web/activate_email/_, got %d calls", legacyCalls.Load())
 		}
 	})
 
-	t.Run("non_empty_suggestions_still_parsed_normally", func(t *testing.T) {
+	t.Run("mcc_gateway_suggestions_parsed_normally", func(t *testing.T) {
 		secrets := testNativeSecrets()
+		secrets.ServiceDataURLs["nativeMCCGatewayURL"] = "https://p50-mccgateway.icloud.com"
 		tr := trackARedirectTransport(func(r *http.Request) (*http.Response, error) {
 			switch r.URL.Path {
-			case "/setup/get_account_settings":
+			case "/mailacct/v1/web/emailSuggestions":
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": {"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"appleAccountInfo":{"statusCode":2,"termsUpdateNeeded":false,"primaryEmail":"user@example.com"}}`)),
-					Request:    r,
-				}, nil
-			case "/setup/web/activate_email/_":
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": {"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"success":false,"usernameErrorCode":-1,"suggestions":["demo1@icloud.com","demo2@icloud.com"]}`)),
+					Body:       io.NopCloser(strings.NewReader(`{"suggestions":["demo1@icloud.com","demo2@icloud.com"]}`)),
 					Request:    r,
 				}, nil
 			default:

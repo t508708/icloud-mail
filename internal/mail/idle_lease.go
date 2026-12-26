@@ -7,7 +7,13 @@ import (
 
 // Notification maintenance never queues behind a reader. The reader restores
 // IDLE itself, so a busy slot already has all the maintenance it needs.
-func (s *activeConnection) renewIdle(ctx context.Context, settings fetchSettings) error {
+func (s *activeConnection) renewIdle(ctx context.Context, guardAccountID int64, settings fetchSettings) error {
+	if settings.egressGuard != nil {
+		if err := settings.egressGuard(ctx, guardAccountID); err != nil {
+			s.close()
+			return err
+		}
+	}
 	select {
 	case s.slot <- struct{}{}:
 		defer func() { <-s.slot }()

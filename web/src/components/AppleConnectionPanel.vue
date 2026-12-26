@@ -2,9 +2,11 @@
   <div id="apple-connection-panel" class="apple-connection-panel lg-crystal-panel lg-conic-rim">
     <div class="apple-connection-panel__summary">
       <el-tag :type="unifiedBadgeType" effect="plain">{{ unifiedStatusText }}</el-tag>
+      <el-tag v-if="nativeAuthenticated" size="small" type="success" effect="plain">{{ tt("原生设备在线", "Native Device Online") }}</el-tag>
+      <el-tag v-else-if="hmeConnection?.localDeviceReady" size="small" type="info" effect="plain">{{ tt("本机受信任设备就绪", "Local Trusted Device Ready") }}</el-tag>
       <el-tag v-if="keepaliveHydrating" size="small" type="info" effect="plain">{{ tt("保活状态核对中…", "Checking keepalive…") }}</el-tag>
-      <el-tag v-else-if="keepaliveText" size="small" type="success" effect="plain">{{ keepaliveText }}</el-tag>
-      <span v-if="!keepaliveHydrating && keepaliveNextText" class="apple-connection-panel__hint">{{ keepaliveNextText }}</span>
+      <el-tag v-else-if="keepaliveText && isWebmailReceiveMode" size="small" type="success" effect="plain">{{ keepaliveText }}</el-tag>
+      <span v-if="!keepaliveHydrating && keepaliveNextText && isWebmailReceiveMode" class="apple-connection-panel__hint">{{ keepaliveNextText }}</span>
       <span v-if="unifiedSubHint" class="apple-connection-panel__hint">{{ unifiedSubHint }}</span>
     </div>
     <div class="apple-connection-panel__bar-actions">
@@ -17,15 +19,6 @@
         @click="triggerAutoConnect"
       >
         {{ autoConnectButtonLabel }}
-      </el-button>
-      <el-button
-        v-if="canManualKeepalive"
-        size="small"
-        :loading="keepaliveLoading"
-        :disabled="blocked"
-        @click="triggerKeepalive"
-      >
-        {{ tt("立即保活", "Keep Alive Now") }}
       </el-button>
       <el-button class="apple-connection-panel__manage" size="small" :disabled="busy || loading" @click="openManager">{{ tt("管理 Apple 连接", "Manage Apple Connection") }}</el-button>
     </div>
@@ -56,8 +49,20 @@
             >
               {{ webAuthenticated && accountAuthenticated ? tt("重新检测并保持就绪", "Re-verify Connection") : tt("通过本机设备一键连接", "Connect via Local Device") }}
             </el-button>
+          </div>
+        </section>
+
+        <details
+          class="apple-connection-panel__advanced lg-crystal-subrow"
+          :open="advancedExpanded || Boolean(focusedChannel) || isWebmailReceiveMode || webmailNeedsReconnect || !(hmeConnection?.autoConnectCapable || hmeConnection?.localDeviceReady)"
+          @toggle="onAdvancedToggle"
+        >
+          <summary>{{ tt("旧版 Web 回退（网页登录与保活）", "Legacy Web Fallback (Web Sign-In & Keepalive)") }}</summary>
+          <p v-if="isWebmailReceiveMode" class="field-help apple-connection-panel__warn">{{ tt("当前账号仍在使用旧版网页收件（webmail），已默认展开网页回退选项；建议优先切换为 Apple 原生设备收件。", "This account uses legacy webmail reception, so Web fallback controls are expanded by default. Native device reception is recommended.") }}</p>
+          <p class="field-help">{{ tt("原生设备直连可覆盖常规同步与创建；以下网页登录与保活仅用于旧版回退或按需停用/改转发，不会自动启用已停用账号。", "Native device handles routine sync and creation. Web logins and keepalive below are legacy fallbacks and won't auto-enable disabled accounts.") }}</p>
+          <div v-if="canManualKeepalive" class="apple-connection-panel__actions">
             <el-button
-              v-if="canManualKeepalive"
+              size="small"
               :loading="keepaliveLoading"
               :disabled="blocked"
               @click="triggerKeepalive"
@@ -65,15 +70,6 @@
               {{ tt("立即保活", "Keep Alive Now") }}
             </el-button>
           </div>
-        </section>
-
-        <details
-          class="apple-connection-panel__advanced lg-crystal-subrow"
-          :open="advancedExpanded || Boolean(focusedChannel) || !(hmeConnection?.autoConnectCapable || hmeConnection?.localDeviceReady)"
-          @toggle="onAdvancedToggle"
-        >
-          <summary>{{ tt("高级选项：网页登录详情", "Advanced: Web Login Details") }}</summary>
-          <p class="field-help">{{ tt("两个网页登录互不影响；登录只建立连接，不会自动启用已停用账号。", "Web logins work independently and won't auto-enable disabled accounts.") }}</p>
           <section
             id="apple-channel-account-web"
             class="apple-connection-panel__channel"
@@ -168,6 +164,7 @@ const appleId = ref(""), password = ref(""), region = ref("global"), code = ref(
 const verification = ref(null), verificationMethod = ref("device"), verificationPhoneId = ref(null);
 const accountAuthenticated = computed(() => session.value?.status === "authenticated");
 const isAccountDisabled = computed(() => props.account?.enabled === false || props.account?.enabled === 0);
+const isWebmailReceiveMode = computed(() => String(props.account?.receiveMode || props.account?.receive_mode || "").trim().toLowerCase() === "webmail");
 const nativeAuthenticated = computed(() => props.hmeConnection?.channels?.appleNative?.status === "authenticated");
 const webmailNeedsReconnect = computed(() => Boolean(props.webmailAuthRequired || props.hmeConnection?.requiredAction?.code === "webmail_auth_required"));
 const statusLabel = computed(() => session.value?.health === "retry_wait" ? tt("等待续期重试", "Waiting to retry renewal") : ({ authenticated: tt("已登录", "Signed in"), expired: tt("需重新登录", "Sign-in required"), verification_required: tt("待验证", "Verification required") }[session.value?.status] || tt("未登录", "Not signed in")));
@@ -377,16 +374,17 @@ function triggerAutoConnect() {
 }
 async function triggerKeepalive() {
   if (isAccountDisabled.value || blocked.value || keepaliveLoading.value || typeof keepaliveAccountWebSession !== "function") return;
+  const targetAccountId = props.accountId;
   const current = guard();
   keepaliveLoading.value = true;
   error.value = null;
   try {
-    const meta = await keepaliveAccountWebSession(props.accountId, props.csrfToken);
+    const meta = await keepaliveAccountWebSession(targetAccountId, props.csrfToken);
     if (!current()) return;
     localKeepalive.value = meta;
     ElMessage.success(tt("网页会话已完成保活续期", "Web session keepalive renewed"));
     await load();
-    if (current()) emitApprovalChanged({ source: "apple-connection-keepalive", accountId: props.accountId });
+    if (current()) emitApprovalChanged({ source: "apple-connection-keepalive", accountId: targetAccountId });
   } catch (e) {
     if (current()) error.value = e;
   } finally {
@@ -530,11 +528,12 @@ async function login() {
 }
 async function fillLocalCode() {
   if (blocked.value || localCodeLoading.value) return;
+  const targetAccountId = props.accountId;
   const current = guard();
   localCodeLoading.value = true;
   error.value = null;
   try {
-    const res = await generateAccountDeviceCode(props.accountId, props.csrfToken);
+    const res = await generateAccountDeviceCode(targetAccountId, props.csrfToken);
     if (!current()) return;
     const generated = String(res?.code || "").trim();
     if (!/^\d{6}$/.test(generated)) throw new Error(tt("本机未返回有效 6 位验证码", "Local device did not return a valid 6-digit code"));
@@ -606,7 +605,7 @@ watch(
 watch(() => props.accountId, () => {
   generation++; ++sessionRequest; clearSecrets(); visible.value = false;
   focusedChannel.value = ""; advancedExpanded.value = false;
-  step.value = "manage"; loading.value = false; keepaliveLoading.value = false; localKeepalive.value = null; session.value = null; sessionLoaded.value = false; error.value = null;
+  step.value = "manage"; loading.value = false; localCodeLoading.value = false; keepaliveLoading.value = false; localKeepalive.value = null; session.value = null; sessionLoaded.value = false; error.value = null;
   publish(); load();
 }, { immediate: true });
 onBeforeUnmount(() => { alive = false; generation++; clearSecrets(); emit("busy", false); });

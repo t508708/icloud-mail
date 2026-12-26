@@ -1,6 +1,5 @@
 import { ElMessage, ElMessageBox } from "element-plus";
 import { computed, reactive, ref, watch } from "vue";
-import { tt } from "../../i18n/index.js";
 
 import {
   createAlias,
@@ -12,40 +11,22 @@ import {
   updateAlias,
   updateMailGroup,
 } from "../../api/admin.js";
+import { tt } from "../../i18n/index.js";
 import { createAliasDeletionVisibility } from "../../utils/aliasDeletionVisibility.js";
 import { createActionLock } from "../../utils/asyncState.js";
-import {
-  confirmationCancelled,
-  showRequestError,
-  successMessage,
-} from "../../utils/feedback.js";
+import { confirmationCancelled, showRequestError, successMessage } from "../../utils/feedback.js";
+import { useAliasNoteEditor } from "../account-detail/useAccountAliases.js";
+import { useAsyncAction } from "../useAsyncAction.js";
 import {
   isAliasConfirmationPending,
   parseRouteAccountId,
   parseRouteAliasQuery,
 } from "./aliasPredicates.js";
 
-function mergeAliasNotePatch(existing, updated, nextLabel) {
-  const merged = { ...existing, ...updated };
-  for (const key of [
-    "apiKey", "apiKeyPrefix", "imapPassword", "clientId", "refreshToken",
-    "otpUrlPath", "inboxSharePath", "directLinkPath", "legacyDirectLinkPath",
-    "accountEmail", "groupName",
-  ]) {
-    if (!updated?.[key] && existing?.[key]) merged[key] = existing[key];
-  }
-  merged.label = updated?.label !== undefined ? updated.label : nextLabel;
-  return merged;
-}
-
 export function batchDeleteAccountState(detail) {
   const account = detail?.account;
-  const mailboxType = String(account?.mailboxType || "")
-    .trim()
-    .toLowerCase();
-  const status = String(account?.lastSyncStatus || "")
-    .trim()
-    .toLowerCase();
+  const mailboxType = String(account?.mailboxType || "").trim().toLowerCase();
+  const status = String(account?.lastSyncStatus || "").trim().toLowerCase();
   const syncError = String(account?.lastSyncError || "").trim();
   if (mailboxType !== "icloud") return "custom";
   if (status === "error" || syncError) return "error";
@@ -70,17 +51,26 @@ export function useAliasDeletionState() {
 
   const deletionJob = computed(() => deletionState.value.job);
   const deletionJobBlocked = computed(() => deletionState.value.blocked);
-  const deletionPercentage = computed(() => deletionJob.value?.requested
-    ? Math.min(100, Math.max(0, deletionJob.value.processed / deletionJob.value.requested * 100))
-    : 0);
+  const deletionPercentage = computed(() =>
+    deletionJob.value?.requested
+      ? Math.min(100, Math.max(0, (deletionJob.value.processed / deletionJob.value.requested) * 100))
+      : 0,
+  );
   const deletionRecentFailures = computed(() =>
     (deletionJob.value?.results || []).filter((item) => !item.deleted).slice(-5).reverse(),
   );
-  const deletionWaits = computed(() => deletionJob.value?.status === "running"
-    ? deletionJob.value.waits || []
-    : []);
+  const deletionWaits = computed(() =>
+    deletionJob.value?.status === "running" ? deletionJob.value.waits || [] : [],
+  );
   const deletionJobType = computed(() => {
-    if (deletionState.value.uncertain || deletionWaits.value.length || deletionJob.value?.failed || deletionJob.value?.status === "interrupted") return "warning";
+    if (
+      deletionState.value.uncertain ||
+      deletionWaits.value.length ||
+      deletionJob.value?.failed ||
+      deletionJob.value?.status === "interrupted"
+    ) {
+      return "warning";
+    }
     return deletionJob.value?.status === "completed" ? "success" : "info";
   });
   const deletionStatusLabel = computed(() => {
@@ -88,12 +78,14 @@ export function useAliasDeletionState() {
     if (deletionState.value.uncertain) return tt("结果待确认", "Needs check");
     if (deletionState.value.recovering) return tt("恢复中", "Recovering");
     if (deletionWaits.value.length) return tt("运行中（限流等待）", "Running (rate-limited)");
-    return {
-      queued: tt("排队中", "Queued"),
-      running: tt("运行中", "Running"),
-      completed: tt("已完成", "Done"),
-      interrupted: tt("已中断", "Interrupted"),
-    }[deletionJob.value?.status] || tt("查询中", "Checking");
+    return (
+      {
+        queued: tt("排队中", "Queued"),
+        running: tt("运行中", "Running"),
+        completed: tt("已完成", "Done"),
+        interrupted: tt("已中断", "Interrupted"),
+      }[deletionJob.value?.status] || tt("查询中", "Checking")
+    );
   });
 
   return {
@@ -123,23 +115,38 @@ export function useAliasCrudAndGroups({
   const groupDialogVisible = ref(false);
   const groupNameDraft = ref("");
   const editingGroupId = ref(null);
-  const groupSaving = ref(false);
   const groupDeletingId = ref(null);
 
   const createDialogVisible = ref(false);
-  const creatingAlias = ref(false);
   const createError = ref(null);
-
-  const noteDialogVisible = ref(false);
-  const editingNoteAlias = ref(null);
-  const noteDraft = ref("");
-  const noteSaving = ref(false);
-  const noteError = ref(null);
 
   const togglingAliasIds = reactive({});
   const deletingSingleIds = reactive({});
   const rowActionLock = createActionLock();
   let crudActive = true;
+  const isAlive = () => crudActive;
+
+  const groupSaveAction = useAsyncAction({ isAlive });
+  const createAliasAction = useAsyncAction({ errorRef: createError, isAlive });
+  const groupSaving = groupSaveAction.loading;
+  const creatingAlias = createAliasAction.loading;
+
+  const noteEditor = useAliasNoteEditor({
+    getCsrfToken: () => auth.state.csrfToken,
+    isAlive,
+    lock: rowActionLock,
+    lockKeyPrefix: "note:",
+    canEditAlias: (alias) =>
+      Boolean(
+        alias?.id &&
+          (auth.canAccount(alias.accountId, "manage_account") ||
+            auth.canAccount(alias.accountId, "write_hme_family")),
+      ),
+    onBeginMutation: beginAliasMutation,
+    onUpdated: (merged, target) => {
+      aliases.value = aliases.value.map((item) => (item.id === target.id ? merged : item));
+    },
+  });
 
   function deactivate() {
     crudActive = false;
@@ -160,39 +167,34 @@ export function useAliasCrudAndGroups({
     groupNameDraft.value = "";
   }
 
-  async function saveGroup() {
+  function saveGroup() {
     const name = groupNameDraft.value.trim();
     if (!name || groupSaving.value) return;
-    beginAliasMutation();
-    groupSaving.value = true;
-    try {
-      if (editingGroupId.value) {
-        const updated = await updateMailGroup(
-          editingGroupId.value,
-          name,
-          auth.state.csrfToken,
-        );
-        if (!crudActive) return;
-        groups.value = groups.value
-          .map((group) => (group.id === updated.id ? updated : group))
-          .sort((left, right) => left.name.localeCompare(right.name));
-        successMessage(tt("分组已更新。", "Group updated."));
-      } else {
-        const created = await createMailGroup(name, auth.state.csrfToken);
-        if (!crudActive) return;
-        groups.value = [...groups.value, created].sort((left, right) =>
-          left.name.localeCompare(right.name),
-        );
-        successMessage(tt("分组已创建。", "Group created."));
-      }
-      cancelGroupEdit();
-      await loadAliases();
-    } catch (error) {
-      if (!crudActive) return;
-      showRequestError(error, tt("保存分组失败，请重试。", "Failed to save group."));
-    } finally {
-      if (crudActive) groupSaving.value = false;
-    }
+    return groupSaveAction.run(
+      async ({ isCurrent }) => {
+        if (editingGroupId.value) {
+          const updated = await updateMailGroup(editingGroupId.value, name, auth.state.csrfToken);
+          if (!isCurrent()) return;
+          groups.value = groups.value
+            .map((group) => (group.id === updated.id ? updated : group))
+            .sort((left, right) => left.name.localeCompare(right.name));
+          successMessage(tt("分组已更新。", "Group updated."));
+        } else {
+          const created = await createMailGroup(name, auth.state.csrfToken);
+          if (!isCurrent()) return;
+          groups.value = [...groups.value, created].sort((left, right) =>
+            left.name.localeCompare(right.name),
+          );
+          successMessage(tt("分组已创建。", "Group created."));
+        }
+        cancelGroupEdit();
+        await loadAliases();
+      },
+      {
+        beforeRun: beginAliasMutation,
+        errorFallback: tt("保存分组失败，请重试。", "Failed to save group."),
+      },
+    );
   }
 
   function openCreateDialog() {
@@ -200,21 +202,19 @@ export function useAliasCrudAndGroups({
     createDialogVisible.value = true;
   }
 
-  async function submitCreateAlias(payload = {}) {
-    if (creatingAlias.value) return false;
+  function submitCreateAlias(payload = {}) {
+    if (creatingAlias.value) return Promise.resolve(false);
     const accountId = payload.accountId || selectedAccountId.value;
     if (!accountId) {
       ElMessage.warning(tt("请先选择 Apple 主号。", "Select an Apple account first."));
-      return false;
+      return Promise.resolve(false);
     }
     const mode = payload.mode === "manual" ? "manual" : "apple_random";
     if (mode === "manual" && !String(payload.address || "").trim()) {
       ElMessage.warning(tt("请输入邮箱地址。", "Enter an email address."));
-      return false;
+      return Promise.resolve(false);
     }
-    const normalizedLabel = Array.from(String(payload.label || "").trim())
-      .slice(0, 120)
-      .join("");
+    const normalizedLabel = Array.from(String(payload.label || "").trim()).slice(0, 120).join("");
     const normalizedGroupId =
       payload.groupId !== undefined &&
       payload.groupId !== null &&
@@ -222,89 +222,70 @@ export function useAliasCrudAndGroups({
         ? payload.groupId
         : null;
 
-    beginAliasMutation();
-    creatingAlias.value = true;
-    createError.value = null;
-    try {
-      let createdAlias = null;
-      if (mode === "manual") {
-        const result = await createAlias(
-          accountId,
-          {
-            address: String(payload.address || "").trim(),
-            label: normalizedLabel,
-          },
-          auth.state.csrfToken,
-        );
-        createdAlias = result?.alias || result;
-      } else {
-        createdAlias = await createAliasNow(
-          accountId,
-          auth.state.csrfToken,
-          ["auto", "apple_account", "icloud_web"].includes(payload?.channel) ? payload.channel : "auto",
-          {
-            label: normalizedLabel,
-            groupId: normalizedGroupId,
-          },
-        );
-      }
-
-      if (!crudActive) return false;
-      if (
-        normalizedLabel &&
-        createdAlias?.id &&
-        !String(createdAlias.label || "").trim()
-      ) {
-        try {
-          createdAlias = await updateAlias(
-            createdAlias.id,
-            { label: normalizedLabel },
-            auth.state.csrfToken,
-          );
-        } catch {
-          // Legacy fallback note write failure should not hide successful creation.
+    return createAliasAction.run(
+      async ({ isCurrent }) => {
+        let createdAlias =
+          mode === "manual"
+            ? ((await createAlias(
+                accountId,
+                { address: String(payload.address || "").trim(), label: normalizedLabel },
+                auth.state.csrfToken,
+              ))?.alias ?? null)
+            : await createAliasNow(
+                accountId,
+                auth.state.csrfToken,
+                ["auto", "apple_native", "apple_account", "icloud_web"].includes(payload?.channel)
+                  ? payload.channel
+                  : "auto",
+                { label: normalizedLabel, groupId: normalizedGroupId },
+              );
+        if (!isCurrent()) return false;
+        if (normalizedLabel && createdAlias?.id && !String(createdAlias.label || "").trim()) {
+          try {
+            createdAlias = await updateAlias(createdAlias.id, { label: normalizedLabel }, auth.state.csrfToken);
+          } catch {
+            // 备注回填失败不影响新建成功
+          }
         }
-      }
-      if (!crudActive) return false;
-      if (
-        normalizedGroupId &&
-        createdAlias?.id &&
-        String(createdAlias.groupId ?? "") !== String(normalizedGroupId)
-      ) {
-        try {
-          createdAlias = await moveAliasToGroup(
-            createdAlias.id,
-            normalizedGroupId,
-            auth.state.csrfToken,
-          );
-        } catch {
-          // Group assignment failure should not hide successful creation.
+        if (!isCurrent()) return false;
+        if (
+          normalizedGroupId &&
+          createdAlias?.id &&
+          String(createdAlias.groupId ?? "") !== String(normalizedGroupId)
+        ) {
+          try {
+            createdAlias = await moveAliasToGroup(createdAlias.id, normalizedGroupId, auth.state.csrfToken);
+          } catch {
+            // 分组指派失败不影响新建成功
+          }
         }
-      }
-      if (!crudActive) return false;
-
-      createDialogVisible.value = false;
-      await Promise.all([loadAliases(), loadGroups({ silent: true })]);
-      if (!crudActive) return false;
-      successMessage(
-        mode === "manual"
-          ? tt("邮箱已登记，复制时按需读取密钥。", "Mailbox saved. Keys load on copy.")
-          : tt("已新建 1 个随机隐私邮箱。", "Created 1 Hide My Email address."),
-      );
-      return true;
-    } catch (error) {
-      if (!crudActive) return false;
-      createError.value = error;
-      if (
-        error?.code === "APPLE_ALIAS_CONFIRMATION_PENDING" ||
-        error?.code === "ALIAS_CREATED_DETAILS_PENDING"
-      ) {
-        await loadAliases({ silent: true });
-      }
-      return false;
-    } finally {
-      if (crudActive) creatingAlias.value = false;
-    }
+        if (!isCurrent()) return false;
+        createDialogVisible.value = false;
+        await Promise.all([loadAliases(), loadGroups({ silent: true })]);
+        if (!isCurrent()) return false;
+        successMessage(
+          mode === "manual"
+            ? tt("邮箱已登记，复制时按需读取密钥。", "Mailbox saved. Keys load on copy.")
+            : tt("已新建 1 个随机隐私邮箱。", "Created 1 Hide My Email address."),
+        );
+        return true;
+      },
+      {
+        beforeRun: beginAliasMutation,
+        clearError: true,
+        fallbackValue: false,
+        onError: async (error) => {
+          createError.value = error;
+          if (
+            error?.code === "APPLE_ALIAS_CONFIRMATION_PENDING" ||
+            error?.code === "ALIAS_CREATED_DETAILS_PENDING"
+          ) {
+            await loadAliases({ silent: true });
+          }
+          return false;
+        },
+      },
+    );
   }
 
   async function toggleAliasEnabled(alias) {
@@ -323,21 +304,14 @@ export function useAliasCrudAndGroups({
     togglingAliasIds[alias.id] = true;
     beginAliasMutation();
     try {
-      const updated = await setAliasEnabled(
-        alias.id,
-        nextEnabled,
-        auth.state.csrfToken,
-      );
+      const updated = await setAliasEnabled(alias.id, nextEnabled, auth.state.csrfToken);
       if (!crudActive) return;
-      aliases.value = aliases.value.map((item) =>
-        item.id === updated.id ? updated : item,
-      );
+      aliases.value = aliases.value.map((item) => (item.id === updated.id ? updated : item));
       await loadAliases({ silent: true });
       if (!crudActive) return;
       successMessage(nextEnabled ? tt("邮箱已启用。", "Mailbox enabled.") : tt("邮箱已停用。", "Mailbox disabled."));
     } catch (error) {
-      if (!crudActive) return;
-      showRequestError(error, tt("更新失败，请重试。", "Update failed. Try again."));
+      if (crudActive) showRequestError(error, tt("更新失败，请重试。", "Update failed. Try again."));
     } finally {
       delete togglingAliasIds[alias.id];
       rowActionLock.release(lockKey);
@@ -372,7 +346,6 @@ export function useAliasCrudAndGroups({
       if (confirmationCancelled(error)) return;
       return;
     }
-
     if (!crudActive) {
       rowActionLock.release(lockKey);
       return;
@@ -386,78 +359,9 @@ export function useAliasCrudAndGroups({
       if (!crudActive) return;
       successMessage(tt("记录已删除。", "Mailbox deleted."));
     } catch (error) {
-      if (!crudActive) return;
-      showRequestError(error, tt("删除失败，请重试。", "Delete failed. Try again."));
+      if (crudActive) showRequestError(error, tt("删除失败，请重试。", "Delete failed. Try again."));
     } finally {
       delete deletingSingleIds[alias.id];
-      rowActionLock.release(lockKey);
-    }
-  }
-
-  function canEditAliasNote(alias) {
-    if (!alias?.id) return false;
-    return (
-      auth.canAccount(alias.accountId, "manage_account") ||
-      auth.canAccount(alias.accountId, "write_hme_family")
-    );
-  }
-
-  function openEditNoteDialog(alias) {
-    if (!alias?.id) return;
-    if (!canEditAliasNote(alias)) {
-      ElMessage({ type: "warning", message: tt("无权编辑此备注。", "No permission to edit this note.") });
-      return;
-    }
-    editingNoteAlias.value = alias;
-    noteDraft.value = String(alias.label || "");
-    noteError.value = null;
-    noteDialogVisible.value = true;
-  }
-
-  async function saveAliasNote(draftValue = noteDraft.value) {
-    const target = editingNoteAlias.value;
-    if (!target?.id || noteSaving.value) return false;
-    if (!canEditAliasNote(target)) {
-      ElMessage({ type: "warning", message: tt("无权编辑此备注。", "No permission to edit this note.") });
-      return false;
-    }
-    const nextLabel = Array.from(String(draftValue ?? "").trim())
-      .slice(0, 120)
-      .join("");
-    const lockKey = `note:${target.id}`;
-    if (!rowActionLock.acquire(lockKey)) return false;
-    noteSaving.value = true;
-    noteError.value = null;
-    beginAliasMutation();
-    try {
-      const updated = await updateAlias(
-        target.id,
-        { label: nextLabel },
-        auth.state.csrfToken,
-      );
-      if (!crudActive) return false;
-      const resolvedLabel =
-        updated?.label !== undefined ? updated.label : nextLabel;
-      aliases.value = aliases.value.map((item) =>
-        item.id === target.id
-          ? mergeAliasNotePatch(item, updated, resolvedLabel)
-          : item,
-      );
-      noteDialogVisible.value = false;
-      editingNoteAlias.value = null;
-      successMessage(
-        resolvedLabel
-          ? tt("备注已更新。", "Note updated.")
-          : tt("备注已清空。", "Note cleared."),
-      );
-      return true;
-    } catch (error) {
-      if (!crudActive) return false;
-      noteError.value = error;
-      showRequestError(error, tt("保存备注失败，请重试。", "Failed to save note."));
-      return false;
-    } finally {
-      if (crudActive) noteSaving.value = false;
       rowActionLock.release(lockKey);
     }
   }
@@ -472,11 +376,7 @@ export function useAliasCrudAndGroups({
     createDialogVisible,
     creatingAlias,
     createError,
-    noteDialogVisible,
-    editingNoteAlias,
-    noteDraft,
-    noteSaving,
-    noteError,
+    ...noteEditor,
     togglingAliasIds,
     deletingSingleIds,
     openGroupDialog,
@@ -485,8 +385,6 @@ export function useAliasCrudAndGroups({
     saveGroup,
     openCreateDialog,
     submitCreateAlias,
-    openEditNoteDialog,
-    saveAliasNote,
     toggleAliasEnabled,
     removeSingleLocalAlias,
   };
@@ -532,9 +430,7 @@ export function useAliasRouteSync({
         appliedAliasQuery && incomingQuery !== String(appliedAliasQuery.value ?? ""),
       );
       if (!accountChanged && !queryChanged) return;
-      if (accountChanged) {
-        selectedAccountId.value = incomingAccount;
-      }
+      if (accountChanged) selectedAccountId.value = incomingAccount;
       if (queryChanged) {
         if (keywordDraft) keywordDraft.value = incomingQuery;
         appliedAliasQuery.value = incomingQuery;

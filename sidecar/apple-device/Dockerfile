@@ -41,7 +41,7 @@ WORKDIR /app
 COPY --chmod=0755 --from=fence-builder /build/libfence.so /app/libfence.so
 COPY --chmod=0755 --from=sap-builder /build/sap-signer /app/sap-signer
 COPY --chmod=0755 --from=sap-builder /build/nac-signer /app/nac-signer
-COPY --chmod=0644 bridge.py worker_provision.py worker_adi.py store_http.py store_sap.py server.py /app/
+COPY --chmod=0644 common_proc.py bridge.py worker_provision.py worker_adi.py store_http.py store_sap.py server.py /app/
 COPY --chmod=0755 librust_lib_bluebubbles.so /app/librust_lib_bluebubbles.so
 COPY --from=fence-builder --chown=sidecar:sidecar /build/sap-cache/ /app/sap-cache/
 COPY --chmod=0644 THIRD_PARTY_NOTICES.md /usr/share/licenses/icloud-mail/sidecar/THIRD_PARTY_NOTICES.md

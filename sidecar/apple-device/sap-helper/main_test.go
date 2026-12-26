@@ -106,9 +106,9 @@ func TestHandleSignForwardsDynamicUserAgentAndOSVersion(t *testing.T) {
 		OSVersion:   "15.2",
 		TimeoutMS:   5000,
 	}
-	sigB64, err := handleSign(pool, req)
+	sigB64, err := handleSignContext(context.Background(), pool, req)
 	if err != nil {
-		t.Fatalf("handleSign failed: %v", err)
+		t.Fatalf("handleSignContext failed: %v", err)
 	}
 	if sigB64 != base64.StdEncoding.EncodeToString([]byte("signed-bytes")) {
 		t.Fatalf("unexpected signature %q", sigB64)
@@ -219,7 +219,7 @@ func TestPoolReleasesFailedFactoryResult(t *testing.T) {
 		return s, errors.New("setup error")
 	}
 	req := rpcRequest{HardwareHex: "AABBCCDDEEFF", SetupURL: "https://setup.apple.com/", CertURL: "https://cert.apple.com/", BodyB64: "eA=="}
-	if _, err := handleSign(p, req); err == nil {
+	if _, err := handleSignContext(context.Background(), p, req); err == nil {
 		t.Fatal("factory error ignored")
 	}
 	if s.closes.Load() != 1 {
@@ -230,7 +230,7 @@ func TestPoolReleasesFailedFactoryResult(t *testing.T) {
 		t.Fatal("factory failure leaked a slot")
 	}
 	req.ProxyURL = "http://127.0.0.1:65536"
-	if _, err := handleSign(p, req); err == nil {
+	if _, err := handleSignContext(context.Background(), p, req); err == nil {
 		t.Fatal("invalid proxy accepted")
 	}
 	creating, _, _, _, _ = p.stats()

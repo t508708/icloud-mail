@@ -1,15 +1,5 @@
-import {
-  computed,
-  onBeforeUnmount,
-  onDeactivated,
-  onMounted,
-  reactive,
-  ref,
-  shallowRef,
-  watch,
-} from "vue";
+import { computed, onMounted, reactive, ref, shallowRef, watch } from "vue";
 
-import { tt } from "../../i18n/index.js";
 import {
   getAccountPage,
   getAllRuntimeLogs,
@@ -17,20 +7,15 @@ import {
   getRuntimeLogRun,
   getRuntimeLogs,
 } from "../../api/admin.js";
-import { createLatestRequestGate } from "../../utils/asyncState.js";
+import { tt } from "../../i18n/index.js";
 import { RUNTIME_LOGS_SORT_KEYS, resolveSortQuery } from "../../utils/listSort.js";
-import { createLiveRefresh } from "../../utils/liveRefresh.js";
-import {
-  ALL_PAGE_SIZE,
-  DEFAULT_PAGE_SIZE,
-  normalizePageSize,
-} from "../../utils/pagination.js";
+import { ALL_PAGE_SIZE, DEFAULT_PAGE_SIZE, normalizePageSize } from "../../utils/pagination.js";
 import { isRoutineProbeRuntimeLog, normalizeRuntimeLogLevel } from "../../utils/runtimeLogs.js";
+import { useManagedPolling } from "../useManagedPolling.js";
 
 const ACCOUNT_OPTION_LIMIT = 50;
 const selectableLevels = new Set(["debug", "info", "warn", "error"]);
 
-// Normalized rows have fixed fields. Attribute order also affects the detail view.
 function sameLogPage(previous, next) {
   if (previous.length !== next.length) return false;
   if (!next.length) return true;
@@ -42,8 +27,9 @@ function sameLogPage(previous, next) {
     }
     const keys = Object.keys(row.attributes);
     const oldKeys = Object.keys(old.attributes);
-    return keys.length === oldKeys.length && keys.every((key, i) =>
-      key === oldKeys[i] && row.attributes[key] === old.attributes[key],
+    return (
+      keys.length === oldKeys.length &&
+      keys.every((key, i) => key === oldKeys[i] && row.attributes[key] === old.attributes[key])
     );
   });
 }
@@ -76,7 +62,7 @@ export function useRuntimeLogsState({ embeddedRef, route, router }) {
   const logs = shallowRef([]);
   const hideProbes = ref(true);
   const withoutProbes = computed(() => logs.value.filter((item) => !isRoutineProbeRuntimeLog(item)));
-  const displayedLogs = computed(() => hideProbes.value ? withoutProbes.value : logs.value);
+  const displayedLogs = computed(() => (hideProbes.value ? withoutProbes.value : logs.value));
   const accounts = ref([]);
   const filters = reactive({
     level: initialFilters.level,
@@ -102,16 +88,30 @@ export function useRuntimeLogsState({ embeddedRef, route, router }) {
   const detailFlowLoading = ref(false);
   const detailFlowError = ref(null);
 
-  const logRequestGate = createLatestRequestGate();
-  const detailRequestGate = createLatestRequestGate();
-  const accountLoadGate = createLatestRequestGate();
   let latestRequest = null;
   let latestRequestKey = "";
-  let listAbortController = null;
   let accountSearchTimer = null;
-  let detailFlowAbortController = null;
-  let viewActive = true;
-  let suspended = false;
+
+  const polling = useManagedPolling(() => loadLatestLogs({ silent: true }), {
+    intervalMs: 5_000,
+    onDeactivate: () => {
+      logRequestGate.invalidate();
+      listAbort.abort();
+      latestRequest = null;
+    },
+  });
+  const logRequestGate = polling.createGate();
+  const detailRequestGate = polling.createGate();
+  const accountLoadGate = polling.createGate();
+  const listAbort = polling.createAbortSlot();
+  const detailFlowAbort = polling.createAbortSlot();
+
+  polling.onCleanup(() => {
+    if (accountSearchTimer !== null) {
+      clearTimeout(accountSearchTimer);
+      accountSearchTimer = null;
+    }
+  });
 
   const currentFilterKey = computed(() =>
     [filters.level, filters.accountId, appliedKeyword.value, sortBy.value, sortOrder.value].join("\u0000"),
@@ -123,11 +123,17 @@ export function useRuntimeLogsState({ embeddedRef, route, router }) {
     Boolean(filters.level || filters.accountId || appliedKeyword.value),
   );
 
+  function currentLogRequestKey(
+    filterKey = currentFilterKey.value,
+    page = currentPage.value,
+    size = pageSize.value,
+  ) {
+    return `${filterKey}\u0000${page}\u0000${size}`;
+  }
+
   function accountLabel(accountId) {
     if (accountId === null || accountId === undefined || accountId === "") return "-";
-    const account = accounts.value.find(
-      (item) => String(item.id) === String(accountId),
-    );
+    const account = accounts.value.find((item) => String(item.id) === String(accountId));
     return formatAccountIdentity(account) || tt("主号 #{id}", "Account #{id}", { id: accountId });
   }
 
@@ -142,35 +148,26 @@ export function useRuntimeLogsState({ embeddedRef, route, router }) {
         offset: 0,
         query: normalizedQuery,
       });
-      if (!viewActive || !accountLoadGate.isCurrent(ticket, normalizedQuery)) {
-        return;
-      }
+      if (!polling.isAlive() || !accountLoadGate.isCurrent(ticket, normalizedQuery)) return;
       const nextAccounts = Array.isArray(result?.items) ? result.items : [];
       const selected = accounts.value.find(
         (account) => String(account.id) === String(filters.accountId),
       );
       accounts.value =
-        selected &&
-        !nextAccounts.some(
-          (account) => String(account.id) === String(selected.id),
-        )
+        selected && !nextAccounts.some((account) => String(account.id) === String(selected.id))
           ? [selected, ...nextAccounts]
           : nextAccounts;
     } catch (error) {
-      if (viewActive && accountLoadGate.isCurrent(ticket, normalizedQuery)) {
+      if (polling.isAlive() && accountLoadGate.isCurrent(ticket, normalizedQuery)) {
         accountsLoadError.value = error;
       }
     } finally {
-      if (accountLoadGate.isCurrent(ticket, normalizedQuery)) {
-        accountsLoading.value = false;
-      }
+      if (accountLoadGate.isCurrent(ticket, normalizedQuery)) accountsLoading.value = false;
     }
   }
 
   function searchAccounts(query) {
-    if (accountSearchTimer !== null) {
-      clearTimeout(accountSearchTimer);
-    }
+    if (accountSearchTimer !== null) clearTimeout(accountSearchTimer);
     accountSearchTimer = setTimeout(() => {
       accountSearchTimer = null;
       void loadAccounts({ query });
@@ -189,19 +186,14 @@ export function useRuntimeLogsState({ embeddedRef, route, router }) {
   }
 
   function loadLatestLogs({ silent = false, force = false } = {}) {
-    if (suspended || !viewActive) return Promise.resolve(false);
-    const filterKey = currentFilterKey.value;
+    if (polling.isSuspended() || !polling.isAlive()) return Promise.resolve(false);
     const page = currentPage.value;
     const selectedPageSize = pageSize.value;
-    const requestKey = `${filterKey}\u0000${page}\u0000${selectedPageSize}`;
-    if (!force && latestRequest && latestRequestKey === requestKey) {
-      return latestRequest;
-    }
+    const requestKey = currentLogRequestKey(currentFilterKey.value, page, selectedPageSize);
+    if (!force && latestRequest && latestRequestKey === requestKey) return latestRequest;
 
     const ticket = logRequestGate.begin(requestKey);
-    listAbortController?.abort();
-    const abortController = new AbortController();
-    listAbortController = abortController;
+    const abortController = listAbort.next();
     if (!silent) {
       loading.value = true;
       loadError.value = null;
@@ -209,24 +201,12 @@ export function useRuntimeLogsState({ embeddedRef, route, router }) {
 
     const request = (async () => {
       try {
-        const requestOptions = {
-          ...currentRequestOptions(page),
-          signal: abortController.signal,
-        };
+        const requestOptions = { ...currentRequestOptions(page), signal: abortController.signal };
         const result =
           selectedPageSize === ALL_PAGE_SIZE
-            ? {
-                items: await getAllRuntimeLogs(requestOptions),
-              }
+            ? { items: await getAllRuntimeLogs(requestOptions) }
             : await getRuntimeLogs(requestOptions);
-        if (
-          !logRequestGate.isCurrent(
-            ticket,
-            `${currentFilterKey.value}\u0000${currentPage.value}\u0000${pageSize.value}`,
-          )
-        ) {
-          return false;
-        }
+        if (!logRequestGate.isCurrent(ticket, currentLogRequestKey())) return false;
 
         const items = Array.isArray(result?.items) ? result.items : [];
         const reportedTotal = Number(result?.total);
@@ -236,9 +216,7 @@ export function useRuntimeLogsState({ embeddedRef, route, router }) {
           : Number.isFinite(reportedTotal)
             ? Math.max(0, reportedTotal)
             : (page - 1) * selectedPageSize + items.length + (result?.hasMore ? 1 : 0);
-        const lastPage = allItems
-          ? 1
-          : Math.max(1, Math.ceil(nextTotal / selectedPageSize));
+        const lastPage = allItems ? 1 : Math.max(1, Math.ceil(nextTotal / selectedPageSize));
         if (!allItems && page > lastPage) {
           currentPage.value = lastPage;
           logs.value = [];
@@ -248,22 +226,14 @@ export function useRuntimeLogsState({ embeddedRef, route, router }) {
         }
         if (!sameLogPage(logs.value, items)) logs.value = items;
         total.value = nextTotal;
-        if (Number(result?.bufferCapacity) > 0) {
-          bufferCapacity.value = Number(result.bufferCapacity);
-        }
+        if (Number(result?.bufferCapacity) > 0) bufferCapacity.value = Number(result.bufferCapacity);
         if (typeof result?.isRingBufferFull === "boolean") {
           isRingBufferFull.value = result.isRingBufferFull;
         }
         loadError.value = null;
         return true;
       } catch (error) {
-        if (
-          error?.name !== "AbortError" &&
-          logRequestGate.isCurrent(
-            ticket,
-            `${currentFilterKey.value}\u0000${currentPage.value}\u0000${pageSize.value}`,
-          )
-        ) {
+        if (error?.name !== "AbortError" && logRequestGate.isCurrent(ticket, currentLogRequestKey())) {
           loadError.value = error;
         }
         return false;
@@ -273,17 +243,12 @@ export function useRuntimeLogsState({ embeddedRef, route, router }) {
           latestRequestKey = "";
         }
         if (
-          listAbortController === abortController &&
-          logRequestGate.isCurrent(
-            ticket,
-            `${currentFilterKey.value}\u0000${currentPage.value}\u0000${pageSize.value}`,
-          )
+          listAbort.isCurrent(abortController) &&
+          logRequestGate.isCurrent(ticket, currentLogRequestKey())
         ) {
           loading.value = false;
         }
-        if (listAbortController === abortController) {
-          listAbortController = null;
-        }
+        listAbort.release(abortController);
       }
     })();
 
@@ -294,17 +259,12 @@ export function useRuntimeLogsState({ embeddedRef, route, router }) {
 
   function updateRouteQuery() {
     const query = {};
-    if (embeddedRef.value || route.name === "records") {
-      query.tab = "runtime";
-    }
+    const isRecords = embeddedRef.value || route.name === "records";
+    if (isRecords) query.tab = "runtime";
     if (filters.level) query.level = filters.level;
     if (filters.accountId) query.account_id = filters.accountId;
     if (appliedKeyword.value) query.query = appliedKeyword.value;
-    if (embeddedRef.value || route.name === "records") {
-      void router.replace({ name: "records", query });
-      return;
-    }
-    void router.replace({ name: "logs", query });
+    void router.replace({ name: isRecords ? "records" : "logs", query });
   }
 
   function reloadForFilters({ updateRoute = true } = {}) {
@@ -325,9 +285,7 @@ export function useRuntimeLogsState({ embeddedRef, route, router }) {
     const resolved = resolveSortQuery(payload, RUNTIME_LOGS_SORT_KEYS);
     const nextSort = resolved.sort || "";
     const nextOrder = nextSort ? resolved.order : "";
-    if (nextSort === sortBy.value && nextOrder === sortOrder.value && currentPage.value === 1) {
-      return;
-    }
+    if (nextSort === sortBy.value && nextOrder === sortOrder.value && currentPage.value === 1) return;
     sortBy.value = nextSort;
     sortOrder.value = nextOrder;
     currentPage.value = 1;
@@ -340,9 +298,7 @@ export function useRuntimeLogsState({ embeddedRef, route, router }) {
     if (pageSize.value === ALL_PAGE_SIZE) return;
     const nextPage = Math.max(1, Number(page) || 1);
     if (nextPage === currentPage.value) return;
-    if (nextPage > 1 && autoRefreshEnabled.value) {
-      autoRefreshEnabled.value = false;
-    }
+    if (nextPage > 1 && autoRefreshEnabled.value) autoRefreshEnabled.value = false;
     currentPage.value = nextPage;
     logs.value = [];
     total.value = 0;
@@ -389,26 +345,16 @@ export function useRuntimeLogsState({ embeddedRef, route, router }) {
     const flowKey = logFlowKey(log);
     if (!flowKey || !detailVisible.value) return;
 
-    detailFlowAbortController?.abort();
-    detailFlowAbortController = new AbortController();
+    const ctrl = detailFlowAbort.next();
     const ticket = detailRequestGate.begin(flowKey);
     detailFlowLoading.value = true;
     detailFlowError.value = null;
 
     try {
       const nextLogs = autoCreateRunId
-        ? await getAutoCreateLogRun(autoCreateRunId, {
-            accountId: log.accountId,
-            signal: detailFlowAbortController.signal,
-          })
-        : await getRuntimeLogRun(syncRunId, {
-            accountId: log.accountId,
-            signal: detailFlowAbortController.signal,
-          });
-      if (
-        detailRequestGate.isCurrent(ticket, logFlowKey(selectedLog.value)) &&
-        detailVisible.value
-      ) {
+        ? await getAutoCreateLogRun(autoCreateRunId, { accountId: log.accountId, signal: ctrl.signal })
+        : await getRuntimeLogRun(syncRunId, { accountId: log.accountId, signal: ctrl.signal });
+      if (detailRequestGate.isCurrent(ticket, logFlowKey(selectedLog.value)) && detailVisible.value) {
         detailFlowLogs.value = nextLogs;
       }
     } catch (error) {
@@ -423,11 +369,12 @@ export function useRuntimeLogsState({ embeddedRef, route, router }) {
       if (detailRequestGate.isCurrent(ticket, logFlowKey(selectedLog.value))) {
         detailFlowLoading.value = false;
       }
+      detailFlowAbort.release(ctrl);
     }
   }
 
   function openLogDetail(log) {
-    detailFlowAbortController?.abort();
+    detailFlowAbort.abort();
     detailRequestGate.invalidate();
     selectedLog.value = log;
     detailFlowLogs.value = [];
@@ -437,34 +384,33 @@ export function useRuntimeLogsState({ embeddedRef, route, router }) {
     if (logFlowKey(log)) void loadSelectedLogFlow();
   }
 
-  const liveRefresh = createLiveRefresh(() => loadLatestLogs({ silent: true }), { intervalMs: 5_000 });
-
   watch(autoRefreshEnabled, (enabled) => {
-    if (enabled && !suspended) {
+    if (enabled && !polling.isSuspended()) {
       logRequestGate.invalidate();
       void loadLatestLogs({ force: true });
-      void liveRefresh.start({ immediate: false });
+      void polling.start({ immediate: false });
     } else {
-      liveRefresh.stop();
+      polling.stop();
     }
   });
 
   watch(detailVisible, (visible) => {
     if (visible) return;
-    detailFlowAbortController?.abort();
-    detailFlowAbortController = null;
+    detailFlowAbort.abort();
     detailRequestGate.invalidate();
     detailFlowLoading.value = false;
   });
 
   function syncRouteFilters() {
-    if (suspended || (embeddedRef.value && route.name !== "records")) return;
+    if (polling.isSuspended() || (embeddedRef.value && route.name !== "records")) return;
     const next = routeFilterState();
     if (
       next.level === filters.level &&
       next.accountId === filters.accountId &&
       next.query === appliedKeyword.value
-    ) return;
+    ) {
+      return;
+    }
     filters.level = next.level;
     filters.accountId = next.accountId;
     keywordDraft.value = next.query;
@@ -477,42 +423,18 @@ export function useRuntimeLogsState({ embeddedRef, route, router }) {
     syncRouteFilters,
   );
 
-  onDeactivated(() => {
-    suspended = true;
-    liveRefresh.stop();
-    logRequestGate.invalidate();
-    listAbortController?.abort();
-    latestRequest = null;
-  });
-
   function resumeLogs() {
-    if (!suspended) return;
-    suspended = false;
+    if (!polling.isSuspended()) return;
+    polling.setSuspended(false);
     syncRouteFilters();
     if (!latestRequest) void loadLatestLogs({ silent: true });
-    if (autoRefreshEnabled.value) void liveRefresh.start({ immediate: false });
+    if (autoRefreshEnabled.value) void polling.start({ immediate: false });
   }
 
   onMounted(() => {
     void loadAccounts();
     void loadLatestLogs({ force: true });
-    if (autoRefreshEnabled.value) {
-      void liveRefresh.start({ immediate: false });
-    }
-  });
-
-  onBeforeUnmount(() => {
-    viewActive = false;
-    if (accountSearchTimer !== null) {
-      clearTimeout(accountSearchTimer);
-      accountSearchTimer = null;
-    }
-    logRequestGate.deactivate();
-    listAbortController?.abort();
-    accountLoadGate.deactivate();
-    detailFlowAbortController?.abort();
-    detailRequestGate.deactivate();
-    liveRefresh.stop();
+    if (autoRefreshEnabled.value) void polling.start({ immediate: false });
   });
 
   return {

@@ -347,7 +347,7 @@ copy_sidecar_source_allowlist() {
         done < <(git -C "$sidecar_src_dir" ls-files -z -- .)
     else
         # Fallback allowlist when building from a non-git source archive.
-        for rel in bridge.py worker_provision.py worker_adi.py store_http.py store_sap.py server.py fence.c requirements.txt .dockerignore THIRD_PARTY_NOTICES.md; do
+        for rel in common_proc.py bridge.py worker_provision.py worker_adi.py store_http.py store_sap.py server.py fence.c requirements.txt .dockerignore THIRD_PARTY_NOTICES.md; do
             src="$sidecar_src_dir/$rel"
             if [[ -f "$src" && ! -L "$src" ]]; then
                 cp -p "$src" "$context_dir/$rel"
@@ -453,7 +453,7 @@ for item in "${staged_checks[@]}"; do
     }
 done
 
-for src_py in bridge.py worker_provision.py worker_adi.py store_http.py store_sap.py server.py fence.c sap-helper/main.go sap-helper/go.mod sap-helper/cmd/nac-signer/main.go; do
+for src_py in common_proc.py bridge.py worker_provision.py worker_adi.py store_http.py store_sap.py server.py fence.c sap-helper/main.go sap-helper/go.mod sap-helper/cmd/nac-signer/main.go; do
     [[ -f "$context_dir/$src_py" ]] || {
         printf 'Staged source missing: %s\n' "$src_py" >&2
         exit 1
@@ -526,7 +526,7 @@ if [[ -n "$base_image_override" ]]; then
         printf 'WORKDIR /app\n'
         printf 'COPY --chmod=0755 sap-signer /app/sap-signer\n'
         printf 'COPY --chmod=0755 nac-signer /app/nac-signer\n'
-        printf 'COPY --chown=sidecar:sidecar --chmod=0644 bridge.py worker_provision.py worker_adi.py store_http.py store_sap.py server.py /app/\n'
+        printf 'COPY --chown=sidecar:sidecar --chmod=0644 common_proc.py bridge.py worker_provision.py worker_adi.py store_http.py store_sap.py server.py /app/\n'
         printf 'COPY --chmod=0755 librust_lib_bluebubbles.so /app/librust_lib_bluebubbles.so\n'
         printf 'RUN rm -rf /app/sap-cache && mkdir -p /app/sap-cache\n'
         printf 'COPY --chown=sidecar:sidecar sap-cache/ /app/sap-cache/\n'

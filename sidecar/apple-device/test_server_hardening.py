@@ -2769,5 +2769,364 @@ class Wave1PackageFHardeningTest(unittest.TestCase):
             self.assertEqual([p.name for p in pathlib.Path(tmp).iterdir()], ["state.plist"])
 
 
+class Wave1Package5SidecarPolishTest(unittest.TestCase):
+    def test_sap_pool_concurrent_direct_and_proxy_cold_start_no_mode_busy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_fence = pathlib.Path(tmp) / "libfence.so"
+            fake_fence.write_bytes(b"fence")
+            fake_bin = pathlib.Path(tmp) / "fake_sap_cold.py"
+            fake_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                + textwrap.dedent(
+                    """
+                    import base64, json, os, sys, time
+                    time.sleep(0.08)
+                    sys.stdout.write(json.dumps({"ready": True}) + "\\n")
+                    sys.stdout.flush()
+                    mode = os.environ.get("SIDECAR_FENCE_BLOCK_NON_LOOPBACK", "0")
+                    for line in sys.stdin:
+                        req = json.loads(line)
+                        if req.get("op") == "shutdown":
+                            sys.stdout.write(json.dumps({"id": req["id"], "ok": True}) + "\\n")
+                            sys.stdout.flush()
+                            break
+                        time.sleep(0.05)
+                        tag = f"mode={mode}|pid={os.getpid()}|pk={req.get('proxy_cache_key', '')}".encode("utf-8")
+                        sys.stdout.write(json.dumps({
+                            "id": req["id"],
+                            "ok": True,
+                            "signature_b64": base64.b64encode(tag).decode("ascii"),
+                        }) + "\\n")
+                        sys.stdout.flush()
+                    """
+                ),
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+
+            class FakeBridgePool:
+                def acquire(self, proxy_url, upstream_proxy_url=None, *, allow_5223=False, force_bridge=False):
+                    return store_http.SocksBridgeLease(
+                        None,
+                        "fake-sap-key",
+                        "http://127.0.0.1:41999",
+                        bridged=True,
+                    )
+
+            def fake_popen(cmd, **kwargs):
+                env = dict(kwargs.get("env") or {})
+                # Strip synthetic LD_PRELOAD so python3 can run in test sandbox, keeping mode env var intact.
+                env.pop("LD_PRELOAD", None)
+                kwargs["env"] = env
+                return subprocess.Popen(cmd, **kwargs)
+
+            with mock.patch.dict(os.environ, {"SIDECAR_FENCE_PATH": str(fake_fence)}):
+                pool = store_sap.SAPSignerPool(
+                    binary_path=str(fake_bin),
+                    max_workers=2,
+                    max_signers_per_worker=2,
+                    bridge_pool=FakeBridgePool(),
+                    popen_factory=fake_popen,
+                )
+            self.addCleanup(pool.close)
+
+            barrier = threading.Barrier(2)
+            results: dict[str, object] = {}
+
+            def run_sign(label: str, extra: dict):
+                try:
+                    barrier.wait(timeout=3.0)
+                    payload = {
+                        "hardware_hex": "AABBCCDDEEFF",
+                        "setup_url": "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/signSapSetup",
+                        "cert_url": "https://static.ips.apple.com/sap/cert.plist",
+                        "body_b64": base64.b64encode(label.encode("ascii")).decode("ascii"),
+                    }
+                    payload.update(extra)
+                    results[label] = pool.sign(payload)
+                except Exception as exc:
+                    results[label] = exc
+
+            t_direct = threading.Thread(target=run_sign, args=("direct", {"direct_egress": True}))
+            t_proxy = threading.Thread(
+                target=run_sign,
+                args=("proxy", {"proxy_url": "http://10.0.0.9:8080", "require_proxy": True}),
+            )
+            t_direct.start()
+            t_proxy.start()
+            t_direct.join(timeout=10.0)
+            t_proxy.join(timeout=10.0)
+
+            self.assertIsInstance(results.get("direct"), dict, msg=f"direct failed: {results.get('direct')!r}")
+            self.assertIsInstance(results.get("proxy"), dict, msg=f"proxy failed: {results.get('proxy')!r}")
+            direct_tag = base64.b64decode(results["direct"]["signature_b64"]).decode("utf-8")
+            proxy_tag = base64.b64decode(results["proxy"]["signature_b64"]).decode("utf-8")
+            self.assertIn("mode=0|", direct_tag)
+            self.assertIn("mode=1|", proxy_tag)
+            self.assertIn("pk=|http://10.0.0.9:8080", proxy_tag)
+            direct_pid = direct_tag.split("|")[1]
+            proxy_pid = proxy_tag.split("|")[1]
+            self.assertNotEqual(direct_pid, proxy_pid)
+            for slot in pool._slots:
+                self.assertEqual(slot.busy, 0)
+                self.assertIsNone(slot.reserved_mode)
+
+    def test_store_http_tls_context_singleton_reuse(self):
+        with mock.patch.object(store_http, "_DEFAULT_TLS_CTX", None), \
+            mock.patch.object(store_http, "_DEFAULT_PROXY_TLS_CTX", None), \
+            mock.patch.object(store_http.ssl, "create_default_context", wraps=store_http.ssl.create_default_context) as spy_ctx:
+            barrier = threading.Barrier(4)
+            got_default: list[object] = []
+            got_proxy: list[object] = []
+
+            def worker(idx: int):
+                barrier.wait(timeout=3.0)
+                if idx % 2 == 0:
+                    got_default.append(store_http._default_tls_context())
+                else:
+                    got_proxy.append(store_http._default_proxy_tls_context())
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+
+            self.assertEqual(len(got_default), 2)
+            self.assertEqual(len(got_proxy), 2)
+            self.assertIs(got_default[0], got_default[1])
+            self.assertIs(got_proxy[0], got_proxy[1])
+            self.assertIsNot(got_default[0], got_proxy[0])
+            self.assertIs(store_http._default_tls_context(), got_default[0])
+            self.assertIs(store_http._default_proxy_tls_context(), got_proxy[0])
+            self.assertEqual(spy_ctx.call_count, 2)
+
+    def test_nac_worker_pool_signing_mode_isolation_and_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_fence = pathlib.Path(tmp) / "libfence.so"
+            fake_fence.write_bytes(b"fence")
+            fake_nac = pathlib.Path(tmp) / "fake_nac_worker.py"
+            fake_nac.write_text(
+                "#!/usr/bin/env python3\n"
+                + textwrap.dedent(
+                    """
+                    import base64, json, os, sys, time
+                    if len(sys.argv) < 2 or sys.argv[1] != "--worker":
+                        sys.stderr.write("nac_helper_failed\\n")
+                        sys.exit(2)
+                    time.sleep(0.05)
+                    sys.stdout.write(json.dumps({"ready": True}) + "\\n")
+                    sys.stdout.flush()
+                    fenced = os.environ.get("SIDECAR_FENCE_BLOCK_NON_LOOPBACK", "0")
+                    seq = 0
+                    for line in sys.stdin:
+                        req = json.loads(line)
+                        if req.get("op") == "shutdown":
+                            sys.stdout.write(json.dumps({"id": req["id"], "ok": True}) + "\\n")
+                            sys.stdout.flush()
+                            break
+                        if req.get("account_key") == "acct-crash":
+                            sys.exit(1)
+                        seq += 1
+                        time.sleep(0.04)
+                        meta = {
+                            "pid": os.getpid(),
+                            "seq": seq,
+                            "fenced": fenced,
+                            "proxy_url": req.get("proxy_url", ""),
+                            "proxy_cache_key": req.get("proxy_cache_key", ""),
+                            "account_key": req.get("account_key", ""),
+                        }
+                        sys.stdout.write(json.dumps({
+                            "id": req["id"],
+                            "ok": True,
+                            "available": True,
+                            "engine": req.get("nac_mode", "pure"),
+                            "hardware_source": "account_xnu",
+                            "validation_b64": base64.b64encode(json.dumps(meta).encode("utf-8")).decode("ascii"),
+                        }) + "\\n")
+                        sys.stdout.flush()
+                    """
+                ),
+                encoding="utf-8",
+            )
+            fake_nac.chmod(0o755)
+
+            bridge_calls: list[bool] = []
+
+            class FakeBridgePool:
+                def acquire(self, proxy_url, upstream_proxy_url=None, *, allow_5223=False, force_bridge=False):
+                    bridge_calls.append(bool(force_bridge))
+                    return store_http.SocksBridgeLease(
+                        None,
+                        "fake-nac-key",
+                        "http://127.0.0.1:42111",
+                        bridged=True,
+                    )
+
+            def fake_popen(cmd, **kwargs):
+                env = dict(kwargs.get("env") or {})
+                env.pop("LD_PRELOAD", None)
+                kwargs["env"] = env
+                return subprocess.Popen(cmd, **kwargs)
+
+            pool = server.NACSignerPool(
+                max_workers=2,
+                max_concurrent_per_worker=2,
+                popen_factory=fake_popen,
+                fence_path=str(fake_fence),
+            )
+            self.addCleanup(pool.close)
+
+            clean_env = {
+                "SIDECAR_NAC_MODE": "pure",
+                "SIDECAR_NAC_HELPER_BIN": str(fake_nac),
+                "SIDECAR_NAC_BINARY_PATH": "",
+                "SIDECAR_NAC_OABS_EXPORT": "",
+                "SIDECAR_NAC_OABS_FILE": "",
+                "SIDECAR_NAC_OABS_CODE": "",
+                "SIDECAR_NAC_OABS_CODE_FILE": "",
+                "SIDECAR_NAC_HARDWARE_JSON": "",
+                "SIDECAR_NAC_HARDWARE_FILE": "",
+                "SIDECAR_NAC_WORKER_POOL": "1",
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=False), \
+                mock.patch.object(server, "FENCE_PATH", str(fake_fence)), \
+                mock.patch.object(server, "EGRESS_PROXY", ""), \
+                mock.patch.object(server, "UPSTREAM_PROXY", ""):
+                # 1. Concurrent direct + proxy cold start: isolated workers, no mode_busy, force_bridge=True.
+                barrier = threading.Barrier(2)
+                out: dict[str, object] = {}
+
+                def run_nac(name: str, acct: str, body: dict):
+                    try:
+                        barrier.wait(timeout=3.0)
+                        out[name] = server.generate_account_nac(
+                            acct,
+                            body,
+                            bridge_pool=FakeBridgePool(),
+                            nac_pool=pool,
+                        )
+                    except Exception as exc:
+                        out[name] = exc
+
+                t1 = threading.Thread(target=run_nac, args=("direct", "acct-d1", {"direct_egress": True}))
+                t2 = threading.Thread(
+                    target=run_nac,
+                    args=("proxy", "acct-p1", {"proxy_url": "http://10.1.2.3:8080", "require_proxy": True}),
+                )
+                t1.start()
+                t2.start()
+                t1.join(timeout=10.0)
+                t2.join(timeout=10.0)
+
+                self.assertIsInstance(out.get("direct"), dict, msg=f"direct failed: {out.get('direct')!r}")
+                self.assertIsInstance(out.get("proxy"), dict, msg=f"proxy failed: {out.get('proxy')!r}")
+                d_meta = json.loads(base64.b64decode(out["direct"]["validation_b64"]).decode("utf-8"))
+                p_meta = json.loads(base64.b64decode(out["proxy"]["validation_b64"]).decode("utf-8"))
+                self.assertEqual(d_meta["fenced"], "0")
+                self.assertEqual(d_meta["proxy_url"], "")
+                self.assertEqual(p_meta["fenced"], "1")
+                self.assertEqual(p_meta["proxy_url"], "http://127.0.0.1:42111")
+                self.assertTrue(len(p_meta["proxy_cache_key"]) == 32)
+                self.assertNotEqual(d_meta["pid"], p_meta["pid"])
+                self.assertEqual(bridge_calls, [True])
+
+                # 2. Second direct call reuses exact same persistent worker PID (seq increments to 2).
+                r_reuse = server.generate_account_nac("acct-d2", {"direct_egress": True}, nac_pool=pool)
+                d_meta2 = json.loads(base64.b64decode(r_reuse["validation_b64"]).decode("utf-8"))
+                self.assertEqual(d_meta2["pid"], d_meta["pid"])
+                self.assertEqual(d_meta2["seq"], 2)
+
+                # 3. Worker crash fails cleanly and subsequent call transparently respawns a healthy PID.
+                with self.assertRaises(RuntimeError):
+                    server.generate_account_nac("acct-crash", {"direct_egress": True}, nac_pool=pool)
+                r_recovered = server.generate_account_nac("acct-d3", {"direct_egress": True}, nac_pool=pool)
+                d_meta3 = json.loads(base64.b64decode(r_recovered["validation_b64"]).decode("utf-8"))
+                self.assertNotEqual(d_meta3["pid"], d_meta["pid"])
+                self.assertEqual(d_meta3["seq"], 1)
+
+                # 4. require_proxy=True with missing libfence.so fails closed.
+                pool_no_fence = server.NACSignerPool(
+                    max_workers=1,
+                    max_concurrent_per_worker=1,
+                    popen_factory=fake_popen,
+                    fence_path=str(pathlib.Path(tmp) / "missing_fence.so"),
+                )
+                self.addCleanup(pool_no_fence.close)
+                with self.assertRaisesRegex(RuntimeError, "nac_fence_missing"):
+                    server.generate_account_nac(
+                        "acct-nofence",
+                        {"proxy_url": "http://10.1.2.3:8080", "require_proxy": True},
+                        bridge_pool=FakeBridgePool(),
+                        nac_pool=pool_no_fence,
+                    )
+
+    def test_shared_library_sha256_metadata_cache_and_legacy_profile_consistency(self):
+        import hashlib
+
+        # 1. Verify LEGACY_HARDWARE_PROFILE is self-consistent (macOS 14.6.1 / 23G93 / 2000 / Darwin 23.6.0).
+        self.assertEqual(bridge.LEGACY_HARDWARE_PROFILE["os_version"], "14.6.1")
+        self.assertEqual(bridge.LEGACY_HARDWARE_PROFILE["os_build"], "23G93")
+        self.assertEqual(bridge.LEGACY_HARDWARE_PROFILE["os_build_num"], 2000)
+        self.assertIn("Darwin/23.6.0", bridge.LEGACY_HARDWARE_PROFILE["helper_user_agent"])
+
+        # 2. Verify .so SHA-256 metadata cache avoids re-hashing unchanged file and invalidates immediately on change.
+        with tempfile.TemporaryDirectory() as tmp:
+            so_path = pathlib.Path(tmp) / "libbluebubbles.so"
+            payload_v1 = b"ELF_V1_" + b"A" * 4096
+            so_path.write_bytes(payload_v1)
+            so_path.chmod(0o600)
+            sha_v1 = hashlib.sha256(payload_v1).hexdigest()
+
+            with bridge._VERIFIED_SO_CACHE_LOCK:
+                bridge._VERIFIED_SO_CACHE.clear()
+            with server._VERIFIED_LIBRARY_META_LOCK:
+                server._VERIFIED_LIBRARY_META.clear()
+
+            with mock.patch.object(bridge, "_file_sha256_chunked", wraps=bridge._file_sha256_chunked) as spy_hash:
+                fp1 = server.verify_and_record_library(str(so_path), expected_sha256=sha_v1)
+                self.assertEqual(spy_hash.call_count, 1)
+                self.assertEqual(server._VERIFIED_LIBRARY_META[fp1[0]], fp1)
+
+                # Repeated checks hit cache without re-reading the file.
+                self.assertEqual(bridge.validate_shared_library_file(str(so_path), expected_sha256=sha_v1), so_path.resolve())
+                fp2 = server.verify_and_record_library(str(so_path), expected_sha256=sha_v1)
+                self.assertEqual(fp2, fp1)
+                self.assertEqual(spy_hash.call_count, 1)
+
+                # Mutate file content & mtime -> cache MUST miss and immediately detect mismatch.
+                payload_v2 = b"ELF_V2_" + b"B" * 4096
+                so_path.write_bytes(payload_v2)
+                st = so_path.stat()
+                os.utime(so_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+                with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+                    server.verify_and_record_library(str(so_path), expected_sha256=sha_v1)
+                self.assertEqual(spy_hash.call_count, 2)
+
+                # Validating against new hash recomputes once and caches new fingerprint.
+                sha_v2 = hashlib.sha256(payload_v2).hexdigest()
+                fp3 = server.verify_and_record_library(str(so_path), expected_sha256=sha_v2)
+                self.assertNotEqual(fp3, fp1)
+                self.assertEqual(spy_hash.call_count, 3)
+                bridge.validate_shared_library_file(str(so_path), expected_sha256=sha_v2)
+                self.assertEqual(spy_hash.call_count, 3)
+
+                # Default (expected_sha256=None) startup call MUST enforce expected_linux_sha256() and reject tampering.
+                with mock.patch.object(bridge, "expected_linux_sha256", return_value=sha_v2), \
+                     mock.patch.object(server, "expected_linux_sha256", return_value=sha_v2):
+                    fp_default = server.verify_and_record_library(str(so_path))
+                    self.assertEqual(fp_default, fp3)
+                    self.assertEqual(fp_default[5], sha_v2)
+                    self.assertEqual(spy_hash.call_count, 3)
+                with mock.patch.object(bridge, "expected_linux_sha256", return_value=sha_v1), \
+                     mock.patch.object(server, "expected_linux_sha256", return_value=sha_v1):
+                    with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+                        server.verify_and_record_library(str(so_path))
+                    self.assertEqual(spy_hash.call_count, 4)
+                with self.assertRaisesRegex(RuntimeError, "expected SHA-256 digest is required"):
+                    server.verify_and_record_library(str(so_path), expected_sha256="")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -948,7 +948,8 @@ func TestGetICloudMailSetupUnactivatedGuardAndStateRecovery(t *testing.T) {
 			applenative.TokenFamily: "family-tok",
 		},
 		ServiceDataURLs: map[string]string{
-			"mailAvailable": "false",
+			"mailAvailable":       "false",
+			"nativeMCCGatewayURL": "https://p52-mccgateway.icloud.com",
 		},
 	}
 	sessBox, err := cipher.EncryptNativeSession(52, sessionSecrets, account.AppleLoginID)
@@ -966,9 +967,11 @@ func TestGetICloudMailSetupUnactivatedGuardAndStateRecovery(t *testing.T) {
 	var suggestionsCalls atomic.Int32
 	inspectPayload := `{"appleAccountInfo":{"statusCode":4,"primaryEmail":"unactivated@example.com"}}`
 	mockRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/setup/web/activate_email/_") {
+			t.Fatalf("must not probe deprecated /setup/web/activate_email/_ endpoint")
+		}
 		if strings.Contains(r.URL.Path, "emailSuggestions") ||
-			strings.Contains(r.URL.Path, "suggestions") ||
-			strings.Contains(r.URL.Path, "/setup/web/activate_email/_") {
+			strings.Contains(r.URL.Path, "suggestions") {
 			suggestionsCalls.Add(1)
 			return &http.Response{
 				StatusCode: http.StatusOK,
@@ -1027,7 +1030,7 @@ func TestGetICloudMailSetupUnactivatedGuardAndStateRecovery(t *testing.T) {
 	}
 
 	// 1c. Positive control: status=0, termsUpdateNeeded=false, statusCode=2 (activated, no mailbox)
-	// MUST trigger EmailSuggestions via /setup/web/activate_email/_ to prove the counter covers the real path.
+	// MUST trigger EmailSuggestions via MCCGateway to prove the counter covers the real path.
 	inspectPayload = `{"status":0,"termsUpdateNeeded":false,"appleAccountInfo":{"statusCode":2,"primaryEmail":"unactivated@example.com"}}`
 	activatedNoMail, err := svc.GetICloudMailSetup(context.Background(), 52, true)
 	if err != nil {

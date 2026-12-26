@@ -126,7 +126,7 @@ func TestUpsertAccountRiskStateAllowsLongerFreeze(t *testing.T) {
 	s := newStubStore(&stubConn{execFn: func(q string, args []driver.NamedValue) (driver.Result, error) {
 		saved = true
 		sql := strings.Join(strings.Fields(q), " ")
-		if !strings.Contains(sql, "account_risk_states.frozen_until > excluded.frozen_until THEN account_risk_states.frozen_until ELSE excluded.frozen_until END ELSE account_risk_states.frozen_until END") ||
+		if !strings.Contains(sql, "account_risk_states.frozen_until > excluded.frozen_until THEN account_risk_states.frozen_until ELSE excluded.frozen_until END") || strings.Contains(sql, "OR excluded.frozen_until IS NULL") ||
 			!strings.Contains(sql, "excluded.risk_score >= account_risk_states.risk_score") || args[7].Value != until {
 			t.Errorf("freeze escalation: %s, %v", sql, args)
 		}
@@ -137,6 +137,23 @@ func TestUpsertAccountRiskStateAllowsLongerFreeze(t *testing.T) {
 		AccountID: 1, State: domain.RiskStateFrozenRestricted, FrozenUntil: &until, RiskScore: 90,
 	})
 	if err != nil || !saved {
+		t.Fatalf("saved=%v err=%v", saved, err)
+	}
+}
+
+func TestUpsertAccountRiskStateClearsPermanentFreeze(t *testing.T) {
+	now := time.Now().UTC()
+	var saved bool
+	s := newStubStore(&stubConn{execFn: func(q string, _ []driver.NamedValue) (driver.Result, error) {
+		saved = true
+		sql := strings.Join(strings.Fields(q), " ")
+		if !strings.Contains(sql, "frozen_until = CASE WHEN excluded.frozen_until IS NULL THEN NULL") || strings.Contains(sql, "OR excluded.frozen_until IS NULL") {
+			t.Errorf("permanent freeze clear SQL: %s", sql)
+		}
+		return driver.RowsAffected(1), nil
+	}}, now)
+	defer s.db.Close()
+	if err := s.UpsertAccountRiskState(context.Background(), domain.AccountRiskState{AccountID: 1, State: domain.RiskStateHealthy}); err != nil || !saved {
 		t.Fatalf("saved=%v err=%v", saved, err)
 	}
 }

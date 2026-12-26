@@ -91,6 +91,9 @@ type Store struct {
 	archiveMaintenanceGate   chan struct{}
 	archiveMaintenanceInit   sync.Once
 	archiveMaintenanceRounds atomic.Int64
+	archiveHashMu            sync.Mutex
+	archiveHashCache         map[string]archiveHashCacheEntry
+	archiveHashOrder         []string
 	archiveDirSync           sync.Map
 	webhookActivity          atomic.Pointer[webhookActivity]
 	mailboxCache             mailboxHotCache
@@ -173,7 +176,7 @@ func openPostgres(ctx context.Context, dataSource string, maxOpenConns int) (*St
 	}{normHost, pgxCfg.Database, schemaKey, pgxCfg.Port}
 	value, _ := sharedMailboxEpochs.LoadOrStore(key, &sharedMailboxEpoch{})
 	shared := value.(*sharedMailboxEpoch)
-	pgxCfg.Tracer = mailboxWriteTracer{shared}
+	pgxCfg.Tracer = newMailboxWriteTracer(shared)
 	db := stdlib.OpenDB(*pgxCfg)
 	maxOpen := resolveDBMaxOpenConns(maxOpenConns)
 	db.SetMaxOpenConns(maxOpen)
@@ -380,17 +383,151 @@ func (s *Store) PingContext(ctx context.Context) error {
 
 // Observe the driver's commit result, including transactions using raw sql.Tx
 // helpers and autocommit writes with RETURNING. Rollbacks do not publish data.
-type mailboxWriteTracer struct{ shared *sharedMailboxEpoch }
-
-func (mailboxWriteTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
-	return ctx
+type mailboxWriteTraceState struct {
+	mu      sync.Mutex
+	pending map[*pgx.Conn]bool
 }
 
-func (t mailboxWriteTracer) TraceQueryEnd(_ context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
+type mailboxWriteTracer struct {
+	shared *sharedMailboxEpoch
+	state  *mailboxWriteTraceState
+}
+
+type mailboxWriteRelevantKey struct{}
+
+func newMailboxWriteTracer(shared *sharedMailboxEpoch) *mailboxWriteTracer {
+	return &mailboxWriteTracer{shared: shared, state: &mailboxWriteTraceState{pending: make(map[*pgx.Conn]bool)}}
+}
+
+var mailboxCoreWriteTableSet = map[string]struct{}{
+	"accounts":                 {},
+	"aliases":                  {},
+	"account_mailbox_settings": {},
+	"account_mail_transports":  {},
+	"account_proxy_configs":    {},
+	"hme_forwarding_snapshots": {},
+	"mail_groups":              {},
+	"latest_messages":          {},
+	"alias_messages":           {},
+	"archived_messages":        {},
+	"alias_receive_revisions":  {},
+	"pool_accounts":            {},
+	"pool_clients":             {},
+	"pool_project_aliases":     {},
+	"pool_leases":              {},
+}
+
+func isSQLIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func mailboxCoreWriteSQL(query string) bool {
+	var firstToken string
+	hasWriteVerb := false
+	hasCoreTable := false
+	for i := 0; i < len(query); {
+		for i < len(query) && !isSQLIdentByte(query[i]) {
+			i++
+		}
+		if i >= len(query) {
+			break
+		}
+		start := i
+		for i < len(query) && isSQLIdentByte(query[i]) {
+			i++
+		}
+		tok := strings.ToLower(query[start:i])
+		if firstToken == "" {
+			firstToken = tok
+			if firstToken == "select" || firstToken == "show" {
+				return false
+			}
+			if firstToken == "insert" || firstToken == "update" || firstToken == "delete" {
+				hasWriteVerb = true
+			}
+			continue
+		}
+		if !hasWriteVerb && (tok == "insert" || tok == "update" || tok == "delete") {
+			hasWriteVerb = true
+		}
+		if _, ok := mailboxCoreWriteTableSet[tok]; ok {
+			hasCoreTable = true
+		}
+		if hasWriteVerb && hasCoreTable {
+			return true
+		}
+	}
+	return hasWriteVerb && hasCoreTable
+}
+
+type mailboxWriteTraceMeta struct {
+	relevant bool
+	txEnd    bool
+}
+
+func isMailboxTxEndSQL(query string) bool {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return false
+	}
+	first := trimmed
+	if idx := strings.IndexAny(trimmed, " \t\r\n;"); idx >= 0 {
+		first = trimmed[:idx]
+	}
+	return strings.EqualFold(first, "commit") || strings.EqualFold(first, "rollback")
+}
+
+func (mailboxWriteTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	return context.WithValue(ctx, mailboxWriteRelevantKey{}, mailboxWriteTraceMeta{
+		relevant: mailboxCoreWriteSQL(data.SQL),
+		txEnd:    isMailboxTxEndSQL(data.SQL),
+	})
+}
+
+func (t mailboxWriteTracer) pruneClosedPendingLocked() {
+	if len(t.state.pending) <= 64 {
+		return
+	}
+	for c := range t.state.pending {
+		if c == nil || c.IsClosed() {
+			delete(t.state.pending, c)
+		}
+	}
+}
+
+func (t mailboxWriteTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
+	meta, _ := ctx.Value(mailboxWriteRelevantKey{}).(mailboxWriteTraceMeta)
+	if data.Err != nil {
+		if meta.txEnd || conn == nil || conn.IsClosed() {
+			t.state.mu.Lock()
+			delete(t.state.pending, conn)
+			t.pruneClosedPendingLocked()
+			t.state.mu.Unlock()
+		}
+		return
+	}
 	tag := data.CommandTag
-	if data.Err == nil && (tag.String() == "COMMIT" ||
-		(conn.PgConn().TxStatus() == 'I' && (tag.Insert() || tag.Update() || tag.Delete()))) {
+	t.state.mu.Lock()
+	defer t.state.mu.Unlock()
+	if tag.String() == "COMMIT" {
+		if t.state.pending[conn] {
+			t.shared.epoch.Add(1)
+		}
+		delete(t.state.pending, conn)
+		return
+	}
+	if tag.String() == "ROLLBACK" {
+		delete(t.state.pending, conn)
+		return
+	}
+	if !meta.relevant || !(tag.Insert() || tag.Update() || tag.Delete()) {
+		return
+	}
+	if conn != nil && conn.PgConn() != nil && conn.PgConn().TxStatus() == 'I' {
 		t.shared.epoch.Add(1)
+	} else if conn != nil {
+		t.state.pending[conn] = true
+		t.pruneClosedPendingLocked()
 	}
 }
 
@@ -502,7 +639,7 @@ func (s *Store) execContext(ctx context.Context, query string, args ...any) (sql
 		defer s.recordSlowQuery(time.Now(), "exec")
 	}
 	result, err := s.db.ExecContext(ctx, s.rebind(query), args...)
-	if err == nil {
+	if err == nil && mailboxCoreWriteSQL(query) {
 		s.mailboxCache.bump()
 	}
 	return result, err

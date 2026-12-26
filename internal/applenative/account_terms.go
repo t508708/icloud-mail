@@ -26,7 +26,7 @@ import (
 const (
 	appleIDSettingsClientApp    = "<com.apple.AppleAccount/1.0 (com.apple.systempreferences.AppleIDSettings/1)>"
 	appleIDSettingsCurrentApp   = "com.apple.systempreferences.AppleIDSettings"
-	defaultMacClientInfoPrefix  = "<MacBookPro15,1> <Mac OS X;13.4.1;22F8>"
+	defaultMacClientInfoPrefix  = "<MacBookAir9,1> <Mac OS X;15.1.1;24B91>"
 	nativeUpdateAccountUIPath   = "/setup/update_account_ui"
 	nativeBasicAuthUpdatePrefix = "/setup/web/basic_auth_update_account/"
 	emptyDictXMLPlist           = `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict/></plist>`
@@ -126,11 +126,18 @@ func applyNACPersonaHeaders(req *http.Request, productName, osBuild, serialNumbe
 	if model == "" {
 		return
 	}
-	osVer := "13.4.1"
+	osVer := "15.1.1"
 	if build == "" {
-		build = "22F8"
+		build = "24B91"
 	} else if strings.EqualFold(build, "22C65") {
 		osVer = "13.1"
+	} else {
+		for _, preset := range devicePresets {
+			if preset.Platform == "macos" && strings.EqualFold(preset.HardwareProfile.OSBuild, build) && preset.HardwareProfile.OSVersion != "" {
+				osVer = preset.HardwareProfile.OSVersion
+				break
+			}
+		}
 	}
 	current := strings.TrimSpace(req.Header.Get("X-MMe-Client-Info"))
 	if parts := providerHardwareInfo.FindStringSubmatch(current); len(parts) == 4 && strings.EqualFold(parts[1], model) {
@@ -397,7 +404,7 @@ func PrepareNativeAccountTerms(ctx context.Context, input NativeAccountTermsInpu
 	}
 	client := nativeHTTPClient(ForceHTTP1Transport(input.Transport, false), input.Timeout, false)
 	client.Jar = jar
-	defer client.CloseIdleConnections()
+	defer closeIdleIfUnpooled(client, input.Transport)
 
 	origins := nativeTermsOrigins(input.Region, input.Headers)
 	tried := make(map[string]bool, 4)
@@ -570,7 +577,7 @@ func AcceptNativeAccountTerms(ctx context.Context, plan *NativeAccountTermsPlan,
 	}
 	client := nativeHTTPClient(ForceHTTP1Transport(input.Transport, false), input.Timeout, false)
 	client.Jar = jar
-	defer client.CloseIdleConnections()
+	defer closeIdleIfUnpooled(client, input.Transport)
 
 	encodedForm := form.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(encodedForm))

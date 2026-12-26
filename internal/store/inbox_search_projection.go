@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -92,6 +93,7 @@ func inboxSearchBody(message domain.ArchivedMessage) (string, bool) {
 	}
 	parts = append(parts, strings.Join(strings.Fields(visible.String()), " "))
 	body := sanitizePostgresText(strings.ToLower(strings.Join(parts, "\n")))
+	bodyTruncated := len(body) > 16<<10
 	if len(body) > 16<<10 {
 		body = body[:16<<10]
 		for !utf8.ValidString(body) {
@@ -100,6 +102,9 @@ func inboxSearchBody(message domain.ArchivedMessage) (string, bool) {
 	}
 	// Keep codes and names even when the body consumes its complete budget.
 	parts = []string{body, message.OTP, mailutil.ExtractOTP(message.Subject, message.TextBody, message.HTMLBody)}
+	if bodyTruncated {
+		parts = append(parts, "[body truncated]")
+	}
 	for _, attachment := range message.Attachments {
 		name := strings.TrimSpace(attachment.Filename)
 		if name == "" {
@@ -155,8 +160,22 @@ func (s *Store) inboxSearchProjection(message domain.ArchivedMessage, contentPat
 	return metadata, body, attachments
 }
 
+type ioErrTrackingReader struct {
+	r   io.Reader
+	err error
+}
+
+func (t *ioErrTrackingReader) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && t.err == nil {
+		t.err = err
+	}
+	return n, err
+}
+
 func (s *Store) readInboxSearchProjection(message domain.ArchivedMessage, contentPath string) (string, string, bool, error) {
 	var reader io.Reader
+	var tracker *ioErrTrackingReader
 	var file *os.File
 	size := message.RawSize
 	if len(message.RawMIME) > 0 {
@@ -174,12 +193,19 @@ func (s *Store) readInboxSearchProjection(message domain.ArchivedMessage, conten
 				if err != nil {
 					return "", "", false, err
 				}
-				reader, size = file, info.Size()
+				if info.Mode().IsRegular() {
+					tracker = &ioErrTrackingReader{r: file}
+					reader, size = tracker, info.Size()
+				}
 			}
-		} else {
-			return "", "", false, fmt.Errorf("invalid inbox archive path")
 		}
+		// Invalid/unparseable archive paths fall through to metadata-only projection
+		// so a permanently malformed row cannot stall BackfillInboxSearch forever.
 	}
+	return projectInboxSearchFromReader(message, reader, size, tracker)
+}
+
+func projectInboxSearchFromReader(message domain.ArchivedMessage, reader io.Reader, size int64, tracker *ioErrTrackingReader) (string, string, bool, error) {
 	if reader != nil {
 		if parsed, err := mailutil.ParseMIMEPreview(reader, size, 512<<10); err == nil {
 			if parsed.Subject != "" {
@@ -198,9 +224,13 @@ func (s *Store) readInboxSearchProjection(message domain.ArchivedMessage, conten
 			if message.OTP == "" {
 				message.OTP = parsed.ExtractedOTP
 			}
-		} else {
-			return "", "", false, err
+		} else if tracker != nil && tracker.err != nil {
+			// Transient file I/O failure while reading the archive: propagate so
+			// BackfillInboxSearch pauses and retries without falsely marking missing.
+			return "", "", false, tracker.err
 		}
+		// Permanent MIME parse failure (corrupt headers, unknown charset, missing
+		// multipart boundary) degrades gracefully to metadata-only projection.
 	}
 	body, attachments := inboxSearchBody(message)
 	return inboxSearchMetadata(message), body, attachments, nil
@@ -259,17 +289,18 @@ func (s *Store) BackfillInboxSearch(ctx context.Context) error {
 			after = item.id
 			metadata, body, attachments, readErr := s.readInboxSearchProjection(item.message, item.path)
 			if readErr != nil {
-				// Isolate one unreadable archive row so it cannot hold the whole
-				// projection job hostage. Metadata remains searchable.
-				if _, markErr := s.execContext(ctx, `UPDATE archived_messages
-					SET search_text=?, search_body='', search_has_attachment=FALSE,
+				if errors.Is(readErr, os.ErrNotExist) {
+					if _, markErr := s.execContext(ctx, `UPDATE archived_messages
+						SET search_text=?, search_body='', search_has_attachment=FALSE,
 						search_version=1, content_path='', content_state='missing'
-					WHERE id=? AND (search_version=0 OR search_text='')
-					  AND content_version=? AND synced_at=? AND content_path=?`,
-					inboxSearchMetadata(item.message), item.id, item.version, item.synced, item.path); markErr != nil {
-					return markErr
+						WHERE id=? AND (search_version=0 OR search_text='')
+						  AND content_version=? AND synced_at=? AND content_path=?`,
+						inboxSearchMetadata(item.message), item.id, item.version, item.synced, item.path); markErr != nil {
+						return markErr
+					}
+					continue
 				}
-				continue
+				return fmt.Errorf("project archived message %d: %w", item.id, readErr)
 			}
 			result, err := s.execContext(ctx, `UPDATE archived_messages SET search_text=?, search_body=?, search_has_attachment=?, search_version=1 WHERE id=? AND (search_version=0 OR search_text='') AND content_version=? AND synced_at=? AND content_path=?`, metadata, body, attachments, item.id, item.version, item.synced, item.path)
 			if err != nil {

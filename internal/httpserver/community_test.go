@@ -57,7 +57,11 @@ func TestCommunityAdminSPATamperBlocked(t *testing.T) {
 		t.Fatalf("expected tampered SPA without community fingerprint to fail verification")
 	}
 
-	if err := verifyAssetContainsCommunity("fake.html", []byte("only qq 1105888476"), mustVerifiedCommunity()); err == nil {
+	info, err := loadVerifiedCommunity()
+	if err != nil {
+		t.Fatalf("loadVerifiedCommunity failed: %v", err)
+	}
+	if err := verifyAssetContainsCommunity("fake.html", []byte("only qq 1105888476"), info); err == nil {
 		t.Fatalf("expected asset missing TG/QQ links to fail verification")
 	}
 }

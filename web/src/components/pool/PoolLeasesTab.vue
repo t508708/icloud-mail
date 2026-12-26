@@ -328,6 +328,7 @@
 
 <script setup>
 import { computed, nextTick, watch } from "vue";
+import { toNonNegInt } from "../../utils/coerce.js";
 import * as i18nMod from "../../i18n/index.js";
 import * as fmtMod from "../../utils/format.js";
 import ListPagination from "../ListPagination.vue";
@@ -515,11 +516,6 @@ const isInitialLoading = computed(
     !props.loaded ||
     (props.loading && (props.leases?.total ?? 0) <= 0 && !(props.leases?.items?.length > 0)),
 );
-
-function toNonNegInt(value) {
-  const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0;
-}
 
 function formatCount(value) {
   const n = toNonNegInt(value);

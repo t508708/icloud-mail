@@ -20,11 +20,6 @@ const (
 	cnICloudIMAPHost     = "imap.mail.icloud.com.cn"
 )
 
-func isDefaultGlobalICloudIMAPHost(host string) bool {
-	normalized := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	return normalized == "imap.mail.me.com" || normalized == "imap.mail.icloud.com"
-}
-
 func nativeIMAPHostRegion(host string) string {
 	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	switch {

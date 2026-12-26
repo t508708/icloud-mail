@@ -272,6 +272,7 @@ import {
   resolveConsistentCockpitPosture,
   summarizeCapabilityMatrixHealth,
 } from "../utils/cockpitAlertSemantics.js";
+import { toNonNegInt } from "../utils/coerce.js";
 import { showRequestError, successMessage } from "../utils/feedback.js";
 import { formatTime } from "../utils/format.js";
 import { createLiveRefresh } from "../utils/liveRefresh.js";
@@ -369,11 +370,6 @@ const actionLock = createActionLock();
 let summaryAbortController = null;
 let viewActive = true;
 let wasDeactivated = false;
-
-function toNonNegInt(value) {
-  const num = Number(value);
-  return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : 0;
-}
 
 function formatBytes(value) {
   const bytes = Number(value);

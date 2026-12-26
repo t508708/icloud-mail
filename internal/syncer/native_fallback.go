@@ -5,47 +5,32 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"time"
 
 	"icloud-api/internal/domain"
-	mailfetch "icloud-api/internal/mail"
 )
 
-type nativeMailAttemptKey struct{}
-
-func (m *Manager) nativeMailAttempt(ctx context.Context, account domain.Account) context.Context {
-	if domain.NormalizeReceiveMode(account.ReceiveMode) == domain.ReceiveModeNative {
-		if identity, err := nativeMailIdentity(ctx, m.repo, m.cipher, account); err == nil {
-			return context.WithValue(ctx, nativeMailAttemptKey{}, identity)
-		}
-	}
+func (m *Manager) nativeMailAttempt(ctx context.Context, _ domain.Account) context.Context {
 	return ctx
 }
 
 func nativeMailIdentity(ctx context.Context, repo, cipher any, account domain.Account) ([32]byte, error) {
-	identity, _, err := nativeMailCapability(ctx, repo, cipher, account)
-	return identity, err
-}
-
-// Only credential changes invalidate a denial; refreshing service URLs does not.
-func nativeMailCapability(ctx context.Context, repo, cipher any, account domain.Account) ([32]byte, bool, error) {
 	identity := mailboxWatchIdentity(account)
 	if domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative {
-		return identity, false, nil
+		return identity, nil
 	}
 	if sessions, ok := repo.(interface {
 		GetNativeSession(context.Context, int64) (domain.NativeSession, error)
 	}); ok {
 		session, err := sessions.GetNativeSession(ctx, account.ID)
 		if err != nil {
-			return identity, false, err
+			return identity, err
 		}
 		if decryptor, ok := cipher.(interface {
 			DecryptNativeSession(int64, string, ...string) (domain.NativeSessionSecrets, error)
 		}); ok {
 			secrets, err := decryptor.DecryptNativeSession(account.ID, session.SessionCiphertext, account.LoginID())
 			if err != nil {
-				return identity, false, err
+				return identity, err
 			}
 			defer func() {
 				if secrets.GSAAppSession != nil {
@@ -56,88 +41,40 @@ func nativeMailCapability(ctx context.Context, repo, cipher any, account domain.
 			}()
 			digest := domain.NativeMailCredentialDigest(account.LoginID(), secrets)
 			identity = sha256.Sum256([]byte(fmt.Sprintf("%x\x00%s\x00%s", identity, session.Status, digest)))
-			denied := session.Status == "authenticated" && domain.NormalizeEmail(session.AppleID) == account.LoginID() &&
-				domain.NormalizeEmail(secrets.AppleID) == account.LoginID() && secrets.ServiceDataURLs[domain.NativeIMAPDeniedDigestKey] == digest
-			return identity, denied, nil
+			return identity, nil
 		}
 	}
-	return identity, false, nil
+	return identity, nil
 }
 
-func (m *Manager) NativeMailFallback(ctx context.Context, account domain.Account) bool {
-	if domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative {
-		return false
-	}
-	identity, denied, err := nativeMailCapability(ctx, m.repo, m.cipher, account)
-	if err != nil {
-		return false
-	}
-	if denied {
-		m.rememberNativeMailFallback(account.ID, identity)
-		return true
-	}
-	m.nativeMailMu.Lock()
-	previous, exists := m.nativeMailUnavailable[account.ID]
-	if exists && previous != identity {
-		delete(m.nativeMailUnavailable, account.ID)
-		exists = false
-	}
-	m.nativeMailMu.Unlock()
-	return exists
+// NativeMailFallback always returns false under the Native-First contract:
+// native ATOKEN accounts keep their explicit native failure state instead of
+// silently waking legacy Webmail sessions. Only accounts explicitly configured
+// with receive_mode=webmail use Webmail.
+func (m *Manager) NativeMailFallback(_ context.Context, _ domain.Account) bool {
+	return false
 }
 
-func (m *Manager) rememberNativeMailFallback(id int64, identity [32]byte) {
-	m.nativeMailMu.Lock()
-	defer m.nativeMailMu.Unlock()
-	if m.nativeMailUnavailable == nil {
-		m.nativeMailUnavailable = make(map[int64][32]byte)
-	}
-	if _, exists := m.nativeMailUnavailable[id]; !exists && len(m.nativeMailUnavailable) >= 4096 {
-		for other := range m.nativeMailUnavailable {
-			delete(m.nativeMailUnavailable, other)
-			break
-		}
-	}
-	m.nativeMailUnavailable[id] = identity
+func (m *Manager) useNativeMailFallback(_ context.Context, _ domain.Account, _ error) bool {
+	return false
 }
 
-func (m *Manager) useNativeMailFallback(ctx context.Context, account domain.Account, cause error) bool {
-	if domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative || !mailfetch.IsNativeMailUnavailable(cause) || ctx.Err() != nil {
-		return false
-	}
-	identity, denied, err := nativeMailCapability(ctx, m.repo, m.cipher, account)
-	if err == nil {
-		// A rejection from an in-flight old login must not disable a newer
-		// session that was published while the IMAP request was running.
-		if attempted, ok := ctx.Value(nativeMailAttemptKey{}).([32]byte); ok && attempted != identity && !denied {
-			return true
-		}
-		m.rememberNativeMailFallback(account.ID, identity)
-	}
-	return true
-}
-
-// WrapMailboxWatch shares the ATOKEN capability learned by reads and IDLE.
-// Managed-gateway accounts stop notification reconnects for this session.
+// WrapMailboxWatch enforces self-heal quarantine checks and passes through
+// native errors directly without silently falling back to legacy Webmail.
 func (m *Manager) WrapMailboxWatch(watch MailboxWatchFunc) MailboxWatchFunc {
 	return func(ctx context.Context, account domain.Account, password string, notify func()) error {
 		if m.isSelfHealIsolated(ctx, account.ID) {
 			m.evictMailConnection(account.ID)
 			return ErrAccountQuarantined
 		}
-		if m.NativeMailFallback(ctx, account) {
-			return domain.ErrNativeMailUnavailable
-		}
-		ctx = m.nativeMailAttempt(ctx, account)
-		err := watch(ctx, account, password, notify)
-		if m.useNativeMailFallback(ctx, account, err) {
-			return domain.ErrNativeMailUnavailable
-		}
-		return err
+		return watch(ctx, account, password, notify)
 	}
 }
 
 func (m *Manager) fetchNativeGatewayAlias(ctx context.Context, account domain.Account, alias domain.Alias, known []domain.Alias) (domain.MailboxSyncResult, error) {
+	if domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeWebmail {
+		return domain.MailboxSyncResult{}, domain.ErrNativeMailUnavailable
+	}
 	if m.webMailFetcher == nil {
 		return domain.MailboxSyncResult{}, domain.ErrNativeMailUnavailable
 	}
@@ -145,6 +82,9 @@ func (m *Manager) fetchNativeGatewayAlias(ctx context.Context, account domain.Ac
 }
 
 func (m *Manager) syncNativeGatewayAccount(ctx context.Context, account domain.Account, aliases []domain.Alias) error {
+	if domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeWebmail {
+		return domain.ErrNativeMailUnavailable
+	}
 	if err := m.prepareWebMailSession(ctx, account.ID); err != nil {
 		return err
 	}
@@ -153,19 +93,8 @@ func (m *Manager) syncNativeGatewayAccount(ctx context.Context, account domain.A
 		if err != nil {
 			return err
 		}
-		repo, ok := m.repo.(interface {
-			ApplyAccountWebMailboxSync(context.Context, domain.Account, []domain.Alias, domain.MailboxSyncResult, time.Time) error
-		})
-		if !ok {
-			return errors.New("managed account mail persistence unavailable")
-		}
-		if err := repo.ApplyAccountWebMailboxSync(ctx, account, aliases, result, time.Now().UTC()); err != nil {
+		if err := m.publishWebMailAccountResult(ctx, account, aliases, result, false); err != nil {
 			return err
-		}
-		if result.AfterPublish != nil {
-			if err := result.AfterPublish(ctx); err != nil {
-				return err
-			}
 		}
 		if result.HasMore {
 			return ErrSyncPending
@@ -183,25 +112,9 @@ func (m *Manager) syncNativeGatewayAccount(ctx context.Context, account domain.A
 			errs = append(errs, err)
 			continue
 		}
-		now := time.Now().UTC()
-		if observed, ok := m.repo.(interface {
-			ApplyObservedAliasMailboxSync(context.Context, domain.Account, domain.Alias, domain.MailboxSyncResult, time.Time, bool) error
-		}); ok {
-			err = observed.ApplyObservedAliasMailboxSync(ctx, account, alias, result, now, true)
-		} else if repo, ok := m.repo.(webMailRepository); ok {
-			err = repo.ApplyAliasWebMailboxSync(ctx, account.UpdatedAt, alias, result, now)
-		} else {
-			err = errors.New("managed native mail persistence unavailable")
-		}
-		if err != nil {
+		if err := m.publishWebMailAliasResult(ctx, account, alias, result, false); err != nil {
 			errs = append(errs, err)
 			continue
-		}
-		if result.AfterPublish != nil {
-			if err := result.AfterPublish(ctx); err != nil {
-				errs = append(errs, err)
-				continue
-			}
 		}
 		if result.HasMore {
 			anyHasMore = true

@@ -12,7 +12,6 @@
         <div class="td-card__head">
           <div class="td-card__eyebrow-group">
             <span class="td-kicker">{{ tt("虚拟 Mac 受信任通道", "Virtual Mac Trusted Channel") }}</span>
-            <span class="td-legacy-note">{{ tt("（原：推送监听）", "(Legacy: Push Listener)") }}</span>
             <span v-if="deviceSpecText" class="td-spec-pill">{{ deviceSpecText }}</span>
           </div>
           <span class="td-status-pill" :class="`is-${statusVisualTone}`"><i class="td-status-pill__dot" aria-hidden="true" />{{ stateLabel }}</span>

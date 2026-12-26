@@ -401,54 +401,6 @@ func (f *FamilyClient) confirmedMemberSnapshot(ctx context.Context, creds Family
 	})
 }
 
-func detailsFromCreateResponse(res map[string]any, creds FamilyCredentials) (map[string]any, bool) {
-	if len(res) > 0 && familyResponseError(res) {
-		return nil, false
-	}
-	if member, ok := res["isMemberOfFamily"].(bool); ok && !member {
-		return nil, false
-	}
-	if member, ok := res["is-member-of-family"].(bool); ok && !member {
-		return nil, false
-	}
-	if len(familyList(res["family-members"])) > 0 {
-		out := cloneFamilyBagMap(res)
-		out["is-member-of-family"] = true
-		return out, true
-	}
-	if converted, ok := detailsFromRemoveResponse(res, creds); ok {
-		return converted, true
-	}
-	fid := familyString(res["family-id"])
-	if fid == "" {
-		fid = familyString(res["familyId"])
-	}
-	if fid == "" {
-		if fam := familyObject(res["family"]); len(fam) > 0 {
-			fid = familyString(fam["familyId"])
-			if fid == "" {
-				fid = familyString(fam["family-id"])
-			}
-		}
-	}
-	out := map[string]any{
-		"is-member-of-family": true,
-		"family-members": []any{
-			map[string]any{
-				"member-dsid":             numericDSID(creds.DSID),
-				"member-apple-id":         creds.AppleID,
-				"member-is-organizer":     true,
-				"is-me":                   true,
-				"member-is-child-account": false,
-			},
-		},
-	}
-	if fid != "" {
-		out["family-id"] = fid
-	}
-	return out, true
-}
-
 func (f *FamilyClient) CreateFamily(ctx context.Context, creds FamilyCredentials) (domain.FamilySnapshot, error) {
 	urls, routeKey, fromCache, err := f.familyEndpointsWithSource(ctx, creds)
 	if err != nil {
@@ -755,10 +707,6 @@ func (f *FamilyClient) PrepareDirectAddWithIdentity(ctx context.Context, creds F
 	}, nil
 }
 
-func (f *FamilyClient) CheckDirectAdd(ctx context.Context, creds FamilyCredentials, email string) error {
-	return f.CheckDirectAddWithIdentity(ctx, creds, "", nil, email)
-}
-
 func (f *FamilyClient) CheckDirectAddWithIdentity(ctx context.Context, creds FamilyCredentials, targetDSID string, candidateEmails []string, inviteEmail string) error {
 	_, err := f.PrepareDirectAddWithIdentity(ctx, creds, targetDSID, candidateEmails, inviteEmail)
 	return err
@@ -777,10 +725,6 @@ func (f *FamilyClient) FamilyContainsMemberWithIdentity(ctx context.Context, cre
 		return false, ErrFamilyPrecondition
 	}
 	return count == 1, nil
-}
-
-func (f *FamilyClient) AddFamilyMemberByPET(ctx context.Context, creds FamilyCredentials, email, pet string) (domain.FamilySnapshot, error) {
-	return f.AddFamilyMemberWithIdentity(ctx, creds, "", nil, email, pet)
 }
 
 func (f *FamilyClient) AddFamilyMemberWithPrecheck(ctx context.Context, creds FamilyCredentials, precheck *FamilyDirectAddPrecheck, passwordEquivToken string) (domain.FamilySnapshot, error) {
@@ -882,74 +826,6 @@ func familyInviteCode(node any, depth int) string {
 		}
 	}
 	return ""
-}
-
-func transientPostAcceptError(err error) bool {
-	return err != nil && !errors.Is(err, ErrNativeSessionExpired) && !errors.Is(err, ErrFamilyUnsupportedAuth)
-}
-
-func acceptedFamilySnapshot(creds FamilyCredentials, details map[string]any) domain.FamilySnapshot {
-	status := domain.FamilySnapshot{
-		Member:       true,
-		CheckedAt:    time.Now().UTC(),
-		APSTokenUsed: len(creds.APSToken) == 32,
-	}
-	if details != nil {
-		members := familyList(details["family-members"])
-		status.MembersCount = len(members)
-		status.InvitationsCount = len(familyList(details["family-invitations"]))
-		status.PendingCount = len(familyList(details["pending-members"]))
-		for _, raw := range members {
-			member := familyObject(raw)
-			name := familyMemberName(member)
-			entry := domain.FamilyMember{
-				AppleID:     memberAppleID(member),
-				DisplayName: name,
-				Organizer:   familyBool(member["member-is-organizer"]),
-				Self:        familyBool(member["is-me"]),
-				Child:       familyBool(member["member-is-child-account"]),
-			}
-			for _, key := range []string{"isParticipatingInFamilyStorage", "storageParticipating", "storage-participating"} {
-				if value, ok := member[key].(bool); ok {
-					entry.StorageParticipating = &value
-					break
-				}
-			}
-			for _, key := range []string{"member-status", "status", "memberStatus"} {
-				if value := familyString(member[key]); value != "" {
-					entry.Status = value
-					break
-				}
-			}
-			status.Members = append(status.Members, entry)
-			if entry.Organizer {
-				status.OrganizersCount++
-			}
-			if entry.Child {
-				status.ChildrenCount++
-			}
-			if entry.Self {
-				status.SelfCount++
-				status.Organizer = entry.Organizer
-				status.PurchaseSharingEnabled, status.PurchaseSharingKnown = familyFindBool(member, 0, func(key string) bool {
-					return strings.Contains(key, "purchasesharing") || strings.Contains(key, "sharingpurchases") || strings.Contains(key, "sharemypurchases")
-				})
-				status.LocationSharingEnabled, status.LocationSharingKnown = familyFindBool(member, 0, func(key string) bool {
-					return strings.Contains(key, "locationsharing") || strings.Contains(key, "sharinglocation") || strings.Contains(key, "sharemylocation")
-				})
-			}
-		}
-		status.Members = domain.NormalizeFamilyMembers(status.Members)
-	}
-	if len(status.Members) == 0 {
-		status.Members = domain.NormalizeFamilyMembers([]domain.FamilyMember{{
-			AppleID: creds.AppleID,
-			Self:    true,
-		}})
-		status.MembersCount = len(status.Members)
-		status.SelfCount = 1
-	}
-	return status
 }
 
 func (f *FamilyClient) AcceptFamilyInvitation(ctx context.Context, creds FamilyCredentials, claim func() ([]byte, error), recordAccepted func() error) (domain.FamilySnapshot, error) {

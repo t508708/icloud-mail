@@ -193,7 +193,7 @@ func adminResourceRoutePolicy(method, route string) adminResourcePolicy {
 	if read {
 		switch route {
 		case "/pool/usage-summary.csv", "/pool/webhooks/deliveries", "/pool/commercial-report",
-			"/audit", "/audit-logs", "/logs", "/dashboard/summary":
+			"/audit", "/logs", "/dashboard/summary":
 			return adminResourcePolicy{permissions: []string{adminPermissionView}, global: true}
 		case "/pool/intents/stats":
 			return adminResourcePolicy{permissions: []string{adminPermissionView, adminPermissionManageKeys}, global: true, anyPermission: true}

@@ -121,7 +121,18 @@ func (s *Service) optionalAccountNACAttestationWithDiag(ctx context.Context, acc
 	if err != nil {
 		return nil, "nac_account_unavailable"
 	}
-	requireProxy := account.Proxy != nil && account.Proxy.Enabled
+	proxy, requireProxy, pErr := s.resolveAccountEgress(ctx, account)
+	if pErr != nil || (requireProxy && strings.TrimSpace(proxy.Endpoint) == "") {
+		errMsg := ""
+		if pErr != nil {
+			errMsg = pErr.Error()
+		}
+		slog.WarnContext(ctx, "apple_native_optional_nac_proxy_unavailable",
+			"account_id", accountID,
+			"has_upstream", proxy.Upstream != "",
+			"proxy_err", errMsg)
+		return nil, "nac_sidecar_proxy_required"
+	}
 	var client *applenative.DeviceSidecarClient
 	var nacHW *applenative.SidecarNACHardware
 	if s.cipher != nil {
@@ -143,57 +154,29 @@ func (s *Service) optionalAccountNACAttestationWithDiag(ctx context.Context, acc
 					client = c
 				} else {
 					slog.WarnContext(ctx, "apple_native_optional_nac_sidecar_unavailable", "account_id", accountID, "error", cErr.Error())
+					if errors.Is(cErr, ErrDedicatedProxyRequired) || errors.Is(cErr, applenative.ErrSidecarProxyRequired) || errors.Is(cErr, ErrAccountUnavailable) {
+						return nil, "nac_sidecar_proxy_required"
+					}
 				}
 			}
 		}
 	}
 	if client == nil {
 		hwProfile := applenative.ResolveDeviceHardwareProfile(domain.NativeDeviceSecrets{})
-		if requireProxy {
-			proxy, pErr := s.accountProxy(account)
-			if pErr != nil || strings.TrimSpace(proxy.Endpoint) == "" {
-				errMsg := ""
-				if pErr != nil {
-					errMsg = pErr.Error()
-				}
-				slog.WarnContext(ctx, "apple_native_optional_nac_proxy_unavailable",
-					"account_id", accountID,
-					"has_upstream", proxy.Upstream != "",
-					"proxy_err", errMsg)
-				return nil, "nac_sidecar_proxy_required"
-			}
-			c, cErr := s.selectedSidecar(ctx, account)
-			if cErr != nil || c == nil {
-				return nil, "nac_sidecar_unconfigured"
-			}
-			client = c.WithDeviceOptions(applenative.SidecarDeviceOptions{
-				ProxyURL:         proxy.Endpoint,
-				UpstreamProxyURL: proxy.Upstream,
-				UserAgent:        hwProfile.AKDUserAgent,
-				OSVersion:        hwProfile.OSVersion,
-				RequireProxy:     true,
-			})
-		} else {
-			c, cErr := s.selectedSidecar(ctx, account)
-			if cErr != nil || c == nil {
-				return nil, "nac_sidecar_unconfigured"
-			}
-			if proxy, pErr := s.accountProxy(account); pErr == nil && strings.TrimSpace(proxy.Endpoint) != "" {
-				c = c.WithDeviceOptions(applenative.SidecarDeviceOptions{
-					ProxyURL:         proxy.Endpoint,
-					UpstreamProxyURL: proxy.Upstream,
-					UserAgent:        hwProfile.AKDUserAgent,
-					OSVersion:        hwProfile.OSVersion,
-					RequireProxy:     true,
-				})
-			} else {
-				c = c.WithDeviceOptions(applenative.SidecarDeviceOptions{
-					UserAgent: hwProfile.AKDUserAgent,
-					OSVersion: hwProfile.OSVersion,
-				})
-			}
-			client = c
+		c, cErr := s.selectedSidecar(ctx, account)
+		if cErr != nil || c == nil {
+			return nil, "nac_sidecar_unconfigured"
 		}
+		opts := applenative.SidecarDeviceOptions{
+			UserAgent: hwProfile.AKDUserAgent,
+			OSVersion: hwProfile.OSVersion,
+		}
+		if requireProxy {
+			opts.ProxyURL = proxy.Endpoint
+			opts.UpstreamProxyURL = proxy.Upstream
+			opts.RequireProxy = true
+		}
+		client = c.WithDeviceOptions(opts)
 	}
 	att, reason, err := client.GenerateNACAttestationWithDiag(ctx, "account-"+strconv.FormatInt(accountID, 10), nacHW)
 	if err != nil {
@@ -1790,6 +1773,71 @@ func (s *Service) ensureBootstrapAPSDeviceRegisteredAndConnected(
 
 const maxAutoMailboxAvailabilityProbes = 3
 
+type icloudMailboxCandidate struct {
+	email     string
+	patternID string
+}
+
+func collectICloudMailboxCandidates(primary []icloudMailboxCandidate, appleID string, accountID int64, includeFallback bool, limit int) []icloudMailboxCandidate {
+	capHint := len(primary) + 4
+	if limit > 0 && limit < capHint {
+		capHint = limit
+	}
+	candidates := make([]icloudMailboxCandidate, 0, capHint)
+	seen := make(map[string]struct{}, capHint)
+	addCandidate := func(raw, patternID string) {
+		if limit > 0 && len(candidates) >= limit {
+			return
+		}
+		addr := strings.ToLower(strings.TrimSpace(raw))
+		if !isAppleICloudMailboxAddress(addr) {
+			return
+		}
+		if _, ok := seen[addr]; ok {
+			return
+		}
+		seen[addr] = struct{}{}
+		candidates = append(candidates, icloudMailboxCandidate{
+			email:     addr,
+			patternID: strings.TrimSpace(patternID),
+		})
+	}
+	for _, cand := range primary {
+		addCandidate(cand.email, cand.patternID)
+	}
+	if includeFallback {
+		for _, candidate := range fallbackICloudMailboxCandidates(appleID, accountID) {
+			addCandidate(candidate, "")
+		}
+	}
+	return candidates
+}
+
+func applyDelegateConfirmedMailboxURLs(delegate *applenative.DelegateTokens, claimedEmail string, confirmedAt time.Time) {
+	if delegate == nil {
+		return
+	}
+	claimedEmail = strings.ToLower(strings.TrimSpace(claimedEmail))
+	if claimedEmail == "" {
+		return
+	}
+	if delegate.ServiceDataURLs == nil {
+		delegate.ServiceDataURLs = make(map[string]string)
+	}
+	if strings.TrimSpace(delegate.ServiceDataURLs["nativeICloudAlias"]) == "" {
+		delegate.ServiceDataURLs["nativeICloudAlias"] = claimedEmail
+	}
+	if strings.TrimSpace(delegate.ServiceDataURLs["mailPrimaryEmail"]) == "" {
+		delegate.ServiceDataURLs["mailPrimaryEmail"] = claimedEmail
+	}
+	delegate.ServiceDataURLs["mailAvailable"] = "true"
+	delegate.ServiceDataURLs["nativeTermsUpdateNeeded"] = "false"
+	delegate.ServiceDataURLs["nativeAccountActivated"] = "true"
+	delete(delegate.ServiceDataURLs, "nativeTermsNeeded")
+	stampNativeMailConfirmedAt(delegate.ServiceDataURLs, confirmedAt)
+	stampNativeSetupConfirmedAt(delegate.ServiceDataURLs, confirmedAt)
+}
+
 // bootstrapFirstICloudMailboxNatively provisions the first mailbox with the
 // delegate session that was just established. It deliberately only mutates
 // the returned delegate URLs; the caller persists the complete native session
@@ -1860,28 +1908,11 @@ func (s *Service) bootstrapFirstICloudMailboxNatively(
 	if err != nil {
 		return "", err
 	}
-	candidates := make([]struct{ email, patternID string }, 0, len(suggestions)+4)
-	seen := make(map[string]struct{}, len(suggestions)+4)
-	addCandidate := func(raw, patternID string) {
-		addr := strings.ToLower(strings.TrimSpace(raw))
-		if !isAppleICloudMailboxAddress(addr) {
-			return
-		}
-		if _, ok := seen[addr]; ok {
-			return
-		}
-		seen[addr] = struct{}{}
-		candidates = append(candidates, struct{ email, patternID string }{addr, strings.TrimSpace(patternID)})
-	}
+	primary := make([]icloudMailboxCandidate, 0, len(suggestions))
 	for _, suggestion := range suggestions {
-		addCandidate(suggestion.Email, suggestion.PatternID)
+		primary = append(primary, icloudMailboxCandidate{email: suggestion.Email, patternID: suggestion.PatternID})
 	}
-	for _, candidate := range fallbackICloudMailboxCandidates(appleID, account.ID) {
-		addCandidate(candidate, "")
-	}
-	if len(candidates) > maxAutoMailboxAvailabilityProbes {
-		candidates = candidates[:maxAutoMailboxAvailabilityProbes]
-	}
+	candidates := collectICloudMailboxCandidates(primary, appleID, account.ID, true, maxAutoMailboxAvailabilityProbes)
 	for _, candidate := range candidates {
 		available, checkErr := setupClient.CheckEmailAvailability(ctx, candidate.email)
 		if checkErr != nil {
@@ -1995,23 +2026,11 @@ func (s *Service) bootstrapFirstICloudMailboxForNativeLogin(
 	if res.HasICloudMail && isAppleICloudMailboxAddress(res.ICloudEmail) {
 		claimedEmail = strings.ToLower(strings.TrimSpace(res.ICloudEmail))
 	} else {
-		type mailCandidate struct {
-			email     string
-			patternID string
-		}
-		candidates := make([]mailCandidate, 0, 4)
+		primary := make([]icloudMailboxCandidate, 0, len(res.Suggestions))
 		for _, sug := range res.Suggestions {
-			addr := strings.ToLower(strings.TrimSpace(sug.Email))
-			if isAppleICloudMailboxAddress(addr) {
-				candidates = append(candidates, mailCandidate{
-					email:     addr,
-					patternID: strings.TrimSpace(sug.PatternID),
-				})
-				if len(candidates) >= 2 {
-					break
-				}
-			}
+			primary = append(primary, icloudMailboxCandidate{email: sug.Email, patternID: sug.PatternID})
 		}
+		candidates := collectICloudMailboxCandidates(primary, appleID, account.ID, false, 2)
 		if len(candidates) == 0 {
 			generated := fallbackICloudMailboxCandidates(appleID, account.ID)
 			if len(generated) > maxAutoMailboxAvailabilityProbes {
@@ -2024,7 +2043,7 @@ func (s *Service) bootstrapFirstICloudMailboxForNativeLogin(
 					if !isAppleICloudMailboxAddress(addr) {
 						addr = cand
 					}
-					candidates = append(candidates, mailCandidate{email: addr})
+					candidates = append(candidates, icloudMailboxCandidate{email: addr})
 					break
 				}
 				if stopDelegateActivation(availErr) {
@@ -2032,7 +2051,7 @@ func (s *Service) bootstrapFirstICloudMailboxForNativeLogin(
 				}
 			}
 			if len(candidates) == 0 && len(generated) > 0 {
-				candidates = append(candidates, mailCandidate{email: generated[0]})
+				candidates = append(candidates, icloudMailboxCandidate{email: generated[0]})
 			}
 		}
 
@@ -2099,55 +2118,44 @@ func (s *Service) bootstrapFirstICloudMailboxForNativeLogin(
 		return applenative.DelegateTokens{}, claimedEmail, retryErr
 	}
 
-	if claimedEmail != "" {
-		if delegate.ServiceDataURLs == nil {
-			delegate.ServiceDataURLs = make(map[string]string)
-		}
-		if strings.TrimSpace(delegate.ServiceDataURLs["nativeICloudAlias"]) == "" {
-			delegate.ServiceDataURLs["nativeICloudAlias"] = claimedEmail
-		}
-		if strings.TrimSpace(delegate.ServiceDataURLs["mailPrimaryEmail"]) == "" {
-			delegate.ServiceDataURLs["mailPrimaryEmail"] = claimedEmail
-		}
-		delegate.ServiceDataURLs["mailAvailable"] = "true"
-		delegate.ServiceDataURLs["nativeTermsUpdateNeeded"] = "false"
-		delegate.ServiceDataURLs["nativeAccountActivated"] = "true"
-		delete(delegate.ServiceDataURLs, "nativeTermsNeeded")
-		stampNativeMailConfirmedAt(delegate.ServiceDataURLs, confirmedAt)
-		stampNativeSetupConfirmedAt(delegate.ServiceDataURLs, confirmedAt)
-	}
+	applyDelegateConfirmedMailboxURLs(&delegate, claimedEmail, confirmedAt)
 	return delegate, claimedEmail, nil
+}
+
+func (s *Service) promoteAccountNativeMailTransportLocked(ctx context.Context, expectedAccount domain.Account) error {
+	if s == nil || s.repo == nil {
+		return nil
+	}
+	if accountSetter, ok := s.repo.(interface {
+		SetAccountMailTransportForAccount(context.Context, domain.Account, string, bool) error
+	}); ok {
+		return accountSetter.SetAccountMailTransportForAccount(ctx, expectedAccount, domain.ReceiveModeNative, true)
+	}
+	if setter, ok := s.repo.(interface {
+		SetAccountMailTransport(context.Context, int64, string) error
+	}); ok {
+		current, err := s.repo.GetAccount(ctx, expectedAccount.ID)
+		if err != nil {
+			return err
+		}
+		if !sameNativeAccount(expectedAccount, current) {
+			return store.ErrNativeAccountChanged
+		}
+		if !needsNativeMailTransport(current) {
+			return nil
+		}
+		return setter.SetAccountMailTransport(ctx, expectedAccount.ID, domain.ReceiveModeNative)
+	}
+	return nil
 }
 
 func (s *Service) promoteAccountNativeMailTransportBestEffort(ctx context.Context, account domain.Account) {
 	if s == nil || s.repo == nil {
 		return
 	}
-	if accountSetter, ok := s.repo.(interface {
-		SetAccountMailTransportForAccount(context.Context, domain.Account, string, bool) error
-	}); ok {
-		_ = s.withAccountLock(ctx, account.ID, func() error {
-			return accountSetter.SetAccountMailTransportForAccount(ctx, account, domain.ReceiveModeNative, true)
-		})
-		return
-	}
-	if setter, ok := s.repo.(interface {
-		SetAccountMailTransport(context.Context, int64, string) error
-	}); ok {
-		_ = s.withAccountLock(ctx, account.ID, func() error {
-			current, err := s.repo.GetAccount(ctx, account.ID)
-			if err != nil {
-				return err
-			}
-			if !sameNativeAccount(account, current) {
-				return store.ErrNativeAccountChanged
-			}
-			if !needsNativeMailTransport(current) {
-				return nil
-			}
-			return setter.SetAccountMailTransport(ctx, account.ID, domain.ReceiveModeNative)
-		})
-	}
+	_ = s.withAccountLock(ctx, account.ID, func() error {
+		return s.promoteAccountNativeMailTransportLocked(ctx, account)
+	})
 }
 
 // delegateTokensInChina 判定 delegate 实际命中的 setup 分区是否为贵州 cn。

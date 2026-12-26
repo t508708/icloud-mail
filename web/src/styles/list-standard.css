@@ -6,39 +6,28 @@
   overflow: visible !important;
 }
 
-.list-sticky-toolbar {
-  position: sticky;
-  top: 66px;
-  z-index: 8;
-  background: var(--lg-control-bg, var(--surface));
-  border: 1px solid var(--lg-control-rim, var(--lg-row-border, var(--border)));
-  border-radius: var(--lg-radius-md, 16px);
-  box-shadow: var(--lg-control-shadow, var(--control-shadow));
-  -webkit-backdrop-filter: blur(12px) saturate(172%);
-  backdrop-filter: blur(12px) saturate(172%);
-  transition: border-color 0.18s ease, background-color 0.18s ease;
+:root {
+  --lg-sticky-toolbar-filter: blur(22px) saturate(175%);
+}
+html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) {
+  --lg-sticky-toolbar-filter: blur(var(--lg-frosted-chrome, 1.5px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
+}
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] {
+  --lg-sticky-toolbar-filter: blur(var(--lg-frosted-chrome, 1.5px)) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
 }
 
 /* Unified anti-bleed sticky toolbar & dynamic topbar offset across all list views */
 :is(.admin-shell, body) .list-sticky-toolbar {
+  position: sticky;
   top: var(--admin-topbar-sticky-offset, 66px);
   z-index: 24;
   background: var(--lg-sticky-toolbar-bg, var(--lg-topbar-bg, var(--surface))) !important;
-  border-color: var(--lg-topbar-rim, var(--lg-control-rim, var(--border))) !important;
-  -webkit-backdrop-filter: blur(22px) saturate(175%);
-  backdrop-filter: blur(22px) saturate(175%);
-}
-
-html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) .list-sticky-toolbar,
-html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) :is(.admin-shell, body) .list-sticky-toolbar {
-  -webkit-backdrop-filter: blur(var(--lg-frosted-chrome, 1.5px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
-  backdrop-filter: blur(var(--lg-frosted-chrome, 1.5px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
-}
-
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] .list-sticky-toolbar,
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] :is(.admin-shell, body) .list-sticky-toolbar {
-  -webkit-backdrop-filter: blur(var(--lg-frosted-chrome, 1.5px)) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
-  backdrop-filter: blur(var(--lg-frosted-chrome, 1.5px)) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
+  border: 1px solid var(--lg-topbar-rim, var(--lg-control-rim, var(--border))) !important;
+  border-radius: var(--lg-radius-md, 16px);
+  box-shadow: var(--lg-control-shadow, var(--control-shadow));
+  -webkit-backdrop-filter: var(--lg-sticky-toolbar-filter);
+  backdrop-filter: var(--lg-sticky-toolbar-filter);
+  transition: border-color 0.18s ease, background-color 0.18s ease;
 }
 
 html:is([data-lg-quality="lite"], [data-lg-quality="minimal"]) :is(.admin-shell, body) .list-sticky-toolbar,

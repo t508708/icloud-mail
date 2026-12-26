@@ -129,7 +129,7 @@ html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"]:not([data-lg-redu
 }
 
 /* Eye-comfort clear tier: gently temper vibrant community CTA badges so they harmonize with desaturated wallpaper */
-html[data-lg-intensity="clear"] :is(.community-banner__btn--qq, .community-banner__btn--tg, .login-community__btn--qq, .login-community__btn--tg, .community-btn--qq, .community-btn--tg) {
+html[data-lg-intensity="clear"] :is(.login-community__btn--qq, .login-community__btn--tg, .community-btn--qq, .community-btn--tg) {
   filter: saturate(0.95) brightness(0.99);
 }
 
@@ -210,16 +210,6 @@ code {
   box-shadow: var(--lg-spec-top-1), var(--lg-spec-bot-1), var(--lg-elevation-1, var(--glass-shadow));
   -webkit-backdrop-filter: blur(var(--lg-blur-1, 2px)) saturate(var(--lg-saturate-1, 175%)) brightness(var(--lg-brightness-1, 104%));
   backdrop-filter: blur(var(--lg-blur-1, 2px)) saturate(var(--lg-saturate-1, 175%)) brightness(var(--lg-brightness-1, 104%));
-}
-
-html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) .admin-sidebar {
-  -webkit-backdrop-filter: blur(var(--lg-blur-1, 2px)) saturate(var(--lg-saturate-1, 126%)) brightness(var(--lg-brightness-1, 100%));
-  backdrop-filter: blur(var(--lg-blur-1, 2px)) saturate(var(--lg-saturate-1, 126%)) brightness(var(--lg-brightness-1, 100%));
-}
-
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] .admin-sidebar {
-  -webkit-backdrop-filter: blur(var(--lg-blur-1, 2px)) saturate(var(--lg-saturate-1, 124%)) brightness(var(--lg-brightness-1, 100%));
-  backdrop-filter: blur(var(--lg-blur-1, 2px)) saturate(var(--lg-saturate-1, 124%)) brightness(var(--lg-brightness-1, 100%));
 }
 
 .admin-sidebar::-webkit-scrollbar,
@@ -492,34 +482,15 @@ html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] .admin-sidebar {
   border: 1px solid var(--lg-topbar-rim, var(--lg-rim-mid-1, var(--glass-border)));
   border-radius: var(--lg-radius-md, 18px);
   box-shadow: var(--lg-spec-top-1), var(--lg-spec-bot-1), var(--lg-elevation-1, var(--glass-shadow));
-  -webkit-backdrop-filter: blur(var(--lg-topbar-blur, 24px)) saturate(185%) brightness(var(--lg-brightness-1, 104%));
-  backdrop-filter: blur(var(--lg-topbar-blur, 24px)) saturate(185%) brightness(var(--lg-brightness-1, 104%));
+  -webkit-backdrop-filter: blur(var(--lg-topbar-blur, 18px)) saturate(var(--lg-glass-saturate, 185%)) brightness(var(--lg-brightness-1, 104%));
+  backdrop-filter: blur(var(--lg-topbar-blur, 18px)) saturate(var(--lg-glass-saturate, 185%)) brightness(var(--lg-brightness-1, 104%));
 }
 
-html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) .admin-topbar {
-  -webkit-backdrop-filter: blur(var(--lg-topbar-blur, 24px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-brightness-1, 100%));
-  backdrop-filter: blur(var(--lg-topbar-blur, 24px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-brightness-1, 100%));
-}
-
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] .admin-topbar {
-  -webkit-backdrop-filter: blur(var(--lg-topbar-blur, 24px)) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-brightness-1, 100%));
-  backdrop-filter: blur(var(--lg-topbar-blur, 24px)) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-brightness-1, 100%));
-}
-
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) .admin-topbar {
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])) .admin-topbar {
   background: var(--lg-glass-tint-topbar, var(--lg-topbar-bg, var(--lg-fill-1, var(--glass-bg))));
-  -webkit-backdrop-filter: blur(var(--lg-topbar-blur, 18px)) saturate(var(--lg-glass-saturate, 142%)) brightness(var(--lg-brightness-1, 100%));
-  backdrop-filter: blur(var(--lg-topbar-blur, 18px)) saturate(var(--lg-glass-saturate, 142%)) brightness(var(--lg-brightness-1, 100%));
-}
-
-html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) .admin-topbar {
-  background: var(--lg-glass-tint-topbar, var(--lg-topbar-bg, var(--lg-fill-1, var(--glass-bg))));
-  -webkit-backdrop-filter: blur(var(--lg-topbar-blur, 18px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-brightness-1, 102%));
-  backdrop-filter: blur(var(--lg-topbar-blur, 18px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-brightness-1, 102%));
 }
 
 .admin-topbar__tools { display: flex; align-items: center; gap: 10px; margin-left: auto; }
-.admin-topbar__eyebrow { display: none; }
 .skip-link { position: fixed; top: -80px; left: 28px; z-index: 4000; padding: 12px; background: var(--surface); border-radius: 12px; }
 .skip-link:focus { top: 20px; }
 
@@ -687,14 +658,6 @@ body:has(.admin-shell) .el-message {
 .loading-panel {
   min-height: 220px;
   padding: 24px;
-}
-
-.table-loading-mask {
-  position: absolute;
-  inset: 0;
-  z-index: 2;
-  pointer-events: none;
-  background: var(--loading-mask);
 }
 
 .list-pagination {
@@ -1029,18 +992,10 @@ body:has(.admin-shell) .el-message {
   box-shadow: var(--lg-cell-glass-shadow, none);
 }
 
-.apple-session-strip__identity,
 .apple-session-strip__summary,
-.dialog-actions,
-.batch-secret-copy {
+.dialog-actions {
   display: flex;
   align-items: center;
-}
-
-.apple-session-strip__identity {
-  flex: 0 0 auto;
-  flex-wrap: wrap;
-  gap: 8px;
 }
 
 .apple-session-strip__summary {
@@ -1190,101 +1145,6 @@ body:has(.admin-shell) .el-message {
 
 .dialog-actions--spread {
   justify-content: space-between;
-}
-
-.dialog-actions__group {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-
-.batch-secrets-dialog {
-  display: flex;
-  height: calc(100vh - 32px);
-  height: calc(100dvh - 32px);
-  max-height: calc(100vh - 32px);
-  max-height: calc(100dvh - 32px);
-  flex-direction: column;
-}
-
-.batch-secrets-dialog .el-dialog__header,
-.batch-secrets-dialog .el-dialog__footer {
-  flex: 0 0 auto;
-}
-
-.batch-secrets-dialog .el-dialog__body {
-  display: flex;
-  min-height: 0;
-  flex: 1 1 auto;
-  flex-direction: column;
-  gap: 16px;
-  overflow: auto;
-}
-
-.batch-secrets-dialog .el-dialog__body > :not(.batch-secret-table) {
-  flex: 0 0 auto;
-}
-
-.sync-summary-grid {
-  display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 1px;
-  overflow: hidden;
-  background: var(--border);
-  border: 1px solid var(--border);
-  border-radius: 5px;
-}
-
-.sync-summary-grid > div {
-  min-width: 0;
-  padding: 10px 12px;
-  text-align: center;
-  background: var(--surface);
-}
-
-.sync-summary-grid dt {
-  color: var(--text-muted);
-  font-size: 11px;
-}
-
-.sync-summary-grid dd {
-  margin-top: 3px;
-  font-size: 16px;
-  font-weight: 650;
-  font-variant-numeric: tabular-nums lining-nums;
-}
-
-.batch-secret-table {
-  min-height: 280px;
-  flex: 1 1 320px;
-  overflow: hidden;
-}
-
-.batch-secret-value {
-  overflow-wrap: anywhere;
-}
-
-.batch-secret-copy {
-  min-width: 0;
-  gap: 8px;
-}
-
-.batch-secret-copy code {
-  display: block;
-  min-width: 0;
-  flex: 1;
-  padding: 7px 8px;
-  overflow: auto hidden;
-  color: var(--text);
-  white-space: nowrap;
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-}
-
-.batch-secret-copy .el-button {
-  flex: 0 0 auto;
 }
 
 .danger-zone {
@@ -1503,26 +1363,15 @@ body:has(.admin-shell) .el-message {
   backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 178%));
 }
 
-html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) :is(.login-panel, .login-community, .not-found-panel) {
+html[data-lg-intensity="clear"] :is(.login-panel, .login-community, .not-found-panel) {
   -webkit-backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 126%)) brightness(var(--lg-brightness-3, 100%));
   backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 126%)) brightness(var(--lg-brightness-3, 100%));
 }
 
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] :is(.login-panel, .login-community, .not-found-panel) {
-  -webkit-backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 124%)) brightness(var(--lg-brightness-3, 100%));
-  backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 124%)) brightness(var(--lg-brightness-3, 100%));
-}
-
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.login-panel, .login-community, .not-found-panel) {
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])) :is(.login-panel, .login-community, .not-found-panel) {
   background: var(--lg-login-card-bg, var(--lg-fill-3, var(--glass-bg)));
   -webkit-backdrop-filter: blur(var(--lg-login-card-blur, var(--lg-blur-3, 18px))) saturate(var(--lg-glass-saturate, 142%));
   backdrop-filter: blur(var(--lg-login-card-blur, var(--lg-blur-3, 18px))) saturate(var(--lg-glass-saturate, 142%));
-}
-
-html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) :is(.login-panel, .login-community, .not-found-panel) {
-  background: var(--lg-login-card-bg, var(--lg-fill-3, var(--glass-bg)));
-  -webkit-backdrop-filter: blur(var(--lg-login-card-blur, var(--lg-blur-3, 18px))) saturate(var(--lg-glass-saturate, 155%));
-  backdrop-filter: blur(var(--lg-login-card-blur, var(--lg-blur-3, 18px))) saturate(var(--lg-glass-saturate, 155%));
 }
 
 html[data-lg-intensity="solid"] :is(.login-panel, .login-community, .not-found-panel) {
@@ -1797,14 +1646,6 @@ html[data-lg-intensity="solid"] :is(.login-panel, .login-community, .not-found-p
   -webkit-backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 178%)) brightness(var(--lg-brightness-3, 104%));
   backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 178%)) brightness(var(--lg-brightness-3, 104%));
 }
-html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) :is(.el-dialog.el-dialog, .el-message-box.el-message-box) {
-  -webkit-backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 126%)) brightness(var(--lg-brightness-3, 100%));
-  backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 126%)) brightness(var(--lg-brightness-3, 100%));
-}
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] :is(.el-dialog.el-dialog, .el-message-box.el-message-box) {
-  -webkit-backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 124%)) brightness(var(--lg-brightness-3, 100%));
-  backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 124%)) brightness(var(--lg-brightness-3, 100%));
-}
 .el-dialog__header { padding-bottom: 20px; }
 .el-dialog__title { font-size: 18px; font-weight: 650; }
 .el-dialog__footer { padding-top: 20px; }
@@ -1826,16 +1667,6 @@ html.dark .el-pagination.is-background .el-pager li.is-active {
   box-shadow: var(--lg-spec-top-3), var(--lg-spec-bot-3), var(--lg-elevation-3, var(--glass-shadow));
   -webkit-backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 178%)) brightness(var(--lg-brightness-3, 104%));
   backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 178%)) brightness(var(--lg-brightness-3, 104%));
-}
-
-html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) .el-drawer {
-  -webkit-backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 126%)) brightness(var(--lg-brightness-3, 100%));
-  backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 126%)) brightness(var(--lg-brightness-3, 100%));
-}
-
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] .el-drawer {
-  -webkit-backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 124%)) brightness(var(--lg-brightness-3, 100%));
-  backdrop-filter: blur(var(--lg-blur-3, 14px)) saturate(var(--lg-saturate-3, 124%)) brightness(var(--lg-brightness-3, 100%));
 }
 
 .el-button + .el-button {

@@ -1,41 +1,29 @@
 import { reactive } from "vue";
 import { locale, tt } from "../i18n/index.js";
 
-export const PORTAL_TITLES = Object.freeze({
-  cockpit: "总览",
-  approvals: "待办验证",
-  tasks: "批量任务",
-  accounts: "账号列表",
-  devices: "受信任设备",
-  family: "家庭共享",
-  aliases: "隐私邮箱",
-  pool: "邮箱池",
-  inbox: "收件箱",
-  records: "日志与审计",
-  observability: "运行监测",
-  security: "安全设置",
+const PORTAL_TITLE_PAIRS = Object.freeze({
+  cockpit: ["总览", "Overview"],
+  approvals: ["待办验证", "Verifications"],
+  tasks: ["批量任务", "Batch Tasks"],
+  accounts: ["账号列表", "Accounts"],
+  devices: ["受信任设备", "Trusted Devices"],
+  family: ["家庭共享", "Family Sharing"],
+  aliases: ["隐私邮箱", "Hide My Email"],
+  pool: ["邮箱池", "Mailbox Pool"],
+  inbox: ["收件箱", "Inbox"],
+  records: ["日志与审计", "Logs & Audit"],
+  observability: ["运行监测", "Monitoring"],
+  security: ["安全设置", "Security"],
 });
 
-const PORTAL_TITLES_EN = Object.freeze({
-  cockpit: "Overview",
-  approvals: "Verifications",
-  tasks: "Batch Tasks",
-  accounts: "Accounts",
-  devices: "Trusted Devices",
-  family: "Family Sharing",
-  aliases: "Hide My Email",
-  pool: "Mailbox Pool",
-  inbox: "Inbox",
-  records: "Logs & Audit",
-  observability: "Monitoring",
-  security: "Security",
-});
+export const PORTAL_TITLES = Object.freeze(
+  Object.fromEntries(Object.entries(PORTAL_TITLE_PAIRS).map(([k, [zh]]) => [k, zh])),
+);
 
 export function getPortalTitle(section) {
-  if (locale.value === "en-US") {
-    return PORTAL_TITLES_EN[section] || PORTAL_TITLES[section] || "";
-  }
-  return PORTAL_TITLES[section] || "";
+  const pair = PORTAL_TITLE_PAIRS[section];
+  if (!pair) return "";
+  return locale.value === "en-US" ? pair[1] : pair[0];
 }
 
 export const DEEP_ROUTE_CONFIG = Object.freeze({

@@ -209,8 +209,8 @@ func (s *Store) claimPool(ctx context.Context, clientID string, input PoolClaim,
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	for _, id := range batch.ids {
-		s.invalidateAliasCache(id)
+	if len(batch.ids) > 0 {
+		s.invalidateAllMailboxCache()
 	}
 	return result, nil
 }
@@ -291,7 +291,7 @@ func (s *Store) ActPoolLease(ctx context.Context, id, clientID, action string, t
 		return v, err
 	}
 	if v.AliasID > 0 && (action == "release" || action == "expire") {
-		s.invalidateAliasCache(v.AliasID)
+		s.invalidateAllMailboxCache()
 	}
 	return v, nil
 }

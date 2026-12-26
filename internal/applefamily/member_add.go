@@ -34,11 +34,10 @@ type MemberAddResult struct {
 }
 
 type memberAddChallenge struct {
+	challengeLifecycle
 	verification             nativeChallenge
 	organizerDevice          *authDeviceSource
 	targetDevice             *authDeviceSource
-	users                    int
-	retired                  bool
 	organizerSession         domain.NativeSession
 	targetSession            domain.NativeSession
 	method                   string
@@ -50,9 +49,6 @@ type memberAddChallenge struct {
 	client                   memberGSA
 	state                    *applenative.GSALogin
 	passwordBox              string
-	lifetime                 context.Context
-	cancel                   context.CancelFunc
-	stopExpiry               func() bool
 	expiresAt                time.Time
 	verifyAfter              time.Time
 	codeSent                 bool
@@ -98,35 +94,31 @@ func (ch *memberAddChallenge) dispose() {
 func (s *Service) parkMemberAdd(ch *memberAddChallenge) error {
 	organizerID, challengeID := ch.organizer.ID, ch.id
 	s.challengeMu.Lock()
-	defer s.challengeMu.Unlock()
 	if s.closed {
+		s.challengeMu.Unlock()
 		return ErrAccountUnavailable
 	}
-	if s.addChallenges[organizerID] == nil && !s.challengeCapacityLocked() {
-		return ErrNativeAuthBusy
+	replaced, shouldDispose, err := s.addChallenges.keepLocked(organizerID, ch, ch.expiresAt.Sub(s.now()), true, s.challengeCapacityLocked, func() {
+		s.removeMemberAdd(organizerID, challengeID)
+	})
+	s.challengeMu.Unlock()
+	if shouldDispose && replaced != nil {
+		replaced.dispose()
 	}
-	ch.lifetime, ch.cancel = context.WithTimeout(context.Background(), ch.expiresAt.Sub(s.now()))
-	ch.users++
-	s.addChallenges[organizerID] = ch
-	ch.stopExpiry = context.AfterFunc(ch.lifetime, func() { s.removeMemberAdd(organizerID, challengeID) })
-	return nil
+	return err
 }
 
 func (s *Service) borrowMemberAdd(organizerID, adminID int64, id string) (*memberAddChallenge, error) {
 	s.challengeMu.Lock()
 	defer s.challengeMu.Unlock()
-	ch := s.addChallenges[organizerID]
-	if ch == nil || ch.id != id || adminID > 0 && ch.adminID != adminID || ch.retired {
-		return nil, ErrChallengeExpired
-	}
-	ch.users++
-	return ch, nil
+	return s.addChallenges.borrowLocked(organizerID, func(ch *memberAddChallenge) bool {
+		return ch.id == id && (adminID <= 0 || ch.adminID == adminID)
+	})
 }
 
 func (s *Service) releaseMemberAdd(ch *memberAddChallenge) {
 	s.challengeMu.Lock()
-	ch.users--
-	dispose := ch.retired && ch.users == 0
+	dispose := s.addChallenges.releaseLocked(ch)
 	s.challengeMu.Unlock()
 	if dispose {
 		ch.dispose()
@@ -135,17 +127,11 @@ func (s *Service) releaseMemberAdd(ch *memberAddChallenge) {
 
 func (s *Service) removeMemberAdd(organizerID int64, id string) {
 	s.challengeMu.Lock()
-	ch := s.addChallenges[organizerID]
-	if ch == nil || id != "" && ch.id != id {
-		s.challengeMu.Unlock()
-		return
-	}
-	delete(s.addChallenges, organizerID)
-	ch.retired = true
-	ch.cancel()
-	dispose := ch.users == 0
+	ch, removed, dispose := s.addChallenges.retireLocked(organizerID, func(ch *memberAddChallenge) bool {
+		return id == "" || ch.id == id
+	})
 	s.challengeMu.Unlock()
-	if dispose {
+	if removed && dispose {
 		ch.dispose()
 	}
 }
@@ -153,11 +139,9 @@ func (s *Service) removeMemberAdd(organizerID int64, id string) {
 func (s *Service) cancelMemberAdds(accountID int64) {
 	s.challengeMu.Lock()
 	defer s.challengeMu.Unlock()
-	for _, ch := range s.addChallenges {
-		if ch.organizer.ID == accountID || ch.target.ID == accountID {
-			ch.cancel()
-		}
-	}
+	s.addChallenges.cancelWhereLocked(func(ch *memberAddChallenge) bool {
+		return ch.organizer.ID == accountID || ch.target.ID == accountID
+	})
 }
 
 func (s *Service) memberAddTarget(organizerID, adminID int64, id string) int64 {

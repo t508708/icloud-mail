@@ -99,9 +99,9 @@ type Service struct {
 	closeMu                 closeMutex
 	closed                  bool
 	challengeMu             sync.Mutex
-	challenges              map[int64]*nativeChallenge
-	addChallenges           map[int64]*memberAddChallenge
-	storeChallenges         map[int64]*storeChallenge
+	challenges              challengeRegistry[*nativeChallenge]
+	addChallenges           challengeRegistry[*memberAddChallenge]
+	storeChallenges         challengeRegistry[*storeChallenge]
 	storeAutoMu             sync.Mutex
 	storeAuto               map[int64]*storeAutoAttempt
 	plusRefresh             plusRefreshGroup
@@ -136,6 +136,7 @@ type Service struct {
 	familyTransportOrder    *list.List
 	familyTransportSet      map[*http.Transport]bool
 	familyAppleRTs          map[*http.Transport]http.RoundTripper
+	familyTransportH1       map[*http.Transport]func() http.RoundTripper
 	familyTransportClosed   bool
 	deviceCodeMu            sync.Mutex
 	deviceCodeReservations  map[int64]deviceCodeReservation
@@ -341,7 +342,6 @@ func (s *Service) LogoutNative(ctx context.Context, accountID int64) error {
 		s.removeChallenge(accountID)
 		s.cancelMemberAdds(accountID)
 		s.cancelRecoveryMailboxBootstrap(accountID)
-		s.invalidateAnisetteHeadersCacheForAccount(ctx, accountID)
 		return s.repo.DeleteNativeSession(ctx, accountID)
 	})
 }
@@ -521,6 +521,37 @@ func (s *Service) accountProxy(account domain.Account) (netproxy.Config, error) 
 	return netproxy.Config{Endpoint: endpoint, Upstream: upstream}, nil
 }
 
+// resolveAccountEgress 解析账号出站代理；当严格独立代理策略生效时，强制要求账号
+// 显式启用非空独立代理，严禁回落全局默认代理或无代理直连。
+func (s *Service) resolveAccountEgress(ctx context.Context, account domain.Account) (netproxy.Config, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	hasDedicated := account.Proxy != nil && account.Proxy.Enabled
+	if s.AntiBanPolicy(ctx).RequireDedicatedProxy {
+		if !hasDedicated {
+			return netproxy.Config{}, true, ErrDedicatedProxyRequired
+		}
+		proxy, err := s.accountProxy(account)
+		if err != nil {
+			return netproxy.Config{}, true, err
+		}
+		if strings.TrimSpace(proxy.Endpoint) == "" {
+			return netproxy.Config{}, true, ErrDedicatedProxyRequired
+		}
+		return proxy, true, nil
+	}
+	proxy, err := s.accountProxy(account)
+	if err != nil {
+		return netproxy.Config{}, hasDedicated, err
+	}
+	requireProxy := hasDedicated || strings.TrimSpace(proxy.Endpoint) != ""
+	if requireProxy && strings.TrimSpace(proxy.Endpoint) == "" {
+		return netproxy.Config{}, true, ErrAccountUnavailable
+	}
+	return proxy, requireProxy, nil
+}
+
 const familyTransportPoolLimit = 256
 
 type pooledFamilyTransport struct {
@@ -622,12 +653,14 @@ func buildFamilyTransport(proxy netproxy.Config, http1Only bool) (*http.Transpor
 			transport.TLSClientConfig.MinVersion = tls.VersionTLS12
 		}
 	}
-	transport.TLSClientConfig.SessionTicketsDisabled = true
-	transport.TLSClientConfig.ClientSessionCache = nil
+	// 按账号独占的 Transport 启用独立 TLS 会话缓存（严禁跨账号共享，零指纹关联）。
+	transport.TLSClientConfig.SessionTicketsDisabled = false
+	transport.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(16)
 	if transport.TLSClientConfig.RootCAs == nil {
 		transport.TLSClientConfig.RootCAs = applenative.AppleRootCertPool()
 	}
 	if http1Only {
+		transport.DisableCompression = true
 		transport.ForceAttemptHTTP2 = false
 		transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 		transport.Protocols = new(http.Protocols)
@@ -643,12 +676,9 @@ func buildFamilyTransport(proxy netproxy.Config, http1Only bool) (*http.Transpor
 }
 
 func (s *Service) familyTransportForMode(account domain.Account, http1Only bool) (*http.Transport, error) {
-	proxy, err := s.accountProxy(account)
+	proxy, _, err := s.resolveAccountEgress(context.Background(), account)
 	if err != nil {
 		return nil, err
-	}
-	if proxy.Endpoint == "" && s.AntiBanPolicy(context.Background()).RequireDedicatedProxy {
-		return nil, ErrDedicatedProxyRequired
 	}
 	if account.ID < 1 {
 		return buildFamilyTransport(proxy, http1Only)
@@ -667,6 +697,7 @@ func (s *Service) familyTransportForMode(account domain.Account, http1Only bool)
 		s.familyTransportOrder = list.New()
 		s.familyTransportSet = make(map[*http.Transport]bool)
 		s.familyAppleRTs = make(map[*http.Transport]http.RoundTripper)
+		s.familyTransportH1 = make(map[*http.Transport]func() http.RoundTripper)
 	}
 	if elem := s.familyTransports[cacheKey]; elem != nil {
 		s.familyTransportOrder.MoveToFront(elem)
@@ -719,6 +750,19 @@ func (s *Service) familyTransportForMode(account domain.Account, http1Only bool)
 		}
 		s.familyAppleRTs[transport] = appleRT
 	}
+	if !http1Only {
+		if s.familyTransportH1 == nil {
+			s.familyTransportH1 = make(map[*http.Transport]func() http.RoundTripper)
+		}
+		acctCopy := account
+		s.familyTransportH1[transport] = func() http.RoundTripper {
+			h1, hErr := s.familyTransportHTTP1(acctCopy)
+			if hErr != nil {
+				return nil
+			}
+			return s.familyHTTPTransport(h1)
+		}
+	}
 	if len(s.familyTransports) > familyTransportPoolLimit {
 		retired, retiredAppleRT = s.removeFamilyTransportLocked(s.familyTransportOrder.Back())
 	}
@@ -744,6 +788,7 @@ func (s *Service) removeFamilyTransportLocked(elem *list.Element) (*http.Transpo
 	delete(s.familyTransports, entry.key)
 	delete(s.familyTransportSet, entry.transport)
 	delete(s.familyAppleRTs, entry.transport)
+	delete(s.familyTransportH1, entry.transport)
 	return entry.transport, entry.appleRT
 }
 
@@ -816,9 +861,6 @@ func (s *Service) evictFamilyTransportsForAccount(accountID int64, latest domain
 	for _, tr := range retired {
 		tr.CloseIdleConnections()
 	}
-	if evictAll || len(retired) > 0 {
-		s.invalidateAnisetteHeadersCacheForAccount(context.Background(), accountID)
-	}
 }
 
 func (s *Service) closeFamilyTransports() {
@@ -839,6 +881,7 @@ func (s *Service) closeFamilyTransports() {
 	s.familyTransportOrder = nil
 	s.familyTransportSet = nil
 	s.familyAppleRTs = nil
+	s.familyTransportH1 = nil
 	s.familyTransportMu.Unlock()
 	for _, rt := range retiredAppleRTs {
 		closeIdleRoundTripper(rt)
@@ -930,9 +973,6 @@ func (s *Service) EvictDefaultEgressTransports(ctx context.Context) {
 		}
 		s.expireWorkerApprovals(worker, "worker_stopped")
 	}
-	for accountID := range noDedicatedProxy {
-		s.invalidateAnisetteHeadersCacheForAccount(evictCtx, accountID)
-	}
 }
 
 func (s *Service) familyTransport(account domain.Account) (*http.Transport, error) {
@@ -1021,24 +1061,25 @@ func (s *Service) familyHTTPTransport(transport *http.Transport) http.RoundTripp
 	if http1Only, pooled := s.familyTransportKind(transport); pooled {
 		s.familyTransportMu.Lock()
 		appleRT := s.familyAppleRTs[transport]
+		h1Pool := s.familyTransportH1[transport]
 		s.familyTransportMu.Unlock()
 		if appleRT != nil {
-			return egressObservedTransport{base: appleRT, pooled: true}
+			return egressObservedTransport{base: appleRT, pooled: true, http1Only: http1Only, http1Pool: h1Pool}
 		}
 		if transport != nil && transport.DialTLSContext == nil {
 			if http1Only {
-				return egressObservedTransport{base: netproxy.WrapAppleTransportHTTP1Only(transport, transport.DialContext), pooled: true}
+				return egressObservedTransport{base: netproxy.WrapAppleTransportHTTP1Only(transport, transport.DialContext), pooled: true, http1Only: true}
 			}
-			return egressObservedTransport{base: netproxy.WrapAppleTransport(transport, transport.DialContext), pooled: true}
+			return egressObservedTransport{base: netproxy.WrapAppleTransport(transport, transport.DialContext), pooled: true, http1Pool: h1Pool}
 		}
 		if http1Only {
-			return egressObservedTransport{base: pooledRoundTripper{transport: transport}, pooled: true}
+			return egressObservedTransport{base: pooledRoundTripper{transport: transport}, pooled: true, http1Only: true}
 		}
-		return egressObservedTransport{base: transport, pooled: true}
+		return egressObservedTransport{base: transport, pooled: true, http1Pool: h1Pool}
 	}
 	if transport != nil && transport.DialTLSContext == nil {
 		if isHTTP1OnlyTransport(transport) {
-			return observeEgressTransport(netproxy.WrapAppleTransportHTTP1Only(transport, transport.DialContext))
+			return egressObservedTransport{base: netproxy.WrapAppleTransportHTTP1Only(transport, transport.DialContext), http1Only: true}
 		}
 		return observeEgressTransport(netproxy.WrapAppleTransport(transport, transport.DialContext))
 	}
@@ -1186,25 +1227,7 @@ func (s *Service) familyConnectionError(ctx context.Context, conn *familyConnect
 	// or HME sub-endpoint rejected the request. Root session expiration is only
 	// persisted when GSA root recovery explicitly confirms root credentials are
 	// invalid or require interactive action.
-	if err != nil && conn != nil && isAnisetteInvalidationError(err) {
-		if rawID, decErr := base64.StdEncoding.DecodeString(conn.device.IdentifierB64); decErr == nil && len(rawID) == 16 {
-			invalidateAnisetteHeadersCache(applenative.DeriveDeviceProfileKey(rawID))
-			clear(rawID)
-		}
-		invalidateAnisetteHeadersCacheByAccount(conn.account.ID)
-	}
 	return err
-}
-
-func isAnisetteInvalidationError(err error) bool {
-	if errors.Is(err, applenative.ErrNativeSessionExpired) {
-		return true
-	}
-	var gsaErr *applenative.GSAAuthError
-	if errors.As(err, &gsaErr) && (gsaErr.HTTPStatus == http.StatusUnauthorized || gsaErr.HTTPStatus == http.StatusMisdirectedRequest) {
-		return true
-	}
-	return false
 }
 
 type familySnapshotGenerationRepository interface {

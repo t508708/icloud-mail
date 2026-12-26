@@ -1,9 +1,9 @@
-import { locale, t } from "../i18n/index.js";
+import { locale } from "../i18n/index.js";
 
 const numberFormats = new Map();
 const englishTimeFormats = new Map();
 
-export function validDate(value) {
+function validDate(value) {
   if (!value) {
     return null;
   }
@@ -67,19 +67,6 @@ export function formatNumber(value, options) {
   } catch {
     return String(num);
   }
-}
-
-export function formatRelativeTime(value, nowMs = Date.now()) {
-  const date = validDate(value);
-  if (!date) return "-";
-  const diffSec = Math.max(0, Math.floor((nowMs - date.getTime()) / 1000));
-  if (diffSec < 60) return t("common.justNow");
-  const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return t("common.minutesAgo", { n: formatNumber(mins) });
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return t("common.hoursAgo", { n: formatNumber(hours) });
-  const days = Math.floor(hours / 24);
-  return t("common.daysAgo", { n: formatNumber(days) });
 }
 
 export function compactRunes(value, limit = 80) {

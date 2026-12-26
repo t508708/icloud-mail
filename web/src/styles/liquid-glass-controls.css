@@ -2,6 +2,86 @@
  * 严格遵循单层光学纪律：独立卡片允许轻柔 backdrop-filter，内嵌子块使用通透玻璃 tint + 菲涅尔边光，不叠多层模糊；
  * 零 SVG 滤镜引用、零蒙版合成、零多层百分比径向渐变，确保桌面与 iPhone WebView 双端一致通透。 */
 
+/* 0. 跨主题 × 强度语义令牌（下沉禁用按钮 / 独立卡片滤镜 / 57 个内嵌容器，消除 6 遍重复大选择器） */
+:root {
+  --lg-btn-dis-bg: rgba(148, 163, 184, 0.16);
+  --lg-btn-dis-border: rgba(100, 116, 139, 0.28);
+  --lg-btn-dis-fg: rgba(71, 85, 105, 0.56);
+  --lg-btn-dis-opacity: 0.78;
+  --lg-btn-dis-accent-bg: rgba(148, 163, 184, 0.22);
+  --lg-btn-dis-accent-border: rgba(100, 116, 139, 0.32);
+  --lg-btn-dis-accent-fg: rgba(71, 85, 105, 0.64);
+  --lg-btn-dis-text-fg: rgba(100, 116, 139, 0.50);
+  --lg-ctrl-card-filter: blur(14px) saturate(162%);
+  --lg-inset-panel-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.54) 0%, rgba(238, 246, 255, 0.40) 100%);
+  --lg-inset-panel-border: rgba(132, 174, 230, 0.34);
+  --lg-inset-panel-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72);
+}
+
+html:is([data-lg-intensity="tinted"], [data-lg-intensity="clear"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) {
+  --lg-btn-dis-bg: rgba(203, 213, 225, 0.36);
+  --lg-btn-dis-border: rgba(71, 85, 105, 0.38);
+  --lg-btn-dis-fg: rgba(30, 41, 59, 0.78);
+  --lg-btn-dis-opacity: 0.90;
+  --lg-btn-dis-accent-bg: rgba(203, 213, 225, 0.40);
+  --lg-btn-dis-accent-border: rgba(71, 85, 105, 0.42);
+  --lg-btn-dis-accent-fg: rgba(30, 41, 59, 0.82);
+}
+
+html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) {
+  --lg-ctrl-card-filter: blur(14px) saturate(var(--lg-glass-saturate, 142%));
+  --lg-inset-panel-bg: linear-gradient(180deg, rgba(234, 244, 255, 0.28) 0%, rgba(220, 236, 255, 0.22) 100%);
+  --lg-inset-panel-border: rgba(104, 142, 194, 0.24);
+  --lg-inset-panel-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.68);
+}
+
+html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) {
+  --lg-ctrl-card-filter: blur(8px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
+}
+
+html[data-lg-intensity="solid"]:not(.dark):not([data-theme="dark"]) {
+  --lg-inset-panel-bg: var(--lg-text-carrier-sub-bg, rgba(238, 243, 249, 0.98));
+  --lg-inset-panel-border: var(--lg-solid-tier-sub-rim, rgba(15, 23, 42, 0.085));
+  --lg-inset-panel-shadow: none;
+}
+
+html:is(.dark, [data-theme="dark"]) {
+  --lg-btn-dis-bg: rgba(148, 163, 184, 0.11);
+  --lg-btn-dis-border: rgba(148, 163, 184, 0.22);
+  --lg-btn-dis-fg: rgba(148, 163, 184, 0.48);
+  --lg-btn-dis-opacity: 0.76;
+  --lg-btn-dis-accent-bg: rgba(148, 163, 184, 0.15);
+  --lg-btn-dis-accent-border: rgba(148, 163, 184, 0.25);
+  --lg-btn-dis-accent-fg: rgba(148, 163, 184, 0.54);
+  --lg-btn-dis-text-fg: rgba(148, 163, 184, 0.44);
+  --lg-inset-panel-bg: linear-gradient(180deg, rgba(24, 40, 72, 0.56) 0%, rgba(14, 24, 46, 0.44) 100%);
+  --lg-inset-panel-border: rgba(148, 197, 255, 0.24);
+  --lg-inset-panel-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) {
+  --lg-inset-panel-bg: linear-gradient(180deg, rgba(24, 34, 56, 0.48) 0%, rgba(16, 23, 40, 0.40) 100%);
+  --lg-inset-panel-border: rgba(158, 192, 238, 0.20);
+  --lg-inset-panel-shadow: inset 0 1px 0 rgba(226, 238, 255, 0.14);
+}
+
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] {
+  --lg-btn-dis-bg: rgba(148, 163, 184, 0.16);
+  --lg-btn-dis-border: rgba(148, 163, 184, 0.34);
+  --lg-btn-dis-fg: rgba(203, 213, 225, 0.74);
+  --lg-btn-dis-opacity: 0.88;
+  --lg-btn-dis-accent-bg: rgba(148, 163, 184, 0.20);
+  --lg-btn-dis-accent-border: rgba(148, 163, 184, 0.36);
+  --lg-btn-dis-accent-fg: rgba(203, 213, 225, 0.78);
+  --lg-ctrl-card-filter: blur(8px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
+}
+
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"] {
+  --lg-inset-panel-bg: var(--lg-text-carrier-sub-bg, rgba(26, 34, 49, 0.98));
+  --lg-inset-panel-border: var(--lg-solid-tier-sub-rim, rgba(148, 178, 218, 0.12));
+  --lg-inset-panel-shadow: none;
+}
+
 /* 1. 通透液态玻璃默认按钮 & Plain 按钮（工作区 + 弹窗 + 抽屉全覆盖；严格排除禁用态） */
 :is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-button--default:not(.is-text):not(.is-link):not(:disabled):not(.is-disabled),
 :is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-button.is-plain:not(.el-button--primary):not(.el-button--danger):not(.el-button--success):not(.el-button--warning):not(:disabled):not(.is-disabled) {
@@ -33,121 +113,42 @@ html:is(.dark, [data-theme="dark"]) :is(.admin-shell .admin-content, .el-dialog,
   color: #e0f2fe;
 }
 
-/* 1.1 全站禁用按钮统一标准（双主题去饱和灰态 + 弱边框 + 无高光阴影 + not-allowed，保留 .is-loading 正常反馈，不触碰玻璃容器材质） */
+/* 1.1 全站禁用按钮统一标准（语义变量驱动 Light/Dark × Clear/Tinted/Solid 全 6 态） */
 :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading):not(.is-text):not(.is-link),
 :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading):not(.is-text):not(.is-link):is(:hover, :focus, :active) {
-  --el-button-disabled-bg-color: rgba(148, 163, 184, 0.16);
-  --el-button-disabled-border-color: rgba(100, 116, 139, 0.28);
-  --el-button-disabled-text-color: rgba(71, 85, 105, 0.56);
-  background: rgba(148, 163, 184, 0.16) !important;
-  border-color: rgba(100, 116, 139, 0.28) !important;
-  color: rgba(71, 85, 105, 0.56) !important;
+  --el-button-disabled-bg-color: var(--lg-btn-dis-bg);
+  --el-button-disabled-border-color: var(--lg-btn-dis-border);
+  --el-button-disabled-text-color: var(--lg-btn-dis-fg);
+  background: var(--lg-btn-dis-bg) !important;
+  border-color: var(--lg-btn-dis-border) !important;
+  color: var(--lg-btn-dis-fg) !important;
   box-shadow: none !important;
   text-shadow: none !important;
-  opacity: 0.78;
+  opacity: var(--lg-btn-dis-opacity);
   cursor: not-allowed !important;
   transform: none !important;
 }
 
 :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info):not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled):not(.is-loading),
 :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info):not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled):not(.is-loading):is(:hover, :focus, :active) {
-  --el-button-disabled-bg-color: rgba(148, 163, 184, 0.22);
-  --el-button-disabled-border-color: rgba(100, 116, 139, 0.32);
-  --el-button-disabled-text-color: rgba(71, 85, 105, 0.64);
-  background: rgba(148, 163, 184, 0.22) !important;
-  border-color: rgba(100, 116, 139, 0.32) !important;
-  color: rgba(71, 85, 105, 0.64) !important;
+  --el-button-disabled-bg-color: var(--lg-btn-dis-accent-bg);
+  --el-button-disabled-border-color: var(--lg-btn-dis-accent-border);
+  --el-button-disabled-text-color: var(--lg-btn-dis-accent-fg);
+  background: var(--lg-btn-dis-accent-bg) !important;
+  border-color: var(--lg-btn-dis-accent-border) !important;
+  color: var(--lg-btn-dis-accent-fg) !important;
   box-shadow: none !important;
-  opacity: 0.78;
-}
-
-/* Light tinted / clear tiers only (strictly leaves light-solid and dark-tinted untouched): lift disabled button readability on frosted/clear backdrops */
-html:is([data-lg-intensity="tinted"], [data-lg-intensity="clear"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading):not(.is-text):not(.is-link),
-html:is([data-lg-intensity="tinted"], [data-lg-intensity="clear"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading):not(.is-text):not(.is-link):is(:hover, :focus, :active) {
-  --el-button-disabled-bg-color: rgba(203, 213, 225, 0.36);
-  --el-button-disabled-border-color: rgba(71, 85, 105, 0.38);
-  --el-button-disabled-text-color: rgba(30, 41, 59, 0.78);
-  background: rgba(203, 213, 225, 0.36) !important;
-  border-color: rgba(71, 85, 105, 0.38) !important;
-  color: rgba(30, 41, 59, 0.78) !important;
-  box-shadow: none !important;
-  text-shadow: none !important;
-  opacity: 0.90;
-}
-
-html:is([data-lg-intensity="tinted"], [data-lg-intensity="clear"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info):not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled):not(.is-loading),
-html:is([data-lg-intensity="tinted"], [data-lg-intensity="clear"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info):not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled):not(.is-loading):is(:hover, :focus, :active) {
-  --el-button-disabled-bg-color: rgba(203, 213, 225, 0.40);
-  --el-button-disabled-border-color: rgba(71, 85, 105, 0.42);
-  --el-button-disabled-text-color: rgba(30, 41, 59, 0.82);
-  background: rgba(203, 213, 225, 0.40) !important;
-  border-color: rgba(71, 85, 105, 0.42) !important;
-  color: rgba(30, 41, 59, 0.82) !important;
-  box-shadow: none !important;
-  opacity: 0.90;
+  opacity: var(--lg-btn-dis-opacity);
 }
 
 :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.is-text, .is-link):is(:disabled, .is-disabled):not(.is-loading),
 :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.is-text, .is-link):is(:disabled, .is-disabled):not(.is-loading):is(:hover, :focus, :active) {
-  color: rgba(100, 116, 139, 0.50) !important;
+  color: var(--lg-btn-dis-text-fg) !important;
   background: transparent !important;
   border-color: transparent !important;
   box-shadow: none !important;
   cursor: not-allowed !important;
   transform: none !important;
-}
-
-html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading):not(.is-text):not(.is-link),
-html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading):not(.is-text):not(.is-link):is(:hover, :focus, :active) {
-  --el-button-disabled-bg-color: rgba(148, 163, 184, 0.11);
-  --el-button-disabled-border-color: rgba(148, 163, 184, 0.22);
-  --el-button-disabled-text-color: rgba(148, 163, 184, 0.48);
-  background: rgba(148, 163, 184, 0.11) !important;
-  border-color: rgba(148, 163, 184, 0.22) !important;
-  color: rgba(148, 163, 184, 0.48) !important;
-  box-shadow: none !important;
-  opacity: 0.76;
-}
-
-html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info):not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled):not(.is-loading),
-html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info):not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled):not(.is-loading):is(:hover, :focus, :active) {
-  --el-button-disabled-bg-color: rgba(148, 163, 184, 0.15);
-  --el-button-disabled-border-color: rgba(148, 163, 184, 0.25);
-  --el-button-disabled-text-color: rgba(148, 163, 184, 0.54);
-  background: rgba(148, 163, 184, 0.15) !important;
-  border-color: rgba(148, 163, 184, 0.25) !important;
-  color: rgba(148, 163, 184, 0.54) !important;
-  box-shadow: none !important;
-  opacity: 0.76;
-}
-
-html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.is-text, .is-link):is(:disabled, .is-disabled):not(.is-loading),
-html:is(.dark, [data-theme="dark"]) :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.is-text, .is-link):is(:disabled, .is-disabled):not(.is-loading):is(:hover, :focus, :active) {
-  color: rgba(148, 163, 184, 0.44) !important;
-}
-
-/* Dark clear tier only (strictly leaves dark+tinted frozen): lift disabled button readability on dim desaturated wallpaper */
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading):not(.is-text):not(.is-link),
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading):not(.is-text):not(.is-link):is(:hover, :focus, :active) {
-  --el-button-disabled-bg-color: rgba(148, 163, 184, 0.16);
-  --el-button-disabled-border-color: rgba(148, 163, 184, 0.34);
-  --el-button-disabled-text-color: rgba(203, 213, 225, 0.74);
-  background: rgba(148, 163, 184, 0.16) !important;
-  border-color: rgba(148, 163, 184, 0.34) !important;
-  color: rgba(203, 213, 225, 0.74) !important;
-  opacity: 0.88;
-}
-
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info):not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled):not(.is-loading),
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(.el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info):not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled):not(.is-loading):is(:hover, :focus, :active) {
-  --el-button-disabled-bg-color: rgba(148, 163, 184, 0.20);
-  --el-button-disabled-border-color: rgba(148, 163, 184, 0.36);
-  --el-button-disabled-text-color: rgba(203, 213, 225, 0.78);
-  background: rgba(148, 163, 184, 0.20) !important;
-  border-color: rgba(148, 163, 184, 0.36) !important;
-  color: rgba(203, 213, 225, 0.78) !important;
-  box-shadow: none !important;
-  opacity: 0.88;
 }
 
 :is(.admin-shell, .login-shell, .el-dialog, .el-drawer, .el-message-box) .el-button:is(:disabled, .is-disabled):not(.is-loading)::after {
@@ -171,7 +172,7 @@ html:is(.dark, [data-theme="dark"]) .admin-nav__badge--active {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
 }
 
-/* 2.2 Tabs 选中项（主页面 + 弹窗 + 抽屉 + 账号详情子工作区；挂 .lg-segmented__btn 的由唯一水滴滑块承载） */
+/* 2.2 Tabs 选中项 */
 :is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-tabs__item.is-active,
 .detail-workspace-nav__tab.is-active:not(.lg-segmented__btn) {
   background: var(--lg-selected-bg) !important;
@@ -181,7 +182,7 @@ html:is(.dark, [data-theme="dark"]) .admin-nav__badge--active {
   border-radius: 10px;
 }
 
-/* 2.3 分段控件 / RadioButton / 收件箱分段选中态（.lg-segmented__thumb 由 tokens-2026.css 液滴 ::before 单一源头呈现） */
+/* 2.3 分段控件 / RadioButton / 收件箱分段选中态 */
 :is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-segmented__item-selected,
 :is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-radio-button__original-radio:checked + .el-radio-button__inner,
 .inbox-segmented__btn.is-active:not(.lg-segmented__btn) {
@@ -191,30 +192,18 @@ html:is(.dark, [data-theme="dark"]) .admin-nav__badge--active {
   box-shadow: var(--lg-selected-shadow) !important;
 }
 
-/* 2.4 全站 18+ 处筛选胶囊、流程步进、状态瓦片与可点击选中卡片 */
+/* 2.4 全站筛选胶囊、流程步进、状态瓦片与可点击选中卡片 */
 :is(
-  .cap-filter-pill,
-  .health-pill,
-  .roi-pill,
-  .tasks-pill,
-  .batch-pill,
-  .pacing-pill,
-  .inbox-recent-chip,
-  .journey-msg-chip,
-  .intent-chip-btn,
-  .intent-lang-btn,
-  .billing-period-btn,
-  .icloud-plus-panel__plan-card,
-  .family-summary-card--interactive,
+  .cap-filter-pill, .health-pill, .roi-pill, .tasks-pill, .batch-pill, .pacing-pill,
+  .inbox-recent-chip, .journey-msg-chip, .intent-chip-btn, .intent-lang-btn,
+  .billing-period-btn, .icloud-plus-panel__plan-card, .family-summary-card--interactive,
   .sortable-column-header.is-pill
 ).is-active,
-:is(
-  .wizard-step-pill,
-  .intent-service-tile,
-  .sla-state-tile
-).is-selected,
+:is(.wizard-step-pill, .intent-service-tile, .sla-state-tile).is-selected,
 .apple-connection-panel__channel.is-channel-focused,
-.topbar-batch-pill--active {
+.topbar-batch-pill--active,
+.inbox-message-card.is-selected,
+.td-account-pill.is-active {
   background: var(--lg-selected-bg) !important;
   border-color: var(--lg-selected-border) !important;
   color: var(--lg-selected-text) !important;
@@ -226,16 +215,12 @@ html:is(.dark, [data-theme="dark"]) .admin-nav__badge--active {
   --el-table-current-row-bg-color: transparent;
 }
 
-:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table__body tr.current-row > td.el-table__cell,
-:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table__body tr.is-highlighted-client > td.el-table__cell {
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table__body tr:is(.current-row, .is-highlighted-client) > td.el-table__cell {
   background: var(--lg-table-row-selected-bg) !important;
   box-shadow: inset 0 1px 0 var(--lg-selected-border), inset 0 -1px 0 var(--lg-selected-border);
 }
 
-:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table__body tr.current-row > td.el-table-fixed-column--left,
-:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table__body tr.current-row > td.el-table-fixed-column--right,
-:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table__body tr.is-highlighted-client > td.el-table-fixed-column--left,
-:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table__body tr.is-highlighted-client > td.el-table-fixed-column--right {
+:is(.admin-shell .admin-content, .el-dialog, .el-drawer) .el-table__body tr:is(.current-row, .is-highlighted-client) > td:is(.el-table-fixed-column--left, .el-table-fixed-column--right) {
   background: var(--lg-table-fixed-cell-selected-bg) !important;
 }
 
@@ -243,15 +228,6 @@ html:is(.dark, [data-theme="dark"]) .admin-nav__badge--active {
   background: var(--lg-table-row-selected-bg) !important;
   border-color: var(--lg-selected-border) !important;
   box-shadow: inset 0 1px 0 var(--lg-selected-border);
-}
-
-/* 2.6 收件箱选中邮件 & 受信任设备选中账号 */
-.inbox-message-card.is-selected,
-.td-account-pill.is-active {
-  background: var(--lg-selected-bg) !important;
-  border-color: var(--lg-selected-border) !important;
-  color: var(--lg-selected-text) !important;
-  box-shadow: var(--lg-selected-shadow) !important;
 }
 
 /* 2.7 下拉菜单与顶栏外观/强度菜单选中项 */
@@ -264,8 +240,8 @@ html:is(.dark, [data-theme="dark"]) .admin-nav__badge--active {
   box-shadow: inset 0 0 0 1px var(--lg-selected-border), inset 0 1px 0 rgba(255, 255, 255, 0.45);
 }
 
-/* 2.8 全部分页器当前页码（列表/任务/全局收件箱/通用分页） */
-:is(.list-pagination, .tasks-pagination, .inbox-global-panel__pager, .el-pagination) .el-pager li.is-active {
+/* 2.8 全部分页器当前页码 */
+:is(.list-pagination, .inbox-global-panel__pager, .el-pagination) .el-pager li.is-active {
   background: var(--lg-selected-bg) !important;
   border: 1px solid var(--lg-selected-border) !important;
   color: var(--lg-selected-text) !important;
@@ -273,96 +249,43 @@ html:is(.dark, [data-theme="dark"]) .admin-nav__badge--active {
   border-radius: 10px;
 }
 
-/* 3. 全站 40+ 遗漏子页面、弹窗与抽屉实心容器液态玻璃覆盖 */
+/* 3. 全站遗漏子页面、弹窗与抽屉实心容器液态玻璃覆盖 */
 
-/* 3.1 独立外层卡片（允许单层硬件毛玻璃 + 菲涅尔边光） */
-:is(.td-card, .egress-panel, .lglab-shell, .journey-card, .wizard-progress-card) {
+/* 3.1 独立外层卡片（允许单层硬件毛玻璃 + 菲涅尔边光，由 --lg-ctrl-card-filter 跨 6 态驱动） */
+html:is([data-lg-intensity], :not([data-lg-intensity])) :is(.td-card, .egress-panel, .journey-card, .wizard-progress-card) {
   background: var(--lg-surface-1, var(--lg-control-bg));
   border: 1px solid var(--lg-rim-outer, var(--lg-control-rim));
   box-shadow: var(--lg-shadow-1, var(--glass-shadow));
-  backdrop-filter: blur(14px) saturate(162%);
-  -webkit-backdrop-filter: blur(14px) saturate(162%);
+  -webkit-backdrop-filter: var(--lg-ctrl-card-filter);
+  backdrop-filter: var(--lg-ctrl-card-filter);
 }
 
-html:is(.dark, [data-theme="dark"]) :is(.td-card, .egress-panel, .lglab-shell, .journey-card, .wizard-progress-card) {
-  background: var(--lg-surface-1, var(--lg-control-bg));
-  border-color: var(--lg-rim-outer, var(--lg-control-rim));
-}
-
-/* 3.2 内嵌容器 / 信息条 / 代码盒 / 子行（单层纪律：通透玻璃 tint + 顶高光，不叠加次级 blur） */
-:is(
+/* 3.2 内嵌容器 / 信息条 / 代码盒 / 子行（单层纪律：6 态语义变量驱动，一次收敛 57 类） */
+html:is([data-lg-intensity], :not([data-lg-intensity])) :is(
   /* 邮箱池 */
-  .intent-code-panel,
-  .pool-lease-summary,
-  .pool-concentration-bar,
-  .pool-project-chip,
-  .sandbox-pane,
-  .sandbox-sig-box,
-  .sandbox-code,
-  .billing-empty,
-  .webhook-kpi-pill,
+  .intent-code-panel, .pool-lease-summary, .pool-concentration-bar, .pool-project-chip,
+  .sandbox-pane, .sandbox-sig-box, .sandbox-code, .billing-empty, .webhook-kpi-pill,
   /* 账号列表与详情 */
-  .roi-row,
-  .accounts-count-pill,
-  .cap-filter-pill,
-  .account-alias-search,
-  .account-detail-portal-link,
-  .account-paused-notice,
-  .status-strip__badge,
-  .status-strip__pill,
-  .forwarding-panel__box,
-  .apple-connection-panel__auto-card,
-  .apple-family-panel__mutations,
-  .apple-family-panel__snapshot,
-  .apple-family-panel__member-row,
-  .apple-family-panel__metrics > div,
-  .apple-family-panel__invitations,
-  .apple-family-panel__invitation-row,
-  .apple-family-panel__empty,
-  .icloud-plus-panel__section,
-  .icloud-plus-panel__attempt-row,
-  .mailbox-route-summary,
-  .onboard-advanced,
-  .proxy-card--compact,
+  .roi-row, .accounts-count-pill, .cap-filter-pill, .account-alias-search,
+  .account-detail-portal-link, .account-paused-notice, .status-strip__badge, .status-strip__pill,
+  .forwarding-panel__box, .apple-connection-panel__auto-card, .apple-family-panel__snapshot,
+  .apple-family-panel__member-row, .apple-family-panel__empty, .icloud-plus-panel__section,
+  .icloud-plus-panel__attempt-row, .mailbox-route-summary, .onboard-advanced, .proxy-card--compact,
   /* 受信任设备 */
-  .td-code-stage,
-  .td-pairing-banner,
-  .td-page__empty,
-  .td-mobile-switcher-toggle,
-  .td-vault-form,
-  .td-vault-row,
-  .td-vault-card__rbac-note,
-  .td-vault-card__value-row,
-  .td-vault-card__degraded,
-  .td-vault-card__empty,
-  .td-posture-card__degraded,
-  .doctor-layer,
-  .doctor-formula,
+  .td-code-stage, .td-pairing-banner, .td-page__empty, .td-mobile-switcher-toggle,
+  .td-vault-form, .td-vault-row, .td-vault-card__rbac-note, .td-vault-card__degraded,
+  .td-vault-card__empty, .td-posture-card__degraded, .doctor-layer, .doctor-formula,
   /* 收件箱 */
-  .inbox-pane-header,
-  .inbox-view-toolbar,
-  .inbox-segmented,
-  .inbox-otp-banner__code,
-  .inbox-attachment-pill,
-  .inbox-global-remark,
-  .inbox-global-account-btn,
-  .inbox-recent-chip,
-  .journey-stage-row,
-  .journey-msg-chip,
+  .inbox-pane-header, .inbox-view-toolbar, .inbox-segmented, .inbox-otp-banner__code,
+  .inbox-attachment-pill, .inbox-global-remark, .inbox-global-account-btn, .inbox-recent-chip,
+  .journey-stage-row, .journey-msg-chip,
   /* 观测 / 安全 / 任务 / 验证 / 记录 / 登录 */
-  .pacing-pill,
-  .cutover-step,
-  .cutover-advanced,
-  .wizard-code-box,
-  .wizard-rollback-box,
-  .challenges-inbox-view__toolbar,
-  .sync-count-pill,
-  .audit-count-pill,
-  .login-panel .el-alert
+  .pacing-pill, .cutover-step, .cutover-advanced, .wizard-code-box, .wizard-rollback-box,
+  .challenges-inbox-view__toolbar, .sync-count-pill, .audit-count-pill, .login-panel .el-alert
 ) {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.54) 0%, rgba(238, 246, 255, 0.40) 100%);
-  border-color: rgba(132, 174, 230, 0.34);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72);
+  background: var(--lg-inset-panel-bg);
+  border-color: var(--lg-inset-panel-border);
+  box-shadow: var(--lg-inset-panel-shadow);
 }
 
 .billing-table th {
@@ -370,377 +293,8 @@ html:is(.dark, [data-theme="dark"]) :is(.td-card, .egress-panel, .lglab-shell, .
   border-bottom-color: var(--lg-table-head-rim);
 }
 
-html:is(.dark, [data-theme="dark"]) :is(
-  .intent-code-panel,
-  .pool-lease-summary,
-  .pool-concentration-bar,
-  .pool-project-chip,
-  .sandbox-pane,
-  .sandbox-sig-box,
-  .sandbox-code,
-  .billing-empty,
-  .webhook-kpi-pill,
-  .roi-row,
-  .accounts-count-pill,
-  .cap-filter-pill,
-  .account-alias-search,
-  .account-detail-portal-link,
-  .account-paused-notice,
-  .status-strip__badge,
-  .status-strip__pill,
-  .forwarding-panel__box,
-  .apple-connection-panel__auto-card,
-  .apple-family-panel__mutations,
-  .apple-family-panel__snapshot,
-  .apple-family-panel__member-row,
-  .apple-family-panel__metrics > div,
-  .apple-family-panel__invitations,
-  .apple-family-panel__invitation-row,
-  .apple-family-panel__empty,
-  .icloud-plus-panel__section,
-  .icloud-plus-panel__attempt-row,
-  .mailbox-route-summary,
-  .onboard-advanced,
-  .proxy-card--compact,
-  .td-code-stage,
-  .td-pairing-banner,
-  .td-page__empty,
-  .td-mobile-switcher-toggle,
-  .td-vault-form,
-  .td-vault-row,
-  .td-vault-card__rbac-note,
-  .td-vault-card__value-row,
-  .td-vault-card__degraded,
-  .td-vault-card__empty,
-  .td-posture-card__degraded,
-  .doctor-layer,
-  .doctor-formula,
-  .inbox-pane-header,
-  .inbox-view-toolbar,
-  .inbox-segmented,
-  .inbox-otp-banner__code,
-  .inbox-attachment-pill,
-  .inbox-global-remark,
-  .inbox-global-account-btn,
-  .inbox-recent-chip,
-  .journey-stage-row,
-  .journey-msg-chip,
-  .pacing-pill,
-  .cutover-step,
-  .cutover-advanced,
-  .wizard-code-box,
-  .wizard-rollback-box,
-  .challenges-inbox-view__toolbar,
-  .sync-count-pill,
-  .audit-count-pill,
-  .login-panel .el-alert
-) {
-  background: linear-gradient(180deg, rgba(24, 40, 72, 0.56) 0%, rgba(14, 24, 46, 0.44) 100%);
-  border-color: rgba(148, 197, 255, 0.24);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
-}
-
-/* 3.2a-light 浅色雾透档（tinted）下独立外层卡片降饱和 + 内嵌子块去乳白冷冰蓝收口 */
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(.td-card, .egress-panel, .lglab-shell, .journey-card, .wizard-progress-card) {
-  -webkit-backdrop-filter: blur(14px) saturate(var(--lg-glass-saturate, 142%));
-  backdrop-filter: blur(14px) saturate(var(--lg-glass-saturate, 142%));
-}
-
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) :is(
-  .intent-code-panel,
-  .pool-lease-summary,
-  .pool-concentration-bar,
-  .pool-project-chip,
-  .sandbox-pane,
-  .sandbox-sig-box,
-  .sandbox-code,
-  .billing-empty,
-  .webhook-kpi-pill,
-  .roi-row,
-  .accounts-count-pill,
-  .cap-filter-pill,
-  .account-alias-search,
-  .account-detail-portal-link,
-  .account-paused-notice,
-  .status-strip__badge,
-  .status-strip__pill,
-  .forwarding-panel__box,
-  .apple-connection-panel__auto-card,
-  .apple-family-panel__mutations,
-  .apple-family-panel__snapshot,
-  .apple-family-panel__member-row,
-  .apple-family-panel__metrics > div,
-  .apple-family-panel__invitations,
-  .apple-family-panel__invitation-row,
-  .apple-family-panel__empty,
-  .icloud-plus-panel__section,
-  .icloud-plus-panel__attempt-row,
-  .mailbox-route-summary,
-  .onboard-advanced,
-  .proxy-card--compact,
-  .td-code-stage,
-  .td-pairing-banner,
-  .td-page__empty,
-  .td-mobile-switcher-toggle,
-  .td-vault-form,
-  .td-vault-row,
-  .td-vault-card__rbac-note,
-  .td-vault-card__value-row,
-  .td-vault-card__degraded,
-  .td-vault-card__empty,
-  .td-posture-card__degraded,
-  .doctor-layer,
-  .doctor-formula,
-  .inbox-pane-header,
-  .inbox-view-toolbar,
-  .inbox-segmented,
-  .inbox-otp-banner__code,
-  .inbox-attachment-pill,
-  .inbox-global-remark,
-  .inbox-global-account-btn,
-  .inbox-recent-chip,
-  .journey-stage-row,
-  .journey-msg-chip,
-  .pacing-pill,
-  .cutover-step,
-  .cutover-advanced,
-  .wizard-code-box,
-  .wizard-rollback-box,
-  .challenges-inbox-view__toolbar,
-  .sync-count-pill,
-  .audit-count-pill,
-  .login-panel .el-alert
-) {
-  background: linear-gradient(180deg, rgba(234, 244, 255, 0.28) 0%, rgba(220, 236, 255, 0.22) 100%);
-  border-color: rgba(104, 142, 194, 0.24);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.68);
-}
-
-/* 3.2a 暗色雾透档（tinted）下内嵌子块柔和深石墨蓝收口 */
-html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) :is(
-  .intent-code-panel,
-  .pool-lease-summary,
-  .pool-concentration-bar,
-  .pool-project-chip,
-  .sandbox-pane,
-  .sandbox-sig-box,
-  .sandbox-code,
-  .billing-empty,
-  .webhook-kpi-pill,
-  .roi-row,
-  .accounts-count-pill,
-  .cap-filter-pill,
-  .account-alias-search,
-  .account-detail-portal-link,
-  .account-paused-notice,
-  .status-strip__badge,
-  .status-strip__pill,
-  .forwarding-panel__box,
-  .apple-connection-panel__auto-card,
-  .apple-family-panel__mutations,
-  .apple-family-panel__snapshot,
-  .apple-family-panel__member-row,
-  .apple-family-panel__metrics > div,
-  .apple-family-panel__invitations,
-  .apple-family-panel__invitation-row,
-  .apple-family-panel__empty,
-  .icloud-plus-panel__section,
-  .icloud-plus-panel__attempt-row,
-  .mailbox-route-summary,
-  .onboard-advanced,
-  .proxy-card--compact,
-  .td-code-stage,
-  .td-pairing-banner,
-  .td-page__empty,
-  .td-mobile-switcher-toggle,
-  .td-vault-form,
-  .td-vault-row,
-  .td-vault-card__rbac-note,
-  .td-vault-card__value-row,
-  .td-vault-card__degraded,
-  .td-vault-card__empty,
-  .td-posture-card__degraded,
-  .doctor-layer,
-  .doctor-formula,
-  .inbox-pane-header,
-  .inbox-view-toolbar,
-  .inbox-segmented,
-  .inbox-otp-banner__code,
-  .inbox-attachment-pill,
-  .inbox-global-remark,
-  .inbox-global-account-btn,
-  .inbox-recent-chip,
-  .journey-stage-row,
-  .journey-msg-chip,
-  .pacing-pill,
-  .cutover-step,
-  .cutover-advanced,
-  .wizard-code-box,
-  .wizard-rollback-box,
-  .challenges-inbox-view__toolbar,
-  .sync-count-pill,
-  .audit-count-pill,
-  .login-panel .el-alert
-) {
-  background: linear-gradient(180deg, rgba(24, 34, 56, 0.48) 0%, rgba(16, 23, 40, 0.40) 100%);
-  border-color: rgba(158, 192, 238, 0.20);
-  box-shadow: inset 0 1px 0 rgba(226, 238, 255, 0.14);
-}
-
-/* 3.2b 纯色档（solid）下内嵌子块与实色大卡融洽收口 */
-html[data-lg-intensity="solid"] :is(
-  .intent-code-panel,
-  .pool-lease-summary,
-  .pool-concentration-bar,
-  .pool-project-chip,
-  .sandbox-pane,
-  .sandbox-sig-box,
-  .sandbox-code,
-  .billing-empty,
-  .webhook-kpi-pill,
-  .roi-row,
-  .accounts-count-pill,
-  .cap-filter-pill,
-  .account-alias-search,
-  .account-detail-portal-link,
-  .account-paused-notice,
-  .status-strip__badge,
-  .status-strip__pill,
-  .forwarding-panel__box,
-  .apple-connection-panel__auto-card,
-  .apple-family-panel__mutations,
-  .apple-family-panel__snapshot,
-  .apple-family-panel__member-row,
-  .apple-family-panel__metrics > div,
-  .apple-family-panel__invitations,
-  .apple-family-panel__invitation-row,
-  .apple-family-panel__empty,
-  .icloud-plus-panel__section,
-  .icloud-plus-panel__attempt-row,
-  .mailbox-route-summary,
-  .onboard-advanced,
-  .proxy-card--compact,
-  .td-code-stage,
-  .td-pairing-banner,
-  .td-page__empty,
-  .td-mobile-switcher-toggle,
-  .td-vault-form,
-  .td-vault-row,
-  .td-vault-card__rbac-note,
-  .td-vault-card__value-row,
-  .td-vault-card__degraded,
-  .td-vault-card__empty,
-  .td-posture-card__degraded,
-  .doctor-layer,
-  .doctor-formula,
-  .inbox-pane-header,
-  .inbox-view-toolbar,
-  .inbox-segmented,
-  .inbox-otp-banner__code,
-  .inbox-attachment-pill,
-  .inbox-global-remark,
-  .inbox-global-account-btn,
-  .inbox-recent-chip,
-  .journey-stage-row,
-  .journey-msg-chip,
-  .pacing-pill,
-  .cutover-step,
-  .cutover-advanced,
-  .wizard-code-box,
-  .wizard-rollback-box,
-  .challenges-inbox-view__toolbar,
-  .sync-count-pill,
-  .audit-count-pill,
-  .login-panel .el-alert
-) {
-  background: var(--lg-text-carrier-sub-bg, rgba(238, 243, 249, 0.98));
-  border-color: var(--lg-solid-tier-sub-rim, rgba(15, 23, 42, 0.085));
-  box-shadow: none;
-}
-
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="solid"] :is(
-  .intent-code-panel,
-  .pool-lease-summary,
-  .pool-concentration-bar,
-  .pool-project-chip,
-  .sandbox-pane,
-  .sandbox-sig-box,
-  .sandbox-code,
-  .billing-empty,
-  .webhook-kpi-pill,
-  .roi-row,
-  .accounts-count-pill,
-  .cap-filter-pill,
-  .account-alias-search,
-  .account-detail-portal-link,
-  .account-paused-notice,
-  .status-strip__badge,
-  .status-strip__pill,
-  .forwarding-panel__box,
-  .apple-connection-panel__auto-card,
-  .apple-family-panel__mutations,
-  .apple-family-panel__snapshot,
-  .apple-family-panel__member-row,
-  .apple-family-panel__metrics > div,
-  .apple-family-panel__invitations,
-  .apple-family-panel__invitation-row,
-  .apple-family-panel__empty,
-  .icloud-plus-panel__section,
-  .icloud-plus-panel__attempt-row,
-  .mailbox-route-summary,
-  .onboard-advanced,
-  .proxy-card--compact,
-  .td-code-stage,
-  .td-pairing-banner,
-  .td-page__empty,
-  .td-mobile-switcher-toggle,
-  .td-vault-form,
-  .td-vault-row,
-  .td-vault-card__rbac-note,
-  .td-vault-card__value-row,
-  .td-vault-card__degraded,
-  .td-vault-card__empty,
-  .td-posture-card__degraded,
-  .doctor-layer,
-  .doctor-formula,
-  .inbox-pane-header,
-  .inbox-view-toolbar,
-  .inbox-segmented,
-  .inbox-otp-banner__code,
-  .inbox-attachment-pill,
-  .inbox-global-remark,
-  .inbox-global-account-btn,
-  .inbox-recent-chip,
-  .journey-stage-row,
-  .journey-msg-chip,
-  .pacing-pill,
-  .cutover-step,
-  .cutover-advanced,
-  .wizard-code-box,
-  .wizard-rollback-box,
-  .challenges-inbox-view__toolbar,
-  .sync-count-pill,
-  .audit-count-pill,
-  .login-panel .el-alert
-) {
-  background: var(--lg-text-carrier-sub-bg, rgba(26, 34, 49, 0.98));
-  border-color: var(--lg-solid-tier-sub-rim, rgba(148, 178, 218, 0.12));
-  box-shadow: none;
-}
-
-/* 3.3 清透档（clear）下子容器同步更清透且护眼降饱和 */
-html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) :is(.td-card, .egress-panel, .lglab-shell, .journey-card, .wizard-progress-card) {
-  -webkit-backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
-  backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
-}
-
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] :is(.td-card, .egress-panel, .lglab-shell, .journey-card, .wizard-progress-card) {
-  -webkit-backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
-  backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
-}
-
-/* 4. 无障碍兜底（减少透明度 / 高对比 / 强制色；lite 性能档保留清透静态玻璃，不再剥离为白板） */
-html[data-lg-reduced-transparency="1"] :is(.td-card, .egress-panel, .lglab-shell, .journey-card, .wizard-progress-card) {
+/* 4. 无障碍兜底（减少透明度 / 高对比 / 强制色；lite 性能档保留清透静态玻璃） */
+html[data-lg-reduced-transparency="1"] :is(.td-card, .egress-panel, .journey-card, .wizard-progress-card) {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
   background: var(--surface) !important;
@@ -748,7 +302,7 @@ html[data-lg-reduced-transparency="1"] :is(.td-card, .egress-panel, .lglab-shell
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  :is(.td-card, .egress-panel, .lglab-shell, .journey-card, .wizard-progress-card) {
+  :is(.td-card, .egress-panel, .journey-card, .wizard-progress-card) {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
     background: var(--surface) !important;
@@ -763,14 +317,8 @@ html[data-lg-reduced-transparency="1"] :is(.td-card, .egress-panel, .lglab-shell
 
 @media (forced-colors: active) {
   :is(
-    .td-card,
-    .egress-panel,
-    .lglab-shell,
-    .journey-card,
-    .wizard-progress-card,
-    .el-tabs__item.is-active,
-    .inbox-message-card.is-selected,
-    .td-account-pill.is-active
+    .td-card, .egress-panel, .journey-card, .wizard-progress-card,
+    .el-tabs__item.is-active, .inbox-message-card.is-selected, .td-account-pill.is-active
   ) {
     border: 1px solid CanvasText !important;
     box-shadow: none !important;

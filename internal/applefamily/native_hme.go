@@ -192,14 +192,6 @@ func (s *Service) NativeHMEList(ctx context.Context, id int64) (result apple.Lis
 	return result, err
 }
 
-func (s *Service) NativeHMECreate(ctx context.Context, id int64, label, note string) (result apple.Alias, err error) {
-	generated, err := s.NativeHMEGenerate(ctx, id)
-	if err != nil {
-		return apple.Alias{}, err
-	}
-	return s.NativeHMEReserve(ctx, id, generated.HME, label, note)
-}
-
 // NativeHMEGenerate 与 NativeHMEReserve 属于非幂等写操作：仅允许在发出写请求前预检并恢复会话，
 // 严禁在远端写请求发出后经由 withRecoverableNativeHME 自动盲目重放。
 func (s *Service) NativeHMEGenerate(ctx context.Context, id int64) (result apple.Alias, err error) {

@@ -152,6 +152,7 @@ DO $icloud_epoch$
 DECLARE
 	schema_name text := current_schema();
 	tbl text;
+	update_columns text;
 BEGIN
 	IF to_regproc(format('%I.icloud_notify_mailbox_epoch', schema_name)) IS NULL THEN
 		CREATE OR REPLACE FUNCTION icloud_notify_mailbox_epoch() RETURNS trigger LANGUAGE plpgsql AS $fn$
@@ -175,6 +176,10 @@ BEGIN
 		'archived_messages',
 		'alias_receive_revisions'
 	] LOOP
+		IF tbl = 'aliases' THEN
+			EXECUTE format('DROP TRIGGER IF EXISTS icloud_mailbox_epoch_trg ON %I.%I', schema_name, tbl);
+			EXECUTE format('DROP TRIGGER IF EXISTS icloud_mailbox_epoch_trg_update ON %I.%I', schema_name, tbl);
+		END IF;
 		IF to_regclass(format('%I.%I', schema_name, tbl)) IS NOT NULL AND NOT EXISTS (
 			SELECT 1
 			FROM pg_trigger t
@@ -185,10 +190,17 @@ BEGIN
 			  AND t.tgname = 'icloud_mailbox_epoch_trg'
 			  AND NOT t.tgisinternal
 		) THEN
-			EXECUTE format(
-				'CREATE TRIGGER icloud_mailbox_epoch_trg AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON %I.%I FOR EACH STATEMENT EXECUTE FUNCTION icloud_notify_mailbox_epoch()',
-				schema_name, tbl
-			);
+			IF tbl = 'aliases' THEN
+				EXECUTE format('CREATE TRIGGER icloud_mailbox_epoch_trg AFTER INSERT OR DELETE OR TRUNCATE ON %I.%I FOR EACH STATEMENT EXECUTE FUNCTION icloud_notify_mailbox_epoch()', schema_name, tbl);
+				SELECT string_agg(format('%I', a.attname), ', ' ORDER BY a.attnum) INTO update_columns
+				FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE n.nspname = schema_name AND c.relname = tbl AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> 'last_accessed_at';
+				IF update_columns IS NOT NULL THEN
+					EXECUTE format('CREATE TRIGGER icloud_mailbox_epoch_trg_update AFTER UPDATE OF %s ON %I.%I FOR EACH STATEMENT EXECUTE FUNCTION icloud_notify_mailbox_epoch()', update_columns, schema_name, tbl);
+				END IF;
+			ELSE
+				EXECUTE format('CREATE TRIGGER icloud_mailbox_epoch_trg AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON %I.%I FOR EACH STATEMENT EXECUTE FUNCTION icloud_notify_mailbox_epoch()', schema_name, tbl);
+			END IF;
 		END IF;
 	END LOOP;
 END
@@ -307,13 +319,105 @@ func (s *Store) convergePostgresMailGroupSchema(ctx context.Context, tx *sql.Tx)
 	return nil
 }
 
+const (
+	postgresLatestMessagesTable = `latest_messages (
+		alias_id BIGINT PRIMARY KEY REFERENCES aliases(id) ON DELETE CASCADE,
+		uid_validity BIGINT NOT NULL CHECK(uid_validity BETWEEN 1 AND 4294967295),
+		uid BIGINT NOT NULL CHECK(uid BETWEEN 1 AND 4294967295),
+		message_id TEXT NOT NULL DEFAULT '',
+		internal_date BIGINT NOT NULL,
+		header_date BIGINT,
+		from_json TEXT NOT NULL DEFAULT '[]',
+		to_json TEXT NOT NULL DEFAULT '[]',
+		cc_json TEXT NOT NULL DEFAULT '[]',
+		subject TEXT NOT NULL DEFAULT '',
+		text_body TEXT NOT NULL DEFAULT '',
+		html_body TEXT NOT NULL DEFAULT '',
+		attachments_json TEXT NOT NULL DEFAULT '[]',
+		body_truncated BOOLEAN NOT NULL DEFAULT FALSE,
+		synced_at BIGINT NOT NULL
+	)`
+
+	postgresImapSyncStatesTable = `imap_sync_states (
+		account_id BIGINT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+		uid_validity BIGINT NOT NULL CHECK(uid_validity BETWEEN 1 AND 4294967295),
+		last_uid BIGINT NOT NULL DEFAULT 0 CHECK(last_uid BETWEEN 0 AND 4294967295),
+		updated_at BIGINT NOT NULL
+	)`
+
+	postgresDataMigrationsTable = `data_migrations (
+		name TEXT PRIMARY KEY,
+		applied_at BIGINT NOT NULL
+	)`
+
+	postgresAliasCreationSchedulesTable = `alias_creation_schedules (
+		account_id BIGINT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+		enabled BOOLEAN NOT NULL DEFAULT FALSE,
+		planned_at_json TEXT NOT NULL DEFAULT '[]',
+		next_run_at BIGINT,
+		last_attempted_at BIGINT,
+		last_created_at BIGINT,
+		last_alias_address TEXT NOT NULL DEFAULT '',
+		last_error TEXT NOT NULL DEFAULT '',
+		created_at BIGINT NOT NULL,
+		updated_at BIGINT NOT NULL
+	)`
+
+	postgresPendingAliasApiKeysTable = `pending_alias_api_keys (
+		alias_id BIGINT PRIMARY KEY REFERENCES aliases(id) ON DELETE CASCADE,
+		api_key_ciphertext TEXT NOT NULL CHECK(length(trim(api_key_ciphertext)) > 0),
+		created_at BIGINT NOT NULL
+	)`
+
+	postgresConsumedMessagesTable = `consumed_messages (
+		alias_id BIGINT NOT NULL REFERENCES aliases(id) ON DELETE CASCADE,
+		uid_validity BIGINT NOT NULL CHECK(uid_validity BETWEEN 1 AND 4294967295),
+		uid BIGINT NOT NULL CHECK(uid BETWEEN 1 AND 4294967295),
+		consumed_at BIGINT NOT NULL,
+		PRIMARY KEY(alias_id, uid_validity, uid)
+	)`
+
+	postgresImapSeenTasksTable = `imap_seen_tasks (
+		account_id BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+		uid_validity BIGINT NOT NULL CHECK(uid_validity BETWEEN 1 AND 4294967295),
+		uid BIGINT NOT NULL CHECK(uid BETWEEN 1 AND 4294967295),
+		created_at BIGINT NOT NULL,
+		PRIMARY KEY(account_id, uid_validity, uid)
+	)`
+
+	postgresAccountMailboxSettingsTable = `account_mailbox_settings (
+		account_id BIGINT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+		mailbox_type TEXT NOT NULL DEFAULT 'icloud'
+			CHECK(mailbox_type IN ('icloud', 'custom')),
+		email_suffix TEXT NOT NULL DEFAULT '',
+		created_at BIGINT NOT NULL,
+		updated_at BIGINT NOT NULL
+	)`
+
+	postgresCredentialCiphertextColumn = `credential_ciphertext TEXT NOT NULL DEFAULT ''`
+
+	postgresImapPasswordHashColumn = `imap_password_hash BYTEA NOT NULL DEFAULT decode('', 'hex')`
+
+	postgresOauthClientIdColumn = `oauth_client_id TEXT NOT NULL DEFAULT ''`
+
+	postgresRefreshTokenHashColumn = `refresh_token_hash BYTEA NOT NULL DEFAULT decode('', 'hex')`
+
+	postgresCredentialVersionColumn = `credential_version BIGINT NOT NULL DEFAULT 0`
+
+	postgresMailboxUidValidityColumn = `mailbox_uid_validity BIGINT NOT NULL DEFAULT 1
+		CHECK(mailbox_uid_validity BETWEEN 1 AND 4294967295)`
+
+	postgresMailboxUidNextColumn = `mailbox_uid_next BIGINT NOT NULL DEFAULT 1
+		CHECK(mailbox_uid_next BETWEEN 1 AND 4294967295)`
+)
+
 var postgresAliasCredentialModeConvergence = []string{
 	`ALTER TABLE aliases ADD COLUMN IF NOT EXISTS api_key_prefix TEXT NOT NULL DEFAULT ''`,
-	`ALTER TABLE aliases ADD COLUMN IF NOT EXISTS credential_ciphertext TEXT NOT NULL DEFAULT ''`,
-	`ALTER TABLE aliases ADD COLUMN IF NOT EXISTS imap_password_hash BYTEA NOT NULL DEFAULT decode('', 'hex')`,
-	`ALTER TABLE aliases ADD COLUMN IF NOT EXISTS oauth_client_id TEXT NOT NULL DEFAULT ''`,
-	`ALTER TABLE aliases ADD COLUMN IF NOT EXISTS refresh_token_hash BYTEA NOT NULL DEFAULT decode('', 'hex')`,
-	`ALTER TABLE aliases ADD COLUMN IF NOT EXISTS credential_version BIGINT NOT NULL DEFAULT 0`,
+	`ALTER TABLE aliases ADD COLUMN IF NOT EXISTS ` + postgresCredentialCiphertextColumn,
+	`ALTER TABLE aliases ADD COLUMN IF NOT EXISTS ` + postgresImapPasswordHashColumn,
+	`ALTER TABLE aliases ADD COLUMN IF NOT EXISTS ` + postgresOauthClientIdColumn,
+	`ALTER TABLE aliases ADD COLUMN IF NOT EXISTS ` + postgresRefreshTokenHashColumn,
+	`ALTER TABLE aliases ADD COLUMN IF NOT EXISTS ` + postgresCredentialVersionColumn,
 	`DO $migration$
 	DECLARE
 		credential_mode_missing BOOLEAN;
@@ -338,10 +442,8 @@ var postgresAliasCredentialModeConvergence = []string{
 		END IF;
 	END;
 	$migration$`,
-	`ALTER TABLE aliases ADD COLUMN IF NOT EXISTS mailbox_uid_validity BIGINT NOT NULL DEFAULT 1
-		CHECK(mailbox_uid_validity BETWEEN 1 AND 4294967295)`,
-	`ALTER TABLE aliases ADD COLUMN IF NOT EXISTS mailbox_uid_next BIGINT NOT NULL DEFAULT 1
-		CHECK(mailbox_uid_next BETWEEN 1 AND 4294967295)`,
+	`ALTER TABLE aliases ADD COLUMN IF NOT EXISTS ` + postgresMailboxUidValidityColumn,
+	`ALTER TABLE aliases ADD COLUMN IF NOT EXISTS ` + postgresMailboxUidNextColumn,
 }
 
 var postgresMigrationBootstrap = []string{
@@ -413,23 +515,7 @@ var postgresSchemaV4 = []string{
 	`CREATE INDEX aliases_account_id_idx ON aliases(account_id)`,
 	`CREATE INDEX aliases_account_address_idx ON aliases(account_id, address, id)`,
 	`CREATE INDEX aliases_enabled_account_address_idx ON aliases(account_id, address, id) WHERE enabled`,
-	`CREATE TABLE latest_messages (
-		alias_id BIGINT PRIMARY KEY REFERENCES aliases(id) ON DELETE CASCADE,
-		uid_validity BIGINT NOT NULL CHECK(uid_validity BETWEEN 1 AND 4294967295),
-		uid BIGINT NOT NULL CHECK(uid BETWEEN 1 AND 4294967295),
-		message_id TEXT NOT NULL DEFAULT '',
-		internal_date BIGINT NOT NULL,
-		header_date BIGINT,
-		from_json TEXT NOT NULL DEFAULT '[]',
-		to_json TEXT NOT NULL DEFAULT '[]',
-		cc_json TEXT NOT NULL DEFAULT '[]',
-		subject TEXT NOT NULL DEFAULT '',
-		text_body TEXT NOT NULL DEFAULT '',
-		html_body TEXT NOT NULL DEFAULT '',
-		attachments_json TEXT NOT NULL DEFAULT '[]',
-		body_truncated BOOLEAN NOT NULL DEFAULT FALSE,
-		synced_at BIGINT NOT NULL
-	)`,
+	`CREATE TABLE ` + postgresLatestMessagesTable,
 	`CREATE TABLE audit_logs (
 		id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
 		admin_id BIGINT REFERENCES admins(id) ON DELETE SET NULL,
@@ -455,98 +541,31 @@ var postgresSchemaV4 = []string{
 		created_at BIGINT NOT NULL,
 		updated_at BIGINT NOT NULL
 	)`,
-	`CREATE TABLE imap_sync_states (
-		account_id BIGINT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-		uid_validity BIGINT NOT NULL CHECK(uid_validity BETWEEN 1 AND 4294967295),
-		last_uid BIGINT NOT NULL DEFAULT 0 CHECK(last_uid BETWEEN 0 AND 4294967295),
-		updated_at BIGINT NOT NULL
-	)`,
-	`CREATE TABLE data_migrations (
-		name TEXT PRIMARY KEY,
-		applied_at BIGINT NOT NULL
-	)`,
+	`CREATE TABLE ` + postgresImapSyncStatesTable,
+	`CREATE TABLE ` + postgresDataMigrationsTable,
 }
 
 var postgresMigrateV4ToV5 = []string{
-	`CREATE TABLE alias_creation_schedules (
-		account_id BIGINT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-		enabled BOOLEAN NOT NULL DEFAULT FALSE,
-		planned_at_json TEXT NOT NULL DEFAULT '[]',
-		next_run_at BIGINT,
-		last_attempted_at BIGINT,
-		last_created_at BIGINT,
-		last_alias_address TEXT NOT NULL DEFAULT '',
-		last_error TEXT NOT NULL DEFAULT '',
-		created_at BIGINT NOT NULL,
-		updated_at BIGINT NOT NULL
-	)`,
+	`CREATE TABLE ` + postgresAliasCreationSchedulesTable,
 	`CREATE INDEX alias_creation_schedules_due_idx
 		ON alias_creation_schedules(enabled, next_run_at, account_id)`,
-	`CREATE TABLE pending_alias_api_keys (
-		alias_id BIGINT PRIMARY KEY REFERENCES aliases(id) ON DELETE CASCADE,
-		api_key_ciphertext TEXT NOT NULL CHECK(length(trim(api_key_ciphertext)) > 0),
-		created_at BIGINT NOT NULL
-	)`,
+	`CREATE TABLE ` + postgresPendingAliasApiKeysTable,
 }
 
 var postgresSchemaV5 = append(append([]string{}, postgresSchemaV4...), postgresMigrateV4ToV5...)
 
 var postgresMigrateV5ToV6 = []string{
-	`CREATE TABLE consumed_messages (
-		alias_id BIGINT NOT NULL REFERENCES aliases(id) ON DELETE CASCADE,
-		uid_validity BIGINT NOT NULL CHECK(uid_validity BETWEEN 1 AND 4294967295),
-		uid BIGINT NOT NULL CHECK(uid BETWEEN 1 AND 4294967295),
-		consumed_at BIGINT NOT NULL,
-		PRIMARY KEY(alias_id, uid_validity, uid)
-	)`,
-	`CREATE TABLE imap_seen_tasks (
-		account_id BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-		uid_validity BIGINT NOT NULL CHECK(uid_validity BETWEEN 1 AND 4294967295),
-		uid BIGINT NOT NULL CHECK(uid BETWEEN 1 AND 4294967295),
-		created_at BIGINT NOT NULL,
-		PRIMARY KEY(account_id, uid_validity, uid)
-	)`,
+	`CREATE TABLE ` + postgresConsumedMessagesTable,
+	`CREATE TABLE ` + postgresImapSeenTasksTable,
 	`CREATE INDEX imap_seen_tasks_account_created_idx
 		ON imap_seen_tasks(account_id, created_at, uid_validity, uid)`,
 }
 
 var postgresLegacyCompatibilityRepair = []string{
-	`CREATE TABLE IF NOT EXISTS latest_messages (
-		alias_id BIGINT PRIMARY KEY REFERENCES aliases(id) ON DELETE CASCADE,
-		uid_validity BIGINT NOT NULL CHECK(uid_validity BETWEEN 1 AND 4294967295),
-		uid BIGINT NOT NULL CHECK(uid BETWEEN 1 AND 4294967295),
-		message_id TEXT NOT NULL DEFAULT '',
-		internal_date BIGINT NOT NULL,
-		header_date BIGINT,
-		from_json TEXT NOT NULL DEFAULT '[]',
-		to_json TEXT NOT NULL DEFAULT '[]',
-		cc_json TEXT NOT NULL DEFAULT '[]',
-		subject TEXT NOT NULL DEFAULT '',
-		text_body TEXT NOT NULL DEFAULT '',
-		html_body TEXT NOT NULL DEFAULT '',
-		attachments_json TEXT NOT NULL DEFAULT '[]',
-		body_truncated BOOLEAN NOT NULL DEFAULT FALSE,
-		synced_at BIGINT NOT NULL
-	)`,
-	`CREATE TABLE IF NOT EXISTS pending_alias_api_keys (
-		alias_id BIGINT PRIMARY KEY REFERENCES aliases(id) ON DELETE CASCADE,
-		api_key_ciphertext TEXT NOT NULL CHECK(length(trim(api_key_ciphertext)) > 0),
-		created_at BIGINT NOT NULL
-	)`,
-	`CREATE TABLE IF NOT EXISTS consumed_messages (
-		alias_id BIGINT NOT NULL REFERENCES aliases(id) ON DELETE CASCADE,
-		uid_validity BIGINT NOT NULL CHECK(uid_validity BETWEEN 1 AND 4294967295),
-		uid BIGINT NOT NULL CHECK(uid BETWEEN 1 AND 4294967295),
-		consumed_at BIGINT NOT NULL,
-		PRIMARY KEY(alias_id, uid_validity, uid)
-	)`,
-	`CREATE TABLE IF NOT EXISTS imap_seen_tasks (
-		account_id BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-		uid_validity BIGINT NOT NULL CHECK(uid_validity BETWEEN 1 AND 4294967295),
-		uid BIGINT NOT NULL CHECK(uid BETWEEN 1 AND 4294967295),
-		created_at BIGINT NOT NULL,
-		PRIMARY KEY(account_id, uid_validity, uid)
-	)`,
+	`CREATE TABLE IF NOT EXISTS ` + postgresLatestMessagesTable,
+	`CREATE TABLE IF NOT EXISTS ` + postgresPendingAliasApiKeysTable,
+	`CREATE TABLE IF NOT EXISTS ` + postgresConsumedMessagesTable,
+	`CREATE TABLE IF NOT EXISTS ` + postgresImapSeenTasksTable,
 	`CREATE INDEX IF NOT EXISTS imap_seen_tasks_account_created_idx
 		ON imap_seen_tasks(account_id, created_at, uid_validity, uid)`,
 }
@@ -554,17 +573,15 @@ var postgresLegacyCompatibilityRepair = []string{
 var postgresSchemaV6 = append(append([]string{}, postgresSchemaV5...), postgresMigrateV5ToV6...)
 
 var postgresMigrateV6ToV7 = []string{
-	`ALTER TABLE aliases ADD COLUMN credential_ciphertext TEXT NOT NULL DEFAULT ''`,
-	`ALTER TABLE aliases ADD COLUMN imap_password_hash BYTEA NOT NULL DEFAULT decode('', 'hex')`,
-	`ALTER TABLE aliases ADD COLUMN oauth_client_id TEXT NOT NULL DEFAULT ''`,
-	`ALTER TABLE aliases ADD COLUMN refresh_token_hash BYTEA NOT NULL DEFAULT decode('', 'hex')`,
-	`ALTER TABLE aliases ADD COLUMN credential_version BIGINT NOT NULL DEFAULT 0`,
+	`ALTER TABLE aliases ADD COLUMN ` + postgresCredentialCiphertextColumn,
+	`ALTER TABLE aliases ADD COLUMN ` + postgresImapPasswordHashColumn,
+	`ALTER TABLE aliases ADD COLUMN ` + postgresOauthClientIdColumn,
+	`ALTER TABLE aliases ADD COLUMN ` + postgresRefreshTokenHashColumn,
+	`ALTER TABLE aliases ADD COLUMN ` + postgresCredentialVersionColumn,
 	`ALTER TABLE aliases ADD COLUMN credential_mode TEXT NOT NULL DEFAULT 'legacy'
 		CHECK(credential_mode IN ('legacy', 'v2'))`,
-	`ALTER TABLE aliases ADD COLUMN mailbox_uid_validity BIGINT NOT NULL DEFAULT 1
-		CHECK(mailbox_uid_validity BETWEEN 1 AND 4294967295)`,
-	`ALTER TABLE aliases ADD COLUMN mailbox_uid_next BIGINT NOT NULL DEFAULT 1
-		CHECK(mailbox_uid_next BETWEEN 1 AND 4294967295)`,
+	`ALTER TABLE aliases ADD COLUMN ` + postgresMailboxUidValidityColumn,
+	`ALTER TABLE aliases ADD COLUMN ` + postgresMailboxUidNextColumn,
 	`CREATE UNIQUE INDEX aliases_oauth_client_id_idx
 		ON aliases(oauth_client_id) WHERE oauth_client_id <> ''`,
 	`CREATE INDEX aliases_imap_password_hash_idx ON aliases(imap_password_hash)`,
@@ -633,14 +650,7 @@ var postgresMigrateV6ToV7 = []string{
 var postgresSchemaV7 = append(append([]string{}, postgresSchemaV6...), postgresMigrateV6ToV7...)
 
 var postgresMigrateV7ToV8 = []string{
-	`CREATE TABLE IF NOT EXISTS account_mailbox_settings (
-		account_id BIGINT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-		mailbox_type TEXT NOT NULL DEFAULT 'icloud'
-			CHECK(mailbox_type IN ('icloud', 'custom')),
-		email_suffix TEXT NOT NULL DEFAULT '',
-		created_at BIGINT NOT NULL,
-		updated_at BIGINT NOT NULL
-	)`,
+	`CREATE TABLE IF NOT EXISTS ` + postgresAccountMailboxSettingsTable,
 	`CREATE INDEX IF NOT EXISTS account_mailbox_settings_type_idx
 		ON account_mailbox_settings(mailbox_type, account_id)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS account_mailbox_settings_custom_suffix_idx
@@ -693,53 +703,18 @@ var postgresV5CompatibilityMigration = []string{
 		END IF;
 	END;
 	$migration$`,
-	`CREATE TABLE IF NOT EXISTS alias_creation_schedules (
-		account_id BIGINT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-		enabled BOOLEAN NOT NULL DEFAULT FALSE,
-		planned_at_json TEXT NOT NULL DEFAULT '[]',
-		next_run_at BIGINT,
-		last_attempted_at BIGINT,
-		last_created_at BIGINT,
-		last_alias_address TEXT NOT NULL DEFAULT '',
-		last_error TEXT NOT NULL DEFAULT '',
-		created_at BIGINT NOT NULL,
-		updated_at BIGINT NOT NULL
-	)`,
-	`CREATE TABLE IF NOT EXISTS pending_alias_api_keys (
-		alias_id BIGINT PRIMARY KEY REFERENCES aliases(id) ON DELETE CASCADE,
-		api_key_ciphertext TEXT NOT NULL CHECK(length(trim(api_key_ciphertext)) > 0),
-		created_at BIGINT NOT NULL
-	)`,
-	`CREATE TABLE IF NOT EXISTS consumed_messages (
-		alias_id BIGINT NOT NULL REFERENCES aliases(id) ON DELETE CASCADE,
-		uid_validity BIGINT NOT NULL CHECK(uid_validity BETWEEN 1 AND 4294967295),
-		uid BIGINT NOT NULL CHECK(uid BETWEEN 1 AND 4294967295),
-		consumed_at BIGINT NOT NULL,
-		PRIMARY KEY(alias_id, uid_validity, uid)
-	)`,
-	`CREATE TABLE IF NOT EXISTS imap_seen_tasks (
-		account_id BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-		uid_validity BIGINT NOT NULL CHECK(uid_validity BETWEEN 1 AND 4294967295),
-		uid BIGINT NOT NULL CHECK(uid BETWEEN 1 AND 4294967295),
-		created_at BIGINT NOT NULL,
-		PRIMARY KEY(account_id, uid_validity, uid)
-	)`,
+	`CREATE TABLE IF NOT EXISTS ` + postgresAliasCreationSchedulesTable,
+	`CREATE TABLE IF NOT EXISTS ` + postgresPendingAliasApiKeysTable,
+	`CREATE TABLE IF NOT EXISTS ` + postgresConsumedMessagesTable,
+	`CREATE TABLE IF NOT EXISTS ` + postgresImapSeenTasksTable,
 }
 
 var postgresMigrateV3ToV4 = []string{
 	`CREATE INDEX IF NOT EXISTS accounts_enabled_email_idx ON accounts(email, id) WHERE enabled`,
 	`CREATE INDEX IF NOT EXISTS aliases_account_address_idx ON aliases(account_id, address, id)`,
 	`CREATE INDEX IF NOT EXISTS aliases_enabled_account_address_idx ON aliases(account_id, address, id) WHERE enabled`,
-	`CREATE TABLE imap_sync_states (
-		account_id BIGINT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-		uid_validity BIGINT NOT NULL CHECK(uid_validity BETWEEN 1 AND 4294967295),
-		last_uid BIGINT NOT NULL DEFAULT 0 CHECK(last_uid BETWEEN 0 AND 4294967295),
-		updated_at BIGINT NOT NULL
-	)`,
-	`CREATE TABLE data_migrations (
-		name TEXT PRIMARY KEY,
-		applied_at BIGINT NOT NULL
-	)`,
+	`CREATE TABLE ` + postgresImapSyncStatesTable,
+	`CREATE TABLE ` + postgresDataMigrationsTable,
 }
 
 var postgresSchemaConvergence = []string{
@@ -755,55 +730,16 @@ var postgresSchemaConvergence = []string{
 	// This side table is intentionally
 	// created with IF NOT EXISTS so convergence can repair an interrupted v8
 	// migration without a destructive accounts-table rewrite.
-	`CREATE TABLE IF NOT EXISTS account_mailbox_settings (
-		account_id BIGINT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-		mailbox_type TEXT NOT NULL DEFAULT 'icloud'
-			CHECK(mailbox_type IN ('icloud', 'custom')),
-		email_suffix TEXT NOT NULL DEFAULT '',
-		created_at BIGINT NOT NULL,
-		updated_at BIGINT NOT NULL
-	)`,
+	`CREATE TABLE IF NOT EXISTS ` + postgresAccountMailboxSettingsTable,
 	`CREATE INDEX IF NOT EXISTS account_mailbox_settings_type_idx
 		ON account_mailbox_settings(mailbox_type, account_id)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS account_mailbox_settings_custom_suffix_idx
 		ON account_mailbox_settings(LOWER(email_suffix))
 		WHERE mailbox_type = 'custom'`,
-	`CREATE TABLE IF NOT EXISTS latest_messages (
-		alias_id BIGINT PRIMARY KEY REFERENCES aliases(id) ON DELETE CASCADE,
-		uid_validity BIGINT NOT NULL CHECK(uid_validity BETWEEN 1 AND 4294967295),
-		uid BIGINT NOT NULL CHECK(uid BETWEEN 1 AND 4294967295),
-		message_id TEXT NOT NULL DEFAULT '',
-		internal_date BIGINT NOT NULL,
-		header_date BIGINT,
-		from_json TEXT NOT NULL DEFAULT '[]',
-		to_json TEXT NOT NULL DEFAULT '[]',
-		cc_json TEXT NOT NULL DEFAULT '[]',
-		subject TEXT NOT NULL DEFAULT '',
-		text_body TEXT NOT NULL DEFAULT '',
-		html_body TEXT NOT NULL DEFAULT '',
-		attachments_json TEXT NOT NULL DEFAULT '[]',
-		body_truncated BOOLEAN NOT NULL DEFAULT FALSE,
-		synced_at BIGINT NOT NULL
-	)`,
-	`CREATE TABLE IF NOT EXISTS pending_alias_api_keys (
-		alias_id BIGINT PRIMARY KEY REFERENCES aliases(id) ON DELETE CASCADE,
-		api_key_ciphertext TEXT NOT NULL CHECK(length(trim(api_key_ciphertext)) > 0),
-		created_at BIGINT NOT NULL
-	)`,
-	`CREATE TABLE IF NOT EXISTS consumed_messages (
-		alias_id BIGINT NOT NULL REFERENCES aliases(id) ON DELETE CASCADE,
-		uid_validity BIGINT NOT NULL CHECK(uid_validity BETWEEN 1 AND 4294967295),
-		uid BIGINT NOT NULL CHECK(uid BETWEEN 1 AND 4294967295),
-		consumed_at BIGINT NOT NULL,
-		PRIMARY KEY(alias_id, uid_validity, uid)
-	)`,
-	`CREATE TABLE IF NOT EXISTS imap_seen_tasks (
-		account_id BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-		uid_validity BIGINT NOT NULL CHECK(uid_validity BETWEEN 1 AND 4294967295),
-		uid BIGINT NOT NULL CHECK(uid BETWEEN 1 AND 4294967295),
-		created_at BIGINT NOT NULL,
-		PRIMARY KEY(account_id, uid_validity, uid)
-	)`,
+	`CREATE TABLE IF NOT EXISTS ` + postgresLatestMessagesTable,
+	`CREATE TABLE IF NOT EXISTS ` + postgresPendingAliasApiKeysTable,
+	`CREATE TABLE IF NOT EXISTS ` + postgresConsumedMessagesTable,
+	`CREATE TABLE IF NOT EXISTS ` + postgresImapSeenTasksTable,
 	`CREATE INDEX IF NOT EXISTS imap_seen_tasks_account_created_idx
 		ON imap_seen_tasks(account_id, created_at, uid_validity, uid)`,
 	`CREATE INDEX IF NOT EXISTS admin_sessions_admin_id_idx ON admin_sessions(admin_id)`,

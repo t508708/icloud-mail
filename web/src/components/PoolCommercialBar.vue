@@ -197,6 +197,7 @@ import { downloadPoolUsageSummaryCsv } from "../api/pool.js";
 import { vLiquidSpecular } from "../composables/useLiquidMotion.js";
 import { useI18n } from "../i18n/index.js";
 import { useAuth } from "../stores/auth.js";
+import { toNonNegIntOrNull } from "../utils/coerce.js";
 import { formatNumber } from "../utils/format.js";
 import { buildAppPublicPath } from "../utils/runtimePath.js";
 import PoolMonthlyBillingDialog from "./pool/PoolMonthlyBillingDialog.vue";
@@ -230,14 +231,8 @@ const slaInitialLoading = computed(
   () => !slaLoadedOnce.value && (slaLoading.value || slaSnapshot.value === null),
 );
 
-function toNonNegInt(raw) {
-  if (raw === null || raw === undefined || raw === "") return null;
-  const num = Number(raw);
-  return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : null;
-}
-
 function formatPoolCount(raw) {
-  const num = toNonNegInt(raw);
+  const num = toNonNegIntOrNull(raw);
   return num !== null ? formatNumber(num) : "—";
 }
 

@@ -464,10 +464,6 @@ func writeJSON(w *bufio.Writer, resp rpcResponse) {
 	_ = w.Flush()
 }
 
-func handleSign(pool *signerPool, req rpcRequest) (string, error) {
-	return handleSignContext(context.Background(), pool, req)
-}
-
 func handleSignContext(parentCtx context.Context, pool *signerPool, req rpcRequest) (string, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()

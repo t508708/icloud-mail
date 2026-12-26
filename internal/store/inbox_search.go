@@ -103,13 +103,13 @@ func (s *Store) ListInboxMessages(ctx context.Context, filter InboxSearchFilter)
 		args = append(args, filter.AliasID)
 	}
 	if len(filter.Tokens) > 0 || filter.HasAttachment != nil {
-		var pending int
-		if err := s.queryRowContext(ctx, "SELECT COUNT(*)"+from+` AND (m.search_version = 0 OR m.search_text = '' OR
+		var pending bool
+		if err := s.queryRowContext(ctx, "SELECT EXISTS (SELECT 1"+from+` AND (m.search_version = 0 OR m.search_text = '' OR
 		(m.content_state <> 'available' AND EXISTS (SELECT 1 FROM latest_messages
-		WHERE latest_messages.alias_id=al.id AND `+inboxSearchLatestIdentity+`)))`, args...).Scan(&pending); err != nil {
+		WHERE latest_messages.alias_id=al.id AND `+inboxSearchLatestIdentity+`))))`, args...).Scan(&pending); err != nil {
 			return nil, 0, err
 		}
-		if pending > 0 {
+		if pending {
 			return nil, 0, ErrInboxSearchPending
 		}
 	}
@@ -117,14 +117,14 @@ func (s *Store) ListInboxMessages(ctx context.Context, filter InboxSearchFilter)
 		from += " AND m.search_has_attachment = ?"
 		args = append(args, *filter.HasAttachment)
 	}
-	contains, newline := "strpos", "chr(10)"
 	for _, token := range filter.Tokens {
 		token = strings.ToLower(strings.TrimSpace(token))
 		if token == "" {
 			continue
 		}
-		from += " AND (" + contains + "(LOWER(m.subject || " + newline + " || m.from_json || " + newline + " || m.to_json || " + newline + " || m.cc_json || " + newline + " || m.search_text || " + newline + " || m.search_body || " + newline + " || am.otp), ?) > 0 OR " + contains + "(LOWER(al.address || " + newline + " || al.label), ?) > 0)"
-		args = append(args, token, token)
+		from += " AND (" + inboxMessageSearchExpression("m.") + " LIKE ? ESCAPE '!' OR LOWER(am.otp) LIKE ? ESCAPE '!' OR " + inboxAliasSearchExpression("al.") + " LIKE ? ESCAPE '!')"
+		pattern := "%" + escapeLikePattern(token) + "%"
+		args = append(args, pattern, pattern, pattern)
 	}
 	var total int
 	if !filter.Scan {

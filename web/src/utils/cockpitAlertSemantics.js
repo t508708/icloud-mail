@@ -9,11 +9,7 @@ import {
 } from "../composables/useLiquidMotion.js";
 import { isEnglishLocale, tt } from "../i18n/index.js";
 import { auditActionLabels } from "./audit.js";
-
-function toNonNegInt(value) {
-  const num = Number(value);
-  return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : 0;
-}
+import { toNonNegInt } from "./coerce.js";
 
 export const WEB_STANDBY_CAPABILITY_KEYS = new Set(["account_web", "icloud_web"]);
 

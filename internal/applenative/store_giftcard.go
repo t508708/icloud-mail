@@ -137,7 +137,7 @@ func (c *StoreClient) loadGiftCardRedeemLandingURL(ctx context.Context, identity
 		persona = identity.Persona
 	}
 	applyPersonaRouteHeaders(req, persona.Route)
-	applyStoreConfigurator221Headers(req, persona)
+	applyStoreConfiguratorHeaders(req, persona)
 	req.Header.Set("Accept", "application/xml, text/xml, */*")
 	req.Header.Set("X-Apple-Store-Front", identity.StoreFront)
 
@@ -221,7 +221,7 @@ func (c *StoreClient) PrepareGiftCardRedeem(ctx context.Context, identity StoreI
 			return GiftCardPrepareResult{}, ErrStoreRejected
 		}
 		applyPersonaRouteHeaders(req, persona.Route)
-		applyStoreConfigurator221Headers(req, persona)
+		applyStoreConfiguratorHeaders(req, persona)
 		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 		req.Header.Set("X-Dsid", identity.Secrets.DSID)
 		req.Header.Set("iCloud-DSID", identity.Secrets.DSID)
@@ -528,7 +528,7 @@ func (c *StoreClient) SubmitGiftCardRedeem(ctx context.Context, identity StoreId
 	}
 	req.GetBody = nil
 	applyPersonaRouteHeaders(req, persona.Route)
-	applyStoreConfigurator221Headers(req, persona)
+	applyStoreConfiguratorHeaders(req, persona)
 	if c.AnisetteHeaders != nil {
 		fresh, anisetteErr := c.AnisetteHeaders(ctx)
 		if anisetteErr != nil {

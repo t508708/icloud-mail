@@ -221,6 +221,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("初始化隐私邮箱同步服务: %w", err)
 	}
+	defer hmeService.Close()
 	// Prepare Webmail sessions outside syncSlots and WithAccountIMAPSlot so
 	// auto-login polling cannot deadlock with SeenWorker or starve IMAP slots.
 	manager.SetWebMailSessionPreparer(func(ctx context.Context, accountID int64) error {
@@ -361,7 +362,10 @@ func run() error {
 	defer familyService.Close()
 	fetcher.SetNativeAuthProvider(familyService)
 	mailEgressGuard := func(ctx context.Context, accountID int64) error {
+		// PanicStop applies globally to every outbound IMAP/mail call,
+		// including shared receivers and non-account-scoped callers (accountID < 1).
 		if familyService.IsPanicStopActive(ctx) {
+			fetcher.EvictAllIdleConnections()
 			return applefamily.ErrAntiBanPanicStop
 		}
 		if accountID < 1 {
@@ -438,7 +442,7 @@ func run() error {
 	web.SetAppleFamilyService(familyService)
 	web.SetDefaultEgressEvictor(func(ctx context.Context) {
 		appleClient.EvictAllTransports()
-		fetcher.EvictAllConnections()
+		fetcher.EvictAllIdleConnections()
 		familyService.EvictDefaultEgressTransports(ctx)
 	})
 	if cfg.DeviceRuntimeMode != "remote" {

@@ -259,20 +259,15 @@ func (s *Service) standbyWebAutoHealAllowed(ctx context.Context, account domain.
 	if err != nil {
 		return false, err
 	}
-	unauthenticated, stale, lastConfirmed, err := s.standbyWebChannelNeedsHeal(ctx, account.ID, channel, standbyWebRefreshInterval)
+	if nativeHealthy && domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeWebmail {
+		// Native-First: healthy native accounts do not proactively spin up or
+		// periodically refresh standby Web sessions in the background unless
+		// explicitly demanded (handled before standby auto-heal).
+		return false, nil
+	}
+	unauthenticated, stale, _, err := s.standbyWebChannelNeedsHeal(ctx, account.ID, channel, standbyWebRefreshInterval)
 	if err != nil {
 		return false, err
-	}
-	if nativeHealthy {
-		// Native-First: do not proactively spin up unauthenticated Web sessions
-		// in the background when a healthy native device session is active; only
-		// refresh an already-authenticated standby session after the stretched,
-		// jittered baseline elapses (explicit demand is handled before this).
-		if unauthenticated {
-			return false, nil
-		}
-		threshold := s.effectiveStandbyWebRefreshInterval(ctx, account.ID, channel, lastConfirmed)
-		return lastConfirmed == nil || !s.now().Before(lastConfirmed.Add(threshold)), nil
 	}
 	return unauthenticated || stale, nil
 }

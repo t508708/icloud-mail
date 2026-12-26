@@ -26,6 +26,11 @@ import time
 from typing import Callable
 from urllib.parse import unquote, urlsplit
 
+from common_proc import (
+    poll_fd as _poll_wait_fd,
+    validate_optional_text as _common_validate_optional_text,
+)
+
 ProxySpec = tuple[str, str, int, str, str]
 
 # Pod IDs 1..65535 (decimal without leading zeros; excludes 0 and >65535).
@@ -326,28 +331,36 @@ def _tunnel_socks5(
         raise StoreTransportError("socks5_invalid_address_type")
 
 
+_TLS_CTX_LOCK = threading.Lock()
+_DEFAULT_TLS_CTX: ssl.SSLContext | None = None
+_DEFAULT_PROXY_TLS_CTX: ssl.SSLContext | None = None
+
+
 def _default_tls_context() -> ssl.SSLContext:
-    ctx = ssl.create_default_context()
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.set_alpn_protocols(["http/1.1"])
-    return ctx
+    global _DEFAULT_TLS_CTX
+    ctx = _DEFAULT_TLS_CTX
+    if ctx is not None:
+        return ctx
+    with _TLS_CTX_LOCK:
+        if _DEFAULT_TLS_CTX is None:
+            built = ssl.create_default_context()
+            built.minimum_version = ssl.TLSVersion.TLSv1_2
+            built.set_alpn_protocols(["http/1.1"])
+            _DEFAULT_TLS_CTX = built
+        return _DEFAULT_TLS_CTX
 
 
 def _default_proxy_tls_context() -> ssl.SSLContext:
-    ctx = ssl.create_default_context()
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    return ctx
-
-
-def _poll_wait_fd(sock_or_fd, events: int, timeout: float) -> bool:
-    """Wait on a single socket or file descriptor using select.poll() (no 1024 FD limit)."""
-    fd = sock_or_fd if isinstance(sock_or_fd, int) else sock_or_fd.fileno()
-    if fd < 0:
-        return False
-    poller = select.poll()
-    poller.register(fd, events)
-    timeout_ms = 0 if timeout <= 0 else max(1, int(timeout * 1000))
-    return bool(poller.poll(timeout_ms))
+    global _DEFAULT_PROXY_TLS_CTX
+    ctx = _DEFAULT_PROXY_TLS_CTX
+    if ctx is not None:
+        return ctx
+    with _TLS_CTX_LOCK:
+        if _DEFAULT_PROXY_TLS_CTX is None:
+            built = ssl.create_default_context()
+            built.minimum_version = ssl.TLSVersion.TLSv1_2
+            _DEFAULT_PROXY_TLS_CTX = built
+        return _DEFAULT_PROXY_TLS_CTX
 
 
 def _nonblocking_sendall(sock: socket.socket, data: bytes, deadline: float) -> None:
@@ -812,14 +825,11 @@ atexit.register(DEFAULT_STORE_CONN_POOL.close_all)
 
 
 def _validate_optional_text(raw, err_code: str, max_len: int = 512) -> str:
-    if raw is None or raw == "":
-        return ""
-    if not isinstance(raw, str):
-        raise StoreRequestRejectedError(err_code)
-    val = raw.strip()
-    if len(val) > max_len or "\r" in val or "\n" in val or "\x00" in val:
-        raise StoreRequestRejectedError(err_code)
-    return val
+    return _common_validate_optional_text(
+        raw,
+        max_len=max_len,
+        exc_factory=lambda: StoreRequestRejectedError(err_code),
+    )
 
 
 def execute_store_http(
@@ -1554,45 +1564,6 @@ def _start_proxy_http_bridge_pair(
         raise
 
     return srv, local_url, v4_port, v6_srv, v6_port, tunnel_auth, expected_auth
-
-
-def _start_proxy_http_bridge(
-    proxy_specs: list[ProxySpec],
-    idle_timeout: float = 75.0,
-    on_conn_delta: Callable[[int], None] | None = None,
-    proxy_tls_context_factory: Callable[[], ssl.SSLContext] = _default_proxy_tls_context,
-    *,
-    allow_5223: bool = False,
-) -> tuple[_SocksBridgeTCPServer, str]:
-    srv, local_url, _v4_port, v6_srv, _v6_port, _tunnel_auth, _expected_auth = _start_proxy_http_bridge_pair(
-        proxy_specs,
-        idle_timeout=idle_timeout,
-        on_conn_delta=on_conn_delta,
-        proxy_tls_context_factory=proxy_tls_context_factory,
-        allow_5223=allow_5223,
-    )
-    if v6_srv is not None:
-        try:
-            v6_srv.shutdown()
-            v6_srv.server_close()
-        except Exception:
-            pass
-    return srv, local_url
-
-
-def _start_socks_http_bridge(
-    proxy_host: str,
-    proxy_port: int,
-    username: str,
-    password: str,
-    idle_timeout: float = 75.0,
-    on_conn_delta: Callable[[int], None] | None = None,
-) -> tuple[_SocksBridgeTCPServer, str]:
-    return _start_proxy_http_bridge(
-        [("socks5h", proxy_host, proxy_port, username, password)],
-        idle_timeout=idle_timeout,
-        on_conn_delta=on_conn_delta,
-    )
 
 
 class SocksBridgePool:

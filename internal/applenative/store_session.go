@@ -33,12 +33,12 @@ const (
 	// Configurator/2.21 causes Apple bag.xml?ix=6 to return auth.itunes.apple.com/auth/v1/native,
 	// which rejects legacy password+6-digit auto-2FA submissions with AMD-Action:authenticate:SP.
 	// Configurator/2.18 aligns with device_persona.go and routes through buy.itunes.apple.com.
-	storeConfigurator221Product = "Configurator/2.18"
+	storeConfiguratorProduct = "Configurator/2.18"
 )
 
 var (
-	storeLoginAgent   = personaStoreUserAgent(domain.DevicePersona{}, storeConfigurator221Product)
-	storeAgent        = personaStoreUserAgent(domain.DevicePersona{}, storeConfigurator221Product)
+	storeLoginAgent   = personaStoreUserAgent(domain.DevicePersona{}, storeConfiguratorProduct)
+	storeAgent        = personaStoreUserAgent(domain.DevicePersona{}, storeConfiguratorProduct)
 	ErrStoreTwoFactor = errors.New("STORE_TWO_FACTOR_REQUIRED")
 	ErrStoreExpired   = errors.New("STORE_SESSION_EXPIRED")
 	ErrStoreRejected  = errors.New("STORE_UPSTREAM_REJECTED")
@@ -59,13 +59,13 @@ type StoreFrameworkState struct {
 	UpdatedAt           time.Time `json:"updated_at,omitempty"`
 }
 
-// StoreConfigurator221UserAgent builds the unified Configurator Store User-Agent aligned to persona.
-func StoreConfigurator221UserAgent(persona domain.DevicePersona) string {
-	return personaStoreUserAgent(persona, storeConfigurator221Product)
+// StoreConfiguratorUserAgent builds the unified Configurator Store User-Agent aligned to persona.
+func StoreConfiguratorUserAgent(persona domain.DevicePersona) string {
+	return personaStoreUserAgent(persona, storeConfiguratorProduct)
 }
 
-func applyStoreConfigurator221Headers(req *http.Request, persona domain.DevicePersona) {
-	req.Header.Set("User-Agent", StoreConfigurator221UserAgent(persona))
+func applyStoreConfiguratorHeaders(req *http.Request, persona domain.DevicePersona) {
+	req.Header.Set("User-Agent", StoreConfiguratorUserAgent(persona))
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("X-Apple-Client-Application", "Configurator")
 	if req.Header.Get("Accept-Language") == "" {
@@ -196,25 +196,25 @@ func storeAuthenticationResult(identity StoreIdentity, attempts int, err error) 
 }
 
 type StoreClient struct {
-	Persona              domain.DevicePersona
-	http                 *http.Client
-	BeforeWrite          func(context.Context) error
-	AnisetteHeaders      func(context.Context) (map[string]string, error)
-	SAPSigner            func(context.Context, string, StoreSAPBag, []byte) (string, error)
-	MaxRetryAttempts     int // Nonpositive defaults to 1 (no auto-retry). Capped at 2 for pre-send dial errors on password auth only; 6-digit 2FA submissions never retry to avoid account lockout.
-	Configurator221      bool
-	sapBag               *StoreSAPBag
-	sapBagGUID           string
-	redeemLandingPage    string
-	lastAuthHost         string
-	compatibilityGUID    string
-	lastAppAdamID        string
-	lastAppExtVrsID      string
-	retryBackoff         func(attempt int) time.Duration
-	cookies              []domain.AppleStoreCookie
-	TransportName        string
-	PurchaseWriteTracing bool
-	AcceptLatestTerms    bool
+	Persona                   domain.DevicePersona
+	http                      *http.Client
+	BeforeWrite               func(context.Context) error
+	AnisetteHeaders           func(context.Context) (map[string]string, error)
+	SAPSigner                 func(context.Context, string, StoreSAPBag, []byte) (string, error)
+	MaxRetryAttempts          int // Nonpositive defaults to 1 (no auto-retry). Capped at 2 for pre-send dial errors on password auth only; 6-digit 2FA submissions never retry to avoid account lockout.
+	ConfiguratorProfileActive bool
+	sapBag                    *StoreSAPBag
+	sapBagGUID                string
+	redeemLandingPage         string
+	lastAuthHost              string
+	compatibilityGUID         string
+	lastAppAdamID             string
+	lastAppExtVrsID           string
+	retryBackoff              func(attempt int) time.Duration
+	cookies                   []domain.AppleStoreCookie
+	TransportName             string
+	PurchaseWriteTracing      bool
+	AcceptLatestTerms         bool
 }
 
 // Store cookies without an explicit path apply to the whole Store session.
@@ -245,8 +245,13 @@ func NewStoreClient(transport http.RoundTripper, timeout time.Duration) *StoreCl
 }
 
 func (c *StoreClient) Close() {
-	c.http.CloseIdleConnections()
-	c.http.Jar = nil
+	if c == nil {
+		return
+	}
+	if c.http != nil {
+		closeIdleIfUnpooled(c.http, nil)
+		c.http.Jar = nil
+	}
 	clear(c.cookies)
 	c.cookies = nil
 	c.sapBag = nil
@@ -268,8 +273,8 @@ func (c *StoreClient) ExportFrameworkState(guid string) StoreFrameworkState {
 		LastAuthHost:      c.lastAuthHost,
 		UpdatedAt:         time.Now().UTC(),
 	}
-	if c.Configurator221 {
-		state.ConfiguratorProfile = storeConfigurator221Product
+	if c.ConfiguratorProfileActive {
+		state.ConfiguratorProfile = storeConfiguratorProduct
 	}
 	if c.sapBag != nil && (guid == "" || c.sapBagGUID == "" || c.sapBagGUID == guid) {
 		state.BagAuthEndpoint = c.sapBag.AuthEndpoint
@@ -317,8 +322,8 @@ func (c *StoreClient) RestoreFrameworkState(state StoreFrameworkState) {
 			c.lastAuthHost = host
 		}
 	}
-	if !legacyConfigurator221 && state.ConfiguratorProfile == storeConfigurator221Product {
-		c.Configurator221 = true
+	if !legacyConfigurator221 && state.ConfiguratorProfile == storeConfiguratorProduct {
+		c.ConfiguratorProfileActive = true
 	}
 }
 
@@ -417,10 +422,6 @@ func validStoreGUID(guid string) bool {
 // StoreGUIDValid accepts a canonical six-byte unicast Store device identifier.
 func StoreGUIDValid(guid string) bool { return validStoreGUID(guid) }
 
-func storeLoginBody(email, guid string, password, code []byte) ([]byte, error) {
-	return storeLoginBodyWithAttempt(email, guid, password, code, 1)
-}
-
 func storeLoginBodyWithAttempt(email, guid string, password, code []byte, attempt int) ([]byte, error) {
 	if attempt < 1 {
 		attempt = 1
@@ -463,21 +464,6 @@ func storeRetryBackoff(attempt int) time.Duration {
 	minDelay := base * 3 / 4
 	span := base / 2
 	return minDelay + cryptoRandDuration(span+1)
-}
-
-func isStoreWAFOrHTMLResponse(status int, header http.Header, raw []byte) bool {
-	if status == http.StatusForbidden {
-		return true
-	}
-	if strings.Contains(strings.ToLower(header.Get("Content-Type")), "text/html") {
-		return true
-	}
-	lower := bytes.ToLower(raw)
-	return bytes.Contains(lower, []byte("<html")) ||
-		bytes.Contains(lower, []byte("<!doctype html")) ||
-		bytes.Contains(lower, []byte("access denied")) ||
-		bytes.Contains(lower, []byte("cloudflare")) ||
-		bytes.Contains(lower, []byte("akamai"))
 }
 
 // Preserve the reference login bytes while rejecting invalid XML 1.0 text.
@@ -747,7 +733,7 @@ func (c *StoreClient) authenticateOnceMode(ctx context.Context, guid string, bod
 		req.GetBody = nil
 		req.Header = headers.Clone()
 		applyPersonaRouteHeaders(req, c.Persona.Route)
-		applyStoreConfigurator221Headers(req, c.Persona)
+		applyStoreConfiguratorHeaders(req, c.Persona)
 		req.Header.Set("Content-Type", "application/x-apple-plist")
 		if c.SAPSigner == nil && !redirectedToLegacy {
 			req.Header.Set("Accept", "application/x-apple-plist, application/xml, */*")

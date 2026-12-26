@@ -9,7 +9,6 @@ import (
 	"time"
 
 	imapv2 "github.com/emersion/go-imap/v2"
-	imapclientv2 "github.com/emersion/go-imap/v2/imapclient"
 	"icloud-api/internal/domain"
 )
 
@@ -108,11 +107,18 @@ func (f *Fetcher) watchMailboxResolved(ctx context.Context, account domain.Accou
 	case session.events <- struct{}{}:
 	default:
 	}
+	guardAccountID := resolveGuardAccountID(ctx, account.ID, settings)
 	var renew <-chan time.Time
 	if isActiveMailboxWatch(ctx) {
 		tick := time.NewTicker(activeIdleRenewInterval)
 		defer tick.Stop()
 		renew = tick.C
+	}
+	var guardCheck <-chan time.Time
+	if !isActiveMailboxWatch(ctx) && settings.egressGuard != nil && idleGuardCheckInterval > 0 {
+		tick := time.NewTicker(idleGuardCheckInterval)
+		defer tick.Stop()
+		guardCheck = tick.C
 	}
 	for {
 		select {
@@ -126,34 +132,33 @@ func (f *Fetcher) watchMailboxResolved(ctx context.Context, account domain.Accou
 			if notify != nil && ctx.Err() == nil {
 				notify()
 			}
+		case <-guardCheck:
+			if settings.egressGuard != nil {
+				if err := settings.egressGuard(ctx, guardAccountID); err != nil {
+					session.close()
+					return err
+				}
+			}
 		case <-renew:
-			if err := session.renewIdle(ctx, settings); err != nil {
+			if settings.egressGuard != nil {
+				if err := settings.egressGuard(ctx, guardAccountID); err != nil {
+					session.close()
+					return err
+				}
+			}
+			if err := session.renewIdle(ctx, guardAccountID, settings); err != nil {
 				return err
 			}
 		}
 	}
 }
 
-type mailboxAuthenticationError struct{ error }
-
-func (e *mailboxAuthenticationError) Unwrap() error { return e.error }
-
-// Notifications are coalesced away from the decoder and delivered serially.
-// The callback must return promptly; mailbox reads belong to another worker.
-func watchIMAPConnection(ctx context.Context, conn net.Conn, username, password string, timeout time.Duration, notify func()) (resultErr error) {
-	var renewInterval time.Duration
-	if isActiveMailboxWatch(ctx) {
-		renewInterval = activeIdleRenewInterval
-	}
-	return watchIMAPConnectionAuthenticated(ctx, conn, timeout, renewInterval, notify, func(client *imapclientv2.Client) error {
-		return client.Login(username, password).Wait()
-	})
-}
-
 const (
 	idleKeepaliveReadHorizon = 29 * time.Minute
 	activeIdleRenewInterval  = 24 * time.Second
 )
+
+var idleGuardCheckInterval = 10 * time.Second
 
 type idleDeadlineConn struct {
 	net.Conn
@@ -186,143 +191,4 @@ func (c *idleDeadlineConn) disableIdle() {
 	c.mu.Lock()
 	c.idling = false
 	c.mu.Unlock()
-}
-
-func watchIMAPConnectionAuthenticated(ctx context.Context, conn net.Conn, timeout, renewInterval time.Duration, notify func(), authenticate func(*imapclientv2.Client) error) (resultErr error) {
-	wrappedConn := &idleDeadlineConn{Conn: conn}
-	watchCtx, cancelWatch := context.WithCancel(ctx)
-	stopCancellation := context.AfterFunc(watchCtx, func() { _ = wrappedConn.Close() })
-	setupCtx, cancelSetup := context.WithTimeout(watchCtx, timeout)
-	stopSetupTimeout := context.AfterFunc(setupCtx, func() { _ = wrappedConn.Close() })
-	events := make(chan struct{}, 1)
-	enqueue := func() {
-		select {
-		case events <- struct{}{}:
-		default:
-		}
-	}
-	client := imapclientv2.New(wrappedConn, &imapclientv2.Options{UnilateralDataHandler: &imapclientv2.UnilateralDataHandler{
-		Mailbox: func(data *imapclientv2.UnilateralDataMailbox) {
-			if data != nil && data.NumMessages != nil {
-				enqueue()
-			}
-		},
-	}})
-	var delivery sync.WaitGroup
-	setupFinished := false
-	defer func() {
-		if ctx.Err() != nil {
-			resultErr = ctx.Err()
-		} else if !setupFinished && setupCtx.Err() != nil && !errors.Is(resultErr, domain.ErrNativeMailUnavailable) {
-			resultErr = setupCtx.Err()
-		}
-		stopSetupTimeout()
-		cancelSetup()
-		stopCancellation()
-		cancelWatch()
-		_ = client.Close()
-		delivery.Wait()
-	}()
-	// A context timer bounds all setup commands; the client resets socket read
-	// deadlines internally, so setting a deadline on the connection is not enough.
-	if err := authenticate(client); err != nil {
-		return &mailboxAuthenticationError{fmt.Errorf("login IMAP account: %w", err)}
-	}
-	if _, err := client.Select("INBOX", &imapv2.SelectOptions{ReadOnly: true}).Wait(); err != nil {
-		return fmt.Errorf("select INBOX: %w", err)
-	}
-	if !client.Caps().Has(imapv2.CapIdle) && !client.Caps().Has(imapv2.CapIMAP4rev2) {
-		return ErrIdleUnsupported
-	}
-	idle, err := client.Idle()
-	if err != nil {
-		return fmt.Errorf("start IMAP IDLE: %w", err)
-	}
-	if !stopSetupTimeout() || setupCtx.Err() != nil {
-		_ = client.Close()
-		_ = idle.Close()
-		return context.DeadlineExceeded
-	}
-	setupFinished = true
-	cancelSetup()
-	_ = wrappedConn.enableIdle()
-	enqueue() // Catch up once after startup/reconnect, including the SELECT gap.
-	delivery.Add(1)
-	go func() {
-		defer delivery.Done()
-		for {
-			select {
-			case <-watchCtx.Done():
-				return
-			case <-events:
-				if notify != nil && watchCtx.Err() == nil {
-					notify()
-				}
-			}
-		}
-	}()
-	for {
-		idleWait := make(chan error, 1)
-		go func(current *imapclientv2.IdleCommand) {
-			idleWait <- current.Wait()
-		}(idle)
-
-		var renewCh <-chan time.Time
-		var renewTimer *time.Timer
-		if renewInterval > 0 {
-			renewTimer = time.NewTimer(renewInterval)
-			renewCh = renewTimer.C
-		}
-		stopRenewTimer := func() {
-			if renewTimer != nil {
-				renewTimer.Stop()
-			}
-		}
-
-		select {
-		case err = <-idleWait:
-			stopRenewTimer()
-			if err != nil {
-				return fmt.Errorf("IMAP IDLE: %w", err)
-			}
-			return nil
-		case <-watchCtx.Done():
-			stopRenewTimer()
-			_ = idle.Close()
-			<-idleWait
-			return watchCtx.Err()
-		case <-renewCh:
-			// Renew IDLE (DONE + IDLE) before 30s middlebox/SLB idle-TCP eviction
-			// while ActiveReceiver is awake, reusing the authenticated TLS socket.
-			wrappedConn.disableIdle()
-			renewCtx, cancelRenew := context.WithTimeout(watchCtx, timeout)
-			closedByRenew := make(chan struct{})
-			stopRenew := context.AfterFunc(renewCtx, func() {
-				_ = wrappedConn.Close()
-				close(closedByRenew)
-			})
-			closeErr := idle.Close()
-			waitErr := <-idleWait
-			if closeErr == nil && waitErr == nil {
-				idle, err = client.Idle()
-			} else if closeErr != nil {
-				err = closeErr
-			} else {
-				err = waitErr
-			}
-			timedOut := !stopRenew()
-			cancelRenew()
-			if timedOut {
-				<-closedByRenew
-				if watchCtx.Err() != nil {
-					return watchCtx.Err()
-				}
-				return context.DeadlineExceeded
-			}
-			if err != nil {
-				return fmt.Errorf("renew IMAP IDLE: %w", err)
-			}
-			_ = wrappedConn.enableIdle()
-		}
-	}
 }

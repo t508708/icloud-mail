@@ -224,46 +224,8 @@ func (s *Server) writeAPSError(c *gin.Context, err error) {
 			formatFamilyUpstreamRejectionMessage(famUp), familyUpstreamDetails(famUp))
 		return
 	}
-	for _, item := range []struct {
-		kind    error
-		status  int
-		message string
-	}{
-		{applenative.ErrInvalidDevicePreset, http.StatusUnprocessableEntity, "请选择已支持推送证书签发的 Mac 机型，iPhone 与 iPad 暂供目录展示"},
-		{store.ErrDeviceIdentityConflict, http.StatusConflict, "设备名称、序列号或设备标识已被占用，请修改或重新生成"},
-		{store.ErrDeviceReplaceConfirmRequired, http.StatusConflict, "该账号已签发证书或已登记受信任设备，更换将使现有证书与受信任状态失效，请再次确认"},
-		{store.ErrDeviceFirstInput, http.StatusUnprocessableEntity, "设备名称、序列号或设备标识格式有误，请重新填写"},
-		{store.ErrAwaitingHandover, http.StatusConflict, "服务实例正在完成连接交接（约需数秒），请稍候自动恢复"},
-		{store.ErrAccountLeaseHeld, http.StatusConflict, "该账号的设备连接由另一个服务实例管理"},
-		{applenative.ErrDeviceIdentityRequired, http.StatusConflict, "当前设备管理令牌需补全：请点击「补全本机设备凭据」沿用当前虚拟 Mac 完成一次验证并自动重新推送登记（不会新增设备；家庭会话与实时推送保持不变）"},
-		{applenative.ErrDevicePermission, http.StatusForbidden, "Apple 未授予本次设备管理请求权限"},
-		{applenative.ErrSidecarNotConfigured, http.StatusServiceUnavailable, "未连接本机设备认证协同服务"},
-		{applenative.ErrSidecarNodeUnknown, http.StatusServiceUnavailable, "未找到可用的虚拟设备执行节点，请检查 Sidecar 节点池与出口路由配置"},
-		{applenative.ErrSidecarProxyRequired, http.StatusBadRequest, "当前账号要求通过代理连接设备服务，但未解析到有效代理地址"},
-		{applenative.ErrSidecarFailed, http.StatusBadGateway, "原生设备 Sidecar 调用失败"},
-		{applenative.ErrDeviceRegistration, http.StatusBadGateway, "向 Apple 登记受信任设备失败"},
-		{applefamily.ErrCurrentDeviceProtected, http.StatusConflict, "目标包含本机托管虚拟 Mac 受信任设备，移除后将中断本地自动接码与实时推送，请确认风险后再继续"},
-		{applenative.ErrDeviceRemoveFailed, http.StatusUnprocessableEntity, "待移除的受信任设备标识无效"},
-		{applenative.ErrCircleProtocol, http.StatusBadRequest, "Circle 设备配对状态无效或验证码不匹配"},
-		{applenative.ErrAPSCredential, http.StatusBadRequest, "请导入仍有效的证书和匹配的 RSA 私钥，并检查 PushToken 格式"},
-		{applefamily.ErrAPSAction, http.StatusBadRequest, "请选择有效的审批操作"},
-		{applefamily.ErrAPSNotConfigured, http.StatusConflict, "请先导入推送证书"},
-		{applefamily.ErrAPSEventUnavailable, http.StatusGone, "审批请求已失效或不属于当前会话"},
-		{applefamily.ErrAPSHeartbeat, http.StatusConflict, "当前 Apple 会话缺少审批凭据，请重新登录"},
-		{applefamily.ErrAPSCertificateRecoveryRequired, http.StatusConflict, "当前推送证书需要重新签发或导入"},
-		{applenative.ErrUpstreamService, http.StatusBadGateway, "Apple 未确认本次审批操作"},
-	} {
-		if errors.Is(err, item.kind) {
-			code := item.kind.Error()
-			if errors.Is(err, store.ErrAwaitingHandover) {
-				code = "AWAITING_HANDOVER"
-			} else if errors.Is(err, store.ErrAccountLeaseHeld) {
-				code = "APPLE_RUNTIME_NOT_OWNER"
-			}
-			s.logAdminUpstreamError(c, "apple_aps", item.status, code, err)
-			writeAdminAPIError(c, item.status, code, item.message)
-			return
-		}
+	if s.writeMatchedAppleSentinelError(c, "apple_aps", err, apsSentinelRules) {
+		return
 	}
 	if errors.Is(err, store.ErrNativeAccountChanged) {
 		err = applefamily.ErrAccountUnavailable

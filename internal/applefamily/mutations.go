@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"icloud-api/internal/applenative"
@@ -1315,9 +1316,14 @@ func (s *Service) refreshFamilyAccountAsync(ctx context.Context, accountID int64
 		s.lifecycle.RUnlock()
 		return
 	}
-	bgBase := context.WithoutCancel(ctx)
+	var active atomic.Bool
+	active.Store(true)
+	bgBase := context.WithValue(context.WithoutCancel(ctx), lifecycleContextKey{}, lifecyclePermit{service: s, active: &active})
 	go func() {
-		defer s.lifecycle.RUnlock()
+		defer func() {
+			active.Store(false)
+			s.lifecycle.RUnlock()
+		}()
 		release, err := s.familyOperations.admit(accountID, 0)
 		if err != nil {
 			return

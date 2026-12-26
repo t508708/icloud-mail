@@ -224,20 +224,18 @@ type plainCipher struct{}
 func (plainCipher) Decrypt(ct string) (string, error) { return ct, nil }
 
 func TestNoDeadlockAndNoSyncSlotStarvation_SeenWorkerVsWebMailPrepare(t *testing.T) {
-	repo := newSyncerRegressionRepo()
-	repo.accounts[1] = domain.Account{ID: 1, Email: "native@icloud.com", Enabled: true, ReceiveMode: domain.ReceiveModeNative}
-	repo.accounts[2] = domain.Account{ID: 2, Email: "imap@example.com", Enabled: true, ReceiveMode: domain.ReceiveModeIMAP, PasswordCiphertext: "pw"}
-	repo.aliases[1] = []domain.Alias{{ID: 11, AccountID: 1, Address: "a1@icloud.com", Enabled: true}}
-	repo.aliases[2] = []domain.Alias{{ID: 21, AccountID: 2, Address: "a2@example.com", Enabled: true}}
-	repo.seenTasks[1] = []domain.SeenTask{{AccountID: 1, UIDValidity: 1, UID: 42}}
+	base := newSyncerRegressionRepo()
+	base.accounts[1] = domain.Account{ID: 1, Email: "webmail@icloud.com", Enabled: true, ReceiveMode: domain.ReceiveModeWebmail}
+	base.accounts[2] = domain.Account{ID: 2, Email: "imap@example.com", Enabled: true, ReceiveMode: domain.ReceiveModeIMAP, PasswordCiphertext: "pw"}
+	base.aliases[1] = []domain.Alias{{ID: 11, AccountID: 1, Address: "a1@icloud.com", Enabled: true}}
+	base.aliases[2] = []domain.Alias{{ID: 21, AccountID: 2, Address: "a2@example.com", Enabled: true}}
+	base.seenTasks[1] = []domain.SeenTask{{AccountID: 1, UIDValidity: 1, UID: 42}}
+	base.selfHealState[1] = store.AccountSelfHeal{State: "probing", ProbeToken: "probe-tok"}
+	repo := &syncerRegressionSelfHealRepo{syncerRegressionRepo: base}
 
 	var imap2Done atomic.Bool
 	fetcher := &regressionFetcher{
 		fetchFn: func(_ context.Context, acc domain.Account, _ string, _ []domain.Alias, _ *domain.IMAPSyncState, _ map[int64]domain.MailboxSnapshotPosition) (domain.MailboxSyncResult, error) {
-			if acc.ID == 1 {
-				// Trigger runtime transition into native webmail fallback.
-				return domain.MailboxSyncResult{}, domain.ErrNativeMailUnavailable
-			}
 			imap2Done.Store(true)
 			return domain.MailboxSyncResult{State: domain.IMAPSyncState{AccountID: acc.ID, UIDValidity: 1, LastUID: 10}}, nil
 		},
@@ -274,10 +272,10 @@ func TestNoDeadlockAndNoSyncSlotStarvation_SeenWorkerVsWebMailPrepare(t *testing
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// Start account 1 sync: fails IMAP with ErrNativeMailUnavailable, exits syncSlot, enters WebMail prepare (holding locks[1]).
+	// Start explicit Webmail account 1 probe: enters WebMail prepare (holding locks[1]) without holding syncSlot.
 	sync1ErrCh := make(chan error, 1)
 	go func() {
-		sync1ErrCh <- m.SyncAccountWithTimeout(ctx, 1)
+		sync1ErrCh <- m.SyncAccountWithTimeout(store.WithSelfHealProbe(ctx, "probe-tok"), 1)
 	}()
 
 	select {
@@ -307,13 +305,50 @@ func TestNoDeadlockAndNoSyncSlotStarvation_SeenWorkerVsWebMailPrepare(t *testing
 	close(releasePrep)
 
 	if err := <-sync1ErrCh; err != nil {
-		t.Fatalf("account 1 webmail fallback sync failed: %v", err)
+		t.Fatalf("account 1 webmail probe sync failed: %v", err)
 	}
-	if err := <-seenDone; err != nil {
+	if err := <-seenDone; err != nil && !errors.Is(err, ErrSyncDeferred) && !errors.Is(err, ErrAccountQuarantined) {
 		t.Fatalf("seen worker failed or deadlocked: %v", err)
 	}
 	if prepCalls.Load() < 1 {
 		t.Fatalf("expected webmail preparer to be called, got %d", prepCalls.Load())
+	}
+}
+
+func TestNativeReceiveModeNeverSilentlyFallsBackToWebmail(t *testing.T) {
+	repo := newSyncerRegressionRepo()
+	repo.accounts[1] = domain.Account{ID: 1, Email: "native@icloud.com", Enabled: true, ReceiveMode: domain.ReceiveModeNative}
+	repo.aliases[1] = []domain.Alias{{ID: 11, AccountID: 1, Address: "a1@icloud.com", Enabled: true}}
+
+	fetcher := &regressionFetcher{
+		fetchFn: func(_ context.Context, _ domain.Account, _ string, _ []domain.Alias, _ *domain.IMAPSyncState, _ map[int64]domain.MailboxSnapshotPosition) (domain.MailboxSyncResult, error) {
+			return domain.MailboxSyncResult{}, domain.ErrNativeMailUnavailable
+		},
+	}
+	m := New(repo, plainCipher{}, fetcher, nil, time.Minute, 1)
+	var prepCalls, webAcctCalls, webAliasCalls atomic.Int32
+	m.SetWebMailSessionPreparer(func(context.Context, int64) error {
+		prepCalls.Add(1)
+		return nil
+	})
+	m.SetAccountWebMailFetcher(func(context.Context, domain.Account, []domain.Alias) (domain.MailboxSyncResult, error) {
+		webAcctCalls.Add(1)
+		return domain.MailboxSyncResult{}, nil
+	})
+	m.SetWebMailFetcher(func(context.Context, domain.Account, domain.Alias, []domain.Alias) (domain.MailboxSyncResult, error) {
+		webAliasCalls.Add(1)
+		return domain.MailboxSyncResult{}, nil
+	})
+
+	err := m.SyncAccountWithTimeout(context.Background(), 1)
+	if !errors.Is(err, domain.ErrNativeMailUnavailable) {
+		t.Fatalf("expected ErrNativeMailUnavailable, got %v", err)
+	}
+	if prepCalls.Load() != 0 || webAcctCalls.Load() != 0 || webAliasCalls.Load() != 0 {
+		t.Fatalf("native failure must never wake legacy webmail: prep=%d acct=%d alias=%d", prepCalls.Load(), webAcctCalls.Load(), webAliasCalls.Load())
+	}
+	if err := m.syncNativeGatewayAccount(context.Background(), repo.accounts[1], repo.aliases[1]); !errors.Is(err, domain.ErrNativeMailUnavailable) {
+		t.Fatalf("expected syncNativeGatewayAccount to reject native account, got %v", err)
 	}
 }
 
@@ -468,7 +503,7 @@ func TestLastSyncErrorRedaction(t *testing.T) {
 
 func TestNativeFallbackPerAliasFairness(t *testing.T) {
 	repo := newSyncerRegressionRepo()
-	acc := domain.Account{ID: 1, Email: "native@icloud.com", Enabled: true, ReceiveMode: domain.ReceiveModeNative}
+	acc := domain.Account{ID: 1, Email: "webmail@icloud.com", Enabled: true, ReceiveMode: domain.ReceiveModeWebmail}
 	aliases := []domain.Alias{
 		{ID: 1, AccountID: 1, Address: "one@icloud.com", Enabled: true},
 		{ID: 2, AccountID: 1, Address: "two@icloud.com", Enabled: true},
@@ -493,6 +528,79 @@ func TestNativeFallbackPerAliasFairness(t *testing.T) {
 	}
 	if len(visited) != 3 || visited[0] != 1 || visited[1] != 2 || visited[2] != 3 {
 		t.Fatalf("expected all 3 aliases to be visited fairly, got %v", visited)
+	}
+}
+
+type bulkSeenCountingRepo struct {
+	*syncerRegressionRepo
+	listAccountsCalls atomic.Int32
+	listTasksCalls    atomic.Int32
+	getAccountCalls   atomic.Int32
+}
+
+func (r *bulkSeenCountingRepo) ListAccounts(context.Context) ([]domain.Account, error) {
+	r.listAccountsCalls.Add(1)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]domain.Account, 0, len(r.accounts))
+	for _, acc := range r.accounts {
+		out = append(out, acc)
+	}
+	return out, nil
+}
+
+func (r *bulkSeenCountingRepo) GetAccount(ctx context.Context, id int64) (domain.Account, error) {
+	r.getAccountCalls.Add(1)
+	return r.syncerRegressionRepo.GetAccount(ctx, id)
+}
+
+func (r *bulkSeenCountingRepo) ListSeenTasks(ctx context.Context, accountID int64, limit int) ([]domain.SeenTask, error) {
+	r.listTasksCalls.Add(1)
+	return r.syncerRegressionRepo.ListSeenTasks(ctx, accountID, limit)
+}
+
+func TestSeenWorkerBatchPreloadsNonReceiverAccounts(t *testing.T) {
+	base := newSyncerRegressionRepo()
+	const totalAccounts = 120
+	for i := int64(1); i <= totalAccounts; i++ {
+		base.accounts[i] = domain.Account{
+			ID:                 i,
+			Email:              "acct@example.com",
+			Enabled:            true,
+			ReceiveMode:        domain.ReceiveModeIMAP,
+			IMAPUsername:       "acct@example.com",
+			PasswordCiphertext: "pw",
+		}
+		base.seenTasks[i] = []domain.SeenTask{{AccountID: i, UIDValidity: 1, UID: uint32(100 + i)}}
+	}
+	repo := &bulkSeenCountingRepo{syncerRegressionRepo: base}
+	m := New(repo, plainCipher{}, &regressionFetcher{}, nil, time.Minute, 16)
+	var marked atomic.Int32
+	w := NewSeenWorker(repo, plainCipher{}, regressionMarker{
+		fn: func(context.Context, domain.Account, string, uint32, []uint32) error {
+			marked.Add(1)
+			return nil
+		},
+	}, m, nil, time.Minute)
+	w.batchSize = 1
+
+	more, err := w.processPending(context.Background())
+	if err != nil {
+		t.Fatalf("processPending failed: %v", err)
+	}
+	if !more {
+		t.Fatalf("expected more=true when batchSize=1 matched 1 task per account")
+	}
+	if marked.Load() != totalAccounts {
+		t.Fatalf("expected %d MarkSeen calls, got %d", totalAccounts, marked.Load())
+	}
+	if repo.listAccountsCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 bulk ListAccounts preload, got %d", repo.listAccountsCalls.Load())
+	}
+	// Each account only lists seen tasks once (inside the execution lock),
+	// never once before lock + once under lock.
+	if repo.listTasksCalls.Load() != totalAccounts {
+		t.Fatalf("expected %d ListSeenTasks calls (only under lock), got %d", totalAccounts, repo.listTasksCalls.Load())
 	}
 }
 

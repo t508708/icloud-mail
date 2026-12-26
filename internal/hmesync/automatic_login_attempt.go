@@ -114,10 +114,6 @@ func (s *Service) strictAutoLoginProxy(ctx context.Context, account domain.Accou
 	return appleCtx, nil
 }
 
-func (s *Service) executeAutomaticLoginChannel(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, logger *slog.Logger) {
-	s.executeAutomaticLoginFlight(ctx, config, channel, logger, nil)
-}
-
 func (s *Service) executeAutomaticLoginFlight(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, logger *slog.Logger, ready func() bool) {
 	_ = s.executeLoginChannel(ctx, config, channel, logger, false, ready)
 }
@@ -233,7 +229,9 @@ func (s *Service) executeLoginChannel(ctx context.Context, config domain.Account
 func (s *Service) runExternalAutomaticLogin(ctx context.Context, attempt *automaticLoginAttempt) error {
 	fetcher := s.autoLoginCodeFetcher
 	if fetcher == nil {
-		fetcher = autologincode.NewClient()
+		tempClient := autologincode.NewClient()
+		defer tempClient.Close()
+		fetcher = tempClient
 	}
 	codeCtx := ctx
 	if attempt.appleCtx != nil {
@@ -278,10 +276,6 @@ func (s *Service) runExternalAutomaticLogin(ctx context.Context, attempt *automa
 		}
 	}
 	return err
-}
-
-func (s *Service) prepareAutomaticLogin(ctx context.Context, config domain.AccountAutoLoginConfig, channel string) (*automaticLoginAttempt, error) {
-	return s.prepareLogin(ctx, config, channel, false)
 }
 
 func (s *Service) prepareLogin(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, manual bool) (*automaticLoginAttempt, error) {

@@ -47,7 +47,7 @@ func (s *Store) migrateAppleNative(ctx context.Context, tx *sql.Tx) error {
 		)`,
 		`CREATE TABLE IF NOT EXISTS apple_native_devices (
 			account_id BIGINT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-			provider TEXT NOT NULL DEFAULT 'remote_v3',
+				provider TEXT NOT NULL DEFAULT 'sidecar_adi',
 			device_id_hash TEXT NOT NULL DEFAULT '',
 			provisioned BOOLEAN NOT NULL DEFAULT FALSE,
 			has_aps_credential BOOLEAN NOT NULL DEFAULT FALSE,
@@ -56,6 +56,7 @@ func (s *Store) migrateAppleNative(ctx context.Context, tx *sql.Tx) error {
 			updated_at BIGINT NOT NULL
 		)`,
 		deviceIdentityIndex,
+		`ALTER TABLE apple_native_devices ALTER COLUMN provider SET DEFAULT 'sidecar_adi'`,
 		`CREATE TABLE IF NOT EXISTS apple_native_sessions (
 			account_id BIGINT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
 			apple_id TEXT NOT NULL,

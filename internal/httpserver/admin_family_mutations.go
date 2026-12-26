@@ -146,10 +146,6 @@ func (s *Server) adminAPIJoinFamilyStorage(c *gin.Context) {
 	s.adminFamilyAccountMutation(c, "apple_family_join_storage", s.familyService.JoinSharedStorage)
 }
 
-func (s *Server) adminAPILeaveFamilyStorage(c *gin.Context) {
-	s.adminFamilyAccountMutation(c, "apple_family_leave_storage", s.familyService.LeaveSharedStorage)
-}
-
 func (s *Server) adminAPILeaveFamily(c *gin.Context) {
 	s.adminFamilyAccountMutation(c, "apple_family_leave", s.familyService.LeaveFamily)
 }

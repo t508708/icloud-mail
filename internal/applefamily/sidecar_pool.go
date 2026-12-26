@@ -248,11 +248,10 @@ func (s *Service) MigrateSidecarAccount(ctx context.Context, accountID int64, no
 				return err
 			}
 			defer clear(token)
-			proxy, proxyErr := s.accountProxy(account)
+			proxy, requireProxy, proxyErr := s.resolveAccountEgress(ctx, account)
 			if proxyErr != nil {
 				return proxyErr
 			}
-			requireProxy := (account.Proxy != nil && account.Proxy.Enabled) || strings.TrimSpace(proxy.Endpoint) != ""
 			if requireProxy && strings.TrimSpace(proxy.Endpoint) == "" {
 				return applenative.ErrSidecarProxyRequired
 			}

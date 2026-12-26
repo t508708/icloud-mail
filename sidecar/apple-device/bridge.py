@@ -30,10 +30,10 @@ def expected_linux_sha256() -> str:
 LEGACY_HARDWARE_PROFILE = {
     "model_identifier": "MacBookPro15,1",
     "board_id": "Mac-937A206F2EE63C01",
-    "os_version": "13.1",
-    "os_build": "22C65",
+    "os_version": "14.6.1",
+    "os_build": "23G93",
     "os_build_num": 2000,
-    "helper_user_agent": "com.apple.iCloudHelper/282 CFNetwork/1408.0.4 Darwin/22.5.0",
+    "helper_user_agent": "com.apple.iCloudHelper/282 CFNetwork/1498.700.2 Darwin/23.6.0",
     "helper_version": "282",
 }
 
@@ -452,12 +452,27 @@ def derive_opencore_mlb(model_identifier: str, serial: str) -> str:
     return prefix16 + _OPENCORE_BASE34[check_idx]
 
 
-def validate_shared_library_file(
+_VERIFIED_SO_CACHE_LOCK = threading.Lock()
+_VERIFIED_SO_CACHE: set[tuple[str, int, int, int, int, str]] = set()
+_VERIFIED_SO_CACHE_MAX = 64
+
+
+def _file_sha256_chunked(fh, *, chunk_size: int = 1024 * 1024) -> str:
+    hasher = hashlib.sha256()
+    while True:
+        chunk = fh.read(chunk_size)
+        if not chunk:
+            break
+        hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def get_verified_library_fingerprint(
     library_path: str,
     *,
     expected_sha256: str = "",
-) -> pathlib.Path:
-    """Verify a native shared library is a non-symlink regular file without group/world write bits."""
+) -> tuple[str, int, int, int, int, str]:
+    """Validate library file safety/SHA-256 (with process-level stat cache) and return its verified fingerprint."""
     raw = str(library_path or "").strip()
     if not raw:
         raise RuntimeError("empty shared library path")
@@ -470,14 +485,67 @@ def validate_shared_library_file(
     if (st.st_mode & 0o022) != 0:
         raise RuntimeError("refusing to load group/world-writable shared library")
     resolved = p.resolve(strict=True)
+    st_resolved = os.lstat(resolved)
+    if not stat.S_ISREG(st_resolved.st_mode):
+        raise RuntimeError("refusing to load non-regular shared library")
+    if (st_resolved.st_mode & 0o022) != 0:
+        raise RuntimeError("refusing to load group/world-writable shared library")
+
+    clean_expected = ""
     if expected_sha256:
         clean_expected = expected_sha256.strip().lower()
         if not _SHA256_HEX_RE.match(clean_expected):
             raise RuntimeError("invalid expected SHA-256 digest")
-        digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
-        if digest != clean_expected:
-            raise RuntimeError(f"native shared library SHA-256 mismatch (got {digest}, expected {clean_expected})")
-    return resolved
+
+    fingerprint = (
+        str(resolved),
+        st_resolved.st_dev,
+        st_resolved.st_ino,
+        st_resolved.st_size,
+        st_resolved.st_mtime_ns,
+        clean_expected,
+    )
+    if not clean_expected:
+        return fingerprint
+
+    with _VERIFIED_SO_CACHE_LOCK:
+        if fingerprint in _VERIFIED_SO_CACHE:
+            return fingerprint
+
+    with resolved.open("rb") as fh:
+        fst = os.fstat(fh.fileno())
+        if not stat.S_ISREG(fst.st_mode):
+            raise RuntimeError("refusing to load non-regular shared library")
+        if (fst.st_mode & 0o022) != 0:
+            raise RuntimeError("refusing to load group/world-writable shared library")
+        digest = _file_sha256_chunked(fh)
+
+    if digest != clean_expected:
+        raise RuntimeError(f"native shared library SHA-256 mismatch (got {digest}, expected {clean_expected})")
+
+    verified_fp = (
+        str(resolved),
+        fst.st_dev,
+        fst.st_ino,
+        fst.st_size,
+        fst.st_mtime_ns,
+        clean_expected,
+    )
+    with _VERIFIED_SO_CACHE_LOCK:
+        if len(_VERIFIED_SO_CACHE) >= _VERIFIED_SO_CACHE_MAX:
+            _VERIFIED_SO_CACHE.clear()
+        _VERIFIED_SO_CACHE.add(verified_fp)
+    return verified_fp
+
+
+def validate_shared_library_file(
+    library_path: str,
+    *,
+    expected_sha256: str = "",
+) -> pathlib.Path:
+    """Verify a native shared library is a non-symlink regular file without group/world write bits."""
+    fp = get_verified_library_fingerprint(library_path, expected_sha256=expected_sha256)
+    return pathlib.Path(fp[0])
 
 
 def xnu_io_encrypt(raw: bytes) -> bytes | None:

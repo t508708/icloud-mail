@@ -1,16 +1,13 @@
 import { apiRequest } from "../client.js";
-import { firstDefined, integerAtLeast, listFrom } from "../helpers.js";
+import { firstDefined, listFrom } from "../helpers.js";
+import { isPlainObject } from "../../utils/coerce.js";
+import { F, normalizeRecord } from "./schema.js";
 import { normalizeUnifiedVerificationMeta } from "./shared.js";
 
 function resolveMutationOptions(optionsOrCsrf = {}) {
-  if (typeof optionsOrCsrf === "string") {
-    return { csrfToken: optionsOrCsrf, signal: undefined };
-  }
+  if (typeof optionsOrCsrf === "string") return { csrfToken: optionsOrCsrf, signal: undefined };
   if (optionsOrCsrf && typeof optionsOrCsrf === "object") {
-    return {
-      csrfToken: String(optionsOrCsrf.csrfToken || ""),
-      signal: optionsOrCsrf.signal,
-    };
+    return { csrfToken: String(optionsOrCsrf.csrfToken || ""), signal: optionsOrCsrf.signal };
   }
   return { csrfToken: "", signal: undefined };
 }
@@ -18,27 +15,15 @@ function resolveMutationOptions(optionsOrCsrf = {}) {
 export function normalizeICloudAddressDraft(raw) {
   const trimmed = String(raw ?? "").trim().toLowerCase();
   if (!trimmed) return "";
-  if (trimmed.includes("@")) return trimmed;
-  return `${trimmed}@icloud.com`;
+  return trimmed.includes("@") ? trimmed : `${trimmed}@icloud.com`;
 }
 
 export function normalizeICloudMailSuggestion(raw = {}) {
-  if (typeof raw === "string") {
-    const email = raw.trim();
-    return { patternId: "", pattern_id: "", email };
-  }
-  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-  const patternId = String(
-    firstDefined(src, "pattern_id", "patternId", "PatternID", "id") ?? "",
-  ).trim();
-  const email = String(
-    firstDefined(src, "email", "Email", "address", "Address") ?? "",
-  ).trim();
-  return {
-    patternId,
-    pattern_id: patternId,
-    email,
-  };
+  if (typeof raw === "string") return { patternId: "", pattern_id: "", email: raw.trim() };
+  return normalizeRecord(raw, {
+    patternId: F.trim("", "pattern_id", "id").dual(),
+    email: F.trim("", "email", "address"),
+  });
 }
 
 export function normalizeHMEForwardingTarget(raw = {}, selfContext = {}) {
@@ -51,518 +36,189 @@ export function normalizeHMEForwardingTarget(raw = {}, selfContext = {}) {
     if ((lower === selfOriginal || lower === selfLogin) && (lower !== selfICloud || selfOriginal === selfICloud)) {
       return "original_email";
     }
-    if (selfICloud && lower === selfICloud) return "icloud_email";
-    return "other_email";
+    return selfICloud && lower === selfICloud ? "icloud_email" : "other_email";
   };
   if (typeof raw === "string") {
     const email = raw.trim();
-    return {
-      email,
-      kind: inferKind(email),
-      selected: false,
-    };
+    return { email, kind: inferKind(email), selected: false };
   }
-  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-  const email = String(
-    firstDefined(src, "email", "Email", "address", "Address") ?? "",
-  ).trim();
-  const rawKind = String(
-    firstDefined(src, "kind", "Kind", "type", "Type") ?? "",
-  ).trim();
-  const kind = rawKind || inferKind(email);
-  const selected = Boolean(firstDefined(src, "selected", "Selected", "active", "Active"));
-  return {
-    email,
-    kind,
-    selected,
-  };
+  return normalizeRecord(raw, {
+    email: F.trim("", "email", "address"),
+    kind: F.fn((v, _s, out) => String(v ?? "").trim() || inferKind(out.email), "kind", "type"),
+    selected: F.bool(false, "selected", "active"),
+  });
 }
 
 export function normalizeICloudMailSetup(raw = {}) {
-  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const src = isPlainObject(raw) ? raw : {};
   const verificationMeta = normalizeUnifiedVerificationMeta(src);
-
-  const accountId = integerAtLeast(
-    firstDefined(src, "account_id", "accountId", "AccountID"),
-    0,
-    0,
-  );
-  const accountEmail = String(
-    firstDefined(src, "account_email", "accountEmail", "AccountEmail") ?? "",
-  ).trim();
-  const appleLoginId = String(
-    firstDefined(src, "apple_login_id", "appleLoginId", "AppleLoginID") ?? accountEmail,
-  ).trim();
-  const region = String(
-    firstDefined(src, "region", "Region") ?? "global",
-  ).trim() || "global";
-  const status = String(
-    firstDefined(src, "status", "Status") ?? "",
-  ).trim();
-
-  const icloudActivated = Boolean(
-    firstDefined(src, "icloud_activated", "icloudActivated", "ICloudActivated"),
-  );
-  const termsAccepted = Boolean(
-    firstDefined(src, "terms_accepted", "termsAccepted", "TermsAccepted"),
-  );
-  const termsUpdateNeeded = Boolean(
-    firstDefined(src, "terms_update_needed", "termsUpdateNeeded", "TermsUpdateNeeded"),
-  );
-  const icloudEmail = String(
-    firstDefined(src, "icloud_email", "icloudEmail", "ICloudEmail") ?? "",
-  ).trim();
-  const createdEmail = String(
-    firstDefined(src, "created_email", "createdEmail", "CreatedEmail") ?? "",
-  ).trim();
-  const hasICloudMailboxRaw = firstDefined(
-    src,
-    "has_icloud_mailbox",
-    "hasICloudMailbox",
-    "hasIcloudMailbox",
-    "HasICloudMailbox",
-  );
-  const hasICloudMailbox =
-    hasICloudMailboxRaw !== undefined ? Boolean(hasICloudMailboxRaw) : Boolean(icloudEmail || createdEmail);
-  const resolvedICloudEmail = icloudEmail || createdEmail;
-
-  const transport = String(
-    firstDefined(src, "transport", "Transport") ?? "",
-  ).trim();
-  const localCodeEligible = Boolean(
-    firstDefined(src, "local_code_eligible", "localCodeEligible", "LocalCodeEligible"),
-  );
-  const savedCredentialsReady = Boolean(
-    firstDefined(
-      src,
-      "saved_credentials_ready",
-      "savedCredentialsReady",
-      "SavedCredentialsReady",
-    ),
-  );
-  const autoVerified = Boolean(
-    firstDefined(src, "auto_verified", "autoVerified", "AutoVerified"),
-  );
-
-  const suggestions = listFrom(src, "suggestions", "Suggestions")
-    .map(normalizeICloudMailSuggestion)
-    .filter((item) => Boolean(item.email));
-
-  const familySharedStorageActive = Boolean(
-    firstDefined(
-      src,
-      "family_shared_storage_active",
-      "familySharedStorageActive",
-      "FamilySharedStorageActive",
-    ),
-  );
-  const hmeAvailable = Boolean(
-    firstDefined(src, "hme_available", "hmeAvailable", "HMEAvailable"),
-  );
-  const hmeTargets = listFrom(src, "hme_targets", "hmeTargets", "HMETargets", "targets")
-    .map((item) =>
-      normalizeHMEForwardingTarget(item, {
-        accountEmail,
-        appleLoginId,
-        icloudEmail: resolvedICloudEmail,
-      }),
-    )
-    .filter((item) => Boolean(item.email));
-  const hmeForwardSyncPending = Boolean(
-    firstDefined(
-      src,
-      "hme_forward_sync_pending",
-      "hmeForwardSyncPending",
-      "HMEForwardSyncPending",
-    ),
-  );
-  const hmeForwardSyncWarning = String(
-    firstDefined(
-      src,
-      "hme_forward_sync_warning",
-      "hmeForwardSyncWarning",
-      "HMEForwardSyncWarning",
-    ) ?? "",
-  ).trim();
-  const explicitSelectedForwardTo = String(
-    firstDefined(
-      src,
+  const rec = normalizeRecord(src, {
+    status: F.trim(""),
+    autoVerified: F.bool(false).dual(),
+    accountId: F.int(0).dual(),
+    accountEmail: F.trim("").dual(),
+    appleLoginId: F.fn((v, _s, out) => String(v ?? out.accountEmail).trim()).dual(),
+    region: F.nonEmpty("global"),
+    icloudActivated: F.bool(false).dual(),
+    termsAccepted: F.bool(false).dual(),
+    termsUpdateNeeded: F.bool(false).dual(),
+    createdEmail: F.trim("").dual(),
+    icloudEmail: F.fn((v, _s, out) => String(v ?? "").trim() || out.createdEmail).dual(),
+    hasICloudMailbox: F.fn((v, _s, out) => (v !== undefined ? Boolean(v) : Boolean(out.icloudEmail)), "has_icloud_mailbox", "hasIcloudMailbox"),
+    transport: F.trim(""),
+    localCodeEligible: F.bool(false).dual(),
+    savedCredentialsReady: F.bool(false).dual(),
+    suggestions: () => listFrom(src, "suggestions", "Suggestions").map(normalizeICloudMailSuggestion).filter((i) => Boolean(i.email)),
+    familySharedStorageActive: F.bool(false).dual(),
+    hmeAvailable: F.bool(false).dual(),
+    hmeTargets: (_s, out) =>
+      listFrom(src, "hme_targets", "hmeTargets", "HMETargets", "targets")
+        .map((item) => normalizeHMEForwardingTarget(item, { accountEmail: out.accountEmail, appleLoginId: out.appleLoginId, icloudEmail: out.icloudEmail }))
+        .filter((i) => Boolean(i.email)),
+    hmeSelectedForwardTo: F.fn(
+      (v, _s, out) => String(v ?? "").trim() || out.hmeTargets.find((i) => i.selected)?.email || "",
       "hme_selected_forward_to",
-      "hmeSelectedForwardTo",
-      "HMESelectedForwardTo",
       "selected_forward_to",
-      "selectedForwardTo",
-    ) ?? "",
-  ).trim();
-  const hmeSelectedForwardTo =
-    explicitSelectedForwardTo ||
-    hmeTargets.find((item) => item.selected)?.email ||
-    "";
-
-  const phoneIdRaw = firstDefined(
-    src,
-    "phone_id",
-    "phoneId",
-    "PhoneID",
-    "selected_phone_id",
-    "selectedPhoneId",
-  );
-  const phoneId = integerAtLeast(phoneIdRaw, 0, 0);
-  const challengeId = String(
-    firstDefined(src, "challenge_id", "challengeId", "ChallengeID") ?? "",
-  ).trim();
-
+    ).dual(),
+    hmeTargetsComplete: F.bool(false, "hme_targets_complete", "complete"),
+    mailCreationState: F.str(""),
+    candidateEmail: F.trim(""),
+    hmeForwardStatus: F.str(""),
+    hmeForwardTarget: F.trim(""),
+    hmeForwardSyncPending: F.bool(false).dual(),
+    hmeForwardSyncWarning: F.trim("").dual(),
+    challengeId: F.trim("").dual(),
+    phoneId: F.int(0, "phone_id", "selected_phone_id").dual(),
+  });
   return {
-    status,
-    autoVerified,
-    auto_verified: autoVerified,
-    accountId,
-    account_id: accountId,
-    accountEmail,
-    account_email: accountEmail,
-    appleLoginId,
-    apple_login_id: appleLoginId,
-    region,
-    icloudActivated,
-    icloud_activated: icloudActivated,
-    termsAccepted,
-    terms_accepted: termsAccepted,
-    termsUpdateNeeded,
-    terms_update_needed: termsUpdateNeeded,
-    hasICloudMailbox,
-    hasIcloudMailbox: hasICloudMailbox,
-    has_icloud_mailbox: hasICloudMailbox,
-    icloudEmail: resolvedICloudEmail,
-    icloud_email: resolvedICloudEmail,
-    createdEmail,
-    created_email: createdEmail,
-    transport,
-    localCodeEligible,
-    local_code_eligible: localCodeEligible,
-    savedCredentialsReady,
-    saved_credentials_ready: savedCredentialsReady,
-    suggestions,
-    familySharedStorageActive,
-    family_shared_storage_active: familySharedStorageActive,
-    hmeAvailable,
-    hme_available: hmeAvailable,
-    hmeSelectedForwardTo,
-    hme_selected_forward_to: hmeSelectedForwardTo,
-    hmeTargets,
-    hme_targets: hmeTargets,
-    hmeTargetsComplete: Boolean(firstDefined(src, "hme_targets_complete", "hmeTargetsComplete", "complete")),
-    mailCreationState: String(firstDefined(src, "mail_creation_state", "mailCreationState") || ""),
-    candidateEmail: String(firstDefined(src, "candidate_email", "candidateEmail") || "").trim(),
-    hmeForwardStatus: String(firstDefined(src, "hme_forward_status", "hmeForwardStatus") || ""),
-    hmeForwardTarget: String(firstDefined(src, "hme_forward_target", "hmeForwardTarget") || "").trim(),
-    hmeForwardSyncPending,
-    hme_forward_sync_pending: hmeForwardSyncPending,
-    hmeForwardSyncWarning,
-    hme_forward_sync_warning: hmeForwardSyncWarning,
-    challengeId,
-    challenge_id: challengeId,
-    phoneId,
-    phone_id: phoneId,
+    ...rec,
+    hasIcloudMailbox: rec.hasICloudMailbox,
+    has_icloud_mailbox: rec.hasICloudMailbox,
+    hme_targets: rec.hmeTargets,
     phones: verificationMeta.trustedPhones,
     ...verificationMeta,
   };
 }
 
 export function normalizeICloudMailAvailability(raw = {}) {
-  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-  const email = String(firstDefined(src, "email", "Email") ?? "").trim();
-  const localPart = String(
-    firstDefined(src, "local_part", "localPart", "LocalPart") ??
-      (email.includes("@") ? email.split("@")[0] : email),
-  ).trim();
-  const validFormatRaw = firstDefined(src, "valid_format", "validFormat", "ValidFormat");
-  const validFormat = validFormatRaw !== undefined ? Boolean(validFormatRaw) : Boolean(email);
-  const available = Boolean(firstDefined(src, "available", "Available"));
-  const reason = String(
-    firstDefined(src, "reason", "Reason", "message", "Message") ?? "",
-  ).trim();
-
-  return {
-    email,
-    localPart,
-    local_part: localPart,
-    validFormat,
-    valid_format: validFormat,
-    available,
-    reason,
-  };
+  return normalizeRecord(raw, {
+    email: F.trim(""),
+    localPart: F.fn((v, _s, out) => String(v ?? (out.email.includes("@") ? out.email.split("@")[0] : out.email)).trim()).dual(),
+    validFormat: F.fn((v, _s, out) => (v !== undefined ? Boolean(v) : Boolean(out.email))).dual(),
+    available: F.bool(false),
+    reason: F.trim("", "reason", "message"),
+  });
 }
 
 export function normalizeAccountHMEForwarding(raw = {}) {
-  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-  const appleLoginId = String(firstDefined(src, "apple_login_id", "appleLoginId") || "").trim();
-  const accountId = integerAtLeast(
-    firstDefined(src, "account_id", "accountId", "AccountID"),
-    0,
-    0,
-  );
-  const accountEmail = String(
-    firstDefined(src, "account_email", "accountEmail", "AccountEmail") ?? "",
-  ).trim();
-  const icloudEmail = String(
-    firstDefined(src, "icloud_email", "icloudEmail", "ICloudEmail") ?? "",
-  ).trim();
-  const familySharedStorageActive = Boolean(
-    firstDefined(
-      src,
-      "family_shared_storage_active",
-      "familySharedStorageActive",
-      "FamilySharedStorageActive",
-    ),
-  );
-  const hmeAvailable = Boolean(
-    firstDefined(src, "hme_available", "hmeAvailable", "HMEAvailable"),
-  );
-  const targets = listFrom(src, "targets", "Targets", "hme_targets", "hmeTargets")
-    .map((item) =>
-      normalizeHMEForwardingTarget(item, {
-        accountEmail,
-        appleLoginId,
-        icloudEmail,
-      }),
-    )
-    .filter((item) => Boolean(item.email));
-  const explicitSelected = String(
-    firstDefined(
-      src,
-      "selected_forward_to",
-      "selectedForwardTo",
-      "SelectedForwardTo",
-      "hme_selected_forward_to",
-      "hmeSelectedForwardTo",
-      "forward_to",
-      "forwardTo",
-    ) ?? "",
-  ).trim();
-  const selectedForwardTo =
-    explicitSelected || targets.find((item) => item.selected)?.email || "";
-
-  const normalizedTargets = targets.map((item) => ({
-    ...item,
-    selected: selectedForwardTo
-      ? item.email.toLowerCase() === selectedForwardTo.toLowerCase()
-      : item.selected,
-  }));
-
-  return {
-    accountId,
-    account_id: accountId,
-    accountEmail,
-    account_email: accountEmail,
-    appleLoginId,
-    hmeForwardStatus: String(firstDefined(src, "hme_forward_status", "hmeForwardStatus") || ""),
-    hmeForwardTarget: String(firstDefined(src, "hme_forward_target", "hmeForwardTarget") || "").trim(),
-    icloudEmail,
-    icloud_email: icloudEmail,
-    familySharedStorageActive,
-    family_shared_storage_active: familySharedStorageActive,
-    hmeAvailable,
-    hme_available: hmeAvailable,
-    selectedForwardTo,
-    selected_forward_to: selectedForwardTo,
-    targets: normalizedTargets,
-    hmeTargetsComplete: Boolean(firstDefined(src, "complete", "hme_targets_complete", "hmeTargetsComplete")),
-  };
+  const src = isPlainObject(raw) ? raw : {};
+  return normalizeRecord(src, {
+    accountId: F.int(0).dual(),
+    accountEmail: F.trim("").dual(),
+    appleLoginId: F.trim(""),
+    hmeForwardStatus: F.str(""),
+    hmeForwardTarget: F.trim(""),
+    icloudEmail: F.trim("").dual(),
+    familySharedStorageActive: F.bool(false).dual(),
+    hmeAvailable: F.bool(false).dual(),
+    selectedForwardTo: F.fn((v, _s, out) => {
+      const explicit = String(v ?? "").trim();
+      if (explicit) return explicit;
+      const list = listFrom(src, "targets", "Targets", "hme_targets", "hmeTargets")
+        .map((item) => normalizeHMEForwardingTarget(item, { accountEmail: out.accountEmail, appleLoginId: out.appleLoginId, icloudEmail: out.icloudEmail }))
+        .filter((i) => Boolean(i.email));
+      return list.find((i) => i.selected)?.email || "";
+    }, "selected_forward_to", "hme_selected_forward_to", "forward_to").dual(),
+    targets: (_s, out) =>
+      listFrom(src, "targets", "Targets", "hme_targets", "hmeTargets")
+        .map((item) => normalizeHMEForwardingTarget(item, { accountEmail: out.accountEmail, appleLoginId: out.appleLoginId, icloudEmail: out.icloudEmail }))
+        .filter((i) => Boolean(i.email))
+        .map((item) => ({
+          ...item,
+          selected: out.selectedForwardTo ? item.email.toLowerCase() === out.selectedForwardTo.toLowerCase() : item.selected,
+        })),
+    hmeTargetsComplete: F.bool(false, "complete", "hme_targets_complete"),
+  });
 }
 
-export async function getICloudMailSetup(
-  accountId,
-  { refresh = false, signal } = {},
-) {
-  const query = `?refresh=${refresh ? "true" : "false"}`;
-  const data = await apiRequest(
-    `/accounts/${encodeURIComponent(accountId)}/icloud-mail/setup${query}`,
-    {
-      method: "GET",
-      signal,
-      bypassCache: Boolean(refresh),
-    },
-  );
+export async function getICloudMailSetup(accountId, { refresh = false, signal } = {}) {
+  const data = await apiRequest(`/accounts/${encodeURIComponent(accountId)}/icloud-mail/setup?refresh=${refresh ? "true" : "false"}`, {
+    method: "GET", signal, bypassCache: Boolean(refresh),
+  });
   return normalizeICloudMailSetup(data?.data || data || {});
 }
 
-export async function activateICloudMailSetup(
-  accountId,
-  payload = {},
-  options = {},
-) {
+export async function activateICloudMailSetup(accountId, payload = {}, options = {}) {
   const { csrfToken, signal } = resolveMutationOptions(options);
   const src = payload && typeof payload === "object" ? payload : {};
   const body = {};
-  if (src.password !== undefined && src.password !== "") {
-    body.password = String(src.password);
-  }
+  if (src.password !== undefined && src.password !== "") body.password = String(src.password);
   const useSaved = firstDefined(src, "use_saved_credentials", "useSavedCredentials");
-  if (useSaved !== undefined) {
-    body.use_saved_credentials = Boolean(useSaved);
-  }
+  if (useSaved !== undefined) body.use_saved_credentials = Boolean(useSaved);
   const useLocalCode = firstDefined(src, "use_local_device_code", "useLocalDeviceCode");
-  if (useLocalCode !== undefined) {
-    body.use_local_device_code = Boolean(useLocalCode);
-  }
-  if (src.locale !== undefined && String(src.locale).trim()) {
-    body.locale = String(src.locale).trim();
-  }
+  if (useLocalCode !== undefined) body.use_local_device_code = Boolean(useLocalCode);
+  if (src.locale !== undefined && String(src.locale).trim()) body.locale = String(src.locale).trim();
 
-  const data = await apiRequest(
-    `/accounts/${encodeURIComponent(accountId)}/icloud-mail/activate`,
-    {
-      method: "POST",
-      body,
-      csrfToken,
-      signal,
-    },
-  );
+  const data = await apiRequest(`/accounts/${encodeURIComponent(accountId)}/icloud-mail/activate`, { method: "POST", body, csrfToken, signal });
   return normalizeICloudMailSetup(data?.data || data || {});
 }
 
-export async function verifyICloudMailActivation(
-  accountId,
-  payload = {},
-  options = {},
-) {
+export async function verifyICloudMailActivation(accountId, payload = {}, options = {}) {
   const { csrfToken, signal } = resolveMutationOptions(options);
   const src = payload && typeof payload === "object" ? payload : {};
   const body = {};
   const action = firstDefined(src, "action", "Action");
-  if (action !== undefined && String(action).trim()) {
-    body.action = String(action).trim();
-  }
-  if (src.code !== undefined && String(src.code).trim() !== "") {
-    body.code = String(src.code).trim();
-  }
-  if (src.method !== undefined && String(src.method).trim() !== "") {
-    body.method = String(src.method).trim();
-  }
+  if (action !== undefined && String(action).trim()) body.action = String(action).trim();
+  if (src.code !== undefined && String(src.code).trim() !== "") body.code = String(src.code).trim();
+  if (src.method !== undefined && String(src.method).trim() !== "") body.method = String(src.method).trim();
   const phoneId = firstDefined(src, "phone_id", "phoneId");
-  if (phoneId !== undefined && phoneId !== null && phoneId !== "") {
-    const parsedPhoneId = Number(phoneId);
-    if (Number.isFinite(parsedPhoneId)) {
-      body.phone_id = Math.trunc(parsedPhoneId);
-    }
+  if (phoneId !== undefined && phoneId !== null && phoneId !== "" && Number.isFinite(Number(phoneId))) {
+    body.phone_id = Math.trunc(Number(phoneId));
   }
-  if (src.locale !== undefined && String(src.locale).trim()) {
-    body.locale = String(src.locale).trim();
-  }
+  if (src.locale !== undefined && String(src.locale).trim()) body.locale = String(src.locale).trim();
   const challengeId = firstDefined(src, "challenge_id", "challengeId");
-  if (challengeId !== undefined && String(challengeId).trim()) {
-    body.challenge_id = String(challengeId).trim();
-  }
+  if (challengeId !== undefined && String(challengeId).trim()) body.challenge_id = String(challengeId).trim();
 
-  const data = await apiRequest(
-    `/accounts/${encodeURIComponent(accountId)}/icloud-mail/activate/verify`,
-    {
-      method: "POST",
-      body,
-      csrfToken,
-      signal,
-    },
-  );
+  const data = await apiRequest(`/accounts/${encodeURIComponent(accountId)}/icloud-mail/activate/verify`, { method: "POST", body, csrfToken, signal });
   return normalizeICloudMailSetup(data?.data || data || {});
 }
 
-export async function checkICloudMailAvailability(
-  accountId,
-  email,
-  options = {},
-) {
+export async function checkICloudMailAvailability(accountId, email, options = {}) {
   const { csrfToken, signal } = resolveMutationOptions(options);
-  const rawEmail =
-    email && typeof email === "object"
-      ? firstDefined(email, "email", "Email") ?? ""
-      : email ?? "";
-  const data = await apiRequest(
-    `/accounts/${encodeURIComponent(accountId)}/icloud-mail/check-availability`,
-    {
-      method: "POST",
-      body: { email: String(rawEmail).trim() },
-      csrfToken,
-      signal,
-    },
-  );
+  const rawEmail = email && typeof email === "object" ? firstDefined(email, "email", "Email") ?? "" : email ?? "";
+  const data = await apiRequest(`/accounts/${encodeURIComponent(accountId)}/icloud-mail/check-availability`, {
+    method: "POST", body: { email: String(rawEmail).trim() }, csrfToken, signal,
+  });
   return normalizeICloudMailAvailability(data?.data || data || {});
 }
 
-export async function createICloudMailAddress(
-  accountId,
-  payload = {},
-  options = {},
-) {
+export async function createICloudMailAddress(accountId, payload = {}, options = {}) {
   const { csrfToken, signal } = resolveMutationOptions(options);
-  const src =
-    typeof payload === "string"
-      ? { email: payload }
-      : payload && typeof payload === "object"
-        ? payload
-        : {};
-  const body = {
-    email: String(firstDefined(src, "email", "Email") ?? "").trim(),
-  };
+  const src = typeof payload === "string" ? { email: payload } : payload && typeof payload === "object" ? payload : {};
+  const body = { email: String(firstDefined(src, "email", "Email") ?? "").trim() };
   const patternId = firstDefined(src, "pattern_id", "patternId");
-  if (patternId !== undefined && String(patternId).trim() !== "") {
-    body.pattern_id = String(patternId).trim();
-  }
-  const setAsHmeForwardTo = firstDefined(
-    src,
-    "set_as_hme_forward_to",
-    "setAsHmeForwardTo",
-    "setAsHMEForwardTo",
-  );
-  if (setAsHmeForwardTo !== undefined) {
-    body.set_as_hme_forward_to = Boolean(setAsHmeForwardTo);
-  }
+  if (patternId !== undefined && String(patternId).trim() !== "") body.pattern_id = String(patternId).trim();
+  const setForward = firstDefined(src, "set_as_hme_forward_to", "setAsHmeForwardTo", "setAsHMEForwardTo");
+  if (setForward !== undefined) body.set_as_hme_forward_to = Boolean(setForward);
 
-  const data = await apiRequest(
-    `/accounts/${encodeURIComponent(accountId)}/icloud-mail/create`,
-    {
-      method: "POST",
-      body,
-      csrfToken,
-      signal,
-    },
-  );
+  const data = await apiRequest(`/accounts/${encodeURIComponent(accountId)}/icloud-mail/create`, { method: "POST", body, csrfToken, signal });
   return normalizeICloudMailSetup(data?.data || data || {});
 }
 
-export async function getAccountHMEForwarding(
-  accountId,
-  { refresh = false, bypassCache = false, signal } = {},
-) {
-  const query = `?refresh=${refresh ? "true" : "false"}`;
-  const data = await apiRequest(
-    `/accounts/${encodeURIComponent(accountId)}/hme-forwarding${query}`,
-    {
-      method: "GET",
-      signal,
-      bypassCache: Boolean(refresh || bypassCache),
-    },
-  );
+export async function getAccountHMEForwarding(accountId, { refresh = false, bypassCache = false, signal } = {}) {
+  const data = await apiRequest(`/accounts/${encodeURIComponent(accountId)}/hme-forwarding?refresh=${refresh ? "true" : "false"}`, {
+    method: "GET", signal, bypassCache: Boolean(refresh || bypassCache),
+  });
   return normalizeAccountHMEForwarding(data?.data || data || {});
 }
 
-export async function updateAccountHMEForwarding(
-  accountId,
-  targetEmail,
-  options = {},
-) {
+export async function updateAccountHMEForwarding(accountId, targetEmail, options = {}) {
   const { csrfToken, signal } = resolveMutationOptions(options);
-  const resolvedTarget =
-    targetEmail && typeof targetEmail === "object"
-      ? firstDefined(targetEmail, "target_email", "targetEmail", "email") ?? ""
-      : targetEmail ?? "";
-  const data = await apiRequest(
-    `/accounts/${encodeURIComponent(accountId)}/hme-forwarding`,
-    {
-      method: "POST",
-      body: { target_email: String(resolvedTarget).trim() },
-      csrfToken,
-      signal,
-    },
-  );
+  const resolved = targetEmail && typeof targetEmail === "object"
+    ? firstDefined(targetEmail, "target_email", "targetEmail", "email") ?? ""
+    : targetEmail ?? "";
+  const data = await apiRequest(`/accounts/${encodeURIComponent(accountId)}/hme-forwarding`, {
+    method: "POST", body: { target_email: String(resolved).trim() }, csrfToken, signal,
+  });
   return normalizeAccountHMEForwarding(data?.data || data || {});
 }

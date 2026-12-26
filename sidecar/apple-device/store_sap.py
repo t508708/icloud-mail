@@ -15,6 +15,14 @@ import time
 from typing import Callable
 from urllib.parse import urlsplit
 
+from common_proc import (
+    poll_fd as _poll_fd,
+    readline_fd_with_timeout as _common_readline_fd_with_timeout,
+    terminate_and_wait_proc as _terminate_and_wait_proc,
+    validate_optional_text as _common_validate_optional_text,
+    wait_process_exit as _wait_process_exit,
+    write_all_fd_with_deadline as _write_all_fd_with_deadline,
+)
 from store_http import (
     DEFAULT_SOCKS_BRIDGE_POOL,
     STORE_MAX_REQ_BODY_BYTES,
@@ -82,14 +90,11 @@ def validate_sap_url(raw_url: str) -> str:
 
 
 def _validate_optional_sap_text(raw, err_code: str, max_len: int = 512) -> str:
-    if raw is None or raw == "":
-        return ""
-    if not isinstance(raw, str):
-        raise StoreRequestRejectedError(err_code)
-    val = raw.strip()
-    if len(val) > max_len or "\r" in val or "\n" in val or "\x00" in val:
-        raise StoreRequestRejectedError(err_code)
-    return val
+    return _common_validate_optional_text(
+        raw,
+        max_len=max_len,
+        exc_factory=lambda: StoreRequestRejectedError(err_code),
+    )
 
 
 def _validate_sign_payload(
@@ -169,13 +174,6 @@ def _validate_sign_payload(
     )
 
 
-def _poll_fd(fd: int, events: int, timeout_sec: float) -> bool:
-    poller = select.poll()
-    poller.register(fd, events)
-    timeout_ms = 0 if timeout_sec <= 0 else max(1, int(timeout_sec * 1000))
-    return bool(poller.poll(timeout_ms))
-
-
 def _readline_fd_with_timeout(
     stream,
     timeout: float,
@@ -183,71 +181,19 @@ def _readline_fd_with_timeout(
     deadline: float | None = None,
     rx_buf: bytearray | None = None,
 ) -> str:
-    fd = stream.fileno()
-    effective_deadline = deadline if deadline is not None else (time.monotonic() + max(0.05, timeout))
-    buf = rx_buf if rx_buf is not None else bytearray()
-
-    while True:
-        nl = buf.find(b"\n")
-        if nl != -1:
-            if nl > 512 * 1024:
-                buf.clear()
-                raise StoreTransportError("sap_worker_oversize_reply")
-            raw_line = bytes(buf[:nl])
-            del buf[: nl + 1]
-            return raw_line.decode("utf-8", errors="strict")
-
-        if len(buf) > 512 * 1024:
-            buf.clear()
-            raise StoreTransportError("sap_worker_oversize_reply")
-
-        remaining = effective_deadline - time.monotonic()
-        if remaining <= 0:
-            raise StoreTimeoutError("sap_sign_timeout")
-        if not _poll_fd(fd, select.POLLIN | select.POLLHUP | select.POLLERR, remaining):
-            raise StoreTimeoutError("sap_sign_timeout")
-        chunk = os.read(fd, 4096)
-        if not chunk:
-            raise EOFError("sap_worker_eof")
-        buf.extend(chunk)
-
-
-def _wait_process_exit(proc: subprocess.Popen) -> None:
-    """Ensure killed/terminated subprocess has completely exited before releasing its worker slot."""
-    while True:
-        try:
-            proc.wait(timeout=1.0)
-            return
-        except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        except ChildProcessError:
-            return
-
-
-def _terminate_and_wait_proc(proc: subprocess.Popen | None) -> None:
-    """Terminate and reap a detached subprocess strictly outside locks."""
-    if proc is None:
-        return
-    try:
-        if proc.stdin:
-            proc.stdin.close()
-    except Exception:
-        pass
-    try:
-        if proc.poll() is None:
-            proc.kill()
-    except Exception:
-        pass
-    _wait_process_exit(proc)
-    for stream in (proc.stdout, proc.stderr):
-        try:
-            if stream:
-                stream.close()
-        except Exception:
-            pass
+    return _common_readline_fd_with_timeout(
+        stream,
+        timeout,
+        deadline=deadline,
+        rx_buf=rx_buf,
+        max_bytes=512 * 1024,
+        strip_newline=True,
+        decode_errors="strict",
+        timeout_exc_factory=lambda: StoreTimeoutError("sap_sign_timeout"),
+        oversize_exc_factory=lambda: StoreTransportError("sap_worker_oversize_reply"),
+        eof_returns_partial=False,
+        eof_exc_factory=lambda: EOFError("sap_worker_eof"),
+    )
 
 
 class SAPSignerWorker:
@@ -504,19 +450,13 @@ class SAPSignerWorker:
             rpc_req = json.dumps(rpc_body, separators=(",", ":")).encode("utf-8") + b"\n"
             pending = self._pending[req_id] = Future()
             try:
-                fd = proc.stdin.fileno()
-                data = memoryview(rpc_req)
-                while data:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not _poll_fd(fd, select.POLLOUT, remaining):
-                        raise StoreTimeoutError("sap_sign_timeout")
-                    try:
-                        written = os.write(fd, data)
-                    except BlockingIOError:
-                        continue
-                    if written <= 0:
-                        raise OSError("sap_worker_stdin_closed")
-                    data = data[written:]
+                _write_all_fd_with_deadline(
+                    proc.stdin.fileno(),
+                    rpc_req,
+                    deadline=deadline,
+                    timeout_exc_factory=lambda: StoreTimeoutError("sap_sign_timeout"),
+                    closed_msg="sap_worker_stdin_closed",
+                )
             except StoreTimeoutError:
                 detached_to_reap = self._detach_proc_locked(proc)
                 raise
@@ -633,6 +573,7 @@ class _SAPWorkerSlot:
     def __init__(self, worker: SAPSignerWorker) -> None:
         self.worker = worker
         self.busy = 0
+        self.reserved_mode: bool | None = None
         self.recent_keys: OrderedDict[tuple, None] = OrderedDict()
 
     def record_key(self, key: tuple, limit: int) -> None:
@@ -696,13 +637,18 @@ class SAPSignerPool:
         def eligible(slot: _SAPWorkerSlot) -> bool:
             if slot.busy >= self.max_signers_per_worker:
                 return False
+            if slot.busy > 0 and slot.reserved_mode is not None and slot.reserved_mode != need_block_non_loopback:
+                return False
             if slot.busy > 0 and slot.worker.alive() and slot.worker._proc_block_non_loopback != need_block_non_loopback:
                 return False
             return True
 
         def priority(slot: _SAPWorkerSlot):
             alive = slot.worker.alive()
-            mode_match = alive and (slot.worker._proc_block_non_loopback == need_block_non_loopback)
+            if slot.busy > 0 and slot.reserved_mode is not None:
+                mode_match = slot.reserved_mode == need_block_non_loopback
+            else:
+                mode_match = alive and (slot.worker._proc_block_non_loopback == need_block_non_loopback)
             hit = mode_match and affinity_key in slot.recent_keys
             full = mode_match and len(slot.recent_keys) >= self.max_signers_per_worker
             return slot.busy, not hit, not mode_match, full, not alive
@@ -763,6 +709,8 @@ class SAPSignerPool:
                     need_block_non_loopback=use_proxy,
                 )
                 if chosen_slot is not None:
+                    if chosen_slot.busy == 0:
+                        chosen_slot.reserved_mode = use_proxy
                     chosen_slot.busy += 1
                     break
                 now_loop = time.monotonic()
@@ -809,6 +757,8 @@ class SAPSignerPool:
                 else:
                     chosen_slot.recent_keys.clear()
                 chosen_slot.busy -= 1
+                if chosen_slot.busy == 0:
+                    chosen_slot.reserved_mode = None
                 self._cond.notify_all()
 
     def diagnostics(self) -> dict[str, int]:
@@ -839,6 +789,7 @@ class SAPSignerPool:
             with self._cond:
                 for s in self._slots:
                     s.busy = 0
+                    s.reserved_mode = None
                 self._cond.notify_all()
 
 

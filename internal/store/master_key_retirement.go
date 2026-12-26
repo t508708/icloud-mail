@@ -23,41 +23,6 @@ var ErrPrimaryKeyRetirementBlocked = errors.New("primary master key retirement b
 // StartupInspection aliases StartupVerification for key-ring startup preflight callers.
 type StartupInspection = StartupVerification
 
-type ciphertextInventoryTarget struct {
-	name        string
-	table       string
-	column      string
-	versionHint string
-}
-
-// ciphertextInventoryTargets enumerates all encrypted columns, including device app passwords.
-// Defined independently to avoid cross-file coupling during parallel rotation work.
-var ciphertextInventoryTargets = [...]ciphertextInventoryTarget{
-	{"apple_native_devices", "apple_native_devices", "device_ciphertext", "an2"},
-	{"apple_native_sessions", "apple_native_sessions", "session_ciphertext", "ans2"},
-	{"apple_aps_devices", "apple_aps_devices", "encrypted_payload", "aap2"},
-	{"apple_store_sessions", "apple_store_sessions", "encrypted_payload", "ast2"},
-	{"device_generations", "device_generations", "encrypted_bundle", "dg2"},
-	{"accounts", "accounts", "password_ciphertext", "ap2"},
-	{"mail_receivers", "mail_receivers", "password_ciphertext", "mrp2"},
-	{"account_proxy_configs:endpoint", "account_proxy_configs", "endpoint_ciphertext", "apc2"},
-	{"account_proxy_configs:upstream", "account_proxy_configs", "upstream_ciphertext", "apc2"},
-	{"system_default_proxy_config:endpoint", "system_default_proxy_config", "endpoint_ciphertext", "spc2"},
-	{"system_default_proxy_config:upstream", "system_default_proxy_config", "upstream_ciphertext", "spc2"},
-	{"pool_clients", "pool_clients", "webhook_secret_ciphertext", "whs2"},
-	{"pending_alias_api_keys", "pending_alias_api_keys", "api_key_ciphertext", "ak2"},
-	{"hme_creation_intents", "hme_creation_intents", "api_key_ciphertext", "ak2i"},
-	{"aliases", "aliases", "credential_ciphertext", "mc2"},
-	{"apple_web_sessions", "apple_web_sessions", "session_ciphertext", "as2"},
-	{"apple_account_sessions", "apple_account_sessions", "session_ciphertext", "as2"},
-	{"account_auto_login_configs", "account_auto_login_configs", "credentials_ciphertext", "al2"},
-	{"apple_family_invitations", "apple_family_invitations", "encrypted_invite_code", "afi2"},
-	{"device_app_passwords", "device_app_passwords", "password_ciphertext", "app2"},
-	{"apple_store_sessions:framework", "apple_store_sessions", "store_framework_state_enc", "as2"},
-	{"apple_app_passwords", "apple_app_passwords", "password_enc", "as2"},
-	{"pool_clients:token", "pool_clients", "token_ciphertext", "pck2"},
-}
-
 // CiphertextKeyInventory summarizes encrypted column key references across the
 // database without exposing any ciphertext or secret material.
 type CiphertextKeyInventory struct {

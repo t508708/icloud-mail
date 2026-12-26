@@ -154,7 +154,7 @@ func (s *Service) mutateNativeAlias(ctx context.Context, aliasID int64,
 			return err
 		})
 	})
-	if s.rememberNativeHMEUnavailable(ctx, initial.AccountID, err) {
+	if s.allowNativeWebFallback(ctx, initial.AccountID) && s.rememberNativeHMEUnavailable(ctx, initial.AccountID, err) {
 		return s.mutateWebAlias(ctx, initial, legacyWrite, confirmed, publish)
 	}
 	return err

@@ -721,45 +721,57 @@ export function installGlobalLiquidGlassAutoLens(options = {}) {
     scrollNoiseSelector: SCROLL_NOISE_ANCESTOR_SELECTOR,
     isManaged: (node) => managed.has(node),
   });
-  const hasDirectGlassMutation = (mutations) => {
-    if (!Array.isArray(mutations)) return false;
-    for (const mutation of mutations) {
+  const TRIVIAL_TAG_RE = /^(?:TR|TH|TD|TBODY|THEAD|TFOOT|SPAN|I|B|EM|STRONG|SMALL|SVG|PATH|USE|BR|HR|IMG|INPUT|LABEL|A|P|CODE|TIME)$/i;
+  const MUTATION_NOISE_SELECTOR = `${SCROLL_NOISE_ANCESTOR_SELECTOR}, .el-tooltip, [role='tooltip']`;
+  const isModalNode = (node) => Boolean(node?.nodeType === 1 && nodeHasAnyClass(node, FOCAL_MODAL_EXEMPT_CLASSES));
+
+  function hasStructuralGlassMutation(mutations) {
+    if (!Array.isArray(mutations) || mutations.length === 0) return false;
+    const isScrolling = Boolean(targetDoc.documentElement?.classList?.contains?.("lg-scrolling"));
+    const candidates = [];
+    for (let i = 0; i < mutations.length; i += 1) {
+      const mutation = mutations[i];
       if (mutation?.type !== "childList") continue;
       const added = mutation.addedNodes;
       const removed = mutation.removedNodes;
       if ((!added || added.length === 0) && (!removed || removed.length === 0)) continue;
-      let inScrollNoise = false;
       const target = mutation.target;
       if (target && typeof target.closest === "function") {
         try {
-          inScrollNoise = Boolean(target.closest(SCROLL_NOISE_ANCESTOR_SELECTOR));
+          if (target.closest(MUTATION_NOISE_SELECTOR)) continue;
         } catch { /* ignore malformed test DOM nodes */ }
       }
-      for (const nodes of [added, removed]) {
-        for (const node of nodes || []) {
+      let hasElementCandidate = false;
+      for (const list of [added, removed]) {
+        if (!list) continue;
+        for (let j = 0; j < list.length; j += 1) {
+          const node = list[j];
           if (!node || node.nodeType !== 1) continue;
-          if (managed.has(node) || node.__lgSdfLensState) return true;
-          if (inScrollNoise || /^(?:TR|TH|TD|TBODY|THEAD|TFOOT)$/i.test(node.tagName)) continue;
-          try {
-            if (node.matches?.(ALL_FOCAL_LENS_SELECTOR) || node.querySelector?.(ALL_FOCAL_LENS_SELECTOR)) return true;
-          } catch { /* ignore malformed test DOM nodes */ }
+          if (managed.has(node) || node.__lgSdfLensState) {
+            if (!isScrolling || isModalNode(node)) return true;
+            continue;
+          }
+          if (TRIVIAL_TAG_RE.test(node.tagName)) continue;
+          if (isScrolling) {
+            if (isModalNode(node)) return true;
+            continue;
+          }
+          const cls = typeof node.className === "string" ? node.className : "";
+          if (cls && (cls.includes("el-tooltip") || cls.includes("el-popper") || cls.includes("river-item") || cls.includes("mobile-record"))) continue;
+          hasElementCandidate = true;
         }
       }
+      if (hasElementCandidate) candidates.push(mutation);
     }
-    return false;
-  };
+    if (candidates.length === 0) return false;
+    return hasRelevantFocalMutation(candidates);
+  }
 
   const resizeObserver = ResizeCtor ? new ResizeCtor((entries) => handleResizeEntries(entries)) : null;
   const mutationObserver = MutationCtor
     ? new MutationCtor((mutations) => {
       if (frameHandle || throttleTimer) return;
-      const structural = mutations.filter((mutation) => mutation?.type === "childList"
-        && !mutation.target?.closest?.("tr, td, th, tbody, thead, tfoot, .el-tooltip, .el-popper, [role='tooltip']")
-        && [...(mutation.addedNodes || []), ...(mutation.removedNodes || [])].some((node) => node?.nodeType === 1
-          && !/^(?:TR|TH|TD|TBODY|THEAD|TFOOT)$/i.test(node.tagName)
-          && !node.matches?.(".el-tooltip, .el-popper, [role='tooltip']")));
-      if (!structural.length) return;
-      if (hasDirectGlassMutation(structural) || hasRelevantFocalMutation(structural)) scheduleSync();
+      if (hasStructuralGlassMutation(mutations)) scheduleSync();
     })
     : null;
 

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestDefaultAntiBanPolicy(t *testing.T) {
@@ -276,5 +277,34 @@ func TestAccountRiskStateIsFrozen(t *testing.T) {
 		if got := tc.state.IsFrozen(now); got != tc.want {
 			t.Fatalf("%s: got %v want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestAntiBanPolicyNormalize_UTF8SafeTruncation(t *testing.T) {
+	// 200 Chinese chars = 600 bytes (3 bytes each); 512 / 3 = 170 chars = 510 bytes.
+	zh := strings.Repeat("禁", 200)
+	gotZH := (AntiBanPolicy{PanicStopReason: "  " + zh + "  "}).Normalize().PanicStopReason
+	if !utf8.ValidString(gotZH) {
+		t.Fatalf("expected valid UTF-8 after truncation, got invalid bytes")
+	}
+	if len(gotZH) != 510 || utf8.RuneCountInString(gotZH) != 170 {
+		t.Fatalf("expected 510 bytes / 170 runes, got %d bytes / %d runes", len(gotZH), utf8.RuneCountInString(gotZH))
+	}
+
+	// 510 ASCII bytes + 4-byte emoji: must not split the emoji across 512 bytes.
+	mixed := strings.Repeat("a", 510) + "🚨tail"
+	gotMixed := (AntiBanPolicy{PanicStopReason: mixed}).Normalize().PanicStopReason
+	if !utf8.ValidString(gotMixed) {
+		t.Fatalf("expected valid UTF-8 for emoji boundary")
+	}
+	if gotMixed != strings.Repeat("a", 510) {
+		t.Fatalf("expected emoji not split at byte 512, got len=%d tail=%q", len(gotMixed), gotMixed[505:])
+	}
+
+	// Exact 512 bytes with multibyte ending must remain intact.
+	exact := strings.Repeat("a", 509) + "中"
+	gotExact := (AntiBanPolicy{PanicStopReason: exact}).Normalize().PanicStopReason
+	if gotExact != exact || len(gotExact) != 512 {
+		t.Fatalf("expected exact 512-byte valid UTF-8 preserved, got len=%d", len(gotExact))
 	}
 }

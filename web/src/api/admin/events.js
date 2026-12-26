@@ -1,14 +1,11 @@
 import { tt } from "../../i18n/index.js";
 import { eventOutcome, isVerificationActivity, verificationFailed } from "../../utils/cockpitEventOutcome.js";
+import { createLocalizedLookup, toNonNegInt } from "../../utils/coerce.js";
 import { ADMIN_API_PREFIX } from "../../utils/runtimePath.js";
 import { apiRequest } from "../client.js";
+import { F, normalizeRecord } from "./schema.js";
 
-function toNonNegInt(value, fallback = 0) {
-  const num = Number(value);
-  return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : fallback;
-}
-
-const KIND_BADGE_MAP = {
+const resolveKindBadge = createLocalizedLookup({
   mail_sync: ["同步引擎", "Mail Sync"],
   alias_create: ["自动创建", "Auto Create"],
   aps_push: ["APS 推送", "APS Push"],
@@ -18,20 +15,14 @@ const KIND_BADGE_MAP = {
   audit: ["审计", "Audit"],
   alert: ["预警", "Alert"],
   runtime: ["运行时", "Event"],
-};
-
-function resolveKindBadge(kind) {
-  const pair = KIND_BADGE_MAP[kind];
-  return pair ? tt(pair[0], pair[1]) : tt("实时事件", "Event");
-}
+});
 
 function normalizeSeverity(rawSeverity, kind) {
   const s = String(rawSeverity || "").trim().toLowerCase();
   if (s === "error" || s === "err" || s === "danger" || s === "fail") return "err";
   if (s === "warn" || s === "warning" || s === "degraded") return "warn";
   if (s === "ok" || s === "healthy" || s === "pass") return "ok";
-  if (kind === "audit" && !s) return "ok";
-  return "info";
+  return kind === "audit" && !s ? "ok" : "info";
 }
 
 function resolveDefaultRoute(kind, accountId) {
@@ -39,8 +30,9 @@ function resolveDefaultRoute(kind, accountId) {
   if (kind === "auth_challenge") return { name: "approvals" };
   if (kind === "aps_push" || kind === "device_renewal") return { name: "devices" };
   if (kind === "pool_pickup") return { name: "pool" };
-  if (accountId > 0) return { name: "records", query: { tab: "runtime", account_id: String(accountId) } };
-  return { name: "records", query: { tab: "runtime" } };
+  return accountId > 0
+    ? { name: "records", query: { tab: "runtime", account_id: String(accountId) } }
+    : { name: "records", query: { tab: "runtime" } };
 }
 
 export function formatMinuteBucketLabel(ts) {
@@ -54,13 +46,7 @@ export function formatBucketMinuteLocal(utcMinute, refNowMs = Date.now()) {
   const match = /^(\d{2}):(\d{2})$/.exec(text);
   if (!match) return text || "--:--";
   const ref = new Date(Number(refNowMs) || Date.now());
-  let utcMs = Date.UTC(
-    ref.getUTCFullYear(),
-    ref.getUTCMonth(),
-    ref.getUTCDate(),
-    Number(match[1]),
-    Number(match[2]),
-  );
+  let utcMs = Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth(), ref.getUTCDate(), Number(match[1]), Number(match[2]));
   if (utcMs - ref.getTime() > 12 * 3600_000) utcMs -= 24 * 3600_000;
   const local = new Date(utcMs);
   const pad2 = (n) => String(n).padStart(2, "0");
@@ -106,9 +92,7 @@ export function classifyLegacyLogForThroughput(event) {
   if (kind === "alias_create" || badge === "自动创建" || /创建.*邮箱|新建.*邮箱|alias[._-]create|hme[._-]create/i.test(text)) {
     return "alias_created";
   }
-  if (kind === "mail_sync" || ["同步引擎", "邮件同步", "收件同步", "Mail Sync"].includes(badge)) {
-    return "sync_ok";
-  }
+  if (kind === "mail_sync" || ["同步引擎", "邮件同步", "收件同步", "Mail Sync"].includes(badge)) return "sync_ok";
   return null;
 }
 
@@ -126,80 +110,59 @@ export function parseMinuteLabelToEpochMinute(minuteLabel, anchorEpochMin) {
   if (!match || !Number.isFinite(anchorEpochMin)) return null;
   const anchorDate = new Date(anchorEpochMin * 60_000);
   let candidateMin = Math.floor(
-    Date.UTC(
-      anchorDate.getUTCFullYear(),
-      anchorDate.getUTCMonth(),
-      anchorDate.getUTCDate(),
-      Number(match[1]),
-      Number(match[2]),
-    ) / 60_000,
+    Date.UTC(anchorDate.getUTCFullYear(), anchorDate.getUTCMonth(), anchorDate.getUTCDate(), Number(match[1]), Number(match[2])) / 60_000,
   );
   if (candidateMin - anchorEpochMin > 720) candidateMin -= 1440;
   else if (anchorEpochMin - candidateMin > 720) candidateMin += 1440;
   return candidateMin;
 }
 
-export function rebuildThroughputWindow(
-  rawThroughput,
-  { windowMinutes = 15, nowMs = Date.now() } = {},
-) {
-  const safeWindow = Math.max(
-    1,
-    Math.min(60, toNonNegInt(rawThroughput?.window_minutes ?? rawThroughput?.windowMinutes ?? windowMinutes, 15) || 15),
-  );
+function emptyMinuteBucket(epochMinute) {
+  return {
+    epochMinute,
+    minute: formatMinuteBucketLabel(epochMinute * 60_000),
+    events: 0,
+    sync_ok: 0,
+    alias_created: 0,
+    errors: 0,
+  };
+}
+
+function normalizeRawBucketCounts(b) {
+  const sync_ok = toNonNegInt(b.sync_ok ?? b.syncOk);
+  const alias_created = toNonNegInt(b.alias_created ?? b.aliasCreated);
+  const errors = toNonNegInt(b.errors ?? b.error_count ?? b.errorCount);
+  const events = Math.max(toNonNegInt(b.events ?? b.total), sync_ok + alias_created + errors);
+  return { events, sync_ok, alias_created, errors };
+}
+
+export function rebuildThroughputWindow(rawThroughput, { windowMinutes = 15, nowMs = Date.now() } = {}) {
+  const safeWindow = Math.max(1, Math.min(60, toNonNegInt(rawThroughput?.window_minutes ?? rawThroughput?.windowMinutes ?? windowMinutes, 15) || 15));
   const safeNowMs = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Number(nowMs) : Date.now();
   const currentEpochMin = Math.floor(safeNowMs / 60_000);
   const startEpochMin = currentEpochMin - (safeWindow - 1);
-
-  const sourceBuckets = Array.isArray(rawThroughput?.buckets)
-    ? rawThroughput.buckets
-    : Array.isArray(rawThroughput?.buckets_15m)
-      ? rawThroughput.buckets_15m
-      : [];
+  const sourceBuckets = Array.isArray(rawThroughput?.buckets) ? rawThroughput.buckets : Array.isArray(rawThroughput?.buckets_15m) ? rawThroughput.buckets_15m : [];
 
   const byEpochMin = new Map();
   let prevResolvedMin = null;
   for (let i = sourceBuckets.length - 1; i >= 0; i -= 1) {
     const b = sourceBuckets[i];
     if (!b || typeof b !== "object") continue;
-    let epochMin =
-      Number.isInteger(b.epochMinute) && b.epochMinute > 0
-        ? b.epochMinute
-        : parseMinuteLabelToEpochMinute(b.minute, prevResolvedMin !== null ? prevResolvedMin : currentEpochMin);
+    let epochMin = Number.isInteger(b.epochMinute) && b.epochMinute > 0
+      ? b.epochMinute
+      : parseMinuteLabelToEpochMinute(b.minute, prevResolvedMin !== null ? prevResolvedMin : currentEpochMin);
     if (epochMin === null) continue;
     if (prevResolvedMin !== null && epochMin > prevResolvedMin) epochMin -= 1440;
     prevResolvedMin = epochMin;
-    if (epochMin < startEpochMin || epochMin > currentEpochMin) continue;
-    if (!byEpochMin.has(epochMin)) {
-      const syncOk = toNonNegInt(b.sync_ok ?? b.syncOk);
-      const aliasCreated = toNonNegInt(b.alias_created ?? b.aliasCreated);
-      const errors = toNonNegInt(b.errors ?? b.error_count ?? b.errorCount);
-      const events = Math.max(toNonNegInt(b.events ?? b.total), syncOk + aliasCreated + errors);
-      byEpochMin.set(epochMin, {
-        epochMinute: epochMin,
-        minute: formatMinuteBucketLabel(epochMin * 60_000),
-        events,
-        sync_ok: syncOk,
-        alias_created: aliasCreated,
-        errors,
-      });
-    }
+    if (epochMin < startEpochMin || epochMin > currentEpochMin || byEpochMin.has(epochMin)) continue;
+    byEpochMin.set(epochMin, {
+      epochMinute: epochMin,
+      minute: formatMinuteBucketLabel(epochMin * 60_000),
+      ...normalizeRawBucketCounts(b),
+    });
   }
 
-  const buckets = Array.from({ length: safeWindow }, (_, idx) => {
-    const epochMin = startEpochMin + idx;
-    return (
-      byEpochMin.get(epochMin) || {
-        epochMinute: epochMin,
-        minute: formatMinuteBucketLabel(epochMin * 60_000),
-        events: 0,
-        sync_ok: 0,
-        alias_created: 0,
-        errors: 0,
-      }
-    );
-  });
-
+  const buckets = Array.from({ length: safeWindow }, (_, idx) => byEpochMin.get(startEpochMin + idx) || emptyMinuteBucket(startEpochMin + idx));
   return {
     ...(rawThroughput && typeof rawThroughput === "object" ? rawThroughput : {}),
     window_minutes: safeWindow,
@@ -210,13 +173,7 @@ export function rebuildThroughputWindow(
   };
 }
 
-export function resolveIncrementalCursor({
-  cursorSeq = 0,
-  requestSinceSeq = 0,
-  requestLimit = 36,
-  serverLatestSeq = 0,
-  items = [],
-} = {}) {
+export function resolveIncrementalCursor({ cursorSeq = 0, requestSinceSeq = 0, requestLimit = 36, serverLatestSeq = 0, items = [] } = {}) {
   const safeCursor = toNonNegInt(cursorSeq, 0);
   const safeReqSince = toNonNegInt(requestSinceSeq, 0);
   const safeLimit = Math.max(1, toNonNegInt(requestLimit, 36));
@@ -229,56 +186,23 @@ export function resolveIncrementalCursor({
   const safeLatest = Math.max(toNonNegInt(serverLatestSeq, 0), maxItemSeq);
 
   if (safeReqSince === 0) {
-    return {
-      nextCursorSeq: Math.max(safeCursor, maxItemSeq, safeLatest),
-      serverLatestSeq: safeLatest,
-      hasMoreBacklog: false,
-      serverReset: false,
-    };
+    return { nextCursorSeq: Math.max(safeCursor, maxItemSeq, safeLatest), serverLatestSeq: safeLatest, hasMoreBacklog: false, serverReset: false };
   }
   if (safeLatest < safeReqSince) {
     const hasMore = list.length >= safeLimit && maxItemSeq < safeLatest && maxItemSeq > 0;
-    return {
-      nextCursorSeq: hasMore ? maxItemSeq : Math.max(maxItemSeq, safeLatest),
-      serverLatestSeq: safeLatest,
-      hasMoreBacklog: hasMore,
-      serverReset: true,
-    };
+    return { nextCursorSeq: hasMore ? maxItemSeq : Math.max(maxItemSeq, safeLatest), serverLatestSeq: safeLatest, hasMoreBacklog: hasMore, serverReset: true };
   }
   if (list.length >= safeLimit && maxItemSeq < safeLatest) {
-    return {
-      nextCursorSeq: Math.max(safeCursor, maxItemSeq),
-      serverLatestSeq: safeLatest,
-      hasMoreBacklog: maxItemSeq > safeReqSince,
-      serverReset: false,
-    };
+    return { nextCursorSeq: Math.max(safeCursor, maxItemSeq), serverLatestSeq: safeLatest, hasMoreBacklog: maxItemSeq > safeReqSince, serverReset: false };
   }
-  return {
-    nextCursorSeq: Math.max(safeCursor, maxItemSeq, safeLatest),
-    serverLatestSeq: safeLatest,
-    hasMoreBacklog: false,
-    serverReset: false,
-  };
+  return { nextCursorSeq: Math.max(safeCursor, maxItemSeq, safeLatest), serverLatestSeq: safeLatest, hasMoreBacklog: false, serverReset: false };
 }
 
-export function aggregateThroughputBuckets(
-  events = [],
-  { windowMinutes = 15, nowMs = Date.now(), legacyLogs = false } = {},
-) {
+export function aggregateThroughputBuckets(events = [], { windowMinutes = 15, nowMs = Date.now(), legacyLogs = false } = {}) {
   const safeWindow = Math.max(1, Math.min(60, toNonNegInt(windowMinutes, 15) || 15));
   const currentEpochMin = Math.floor((Number(nowMs) || Date.now()) / 60_000);
   const startEpochMin = currentEpochMin - (safeWindow - 1);
-  const buckets = Array.from({ length: safeWindow }, (_, idx) => {
-    const epochMin = startEpochMin + idx;
-    return {
-      epochMinute: epochMin,
-      minute: formatMinuteBucketLabel(epochMin * 60_000),
-      events: 0,
-      sync_ok: 0,
-      alias_created: 0,
-      errors: 0,
-    };
-  });
+  const buckets = Array.from({ length: safeWindow }, (_, idx) => emptyMinuteBucket(startEpochMin + idx));
   const classify = legacyLogs ? classifyLegacyLogForThroughput : classifyEventForThroughput;
   const seenUids = new Set();
   for (const ev of Array.isArray(events) ? events : []) {
@@ -288,138 +212,83 @@ export function aggregateThroughputBuckets(
     const metricKey = classify(ev);
     const rawTime = Number(ev.sortTime) > 0 ? Number(ev.sortTime) : Date.parse(String(ev.occurred_at || ev.timestamp || ""));
     if (!counted || !Number.isFinite(rawTime) || rawTime <= 0) continue;
-    const evEpochMin = Math.floor(rawTime / 60_000);
-    if (evEpochMin < startEpochMin || evEpochMin > currentEpochMin) continue;
-    const slotIndex = evEpochMin - startEpochMin;
+    const slotIndex = Math.floor(rawTime / 60_000) - startEpochMin;
     if (slotIndex >= 0 && slotIndex < buckets.length) {
       buckets[slotIndex].events += 1;
       if (metricKey) buckets[slotIndex][metricKey] += 1;
     }
   }
-  return {
-    window_minutes: safeWindow,
-    windowMinutes: safeWindow,
-    source: "local",
-    buckets,
-    buckets_15m: buckets,
-  };
+  return { window_minutes: safeWindow, windowMinutes: safeWindow, source: "local", buckets, buckets_15m: buckets };
 }
 
-export function summarizeThroughput(
-  rawThroughput,
-  { windowMinutes = 15, nowMs = Date.now() } = {},
-) {
-  const candidateBuckets = Array.isArray(rawThroughput?.buckets)
-    ? rawThroughput.buckets
-    : Array.isArray(rawThroughput?.buckets_15m)
-      ? rawThroughput.buckets_15m
-      : null;
-  const normalized =
-    candidateBuckets && candidateBuckets.length > 0
-      ? { ...rawThroughput, buckets: candidateBuckets }
-      : aggregateThroughputBuckets([], { windowMinutes, nowMs });
+export function summarizeThroughput(rawThroughput, { windowMinutes = 15, nowMs = Date.now() } = {}) {
+  const candidateBuckets = Array.isArray(rawThroughput?.buckets) ? rawThroughput.buckets : Array.isArray(rawThroughput?.buckets_15m) ? rawThroughput.buckets_15m : null;
+  const normalized = candidateBuckets && candidateBuckets.length > 0 ? { ...rawThroughput, buckets: candidateBuckets } : aggregateThroughputBuckets([], { windowMinutes, nowMs });
   let totalSyncOk = 0, totalAliasCreated = 0, totalErrors = 0, totalOther = 0, totalEvents = 0, peakPerMinute = 1;
   const buckets = normalized.buckets.map((b) => {
-    const syncOk = toNonNegInt(b.sync_ok);
-    const aliasCreated = toNonNegInt(b.alias_created);
-    const errors = toNonNegInt(b.errors);
-    const categorized = syncOk + aliasCreated + errors;
-    const total = Math.max(toNonNegInt(b.events ?? b.total), categorized);
-    const other = Math.max(0, total - categorized);
-    totalSyncOk += syncOk;
-    totalAliasCreated += aliasCreated;
+    const { events: total, sync_ok, alias_created, errors } = normalizeRawBucketCounts(b);
+    const other = Math.max(0, total - (sync_ok + alias_created + errors));
+    totalSyncOk += sync_ok;
+    totalAliasCreated += alias_created;
     totalErrors += errors;
     totalOther += other;
     totalEvents += total;
     if (total > peakPerMinute) peakPerMinute = total;
-    return {
-      minute: String(b.minute || ""),
-      events: total,
-      sync_ok: syncOk,
-      alias_created: aliasCreated,
-      errors,
-      other,
-      total,
-    };
+    return { minute: String(b.minute || ""), events: total, sync_ok, alias_created, errors, other, total };
   });
   return {
     windowMinutes: toNonNegInt(normalized.window_minutes ?? normalized.windowMinutes, windowMinutes) || 15,
     source: normalized.source || "server",
-    buckets,
-    totalSyncOk,
-    totalAliasCreated,
-    totalErrors,
-    totalOther,
-    totalEvents,
-    peakPerMinute,
+    buckets, totalSyncOk, totalAliasCreated, totalErrors, totalOther, totalEvents, peakPerMinute,
   };
 }
 
+const STREAM_EVENT_SCHEMA = {
+  id: F.raw(null, "id", "event_id"),
+  seq: F.int(0),
+  kind: F.nonEmpty("runtime"),
+  category: F.trim(""),
+  rawSeverity: F.fn((v) => {
+    const token = String(v ?? "").trim().toLowerCase();
+    return token === "err" ? "error" : token || "info";
+  }, "rawSeverity", "severity"),
+  severity: F.fn((v, _s, out) => normalizeSeverity(v ?? out.rawSeverity, out.kind)),
+  repeat_count: F.fn((v) => Math.max(1, toNonNegInt(v, 1) || 1)).dual(),
+  account_id: F.int(0).dual(),
+  occurred_at: F.isoDate(null, "occurred_at", "timestamp", "time", "createdAt"),
+  timestamp: (_s, out) => out.occurred_at,
+  sortTime: F.fn((v, _s, out) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : Date.parse(String(out.occurred_at || "")) || 0)),
+  uid: F.fn((v, src, out) => String(v || (out.seq > 0 ? `ev-${out.seq}` : `${out.kind}-${out.sortTime}-${src.title || ""}`)).trim()),
+  actor: F.trim("", "actor", "username", "operator", "admin_username"),
+  target: F.fn((v, _s, out) => String(v || (out.account_id > 0 ? `account:${out.account_id}` : "")).trim(), "target", "resource_id"),
+  action: F.trim("", "action", "operation"),
+  operation: F.trim(""),
+  result: F.trim(""),
+  errorCode: F.trim(""),
+  reason: F.trim(""),
+  resource_type: F.trim(""),
+  resource_id: F.raw(null),
+  badge: F.fn((v, _s, out) =>
+    String(v || "").trim() || (out.severity === "err" ? tt("错误", "Error") : out.severity === "warn" ? tt("预警", "Alert") : resolveKindBadge(out.kind, ["实时事件", "Event"])),
+  ),
+  badge_en: F.trim(""),
+  summary: F.trim("", "summary", "summary_zh"),
+  summary_en: F.trim("", "summary_en", "title_en"),
+  title: F.fn((v, _s, out) => String(out.summary || v || tt("系统实时事件", "System event")), "title", "message", "operation", "action"),
+  title_en: (_s, out) => out.summary_en,
+  meta: F.fn((v, _s, out) => String(v || "").trim() || (out.account_id > 0 ? tt(`账号 #${out.account_id}`, `Account #${out.account_id}`) : "")),
+  meta_en: F.trim(""),
+  route: (_s, out) => {
+    const r = _s.route && typeof _s.route === "object" ? _s.route : null;
+    const t = _s.to && (typeof _s.to === "object" || typeof _s.to === "string") ? _s.to : null;
+    return r || t || resolveDefaultRoute(out.kind, out.account_id);
+  },
+  to: (_s, out) => out.route,
+};
+
 export function normalizeCockpitStreamEvent(raw = {}) {
   if (!raw || typeof raw !== "object") return null;
-  const seq = toNonNegInt(raw.seq);
-  const kind = String(raw.kind || "runtime").trim() || "runtime";
-  const rawSevToken = String(raw.rawSeverity ?? raw.severity ?? "").trim().toLowerCase();
-  const rawSeverity = rawSevToken === "err" ? "error" : rawSevToken || "info";
-  const severity = normalizeSeverity(raw.severity ?? rawSeverity, kind);
-  const accountId = toNonNegInt(raw.account_id ?? raw.accountId);
-  const occurredAt = raw.occurred_at || raw.occurredAt || raw.timestamp || raw.time || raw.createdAt || null;
-  const sortTime =
-    Number.isFinite(Number(raw.sortTime)) && Number(raw.sortTime) > 0
-      ? Number(raw.sortTime)
-      : Date.parse(String(occurredAt || "")) || 0;
-  const uid = String(raw.uid || (seq > 0 ? `ev-${seq}` : `${kind}-${sortTime}-${raw.title || ""}`)).trim();
-  const badge =
-    String(raw.badge || "").trim() ||
-    (severity === "err" ? tt("错误", "Error") : severity === "warn" ? tt("预警", "Alert") : resolveKindBadge(kind));
-  const badgeEn = String(raw.badge_en || raw.badgeEn || "").trim();
-  const summary = String(raw.summary || raw.summary_zh || "").trim();
-  const summaryEn = String(raw.summary_en || raw.summaryEn || raw.title_en || raw.titleEn || "").trim();
-  const title = String(summary || raw.title || raw.message || raw.operation || raw.action || tt("系统实时事件", "System event"));
-  const rawMeta = String(raw.meta || "").trim();
-  const meta = rawMeta || (accountId > 0 ? tt(`账号 #${accountId}`, `Account #${accountId}`) : "");
-  const routeTarget =
-    (raw.route && typeof raw.route === "object" ? raw.route : null) ||
-    (raw.to && (typeof raw.to === "object" || typeof raw.to === "string") ? raw.to : null) ||
-    resolveDefaultRoute(kind, accountId);
-
-  const repeatCount = Math.max(1, toNonNegInt(raw.repeat_count ?? raw.repeatCount, 1) || 1);
-
-  return {
-    id: raw.id ?? raw.event_id ?? raw.eventId ?? null,
-    seq,
-    uid,
-    kind,
-    category: String(raw.category || "").trim(),
-    severity,
-    rawSeverity,
-    repeat_count: repeatCount,
-    repeatCount,
-    account_id: accountId,
-    accountId,
-    actor: String(raw.actor || raw.username || raw.operator || raw.admin_username || "").trim(),
-    target: String(raw.target || raw.resource_id || raw.resourceId || (accountId > 0 ? `account:${accountId}` : "")).trim(),
-    action: String(raw.action || raw.operation || "").trim(),
-    operation: String(raw.operation || "").trim(),
-    result: String(raw.result || "").trim(),
-    errorCode: String(raw.errorCode || raw.error_code || "").trim(),
-    reason: String(raw.reason || "").trim(),
-    resource_type: String(raw.resource_type || raw.resourceType || "").trim(),
-    resource_id: raw.resource_id ?? raw.resourceId ?? null,
-    badge,
-    badge_en: badgeEn,
-    title,
-    title_en: summaryEn,
-    summary,
-    summary_en: summaryEn,
-    meta,
-    meta_en: String(raw.meta_en || raw.metaEn || "").trim(),
-    occurred_at: occurredAt,
-    timestamp: occurredAt,
-    sortTime,
-    route: routeTarget,
-    to: routeTarget,
-  };
+  return normalizeRecord(raw, STREAM_EVENT_SCHEMA);
 }
 
 export function normalizeCockpitThroughput(rawThroughput, fallbackBuckets15m = null) {
@@ -431,30 +300,16 @@ export function normalizeCockpitThroughput(rawThroughput, fallbackBuckets15m = n
         ? { window_minutes: 15, buckets: fallbackBuckets15m }
         : null;
   if (!sourceObj) return null;
-  const rawBuckets = Array.isArray(sourceObj.buckets)
-    ? sourceObj.buckets
-    : Array.isArray(sourceObj.buckets_15m)
-      ? sourceObj.buckets_15m
-      : Array.isArray(fallbackBuckets15m)
-        ? fallbackBuckets15m
-        : null;
+  const rawBuckets = Array.isArray(sourceObj.buckets) ? sourceObj.buckets : Array.isArray(sourceObj.buckets_15m) ? sourceObj.buckets_15m : Array.isArray(fallbackBuckets15m) ? fallbackBuckets15m : null;
   if (!rawBuckets) return null;
   const windowMinutes = Math.max(1, toNonNegInt(sourceObj.window_minutes ?? sourceObj.windowMinutes, 15));
   const buckets = rawBuckets
     .filter((b) => b && typeof b === "object")
-    .map((b) => {
-      const syncOk = toNonNegInt(b.sync_ok ?? b.syncOk);
-      const aliasCreated = toNonNegInt(b.alias_created ?? b.aliasCreated);
-      const errors = toNonNegInt(b.errors ?? b.error_count ?? b.errorCount);
-      return {
-        ...(Number.isInteger(b.epochMinute) ? { epochMinute: b.epochMinute } : {}),
-        minute: String(b.minute ?? ""),
-        events: Math.max(toNonNegInt(b.events ?? b.total), syncOk + aliasCreated + errors),
-        sync_ok: syncOk,
-        alias_created: aliasCreated,
-        errors,
-      };
-    });
+    .map((b) => ({
+      ...(Number.isInteger(b.epochMinute) ? { epochMinute: b.epochMinute } : {}),
+      minute: String(b.minute ?? ""),
+      ...normalizeRawBucketCounts(b),
+    }));
   return { window_minutes: windowMinutes, windowMinutes, buckets, buckets_15m: buckets };
 }
 
@@ -464,33 +319,24 @@ export function buildCockpitEventStreamUrl({ sinceSeq = 0, since_seq, apiPrefix,
     ? `${normalizedAdminPath.startsWith("/") ? normalizedAdminPath : `/${normalizedAdminPath}`}/api/v1`
     : String(apiPrefix || ADMIN_API_PREFIX).replace(/\/+$/, "");
   const seq = toNonNegInt(sinceSeq ?? since_seq, 0);
-  if (seq > 0) {
-    const params = new URLSearchParams({ since_seq: String(seq) });
-    return `${prefix}/events/stream?${params.toString()}`;
-  }
-  return `${prefix}/events/stream`;
+  return seq > 0 ? `${prefix}/events/stream?${new URLSearchParams({ since_seq: String(seq) }).toString()}` : `${prefix}/events/stream`;
 }
 
 export async function getRecentCockpitEvents({ limit = 50, sinceSeq = 0, since_seq, signal } = {}) {
   const safeLimit = Math.max(1, Math.min(200, toNonNegInt(limit, 50) || 50));
-  const safeSinceSeq = toNonNegInt(sinceSeq ?? since_seq, 0);
-  const params = new URLSearchParams({ limit: String(safeLimit), since_seq: String(safeSinceSeq) });
+  const params = new URLSearchParams({ limit: String(safeLimit), since_seq: String(toNonNegInt(sinceSeq ?? since_seq, 0)) });
   const data = await apiRequest(`/events/recent?${params.toString()}`, { method: "GET", signal });
   const res = data?.data || data || {};
   const rawItems = Array.isArray(res.items) ? res.items : Array.isArray(res) ? res : [];
   const items = rawItems.map(normalizeCockpitStreamEvent).filter(Boolean);
   let latestSeq = toNonNegInt(res.latest_seq ?? res.latestSeq, 0);
-  for (const item of items) {
-    if (item.seq > latestSeq) latestSeq = item.seq;
-  }
+  for (const item of items) if (item.seq > latestSeq) latestSeq = item.seq;
   const throughput = normalizeCockpitThroughput(res.throughput, res.buckets_15m ?? res.buckets15m);
   return {
-    latest_seq: latestSeq,
-    latestSeq,
+    latest_seq: latestSeq, latestSeq,
     resync: Boolean(res.resync),
     server_time: res.server_time ?? res.time ?? null,
-    items,
-    throughput,
+    items, throughput,
     buckets_15m: throughput?.buckets || [],
   };
 }
