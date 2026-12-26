@@ -2,7 +2,7 @@
   <section class="page-stack virtual-list-page family-overview-page" aria-labelledby="family-overview-title">
     <SectionHeader id="family-overview-title" :title="t('accountsSec.familyOverview.title', {}, '家庭共享')" :description="t('accountsSec.familyOverview.desc', {}, '查看全部账号的原生设备连接态、家庭角色与共享存储构成。')">
       <template #actions>
-        <el-button :icon="Refresh" :loading="loading" :aria-label="t('accountsSec.familyOverview.refreshAria', {}, '重新读取本地汇总')" @click="loadOverview({ refreshPools: true })">{{ t("accountsSec.familyOverview.refreshBtn", {}, "刷新汇总") }}</el-button>
+        <el-button :icon="Refresh" :loading="loading" :aria-label="t('accountsSec.familyOverview.refreshAria', {}, '重新读取本地汇总')" @click="loadOverview({ refreshPools: true, forceRefresh: true })">{{ t("accountsSec.familyOverview.refreshBtn", {}, "刷新汇总") }}</el-button>
         <el-button @click="router.push({ name: 'accounts' })">{{ t("accountsSec.familyOverview.accountsBtn", {}, "账号管理") }}</el-button>
       </template>
     </SectionHeader>
@@ -65,7 +65,7 @@
         <span class="list-sort-bar__label">{{ t("accountsSec.common.sort", {}, "排序") }}</span>
         <SortableColumnHeader v-for="col in localizedSortOptions" :key="col.key" :label="col.label" :sort-key="col.key" :active-sort="sortBy" :active-order="sortOrder" pill @sort-change="handleSortChange" />
       </div>
-      <FamilyTreeModeBar v-model="viewMode" :collapsible-count="collapsibleGroupKeys.length" :all-collapsed="allTreeCollapsed" @update:model-value="handleViewModeChange" @toggle-all="toggleAllTreeGroups" />
+      <FamilyTreeModeBar :model-value="viewMode" :collapsible-count="collapsibleGroupKeys.length" :all-collapsed="allTreeCollapsed" @update:model-value="handleViewModeChange" @toggle-all="toggleAllTreeGroups" />
     </div>
 
     <div v-if="(loading || !hasLoadedOnce) && items.length === 0 && !loadError" class="data-panel loading-panel lg-crystal-panel lg-conic-rim">
@@ -73,7 +73,7 @@
     </div>
     <div v-else-if="loadError && items.length === 0" class="load-failed">
       <RequestAlert :error="loadError" />
-      <el-button :icon="Refresh" @click="loadOverview()">{{ t("accountsSec.common.reload", {}, "重新加载") }}</el-button>
+      <el-button :icon="Refresh" @click="loadOverview({ forceRefresh: true })">{{ t("accountsSec.common.reload", {}, "重新加载") }}</el-button>
     </div>
     <EmptyState
       v-else-if="items.length === 0"
@@ -273,7 +273,7 @@ import {
   listFamilyOverview,
   refreshAccountFamilyStatus,
 } from "../api/admin.js";
-import { apiRequest } from "../api/client.js";
+import { apiRequest, invalidateApiCache } from "../api/client.js";
 import { firstDefined, listQuery, normalizeListPage } from "../api/helpers.js";
 import { normalizeFamilyOverviewItem } from "../api/admin/nativeFamilyNormalizers.js";
 import { normalizeFamilyOverviewSummary } from "../api/admin/shared.js";
@@ -487,7 +487,7 @@ function resolveOverviewPageSize(value) {
   const normalized = normalizePageSize(value, DEFAULT_PAGE_SIZE);
   return normalized > 0 ? Math.min(normalized, MAX_PAGE_SIZE) : DEFAULT_PAGE_SIZE;
 }
-async function loadOverview({ silent = false, refreshPools = false } = {}) {
+async function loadOverview({ silent = false, refreshPools = false, forceRefresh = false } = {}) {
   if (!viewActive) return;
   const page = Math.max(1, Number(currentPage.value) || 1);
   const selectedPageSize = resolveOverviewPageSize(pageSize.value);
@@ -501,12 +501,16 @@ async function loadOverview({ silent = false, refreshPools = false } = {}) {
   listAbortController?.abort();
   const abortController = new AbortController();
   listAbortController = abortController;
+  if (forceRefresh) {
+    invalidateApiCache({ path: "/family/overview", reason: "family-overview-manual-refresh" });
+  }
   if (!silent) {
     loading.value = true; loadError.value = null;
   }
   try {
     const clientFiltered = treeMode || isClientSideFamilyFilter(role);
-    const result = clientFiltered
+    const fetchFullCollection = clientFiltered || refreshPools;
+    const result = fetchFullCollection
       ? await collectFilteredFamilyOverview(fetchFamilyOverview, { query, role, sortQuery, signal: abortController.signal, includeDisabled: includeDisabled.value })
       : await fetchFamilyOverview({
           query,
@@ -521,7 +525,7 @@ async function loadOverview({ silent = false, refreshPools = false } = {}) {
     const rawItems = typeof reconcileFamilyOverviewItems === "function"
       ? reconcileFamilyOverviewItems(Array.isArray(result?.items) ? result.items : [])
       : (Array.isArray(result?.items) ? result.items : []);
-    const resolvedTotal = clientFiltered
+    const resolvedTotal = fetchFullCollection
       ? rawItems.length
       : Math.max(rawItems.length, Number(result?.total) || 0);
     if (result?.summary) { summary.value = result.summary; }
@@ -539,18 +543,12 @@ async function loadOverview({ silent = false, refreshPools = false } = {}) {
         return;
       }
       const pageStart = (page - 1) * selectedPageSize;
-      items.value = clientFiltered ? rawItems.slice(pageStart, pageStart + selectedPageSize) : rawItems;
+      items.value = fetchFullCollection ? rawItems.slice(pageStart, pageStart + selectedPageSize) : rawItems;
       total.value = resolvedTotal;
     }
     const filterKey = `${query}\u0000${role}`;
-    if (clientFiltered || resolvedTotal <= rawItems.length) {
+    if (fetchFullCollection || resolvedTotal <= rawItems.length) {
       poolSummaryState.value = result?.truncated ? { key: filterKey, pools: null, unavailable: true, capped: clientFiltered } : { key: filterKey, pools: summarizeDeduplicatedFamilyPools(rawItems), unavailable: false, capped: false };
-    } else if (refreshPools) {
-      const fullSet = await collectFilteredFamilyOverview(fetchFamilyOverview, { query, role, sortQuery, signal: abortController.signal, includeDisabled: includeDisabled.value }).catch(() => null);
-      if (!viewActive || !loadGate.isCurrent(ticket, buildRequestKey())) return;
-      poolSummaryState.value = fullSet?.items && !fullSet.truncated
-        ? { key: filterKey, pools: summarizeDeduplicatedFamilyPools(fullSet.items), unavailable: false, capped: false }
-        : { key: filterKey, pools: null, unavailable: true, capped: false };
     } else if (poolSummaryState.value.key !== filterKey || poolSummaryState.value.capped) {
       poolSummaryState.value = { key: filterKey, pools: null, unavailable: false, capped: false };
     }
@@ -575,6 +573,7 @@ async function loadOverview({ silent = false, refreshPools = false } = {}) {
   }
 }
 function handleViewModeChange(next) {
+  if (next === viewMode.value) return;
   viewMode.value = next;
   currentPage.value = 1;
   items.value = [];
@@ -709,9 +708,11 @@ async function refreshSingleAccount(row) {
   if (!accountId || !canRefreshRow(row) || isRowBusy(accountId)) return;
   refreshingRows[accountId] = true;
   actionError.value = null;
+  let succeeded = false;
   try {
     const result = await refreshAccountFamilyStatus(accountId, auth.state.csrfToken);
     if (!viewActive) return;
+    succeeded = true;
     applyFamilySnapshot(accountId, result);
     emitApprovalChanged({ source: "family-overview-refresh", accountId });
     ElMessage.success(tt("已刷新 {email} 的家庭共享状态", "Refreshed Family Sharing for {email}", { email: row.email }));
@@ -719,7 +720,7 @@ async function refreshSingleAccount(row) {
     if (viewActive) { actionError.value = error; }
   } finally {
     delete refreshingRows[accountId];
-    if (viewActive) void loadOverview({ silent: true });
+    if (viewActive && succeeded) void loadOverview({ silent: true });
   }
 }
 function canManageFamilyStorageRow(row) {
@@ -752,9 +753,11 @@ async function joinSharedStorageForRow(row) {
   if (!viewActive || !canManageFamilyStorageRow(row) || isRowBusy(accountId)) return;
   mutatingRows[accountId] = true;
   actionError.value = null;
+  let succeeded = false;
   try {
     const result = await joinAccountFamilyStorage(accountId, auth.state.csrfToken);
     if (!viewActive) return;
+    succeeded = true;
     applyFamilySnapshot(accountId, result);
     emitApprovalChanged({ source: "family-overview-join-shared", accountId });
     ElMessage.success(tt("{email} 已切换使用家庭共享订阅", "{email} switched to shared family storage", { email: row.email }));
@@ -762,7 +765,7 @@ async function joinSharedStorageForRow(row) {
     if (viewActive) { actionError.value = error; }
   } finally {
     delete mutatingRows[accountId];
-    if (viewActive) void loadOverview({ silent: true });
+    if (viewActive && succeeded) void loadOverview({ silent: true });
   }
 }
 async function enableStorageSharingForRow(row) {
@@ -787,9 +790,11 @@ async function enableStorageSharingForRow(row) {
   if (!viewActive || !canManageFamilyStorageRow(row) || isRowBusy(accountId)) return;
   mutatingRows[accountId] = true;
   actionError.value = null;
+  let succeeded = false;
   try {
     const result = await enableAccountFamilyStorageSharing(accountId, auth.state.csrfToken);
     if (!viewActive) return;
+    succeeded = true;
     applyFamilySnapshot(accountId, result);
     emitApprovalChanged({ source: "family-overview-enable-share", accountId });
     ElMessage.success(tt("{email} 已开启家庭 iCloud+ 存储共享", "{email} enabled family iCloud+ storage sharing", { email: row.email }));
@@ -797,7 +802,7 @@ async function enableStorageSharingForRow(row) {
     if (viewActive) actionError.value = error;
   } finally {
     delete mutatingRows[accountId];
-    if (viewActive) void loadOverview({ silent: true });
+    if (viewActive && succeeded) void loadOverview({ silent: true });
   }
 }
 function openAccountDetail(accountId) { router.push({ name: "account-detail", params: { id: accountId } }); }

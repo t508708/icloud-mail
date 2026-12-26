@@ -152,7 +152,8 @@ export async function getAccountPage(params = {}, requestOptions = {}) {
     ...resolveSortQuery(params, ACCOUNTS_SORT_KEYS),
   });
   const bypassCache = Boolean(requestOptions?.bypassCache || params?.bypassCache);
-  const data = await apiRequest(`/accounts?${query}`, { signal, bypassCache });
+  const timeoutMs = requestOptions?.timeoutMs ?? params?.timeoutMs;
+  const data = await apiRequest(`/accounts?${query}`, { signal, bypassCache, timeoutMs });
   return normalizeListPage(data, normalizeAccountWithKeepalive, ["accounts", "items"], params);
 }
 
@@ -166,7 +167,7 @@ export async function getAccount(id, options = {}) {
   });
   const data = await apiRequest(
     `/accounts/${encodeURIComponent(id)}?${query}`,
-    { signal: options.signal, bypassCache: Boolean(options.bypassCache) },
+    { signal: options.signal, bypassCache: Boolean(options.bypassCache), timeoutMs: options.timeoutMs },
   );
   return withDetailWebKeepalive(normalizeAccountDetail(data, options), data);
 }
@@ -175,6 +176,7 @@ export async function getAccountAutoLogin(id, options = {}) {
   const data = await apiRequest(`/accounts/${encodeURIComponent(id)}/auto-login`, {
     signal: options.signal,
     bypassCache: options.bypassCache,
+    timeoutMs: options.timeoutMs,
   });
   return normalizeAutoLoginConfig(data);
 }
@@ -230,7 +232,9 @@ export async function getAppleAccountAuth(id, csrfToken, options = {}) {
   const data = await apiRequest(`/accounts/${encodeURIComponent(id)}/apple-account-auth`, {
     method: "GET",
     csrfToken,
+    signal: options?.signal,
     bypassCache: Boolean(options?.bypassCache),
+    timeoutMs: options?.timeoutMs,
   });
   const raw = data?.data || data || {};
   return withWebKeepalive(appleSessionResult(raw), raw);
@@ -312,7 +316,7 @@ export function deleteAppleSession(accountId, csrfToken) {
 export async function getAccountNativeAuth(accountId, options = {}) {
   const data = await apiRequest(
     `/accounts/${encodeURIComponent(accountId)}/apple-native-auth`,
-    { method: "GET", signal: options.signal, bypassCache: Boolean(options.bypassCache) },
+    { method: "GET", signal: options.signal, bypassCache: Boolean(options.bypassCache), timeoutMs: options.timeoutMs },
   );
   return normalizeNativeAuthStatus(data?.data || data || {});
 }
@@ -639,10 +643,10 @@ export async function importAccountAPSCredential(accountId, payload, csrfToken) 
   return normalizeAPSStatus(data?.data || data || {});
 }
 
-export async function connectAccountAPS(accountId, csrfToken) {
+export async function connectAccountAPS(accountId, csrfToken, options = {}) {
   const data = await apiRequest(
     `/accounts/${encodeURIComponent(accountId)}/apple-aps/connect`,
-    { method: "POST", body: {}, csrfToken },
+    { method: "POST", body: {}, csrfToken, signal: options?.signal, timeoutMs: options?.timeoutMs },
   );
   return normalizeAPSStatus(data?.data || data || {});
 }
@@ -669,18 +673,20 @@ export function deleteAccountAPS(accountId, csrfToken) {
 export async function getAccountHMEConnection(accountId, options = {}) {
   const data = await apiRequest(
     `/accounts/${encodeURIComponent(accountId)}/hme-connection`,
-    { method: "GET", signal: options.signal, bypassCache: Boolean(options.bypassCache) },
+    { method: "GET", signal: options.signal, bypassCache: Boolean(options.bypassCache), timeoutMs: options.timeoutMs },
   );
   return normalizeHMEConnection(data?.data || data || {});
 }
 
-export async function requestAccountHMEConnection(accountId, intent = "connect", csrfToken = "") {
+export async function requestAccountHMEConnection(accountId, intent = "connect", csrfToken = "", options = {}) {
   const data = await apiRequest(
     `/accounts/${encodeURIComponent(accountId)}/hme-connection`,
     {
       method: "POST",
       body: { intent: String(intent || "connect") },
       csrfToken,
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
     },
   );
   return normalizeHMEConnection(data?.data || data || {});
@@ -711,6 +717,8 @@ export async function previewRandomAppleDevice(params = {}, options = {}) {
     method: "GET",
     signal: options.signal,
     bypassCache: true,
+    bypassDedupe: true,
+    timeoutMs: options.timeoutMs,
   });
   const res = data?.data || data || {};
   return {
@@ -801,7 +809,7 @@ export async function verifyAppleDeviceOnboard(accountId, payload, csrfToken) {
 export async function getAccountReadiness(accountId, options = {}) {
   const data = await apiRequest(
     `/accounts/${encodeURIComponent(accountId)}/readiness`,
-    { method: "GET", signal: options.signal, bypassCache: Boolean(options.bypassCache) },
+    { method: "GET", signal: options.signal, bypassCache: Boolean(options.bypassCache), timeoutMs: options.timeoutMs },
   );
   return normalizeAccountReadiness(data?.data || data || {});
 }

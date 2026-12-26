@@ -196,7 +196,7 @@ func (s *Server) invalidateCapabilityReconcile(accountID int64) {
 	s.capReconcileMu.Unlock()
 }
 
-func (s *Server) invalidateAccountRealtimeCaches(ctx context.Context, accountID int64) {
+func (s *Server) invalidateAccountRealtimeCaches(_ context.Context, accountID int64) {
 	if s == nil {
 		return
 	}
@@ -205,11 +205,6 @@ func (s *Server) invalidateAccountRealtimeCaches(ctx context.Context, accountID 
 	s.publicStatusMu.Lock()
 	s.publicStatusUntil = time.Time{}
 	s.publicStatusMu.Unlock()
-	if accountID > 0 && s.familyService != nil {
-		readyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		_, _ = s.familyService.GetAccountReadiness(readyCtx, accountID)
-		cancel()
-	}
 }
 
 func (s *Server) invalidateAuditRealtimeCaches(c *gin.Context, ctx context.Context, action, resourceType, resourceID string) {

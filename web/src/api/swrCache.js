@@ -1,37 +1,123 @@
 export const SWR_FRESH_TTL_MS = 8_000;
 export const SWR_STALE_TTL_MS = 90_000;
 
+export const DEFAULT_GET_TIMEOUT_MS = 15_000;
+export const MEDIUM_SLOW_GET_TIMEOUT_MS = 45_000;
+export const DIAGNOSTIC_SLOW_GET_TIMEOUT_MS = 60_000;
+export const DEFAULT_MUTATION_TIMEOUT_MS = 120_000;
+
+const DIAGNOSTIC_SLOW_GET_PATTERNS = [
+  /\/(?:self-check|doctor|refresh|probe)(?:\/|$|\?)/i,
+  /[?&](?:refresh|force_refresh|live)=(?:1|true)(?:&|$)/i,
+];
+
+const MEDIUM_SLOW_GET_PATTERNS = [
+  /\/(?:hme-connection|hme-forwarding|forwarding|icloud-plus|readiness|icloud-mail\/setup)(?:\/|$|\?)/i,
+];
+
+export function resolveRequestTimeoutMs(path, options = {}) {
+  const explicit = Number(options?.timeoutMs);
+  if (Number.isFinite(explicit) && explicit > 0) {
+    return Math.floor(explicit);
+  }
+  const method = String(options?.method || "GET").toUpperCase();
+  if (method !== "GET") {
+    return DEFAULT_MUTATION_TIMEOUT_MS;
+  }
+  const target = String(path || "");
+  if (DIAGNOSTIC_SLOW_GET_PATTERNS.some((re) => re.test(target))) {
+    return DIAGNOSTIC_SLOW_GET_TIMEOUT_MS;
+  }
+  if (MEDIUM_SLOW_GET_PATTERNS.some((re) => re.test(target))) {
+    return MEDIUM_SLOW_GET_TIMEOUT_MS;
+  }
+  return DEFAULT_GET_TIMEOUT_MS;
+}
+
 const MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
-const EXCLUDED_PATTERNS = [
-  /\/events(?:\/|$|\?)/i, /\/local-code(?:\/|$|\?)/i, /\/reveal(?:\/|$|\?)/i,
-  /\.csv(?:$|\?)/i, /\/raw(?:\/|$|\?)/i, /\/stream(?:\/|$|\?)/i,
-  /\/auth\//i, /\/apple-account-auth(?:\/|$|\?)/i, /\/apple-aps(?:\/|$|\?)/i, /\/device\//i,
-  /\/messages(?:\/|$|\?)/i, /\/jobs(?:\/|$|\?)/i, /-jobs?(?:\/|$|\?)/i,
-  /\/aliases\/[^/?]+(?:$|\?)/i, /\/aliases\?(?!.*(?:^|&)view=summary(?:&|$))/i,
+
+// Streaming, one-shot sensitive, or state-triggering endpoints: never cache and never dedupe.
+export const NEVER_DEDUPE_PATTERNS = [
+  /\/events(?:\/|$|\?)/i,
+  /\/stream(?:\/|$|\?)/i,
+  /\/raw(?:\/|$|\?)/i,
+  /\/reveal(?:\/|$|\?)/i,
+  /\/local-code(?:\/|$|\?)/i,
+  /\/auth\//i,
+  /\/apple-account-auth(?:\/|$|\?)/i,
+  /\/apple-aps(?:\/|$|\?)/i,
+  /\/device\//i,
+  /\.csv(?:$|\?)/i,
+  /\/preview-random(?:\/|$|\?)/i,
+];
+
+// Idempotent status/detail reads: skip SWR data cache, but reuse inflightStore concurrent dedupe.
+export const NO_CACHE_DEDUPE_ONLY_PATTERNS = [
+  /\/accounts\/(?!health-summary(?:$|\?)|roi(?:$|\?))[^/?]+(?:\/|$|\?)/i,
+  /\/hme-connection(?:\/|$|\?)/i,
+  /\/hme-forwarding(?:\/|$|\?)/i,
+  /\/icloud-plus(?:\/|$|\?)/i,
+  /\/readiness(?:\/|$|\?)/i,
+  /\/icloud-mail\/setup(?:\/|$|\?)/i,
+  /\/apple-native-auth(?:\/|$|\?)/i,
+  /\/aliases\/[^/?]+(?:\/|$|\?)/i,
+  /\/aliases\?(?!.*(?:^|&)view=summary(?:&|$))/i,
+  /\/messages(?:\/|$|\?)/i,
+  /\/jobs(?:\/|$|\?)/i,
+  /-jobs?(?:\/|$|\?)/i,
   /\/inbox\/unattributed(?:\/|$|\?)/i,
   /\/pool\/webhooks\/deliveries(?:\/|$|\?)/i,
-  /\/accounts\/[^/?]+(?:$|\?)/i,
-  /\/icloud-plus(?:\/|$|\?)/i,
   /\/pool\/commercial-report(?:\/|$|\?)/i,
   /\/pool\/intents\/stats(?:\/|$|\?)/i,
 ];
-const AGGREGATE_GROUPS = ["dashboard", "cockpit", "system", "challenges", "observability"];
+
+const CORE_AGGREGATE_GROUPS = ["dashboard", "cockpit"];
+const ACCOUNT_COLLECTION_SEGMENTS = new Set(["health-summary", "roi", "batch", "batch-delete", "import"]);
+
+const ACCOUNT_SUBRESOURCE_RELATED_GROUPS = {
+  "hme-connection": ["dashboard", "cockpit", "challenges"],
+  "hme-forwarding": ["receivers", "inbox", "dashboard", "cockpit"],
+  forwarding: ["receivers", "inbox", "dashboard", "cockpit"],
+  "forward-routes": ["receivers", "inbox", "dashboard", "cockpit"],
+  "icloud-mail": ["receivers", "inbox", "dashboard", "cockpit"],
+  family: ["family", "dashboard", "cockpit"],
+  "icloud-plus": ["icloud-plus", "family", "dashboard", "cockpit"],
+  aliases: ["aliases", "groups", "pool", "dashboard", "cockpit"],
+  "apple-aps": ["aps", "challenges", "dashboard", "cockpit"],
+  "apple-native-auth": ["aps", "challenges", "dashboard", "cockpit"],
+  "apple-auth": ["aps", "challenges", "dashboard", "cockpit"],
+  "apple-account-auth": ["aps", "challenges", "dashboard", "cockpit"],
+  "web-session": ["challenges", "dashboard", "cockpit"],
+  "auto-login": ["challenges", "dashboard", "cockpit"],
+  device: ["aps", "challenges", "dashboard", "cockpit"],
+  devices: ["aps", "challenges", "dashboard", "cockpit"],
+  "trusted-devices": ["aps", "challenges", "dashboard", "cockpit"],
+  circle: ["aps", "challenges", "dashboard", "cockpit"],
+  sync: ["inbox", "receivers", "dashboard", "cockpit"],
+  "mail-transport": ["inbox", "receivers", "dashboard", "cockpit"],
+  mail: ["inbox", "receivers", "dashboard", "cockpit"],
+  messages: ["inbox", "dashboard", "cockpit"],
+  readiness: ["dashboard", "cockpit", "challenges"],
+  warmup: ["dashboard", "cockpit"],
+  proxy: ["dashboard", "cockpit"],
+};
+
 const RELATED_GROUPS = {
-  accounts: ["aliases", "family", "pool", "receivers", "inbox", "system", "challenges", "observability"],
-  aliases: ["accounts", "pool", "groups", "inbox", "observability"],
-  archive: ["accounts", "system", "observability"],
-  family: ["accounts", "system", "observability"],
-  inbox: ["accounts", "aliases", "system", "observability"],
-  pool: ["accounts", "aliases", "system", "observability"],
+  accounts: ["aliases", "family", "pool", "receivers", "inbox", "challenges"],
+  aliases: ["accounts", "pool", "groups", "inbox"],
+  archive: ["accounts", "system"],
+  family: ["accounts", "icloud-plus"],
+  inbox: ["accounts", "aliases"],
+  pool: ["accounts", "aliases"],
   groups: ["aliases", "accounts", "pool", "inbox"],
-  receivers: ["accounts", "observability"],
-  challenges: ["accounts", "system", "observability"],
+  receivers: ["accounts"],
+  challenges: ["accounts", "system"],
   system: ["accounts", "challenges", "observability"],
-  observability: ["accounts", "system", "challenges"],
-  "icloud-plus": ["accounts", "system", "observability"],
-  aps: ["accounts", "system", "observability"],
+  observability: ["system", "challenges"],
+  "icloud-plus": ["accounts", "family"],
+  aps: ["accounts", "challenges"],
   admin: ["accounts", "challenges", "system", "observability"],
-  "batch-jobs": ["accounts", "aliases", "pool", "groups", "inbox", "system", "observability"],
+  "batch-jobs": ["accounts", "aliases", "pool", "groups", "inbox", "family", "challenges"],
 };
 const MAX_CACHE_ENTRIES = 256;
 
@@ -50,6 +136,11 @@ const stats = {
   invalidationLog: [],
 };
 
+function createAbortError(reason) {
+  if (reason && typeof reason === "object" && reason.name === "AbortError") return reason;
+  return new DOMException("Request aborted", "AbortError");
+}
+
 function clonePayload(value) {
   if (value === null || value === undefined || typeof value !== "object") return value;
   if (typeof structuredClone === "function") {
@@ -58,12 +149,20 @@ function clonePayload(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+function invalidateAllInflightEntries() {
+  for (const job of inflightStore.values()) {
+    job.invalidated = true;
+  }
+  inflightStore.clear();
+  revalidatingStore.clear();
+}
+
 function syncTransportIdentity(currentFetch) {
   const ref = currentFetch ?? (typeof globalThis.fetch === "function" ? globalThis.fetch : null);
   if (ref && lastTransportRef && ref !== lastTransportRef) {
+    cacheEpoch += 1;
     cacheStore.clear();
-    inflightStore.clear();
-    revalidatingStore.clear();
+    invalidateAllInflightEntries();
   }
   lastTransportRef = ref;
 }
@@ -74,39 +173,144 @@ export function setApiCachePrincipal(principal = "") {
   cachePrincipal = next;
   cacheEpoch += 1;
   cacheStore.clear();
-  inflightStore.clear();
-  revalidatingStore.clear();
+  invalidateAllInflightEntries();
 }
 
 export function getApiCachePrincipal() {
   return cachePrincipal;
 }
 
+function resolveScopePrincipal(principalOverride) {
+  return String(principalOverride ?? cachePrincipal ?? "").trim() || "anon";
+}
+
 function buildScopedCacheKey(rawKey, principalOverride) {
-  const scope = String(principalOverride ?? cachePrincipal ?? "").trim() || "anon";
-  return `${scope}::${rawKey}`;
+  return `${resolveScopePrincipal(principalOverride)}::${rawKey}`;
+}
+
+function buildInflightKey(rawKey, principalOverride, epoch = cacheEpoch) {
+  return `${resolveScopePrincipal(principalOverride)}::e${epoch}::${rawKey}`;
 }
 
 export function isSwrMutationMethod(method = "GET") {
   return MUTATION_METHODS.has(String(method || "GET").toUpperCase());
 }
 
+export function isSwrNeverDedupeRequest(path, options = {}) {
+  if (String(options.method || "GET").toUpperCase() !== "GET") return true;
+  if (options.bypassDedupe || options.cache === "no-store") return true;
+  const target = String(path || "");
+  if (!target) return true;
+  return NEVER_DEDUPE_PATTERNS.some((re) => re.test(target));
+}
+
+export function isSwrDedupeableRequest(path, options = {}) {
+  return !isSwrNeverDedupeRequest(path, options);
+}
+
 export function isSwrCacheableRequest(path, options = {}) {
   if (String(options.method || "GET").toUpperCase() !== "GET") return false;
   if (options.bypassCache || options.cache === "no-store") return false;
   const target = String(path || "");
-  return Boolean(target) && !EXCLUDED_PATTERNS.some((re) => re.test(target));
+  if (!target) return false;
+  if (NEVER_DEDUPE_PATTERNS.some((re) => re.test(target))) return false;
+  if (NO_CACHE_DEDUPE_ONLY_PATTERNS.some((re) => re.test(target))) return false;
+  return true;
 }
 
-function extractResourceGroup(path) {
-  return String(path).split(/[?#]/, 1)[0].replace(/^https?:\/\/[^/]+/i, "")
-    .replace(/^(?:.*\/)?api\/v\d+\//i, "").split("/").find(Boolean) || "root";
+function normalizeCachePath(path) {
+  return String(path || "")
+    .split(/[?#]/, 1)[0]
+    .replace(/^https?:\/\/[^/]+/i, "")
+    .replace(/^(?:.*\/)?api\/v\d+\//i, "")
+    .replace(/^\/+/, "")
+    .replace(/\/+$/, "");
 }
 
-function saveEntry(key, data, group) {
+function parseCacheTarget(path) {
+  const clean = normalizeCachePath(path);
+  const segments = clean ? clean.split("/").filter(Boolean) : [];
+  const group = segments[0] || "root";
+  let entityPrefix = "";
+  let subResource = "";
+  if (group === "accounts" && segments.length >= 2 && !ACCOUNT_COLLECTION_SEGMENTS.has(segments[1].toLowerCase())) {
+    entityPrefix = `accounts/${segments[1]}`;
+    subResource = segments[2] ? segments[2].toLowerCase() : "";
+  } else if (group === "aliases" && segments.length >= 2 && segments[1].toLowerCase() !== "summary") {
+    entityPrefix = `aliases/${segments[1]}`;
+    subResource = segments[2] ? segments[2].toLowerCase() : "";
+  }
+  return { group, entityPrefix, subResource, clean };
+}
+
+function resolveInvalidationSpec(detail) {
+  const rawPath = detail.path ? String(detail.path) : "";
+  if (!rawPath || rawPath === "*") {
+    return { fullClear: true, group: "", entityPrefix: "", relatedGroups: new Set() };
+  }
+  const target = parseCacheTarget(rawPath);
+  const method = String(detail.method || "").toUpperCase();
+  const relatedGroups = new Set(CORE_AGGREGATE_GROUPS);
+
+  if (target.group === "accounts" && target.entityPrefix) {
+    if (target.subResource && Object.hasOwn(ACCOUNT_SUBRESOURCE_RELATED_GROUPS, target.subResource)) {
+      for (const rel of ACCOUNT_SUBRESOURCE_RELATED_GROUPS[target.subResource]) relatedGroups.add(rel);
+    } else if (!target.subResource || method === "DELETE") {
+      for (const rel of ["aliases", "family", "pool", "receivers", "inbox", "challenges"]) relatedGroups.add(rel);
+    } else {
+      relatedGroups.add("family");
+    }
+    return {
+      fullClear: false,
+      group: target.group,
+      entityPrefix: target.entityPrefix,
+      relatedGroups,
+    };
+  }
+
+  if (target.group === "aliases" && target.entityPrefix) {
+    for (const rel of ["pool", "groups", "inbox"]) relatedGroups.add(rel);
+    return {
+      fullClear: false,
+      group: target.group,
+      entityPrefix: target.entityPrefix,
+      relatedGroups,
+    };
+  }
+
+  relatedGroups.add(target.group);
+  if (Object.hasOwn(RELATED_GROUPS, target.group)) {
+    for (const rel of RELATED_GROUPS[target.group]) relatedGroups.add(rel);
+  }
+  return {
+    fullClear: false,
+    group: target.group,
+    entityPrefix: "",
+    relatedGroups,
+  };
+}
+
+function entryMatchesInvalidation(entry, spec) {
+  if (spec.fullClear) return true;
+  if (spec.entityPrefix) {
+    if (entry.entityPrefix && entry.entityPrefix === spec.entityPrefix) return true;
+    // Invalidate collection/summary entries of the same group (e.g. /accounts?limit=20, /accounts/health-summary),
+    // while keeping unrelated sibling accounts (e.g. /accounts/99/...) intact.
+    if (entry.group === spec.group && !entry.entityPrefix) return true;
+    return spec.relatedGroups.has(entry.group);
+  }
+  return spec.relatedGroups.has(entry.group);
+}
+
+function saveEntry(key, data, targetMeta) {
   const updatedAt = Date.now();
   cacheStore.delete(key);
-  cacheStore.set(key, { data, updatedAt, group });
+  cacheStore.set(key, {
+    data,
+    updatedAt,
+    group: targetMeta.group,
+    entityPrefix: targetMeta.entityPrefix || "",
+  });
   if (cacheStore.size > MAX_CACHE_ENTRIES) cacheStore.delete(cacheStore.keys().next().value);
   return updatedAt;
 }
@@ -130,27 +334,40 @@ function emitSwrRevalidate(payload) {
 
 export function invalidateApiCache(meta = {}) {
   const detail = typeof meta === "string" ? { reason: meta } : (meta || {});
-  const group = detail.path && extractResourceGroup(detail.path);
-  const groups = new Set(AGGREGATE_GROUPS);
-  if (group) groups.add(group);
-  if (Object.hasOwn(RELATED_GROUPS, group)) RELATED_GROUPS[group].forEach((related) => groups.add(related));
+  const spec = resolveInvalidationSpec(detail);
   const before = cacheStore.size;
-  cacheEpoch += 1;
-  for (const store of [cacheStore, inflightStore, revalidatingStore]) {
-    if (!group) store.clear();
-    else {
-      for (const [key, entry] of store) {
-        if (groups.has(entry.group)) store.delete(key);
+  if (spec.fullClear) {
+    cacheEpoch += 1;
+    cacheStore.clear();
+    invalidateAllInflightEntries();
+  } else {
+    for (const [key, entry] of cacheStore) {
+      if (entryMatchesInvalidation(entry, spec)) cacheStore.delete(key);
+    }
+    for (const [key, job] of inflightStore) {
+      if (entryMatchesInvalidation(job, spec)) {
+        job.invalidated = true;
+        inflightStore.delete(key);
+      }
+    }
+    for (const [key, job] of revalidatingStore) {
+      if (entryMatchesInvalidation(job, spec)) {
+        job.invalidated = true;
+        revalidatingStore.delete(key);
       }
     }
   }
   const clearedEntries = before - cacheStore.size;
   stats.invalidations += 1;
+  const loggedGroups = spec.fullClear
+    ? ["*"]
+    : [...new Set([spec.group, ...spec.relatedGroups].filter(Boolean))];
   pushInvalidationLog({
     reason: detail.reason || "mutation",
     method: detail.method ? String(detail.method).toUpperCase() : "",
     path: String(detail.path || "*"),
-    groups: [...groups],
+    entityPrefix: spec.entityPrefix || "",
+    groups: loggedGroups,
     clearedEntries,
     at: Date.now(),
   });
@@ -169,39 +386,95 @@ export function clearApiCache(reason = "manual") {
 
 export function getApiCacheStats() {
   return {
-    size: cacheStore.size, inflightCount: inflightStore.size, revalidatingCount: revalidatingStore.size,
-    keys: Array.from(cacheStore.keys()), ...stats,
+    size: cacheStore.size,
+    inflightCount: inflightStore.size,
+    revalidatingCount: revalidatingStore.size,
+    principal: cachePrincipal,
+    epoch: cacheEpoch,
+    keys: Array.from(cacheStore.keys()),
+    inflightKeys: Array.from(inflightStore.keys()),
+    ...stats,
     lastInvalidation: stats.invalidationLog[stats.invalidationLog.length - 1] || null,
     invalidationLog: [...stats.invalidationLog],
   };
 }
 
-function waitWithOptionalSignal(promise, signal) {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(new DOMException("Request aborted", "AbortError"));
+function subscribeToInflightJob(job, inflightKey, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+  job.subscribers += 1;
+  let released = false;
+  const release = (wasAborted) => {
+    if (released) return;
+    released = true;
+    job.subscribers = Math.max(0, job.subscribers - 1);
+    if (wasAborted && !job.settled && job.subscribers === 0) {
+      if (inflightStore.get(inflightKey) === job) {
+        inflightStore.delete(inflightKey);
+      }
+      if (!job.controller.signal.aborted) {
+        job.controller.abort(signal?.reason);
+      }
+    }
+  };
+
   return new Promise((resolve, reject) => {
-    const onAbort = () => reject(new DOMException("Request aborted", "AbortError"));
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (val) => { signal.removeEventListener("abort", onAbort); resolve(val); },
-      (err) => { signal.removeEventListener("abort", onAbort); reject(err); },
+    const onAbort = () => {
+      release(true);
+      reject(createAbortError(signal?.reason));
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    job.promise.then(
+      (val) => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        if (!released) {
+          release(false);
+          resolve(clonePayload(val));
+        }
+      },
+      (err) => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        if (!released) {
+          release(false);
+          reject(err);
+        }
+      },
     );
   });
 }
 
-function triggerBackgroundRevalidate(key, fetcher, path, group) {
-  if (revalidatingStore.has(key) || inflightStore.has(key)) return;
-  const job = { group };
-  revalidatingStore.set(key, job);
+function triggerBackgroundRevalidate(scopedKey, inflightKey, fetcher, path, targetMeta, requestEpoch, principal) {
+  if (revalidatingStore.has(scopedKey) || inflightStore.has(inflightKey)) return;
+  const job = {
+    group: targetMeta.group,
+    entityPrefix: targetMeta.entityPrefix,
+    epoch: requestEpoch,
+    principal,
+    invalidated: false,
+  };
+  revalidatingStore.set(scopedKey, job);
   Promise.resolve().then(() => {
-    if (revalidatingStore.get(key) === job) return fetcher(undefined);
+    if (revalidatingStore.get(scopedKey) === job && !job.invalidated && cacheEpoch === requestEpoch) {
+      return fetcher(undefined);
+    }
+    return undefined;
   }).then((data) => {
-    if (revalidatingStore.get(key) !== job) return;
-    const updatedAt = saveEntry(key, data, group);
+    if (
+      revalidatingStore.get(scopedKey) !== job ||
+      job.invalidated ||
+      cacheEpoch !== requestEpoch ||
+      resolveScopePrincipal() !== principal
+    ) {
+      return;
+    }
+    const updatedAt = saveEntry(scopedKey, data, targetMeta);
     stats.revalidations += 1;
-    if (revalidateListeners.size) emitSwrRevalidate({ key, path, data: clonePayload(data), updatedAt });
+    if (revalidateListeners.size) emitSwrRevalidate({ key: scopedKey, path, data: clonePayload(data), updatedAt });
   }).catch(() => { stats.revalidationErrors += 1; }).finally(() => {
-    if (revalidatingStore.get(key) === job) revalidatingStore.delete(key);
+    if (revalidatingStore.get(scopedKey) === job) revalidatingStore.delete(scopedKey);
   });
 }
 
@@ -209,58 +482,116 @@ export async function executeWithSwr(cacheKey, fetcher, options = {}) {
   const path = options.path || cacheKey;
   syncTransportIdentity(options.transportRef);
   const { signal, bypassCache } = options;
-  if (!isSwrCacheableRequest(path, bypassCache ? { ...options, bypassCache: false } : options)) return fetcher(signal);
-  if (signal?.aborted) throw new DOMException("Request aborted", "AbortError");
 
-  const scopedKey = buildScopedCacheKey(cacheKey, options.principal);
-  const group = extractResourceGroup(path);
+  if (isSwrNeverDedupeRequest(path, options)) {
+    return fetcher(signal);
+  }
+  if (signal?.aborted) {
+    throw createAbortError(signal.reason);
+  }
+
+  const cacheable = isSwrCacheableRequest(path, bypassCache ? { ...options, bypassCache: false } : options);
+  const principal = resolveScopePrincipal(options.principal);
+  const requestEpoch = cacheEpoch;
+  const scopedKey = buildScopedCacheKey(cacheKey, principal);
+  const inflightKey = buildInflightKey(cacheKey, principal, requestEpoch);
+  const targetMeta = parseCacheTarget(path);
   const freshTtlMs = options.freshTtlMs ?? SWR_FRESH_TTL_MS;
   const staleTtlMs = options.staleTtlMs ?? SWR_STALE_TTL_MS;
-  const cached = !bypassCache && cacheStore.get(scopedKey);
-  if (cached) {
-    const age = Date.now() - cached.updatedAt;
-    cacheStore.delete(scopedKey);
-    if (age >= 0 && (age < freshTtlMs || age < staleTtlMs)) {
-      cacheStore.set(scopedKey, cached);
-      stats.hits += 1;
-      if (age < freshTtlMs) stats.freshHits += 1;
-      else {
-        stats.staleHits += 1;
-        triggerBackgroundRevalidate(scopedKey, options.revalidateFetcher || fetcher, path, group);
+
+  if (cacheable && !bypassCache) {
+    const cached = cacheStore.get(scopedKey);
+    if (cached) {
+      const age = Date.now() - cached.updatedAt;
+      cacheStore.delete(scopedKey);
+      if (age >= 0 && (age < freshTtlMs || age < staleTtlMs)) {
+        cacheStore.set(scopedKey, cached);
+        stats.hits += 1;
+        if (age < freshTtlMs) stats.freshHits += 1;
+        else {
+          stats.staleHits += 1;
+          triggerBackgroundRevalidate(
+            scopedKey,
+            inflightKey,
+            options.revalidateFetcher || fetcher,
+            path,
+            targetMeta,
+            requestEpoch,
+            principal,
+          );
+        }
+        return clonePayload(cached.data);
       }
-      return clonePayload(cached.data);
     }
   }
 
-  const existing = !bypassCache && inflightStore.get(scopedKey);
-  if (existing) {
-    stats.deduped += 1;
-    try {
-      return clonePayload(await waitWithOptionalSignal(existing.promise, signal));
-    } catch (err) {
-      if (err?.name === "AbortError" && !signal?.aborted && existing.ownerSignal?.aborted) {
-        return executeWithSwr(cacheKey, fetcher, options);
-      }
-      throw err;
+  // Reuse inflight request within the same principal + epoch unless bypassCache demands a fresh read.
+  const existing = inflightStore.get(inflightKey);
+  if (bypassCache) {
+    if (existing) {
+      // Detach any older inflight job so a late-settling stale response cannot overwrite fresh cache.
+      existing.invalidated = true;
+      inflightStore.delete(inflightKey);
     }
+  } else if (existing && !existing.invalidated && !existing.controller.signal.aborted) {
+    stats.deduped += 1;
+    return subscribeToInflightJob(existing, inflightKey, signal);
   }
 
   stats.misses += 1;
-  revalidatingStore.delete(scopedKey);
-  const requestEpoch = cacheEpoch;
-  const job = { group, ownerSignal: signal, epoch: requestEpoch };
-  inflightStore.set(scopedKey, job);
-  try {
-    job.promise = Promise.resolve(fetcher(signal));
-    const data = await job.promise;
-    // Keep the transport payload private. Each caller receives one independent copy.
-    if (inflightStore.get(scopedKey) === job && cacheEpoch === requestEpoch) {
-      saveEntry(scopedKey, data, group);
-    }
-    return clonePayload(data);
-  } finally {
-    if (inflightStore.get(scopedKey) === job) inflightStore.delete(scopedKey);
+  if (cacheable) {
+    revalidatingStore.delete(scopedKey);
   }
+  const sharedController = new AbortController();
+  const job = {
+    group: targetMeta.group,
+    entityPrefix: targetMeta.entityPrefix,
+    path,
+    principal,
+    epoch: requestEpoch,
+    controller: sharedController,
+    subscribers: 0,
+    settled: false,
+    invalidated: false,
+    promise: null,
+  };
+  inflightStore.set(inflightKey, job);
+
+  let rawPromise;
+  try {
+    rawPromise = Promise.resolve(fetcher(sharedController.signal));
+  } catch (syncError) {
+    rawPromise = Promise.reject(syncError);
+  }
+
+  job.promise = rawPromise
+    .then((data) => {
+      job.settled = true;
+      if (
+        cacheable &&
+        !job.invalidated &&
+        !sharedController.signal.aborted &&
+        inflightStore.get(inflightKey) === job &&
+        cacheEpoch === requestEpoch &&
+        resolveScopePrincipal(options.principal) === principal
+      ) {
+        saveEntry(scopedKey, data, targetMeta);
+      }
+      return data;
+    })
+    .catch((err) => {
+      job.settled = true;
+      throw err;
+    })
+    .finally(() => {
+      if (inflightStore.get(inflightKey) === job) {
+        inflightStore.delete(inflightKey);
+      }
+    });
+  // Guard against UnhandledPromiseRejection if all subscribers abort before the underlying promise rejects.
+  job.promise.catch(() => {});
+
+  return subscribeToInflightJob(job, inflightKey, signal);
 }
 
 export async function cachedJsonFetch(url, options = {}) {

@@ -41,6 +41,29 @@
         @open-codes="navigatePortal('/devices', 'trusted-devices', { account: String(account.id) })"
       />
 
+      <section
+        v-if="!isCustomMailbox && connectAllReport && String(connectAllReport.accountId) === String(account.id)"
+        class="connect-all-report lg-crystal-panel lg-conic-rim"
+        :class="`is-${connectAllReport.tone}`"
+        role="status"
+        aria-live="polite"
+      >
+        <div class="connect-all-report__head">
+          <strong>{{ connectAllReport.title }}</strong>
+          <el-button text size="small" @click="connectAllReport = null">{{ tt("关闭", "Dismiss") }}</el-button>
+        </div>
+        <ul class="connect-all-report__list">
+          <li v-for="step in connectAllReport.steps" :key="step.key" class="connect-all-report__item">
+            <span class="connect-all-report__badge" :class="`is-${step.status}`">{{ connectStepStatusLabel(step.status) }}</span>
+            <span class="connect-all-report__label">{{ step.label }}</span>
+            <span class="connect-all-report__detail">
+              <code v-if="step.code" class="connect-all-report__code">{{ step.code }}</code>
+              {{ step.detail }}
+            </span>
+          </li>
+        </ul>
+      </section>
+
       <div v-if="!isCustomMailbox" class="detail-workspace-bar lg-crystal-bar lg-conic-rim">
         <nav ref="detailNavTrackRef" class="detail-workspace-nav lg-segmented" role="tablist" :aria-label="tt('账号功能分区', 'Account workspace sections')">
           <span class="lg-segmented__thumb" :style="detailNavThumbStyle" aria-hidden="true" />
@@ -153,16 +176,17 @@
 <script setup>
 import { Back, EditPen, Refresh } from "@element-plus/icons-vue";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { computed, defineAsyncComponent, h, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, h, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import GlassSkeleton from "../components/common/GlassSkeleton.vue";
 import HoldConfirmButton from "../components/common/HoldConfirmButton.vue";
 import { consumeAccountSharedTransition, playSharedFlightGhost } from "../stores/sharedTransition.js";
 
 import {
-  connectAccountAPS, generateAccountDeviceCode, getAccountNativeAuth, getAccountReadiness,
-  loginAccountStoreSession, refreshAccountFamilyStatus, requestAccountHMEConnection,
+  connectAccountAPS, generateAccountDeviceCode, getAccountHMEForwarding, getAccountNativeAuth,
+  getAccountReadiness, refreshAccountFamilyStatus, requestAccountHMEConnection,
 } from "../api/admin.js";
+import { apiRequest } from "../api/client.js";
 import AccountReadinessCard from "../components/AccountReadinessCard.vue";
 import AppleConnectionPanel from "../components/AppleConnectionPanel.vue";
 import AppleICloudMailSetupPanel from "../components/AppleICloudMailSetupPanel.vue";
@@ -491,57 +515,177 @@ async function fillAppleLocalDeviceCode() {
   }
 }
 
-// Invalidate pending work even if the user switches back to the same account.
+// Invalidate and abort pending connect-all work on route/account change, unmount, or re-run.
 let connectAllRun = 0;
-watch([() => route.name, () => route.params.id, () => account.value?.id], () => {
+let connectAllController = null;
+const connectAllReport = ref(null);
+
+function abortConnectAll(reason = "cancelled") {
   connectAllRun++;
+  if (connectAllController) {
+    try { connectAllController.abort(reason); } catch { /* ignore */ }
+    connectAllController = null;
+  }
   connectAllLoading.value = false;
+}
+
+function connectStepStatusLabel(status) {
+  if (status === "ok") return tt("就绪", "Ready");
+  if (status === "in_progress") return tt("进行中", "In Progress");
+  if (status === "skipped") return tt("已跳过", "Skipped");
+  return tt("异常", "Error");
+}
+
+function formatConnectStepError(err, fallbackZh, fallbackEn) {
+  const code = String(err?.code || "").trim();
+  const status = Number(err?.status) || 0;
+  const details = err?.details && typeof err.details === "object" ? err.details : null;
+  const appleMsg = String(details?.apple_message ?? details?.appleMessage ?? "").trim();
+  const summary = String(details?.summary ?? "").trim();
+  const baseMsg = String(err?.message || "").trim() || tt(fallbackZh, fallbackEn);
+  const extras = [];
+  if (summary && summary !== baseMsg) extras.push(summary);
+  if (appleMsg && appleMsg !== baseMsg && appleMsg !== summary) extras.push(appleMsg);
+  const displayCode = code || (status > 0 ? `HTTP_${status}` : "");
+  const detail = [baseMsg, ...extras].filter(Boolean).join(isEn.value ? " — " : "｜");
+  return {
+    code: displayCode,
+    detail,
+    inline: displayCode ? `[${displayCode}] ${detail}` : detail,
+  };
+}
+
+function formatCapabilityError(cap, fallbackZh, fallbackEn) {
+  const code = String(cap?.lastErrorCode || "").trim();
+  const msg = String(cap?.lastErrorMessage || "").trim() || tt(fallbackZh, fallbackEn);
+  return {
+    code,
+    detail: msg,
+    inline: code ? `[${code}] ${msg}` : msg,
+  };
+}
+
+function isAccountInFamilyGroup(acc, snapshot = null) {
+  const membership = String(acc?.familyMembershipStatus || acc?.membershipStatus || "").trim().toLowerCase();
+  if (membership === "organizer" || membership === "member") return true;
+  const hasExplicitGroupMeta = Boolean(
+    String(acc?.familyGroupKey || "").trim() ||
+    Number(acc?.familyOrganizerAccountId || 0) > 0 ||
+    Number(acc?.familyMembersCount || 0) > 0 ||
+    acc?.familyObserve?.organizer ||
+    acc?.familyObserve?.member,
+  );
+  if (membership === "not_joined" || membership === "none" || membership === "standalone") {
+    return hasExplicitGroupMeta;
+  }
+  if (hasExplicitGroupMeta) return true;
+  const role = String(acc?.accountRole || "").trim().toLowerCase();
+  if (role === "organizer" || role === "member") return true;
+  return String(snapshot?.capabilities?.family?.status || "").trim().toLowerCase() === "ready";
+}
+
+watch([() => route.name, () => route.params.id, () => account.value?.id], () => {
+  abortConnectAll("route-or-account-changed");
+  connectAllReport.value = null;
   appleLocalCodeFilling.value = false;
 }, { flush: "sync" });
 
 async function connectAllAppleServices(readinessSnapshot = null) {
   const accountId = account.value?.id;
-  if (!accountId || connectAllLoading.value || !isCurrentAccount(accountId) || isCustomMailbox.value) return;
+  if (!accountId || !isCurrentAccount(accountId) || isCustomMailbox.value) return;
   const matchesAccount = (data) => data?.accountId == null || String(data.accountId) === String(accountId);
   if (!matchesAccount(readinessSnapshot)) return;
-  const run = ++connectAllRun;
-  const current = () => run === connectAllRun && isViewActive() && isCurrentAccount(accountId);
+
+  // Clicking again immediately aborts any previous in-flight connect-all pipeline.
+  abortConnectAll("restarted");
+  const run = connectAllRun;
+  const controller = new AbortController();
+  connectAllController = controller;
+  const { signal } = controller;
+  const current = () => run === connectAllRun && !signal.aborted && isViewActive() && isCurrentAccount(accountId);
+  const isAbortErr = (err) => err?.name === "AbortError" || signal.aborted;
+
   connectAllLoading.value = true;
+  connectAllReport.value = null;
+  const stepResults = [];
   const readyNotes = [];
   const inProgressNotes = [];
   const stepNotices = [];
   const warnings = [];
   const sep = isEn.value ? "; " : "；";
+  const recordStep = (key, label, status, detail, code = "") => {
+    stepResults.push({ key, label, status, detail, code });
+  };
+  const publishReport = (tone, title) => {
+    connectAllReport.value = {
+      accountId,
+      tone,
+      title,
+      steps: stepResults.slice(),
+      finishedAt: Date.now(),
+    };
+  };
+
   try {
-    const snapshot = readinessSnapshot?.capabilities ? readinessSnapshot : await getAccountReadiness(accountId);
+    const snapshot = readinessSnapshot?.capabilities
+      ? readinessSnapshot
+      : await getAccountReadiness(accountId, { signal });
     if (!current() || !matchesAccount(snapshot)) return;
-    const caps = snapshot.capabilities;
+    const caps = snapshot.capabilities || {};
+
+    // 1. Device APS push channel
     const apsStatus = caps.device_aps?.status || "";
-    if (apsStatus && !["ready", "not_applicable", "refreshing", "connecting"].includes(apsStatus)) {
+    if (apsStatus === "ready") {
+      recordStep("aps", tt("推送通道", "Device Push"), "ok", tt("已在线", "Online"));
+    } else if (apsStatus && !["not_applicable", "refreshing", "connecting"].includes(apsStatus)) {
       try {
-        await connectAccountAPS(accountId, auth.state.csrfToken);
+        await connectAccountAPS(accountId, auth.state.csrfToken, { signal });
+        if (!current()) return;
         readyNotes.push(tt("设备推送已恢复", "Device push restored"));
+        recordStep("aps", tt("推送通道", "Device Push"), "ok", tt("设备推送已恢复", "Device push restored"));
       } catch (err) {
-        warnings.push(`${tt("推送通道：", "Push: ")}${err?.message || tt("恢复失败", "failed")}`);
+        if (isAbortErr(err)) return;
+        const formatted = formatConnectStepError(err, "推送恢复失败", "push restore failed");
+        warnings.push(`${tt("推送通道：", "Push: ")}${formatted.inline}`);
+        recordStep("aps", tt("推送通道", "Device Push"), "error", formatted.detail, formatted.code);
       }
+    } else if (apsStatus === "refreshing" || apsStatus === "connecting") {
+      inProgressNotes.push(tt("设备推送连接中", "Device push connecting"));
+      recordStep("aps", tt("推送通道", "Device Push"), "in_progress", tt("连接中", "Connecting"));
     }
 
     if (!current()) return;
+
+    // 2. Family Sharing (skip for non-family standalone accounts)
+    const inFamilyGroup = isAccountInFamilyGroup(account.value, snapshot);
     const familyStatus = caps.family?.status || "";
-    if (!["ready", "not_applicable", "refreshing", "connecting"].includes(familyStatus)) {
+    if (!inFamilyGroup) {
+      const skippedText = tt("非家庭组已跳过", "Skipped (not in a Family group)");
+      stepNotices.push(`${tt("家庭共享：", "Family: ")}${skippedText}`);
+      recordStep("family", tt("家庭共享", "Family Sharing"), "skipped", skippedText);
+    } else if (familyStatus === "ready") {
+      recordStep("family", tt("家庭共享", "Family Sharing"), "ok", tt("已同步", "Synced"));
+    } else if (familyStatus === "refreshing" || familyStatus === "connecting") {
+      inProgressNotes.push(tt("家庭共享同步中", "Family sync in progress"));
+      recordStep("family", tt("家庭共享", "Family Sharing"), "in_progress", tt("同步中", "Syncing"));
+    } else if (familyStatus !== "not_applicable") {
       try {
-        await refreshAccountFamilyStatus(accountId, auth.state.csrfToken);
+        await refreshAccountFamilyStatus(accountId, auth.state.csrfToken, { signal });
+        if (!current()) return;
         readyNotes.push(tt("家庭共享已同步", "Family sharing synced"));
+        recordStep("family", tt("家庭共享", "Family Sharing"), "ok", tt("家庭共享已同步", "Family sharing synced"));
       } catch (err) {
-        const familyMsg = `${tt("家庭共享：", "Family: ")}${err?.message || tt("暂不可刷新", "refresh unavailable")}`;
-        const isNonFatalFamily = [403, 404, 409, 422].includes(Number(err?.status)) ||
-          /FAMILY|PERMISSION|FORBIDDEN|NOT_FOUND|UNAVAILABLE|RESTRICTED/i.test(err?.code);
-        if (isNonFatalFamily) stepNotices.push(familyMsg);
-        else warnings.push(familyMsg);
+        if (isAbortErr(err)) return;
+        const formatted = formatConnectStepError(err, "家庭共享刷新失败", "family refresh failed");
+        const familyMsg = `${tt("家庭共享：", "Family: ")}${formatted.inline}`;
+        warnings.push(familyMsg);
+        recordStep("family", tt("家庭共享", "Family Sharing"), "error", formatted.detail, formatted.code);
       }
     }
 
     if (!current()) return;
+
+    // 3. Native mail receiver check
     const { receiveMode, mailTransport, receiverId } = account.value;
     const usesNativeMail = !receiverId && (receiveMode === "apple_native" || mailTransport === "apple_native");
     const usesDeviceOnlyMode = !receiverId && receiveMode === "none";
@@ -550,11 +694,17 @@ async function connectAllAppleServices(readinessSnapshot = null) {
       const mailStatus = caps.mail_receiver?.status || "";
       if (mailStatus === "ready" || mailStatus === "refreshing") {
         readyNotes.push(tt("Apple 原生邮件收件已就绪", "Apple native mail ready"));
+        recordStep("mail", tt("原生邮件收件", "Native Mail"), "ok", tt("收件通道已就绪", "Mail receiver ready"));
       } else if (mailStatus && mailStatus !== "not_applicable") {
-        warnings.push(tt("原生邮件收件待恢复", "Native mail pending recovery"));
+        const capErr = formatCapabilityError(caps.mail_receiver, "原生邮件收件待恢复", "Native mail pending recovery");
+        warnings.push(`${tt("原生邮件：", "Native Mail: ")}${capErr.inline}`);
+        recordStep("mail", tt("原生邮件收件", "Native Mail"), "error", capErr.detail, capErr.code);
       }
     }
 
+    if (!current()) return;
+
+    // 4. Hide My Email & iCloud web channel
     const webStatus = caps.icloud_web?.status || "";
     const webIntent =
       !usesNativeMail &&
@@ -572,70 +722,172 @@ async function connectAllAppleServices(readinessSnapshot = null) {
         Boolean(snapshotHme?.operations?.sync && snapshotHme?.operations?.create);
     if (hmeAlreadyReady) {
       readyNotes.push(tt("隐私邮箱目录通道已就绪", "Hide My Email & web session ready"));
+      recordStep("hme", tt("隐私邮箱连接", "Hide My Email"), "ok", tt("目录通道已就绪", "Directory channel ready"));
     } else if (snapshotHme?.state === "connecting") {
       if (snapshot?.hmeConnection) hmeConnection.value = snapshot.hmeConnection;
       inProgressNotes.push(tt("本机设备自动连接进行中", "Auto-connect via local device in progress"));
+      recordStep("hme", tt("隐私邮箱连接", "Hide My Email"), "in_progress", tt("本机设备自动连接进行中", "Auto-connect in progress"));
     } else {
       try {
-        const info = await requestAccountHMEConnection(accountId, webIntent, auth.state.csrfToken);
+        const info = await requestAccountHMEConnection(accountId, webIntent, auth.state.csrfToken, { signal });
         if (!current()) return;
         hmeConnection.value = info;
         const reqCode = String(info?.requiredAction?.code || "");
+        const reqMsg = String(info?.requiredAction?.message || "").trim();
         if (info?.state === "connecting") {
           inProgressNotes.push(tt("已发起本机设备自动连接", "Initiated auto-connect via local device"));
+          recordStep("hme", tt("隐私邮箱连接", "Hide My Email"), "in_progress", tt("已发起本机设备自动连接", "Auto-connect initiated"));
         } else if (info?.state === "ready" || (webIntent === "webmail" && info?.operations?.webmail)) {
           readyNotes.push(tt("隐私邮箱目录通道已就绪", "Hide My Email & web session ready"));
+          recordStep("hme", tt("隐私邮箱连接", "Hide My Email"), "ok", tt("目录通道已就绪", "Directory channel ready"));
         } else if (reqCode === "hme_unavailable" && (usesNativeMail || usesDeviceOnlyMode || nativeGsaReady)) {
-          // Free-tier native accounts without iCloud+ legitimately lack Hide My Email directory
-        } else if (info?.requiredAction?.message && !(isEn.value && /[\u4e00-\u9fff]/.test(info.requiredAction.message))) {
-          warnings.push(info.requiredAction.message);
+          const freeNote = reqMsg || tt("当前账号无 iCloud+ 隐私邮箱权限，已跳过", "No iCloud+ Hide My Email entitlement; skipped");
+          stepNotices.push(`${tt("隐私邮箱：", "HME: ")}${freeNote}`);
+          recordStep("hme", tt("隐私邮箱连接", "Hide My Email"), "skipped", freeNote, reqCode);
+        } else if (reqMsg) {
+          const label = reqCode ? `[${reqCode}] ${reqMsg}` : reqMsg;
+          warnings.push(`${tt("隐私邮箱：", "HME: ")}${label}`);
+          recordStep("hme", tt("隐私邮箱连接", "Hide My Email"), "error", reqMsg, reqCode);
         } else {
           inProgressNotes.push(tt("已提交隐私邮箱连接请求", "Submitted Hide My Email connection request"));
+          recordStep("hme", tt("隐私邮箱连接", "Hide My Email"), "in_progress", tt("已提交连接请求", "Connection request submitted"));
         }
       } catch (err) {
-        if (!(err?.code === "APPLE_HME_UNAVAILABLE" && (usesNativeMail || usesDeviceOnlyMode || nativeGsaReady))) {
-          warnings.push(`${tt("隐私邮箱：", "Aliases: ")}${err?.message || tt("连接失败", "connection failed")}`);
+        if (isAbortErr(err)) return;
+        const formatted = formatConnectStepError(err, "隐私邮箱连接失败", "Hide My Email connection failed");
+        if (err?.code === "APPLE_HME_UNAVAILABLE" && (usesNativeMail || usesDeviceOnlyMode || nativeGsaReady)) {
+          stepNotices.push(`${tt("隐私邮箱：", "HME: ")}${formatted.inline}`);
+          recordStep("hme", tt("隐私邮箱连接", "Hide My Email"), "skipped", formatted.detail, formatted.code);
+        } else {
+          warnings.push(`${tt("隐私邮箱：", "HME: ")}${formatted.inline}`);
+          recordStep("hme", tt("隐私邮箱连接", "Hide My Email"), "error", formatted.detail, formatted.code);
         }
       }
     }
 
     if (!current()) return;
+
+    // 5. Store / iCloud+ session probe & recovery (never swallow backend errors)
     const storeStatus = caps.store?.status || "";
+    const icloudPlusCap = caps.icloud_plus || null;
     const hmeConnectingNow = hmeConnection.value?.state === "connecting" || snapshotHme?.state === "connecting";
     if (["expired", "failed", "action_required", "revoked"].includes(storeStatus)) {
       if (hmeConnectingNow) {
-        inProgressNotes.push(tt("等待隐私邮箱登录完成后再按需连接商店会话", "Store sign-in deferred until HME login settles"));
+        const deferText = tt("等待隐私邮箱登录完成后再按需连接商店会话", "Store sign-in deferred until HME login settles");
+        inProgressNotes.push(deferText);
+        recordStep("store", tt("商店与 iCloud+", "Store & iCloud+"), "in_progress", deferText);
       } else if (hmeConnection.value?.autoConnectCapable && hmeConnection.value?.localDeviceReady) {
         try {
-          const storeRes = await loginAccountStoreSession(
-            accountId,
-            { use_saved_credentials: true, use_local_device_code: true },
-            auth.state.csrfToken,
+          const rawStore = await apiRequest(
+            `/accounts/${encodeURIComponent(accountId)}/icloud-plus/store-session`,
+            {
+              method: "POST",
+              body: { use_saved_credentials: true, use_local_device_code: true },
+              csrfToken: auth.state.csrfToken,
+              signal,
+            },
           );
-          if (storeRes?.status === "authenticated") readyNotes.push(tt("商店订阅会话已恢复", "Store session restored"));
-        } catch {
-          // On-demand store session
+          if (!current()) return;
+          const storePayload = rawStore?.data || rawStore || {};
+          const nextStoreStatus = String(storePayload?.status || storePayload?.Status || "authenticated").trim().toLowerCase();
+          if (nextStoreStatus === "authenticated") {
+            readyNotes.push(tt("商店订阅会话已恢复", "Store session restored"));
+            recordStep("store", tt("商店与 iCloud+", "Store & iCloud+"), "ok", tt("商店订阅会话已恢复", "Store session restored"));
+          } else if (nextStoreStatus === "two_factor_required") {
+            const twoFaMsg = tt("商店会话需要二次验证，请前往 iCloud+ 面板完成验证码确认", "Store sign-in requires 2FA in the iCloud+ tab");
+            warnings.push(`${tt("商店登录：", "Store: ")}${twoFaMsg}`);
+            recordStep("store", tt("商店与 iCloud+", "Store & iCloud+"), "error", twoFaMsg, "TWO_FACTOR_REQUIRED");
+          } else {
+            const detail = tt("商店会话状态：{status}", "Store session status: {status}", { status: nextStoreStatus });
+            stepNotices.push(`${tt("商店登录：", "Store: ")}${detail}`);
+            recordStep("store", tt("商店与 iCloud+", "Store & iCloud+"), "in_progress", detail);
+          }
+        } catch (err) {
+          if (isAbortErr(err)) return;
+          const formatted = formatConnectStepError(err, "商店会话登录失败", "Store session sign-in failed");
+          warnings.push(`${tt("商店登录：", "Store: ")}${formatted.inline}`);
+          recordStep("store", tt("商店与 iCloud+", "Store & iCloud+"), "error", formatted.detail, formatted.code);
         }
+      } else {
+        const capErr = formatCapabilityError(
+          caps.store,
+          "商店会话异常且未满足本机自动登录条件，请手动重新登录",
+          "Store session unhealthy and auto sign-in is unavailable",
+        );
+        warnings.push(`${tt("商店登录：", "Store: ")}${capErr.inline}`);
+        recordStep("store", tt("商店与 iCloud+", "Store & iCloud+"), "error", capErr.detail, capErr.code);
+      }
+    } else if (icloudPlusCap && ["failed", "action_required", "expired", "revoked"].includes(icloudPlusCap.status)) {
+      const capErr = formatCapabilityError(icloudPlusCap, "iCloud+ 探测异常", "iCloud+ probe unhealthy");
+      warnings.push(`${tt("iCloud+ 探测：", "iCloud+ probe: ")}${capErr.inline}`);
+      recordStep("icloud-plus", tt("iCloud+ 探测", "iCloud+ Probe"), "error", capErr.detail, capErr.code);
+    }
+
+    if (!current()) return;
+
+    // 6. HME forwarding check when mail channel is active and HME is ready
+    const hmeReadyNow = hmeConnection.value?.state === "ready" || hmeAlreadyReady;
+    if (!usesDeviceOnlyMode && hmeReadyNow) {
+      try {
+        const fwd = await getAccountHMEForwarding(accountId, { refresh: false, signal });
+        if (!current()) return;
+        const selectedTarget = String(fwd?.selectedForwardTo || fwd?.hmeSelectedForwardTo || "").trim();
+        const fwdWarning = String(fwd?.hmeForwardSyncWarning || fwd?.warning || "").trim();
+        if (fwdWarning) {
+          warnings.push(`${tt("转发检查：", "Forwarding: ")}${fwdWarning}`);
+          recordStep("forwarding", tt("转发检查", "Forwarding Check"), "error", fwdWarning);
+        } else if (selectedTarget) {
+          recordStep("forwarding", tt("转发检查", "Forwarding Check"), "ok", tt("转发目标：{target}", "Target: {target}", { target: selectedTarget }));
+        } else {
+          recordStep("forwarding", tt("转发检查", "Forwarding Check"), "ok", tt("转发配置已检查", "Forwarding checked"));
+        }
+      } catch (err) {
+        if (isAbortErr(err)) return;
+        const formatted = formatConnectStepError(err, "转发检查失败", "Forwarding check failed");
+        warnings.push(`${tt("转发检查：", "Forwarding: ")}${formatted.inline}`);
+        recordStep("forwarding", tt("转发检查", "Forwarding Check"), "error", formatted.detail, formatted.code);
       }
     }
 
     if (!current()) return;
-    const latestNativeAuth = await getAccountNativeAuth(accountId, { bypassCache: true }).catch(() => null);
+
+    // 7. Native device auth check (surface real errors instead of swallowing)
+    let latestNativeAuth = null;
+    try {
+      latestNativeAuth = await getAccountNativeAuth(accountId, { bypassCache: true, signal });
+    } catch (err) {
+      if (isAbortErr(err)) return;
+      const formatted = formatConnectStepError(err, "原生设备会话查询失败", "Native device auth check failed");
+      warnings.push(`${tt("原生设备：", "Native Device: ")}${formatted.inline}`);
+      recordStep("native-auth", tt("原生设备会话", "Native Device Auth"), "error", formatted.detail, formatted.code);
+    }
     if (!current()) return;
+
     // loadDetail already refreshes HME. Refresh readiness last so the card reads the fresh snapshot.
     const refreshed = await loadDetail({ silent: true });
     if (!current()) return;
-    const latestReadiness = await getAccountReadiness(accountId, { bypassCache: true });
+    const latestReadiness = await getAccountReadiness(accountId, { bypassCache: true, signal });
     if (!current() || !matchesAccount(latestReadiness)) return;
     await readinessCardRef.value?.reload?.(latestReadiness);
     if (!current()) return;
     emitApprovalChanged({ source: "account-detail-connect-all", accountId });
-    if (refreshed === false) warnings.push(tt("账号详情未刷新", "Account details not refreshed"));
+    if (refreshed === false) {
+      const msg = tt("账号详情未刷新", "Account details not refreshed");
+      warnings.push(msg);
+      recordStep("detail-refresh", tt("详情刷新", "Detail Refresh"), "error", msg);
+    }
 
-    const finalGsaStatus = latestReadiness?.capabilities?.gsa_native?.status || caps.gsa_native?.status || "";
+    const finalGsaCap = latestReadiness?.capabilities?.gsa_native || caps.gsa_native || null;
+    const finalGsaStatus = finalGsaCap?.status || "";
     const nativeAuthVerified = Boolean(latestNativeAuth?.authenticated) || finalGsaStatus === "ready";
     if (!nativeAuthVerified && finalGsaStatus && finalGsaStatus !== "not_applicable") {
-      warnings.push(tt("原生设备登录会话待恢复", "Trusted device sign-in required"));
+      const capErr = formatCapabilityError(finalGsaCap, "原生设备登录会话待恢复", "Trusted device sign-in required");
+      warnings.push(`${tt("原生设备：", "Native Device: ")}${capErr.inline}`);
+      if (!stepResults.some((s) => s.key === "native-auth")) {
+        recordStep("native-auth", tt("原生设备会话", "Native Device Auth"), "error", capErr.detail, capErr.code);
+      }
+    } else if (nativeAuthVerified && !stepResults.some((s) => s.key === "native-auth")) {
+      recordStep("native-auth", tt("原生设备会话", "Native Device Auth"), "ok", tt("原生设备会话有效", "Native device session active"));
     }
 
     if (latestReadiness?.lifecycleState !== "operational" && !inProgressNotes.length && !warnings.length) {
@@ -645,9 +897,12 @@ async function connectAllAppleServices(readinessSnapshot = null) {
       const baseSuccess = readyNotes.length
         ? tt("一键连通完成：{notes}", "Connected: {notes}", { notes: readyNotes.join(sep) })
         : tt("全部通道均已在线。", "All channels are online.");
-      successMessage(stepNotices.length ? `${baseSuccess}${sep}${stepNotices.join(sep)}` : baseSuccess);
+      const fullMsg = stepNotices.length ? `${baseSuccess}${sep}${stepNotices.join(sep)}` : baseSuccess;
+      publishReport("success", tt("一键连通完成", "Connect All Completed"));
+      successMessage(fullMsg);
     } else if (inProgressNotes.length > 0 && warnings.length === 0) {
       const all = [...readyNotes, ...inProgressNotes, ...stepNotices].join(sep);
+      publishReport("info", tt("一键连通进行中", "Connect All In Progress"));
       ElMessage({ type: "info", message: tt("已发起连接：{notes}", "Connecting: {notes}", { notes: all }) });
     } else {
       const parts = [];
@@ -655,11 +910,21 @@ async function connectAllAppleServices(readinessSnapshot = null) {
       if (inProgressNotes.length) parts.push(`${tt("进行中：", "In progress: ")}${inProgressNotes.join(sep)}`);
       if (stepNotices.length) parts.push(`${tt("提示：", "Note: ")}${stepNotices.join(sep)}`);
       if (warnings.length) parts.push(`${tt("待处理：", "Pending: ")}${warnings.join(sep)}`);
+      publishReport("warning", tt("一键连通存在异常项", "Connect All Finished with Warnings"));
       ElMessage({ type: "warning", message: parts.join(sep) });
     }
-  } catch {
-    if (current()) ElMessage.warning(tt("未能刷新通道状态，请稍后刷新详情。", "Could not refresh channel status. Refresh account details later."));
+  } catch (err) {
+    if (isAbortErr(err)) return;
+    if (current()) {
+      const formatted = formatConnectStepError(err, "未能刷新通道状态，请稍后刷新详情。", "Could not refresh channel status.");
+      recordStep("pipeline", tt("通道诊断", "Channel Pipeline"), "error", formatted.detail, formatted.code);
+      publishReport("error", tt("一键连通执行失败", "Connect All Failed"));
+      ElMessage.warning(`${tt("一键连通失败：", "Connect All failed: ")}${formatted.inline}`);
+    }
   } finally {
+    if (connectAllController === controller) {
+      connectAllController = null;
+    }
     if (run === connectAllRun) connectAllLoading.value = false;
   }
 }
@@ -804,12 +1069,36 @@ onActivated(() => {
   readinessCardRef.value?.reload?.();
 });
 
-onBeforeUnmount(clearDetailScroll);
+onDeactivated(() => {
+  abortConnectAll("deactivated");
+  clearDetailScroll();
+});
+
+onBeforeUnmount(() => {
+  abortConnectAll("before-unmount");
+  clearDetailScroll();
+});
+
+onUnmounted(() => {
+  abortConnectAll("unmounted");
+});
 </script>
 
 <style scoped>
 .account-detail-page { position: relative; min-width: 0; max-width: 100%; }
 .account-detail-ambient { display: none !important; background: none !important; }
+.connect-all-report { padding: 12px 16px; border-radius: 16px; display: flex; flex-direction: column; gap: 8px; }
+.connect-all-report__head { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; color: var(--lg-text-strong, var(--text)); }
+.connect-all-report__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.connect-all-report__item { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 8px; font-size: 12.5px; line-height: 1.45; }
+.connect-all-report__badge { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; flex: 0 0 auto; }
+.connect-all-report__badge.is-ok { color: var(--el-color-success, #16a34a); background: color-mix(in srgb, var(--el-color-success, #16a34a) 14%, transparent); }
+.connect-all-report__badge.is-in_progress { color: var(--el-color-primary, #2563eb); background: color-mix(in srgb, var(--el-color-primary, #2563eb) 14%, transparent); }
+.connect-all-report__badge.is-skipped { color: var(--text-secondary); background: color-mix(in srgb, var(--text) 8%, transparent); }
+.connect-all-report__badge.is-error { color: var(--el-color-danger, #dc2626); background: color-mix(in srgb, var(--el-color-danger, #dc2626) 14%, transparent); }
+.connect-all-report__label { font-weight: 600; color: var(--lg-text-strong, var(--text)); flex: 0 0 auto; }
+.connect-all-report__detail { color: var(--lg-text-body, var(--text-secondary)); min-width: 0; overflow-wrap: anywhere; }
+.connect-all-report__code { display: inline-block; margin-right: 4px; padding: 0 5px; border-radius: 4px; font-size: 11px; background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--lg-text-strong, var(--text)); }
 .is-focus-highlighted { outline: 2px solid var(--primary); outline-offset: 3px; border-radius: 16px; box-shadow: 0 0 0 4px var(--primary-soft); transition: outline-color 0.22s ease; }
 .detail-workspace-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; padding: 8px 12px; border-radius: 16px; min-width: 0; max-width: 100%; }
 .detail-workspace-nav { display: inline-flex; align-items: center; gap: 2px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding: 3px; width: fit-content; max-width: 100%; min-width: 0; }

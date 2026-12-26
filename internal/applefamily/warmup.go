@@ -136,5 +136,6 @@ func (s *Service) SetAccountWarmupExemption(ctx context.Context, accountID int64
 			return domain.AccountWarmupStatus{}, err
 		}
 	}
+	s.invalidateAntiBanReads()
 	return s.AccountWarmupStatus(ctx, accountID)
 }

@@ -48,6 +48,38 @@ func (s *Store) GetAliasCreationSchedule(ctx context.Context, accountID int64) (
 	return schedule, nil
 }
 
+func (s *Store) ListAliasCreationSchedulesByAccountIDs(ctx context.Context, accountIDs []int64) (map[int64]domain.AliasCreationSchedule, error) {
+	result := make(map[int64]domain.AliasCreationSchedule)
+	ids := make([]int64, 0, len(accountIDs))
+	seen := make(map[int64]bool, len(accountIDs))
+	for _, id := range accountIDs {
+		if id > 0 && !seen[id] {
+			ids = append(ids, id)
+			seen[id] = true
+		}
+	}
+	if len(ids) == 0 {
+		return result, nil
+	}
+	rows, err := s.queryContext(ctx, `
+		SELECT account_id, enabled, planned_at_json, next_run_at,
+		       last_attempted_at, last_created_at, last_alias_address, last_error,
+		       created_at, updated_at
+		FROM alias_creation_schedules WHERE account_id = ANY(?::bigint[])`, ids)
+	if err != nil {
+		return nil, fmt.Errorf("list alias creation schedules: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		schedule, err := scanAliasCreationSchedule(rows)
+		if err != nil {
+			return nil, err
+		}
+		result[schedule.AccountID] = schedule
+	}
+	return result, rows.Err()
+}
+
 func (s *Store) ListDueAliasCreationSchedules(ctx context.Context, dueAt time.Time) ([]domain.AliasCreationSchedule, error) {
 	dueAt = dueAt.UTC()
 	rows, err := s.queryContext(ctx, `

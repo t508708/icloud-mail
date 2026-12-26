@@ -37,7 +37,35 @@ type AccountHealthSignals struct {
 // ListAccountHealthSignals reads persisted signals without a page-size cap or
 // mutating challenge/session state. Both timestamp units follow their tables.
 func (s *Store) ListAccountHealthSignals(ctx context.Context, now time.Time) (map[int64]AccountHealthSignals, error) {
-	rows, err := s.queryContext(ctx, `SELECT a.id,
+	return s.listAccountHealthSignals(ctx, now, nil, false)
+}
+
+// ListAccountHealthSignalsByIDs reads persisted health signals scoped to the
+// requested account IDs. Empty or non-positive ID sets return an empty map
+// without hitting the database.
+func (s *Store) ListAccountHealthSignalsByIDs(ctx context.Context, now time.Time, accountIDs []int64) (map[int64]AccountHealthSignals, error) {
+	if len(accountIDs) == 0 {
+		return map[int64]AccountHealthSignals{}, nil
+	}
+	seen := make(map[int64]struct{}, len(accountIDs))
+	ids := make([]int64, 0, len(accountIDs))
+	for _, id := range accountIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return map[int64]AccountHealthSignals{}, nil
+	}
+	return s.listAccountHealthSignals(ctx, now, ids, true)
+}
+
+const accountHealthSignalsSelectPrefix = `SELECT a.id,
 	 COALESCE(w.session_ciphertext,''),COALESCE(m.session_ciphertext,''),
 	 COALESCE(w.refresh_state,''),COALESCE(m.refresh_state,''),
 	 COALESCE(n.status,''),COALESCE(h.state,''),
@@ -46,17 +74,21 @@ func (s *Store) ListAccountHealthSignals(ctx context.Context, now time.Time) (ma
 	 EXISTS(SELECT 1 FROM apple_creation_channel_cooldowns c WHERE c.account_id=a.id AND c.until_at>?)),
 	 EXISTS(SELECT 1 FROM account_auto_login_states als
 	        WHERE als.account_id=a.id AND als.status='needs_action'
-	          AND (COALESCE(n.status,'')<>'authenticated' OR als.demanded_at IS NOT NULL OR (als.channel='icloud_web' AND COALESCE(a.receive_mode,'')='webmail'))),
+	          AND COALESCE(al.enabled, FALSE) AND als.config_revision=al.revision
+	          AND (COALESCE(n.status,'')<>'authenticated'
+	               OR (als.channel='icloud_web' AND LOWER(BTRIM(COALESCE(a.receive_mode,'')))='webmail'))),
 	 CASE WHEN p.enabled=TRUE THEN p.cert_not_after ELSE 0 END,
  EXISTS(SELECT 1 FROM capability_sessions cs WHERE cs.account_id=a.id AND cs.status IN ('action_required','error','revoked','broken')),
  EXISTS(SELECT 1 FROM capability_sessions cs WHERE cs.account_id=a.id AND cs.status IN ('action_required','error','revoked','broken')
-        AND (cs.capability IN ('gsa_native','native','device_aps','mail_receiver')
-             OR (cs.capability='icloud_web' AND COALESCE(a.receive_mode,'')='webmail')
+        AND (cs.capability IN ('gsa_native','native','device_aps')
+             OR (cs.capability='mail_receiver' AND LOWER(BTRIM(COALESCE(a.receive_mode,'')))<>'none')
+             OR (cs.capability='icloud_web' AND LOWER(BTRIM(COALESCE(a.receive_mode,'')))='webmail')
              OR (cs.capability='account_web' AND COALESCE(n.status,'')<>'authenticated'))),
  EXISTS(SELECT 1 FROM capability_sessions cs WHERE cs.account_id=a.id AND cs.status IN ('action_required','error','revoked','broken')
-        AND (cs.capability IN ('gsa_native','native','device_aps','mail_receiver')
-             OR (cs.capability='icloud_web' AND COALESCE(a.receive_mode,'')='webmail'))),
- (SELECT MAX(am.created_at) FROM archived_messages am WHERE am.account_id=a.id),
+        AND (cs.capability IN ('gsa_native','native','device_aps')
+             OR (cs.capability='mail_receiver' AND LOWER(BTRIM(COALESCE(a.receive_mode,'')))<>'none')
+             OR (cs.capability='icloud_web' AND LOWER(BTRIM(COALESCE(a.receive_mode,'')))='webmail'))),
+ am.max_created_at,
  COALESCE(al.enabled, FALSE),
  COALESCE(al.code_source, ''),
  COALESCE(al.credentials_ciphertext, ''),
@@ -70,12 +102,37 @@ func (s *Store) ListAccountHealthSignals(ctx context.Context, now time.Time) (ma
 	 LEFT JOIN apple_native_sessions n ON n.account_id=a.id
 	 LEFT JOIN account_self_heal h ON h.account_id=a.id
 	 LEFT JOIN apple_aps_devices p ON p.account_id=a.id
-	 LEFT JOIN account_auto_login_configs al ON al.account_id=a.id`, now.UnixMilli(), timestamp(now), timestamp(now), timestamp(now))
+	 LEFT JOIN account_auto_login_configs al ON al.account_id=a.id`
+
+const (
+	accountHealthSignalsAllQuery = accountHealthSignalsSelectPrefix + `
+	 LEFT JOIN (SELECT account_id, MAX(created_at) AS max_created_at FROM archived_messages GROUP BY account_id) am ON am.account_id=a.id`
+
+	accountHealthSignalsByIDsQuery = accountHealthSignalsSelectPrefix + `
+	 LEFT JOIN (SELECT account_id, MAX(created_at) AS max_created_at FROM archived_messages WHERE account_id=ANY(?::bigint[]) GROUP BY account_id) am ON am.account_id=a.id
+	 WHERE a.id=ANY(?::bigint[])`
+)
+
+func (s *Store) listAccountHealthSignals(ctx context.Context, now time.Time, ids []int64, filterByIDs bool) (map[int64]AccountHealthSignals, error) {
+	nowMS := now.UnixMilli()
+	nowNS := timestamp(now)
+	var (
+		query string
+		args  []any
+	)
+	if filterByIDs {
+		query = accountHealthSignalsByIDsQuery
+		args = []any{nowMS, nowNS, nowNS, nowNS, ids, ids}
+	} else {
+		query = accountHealthSignalsAllQuery
+		args = []any{nowMS, nowNS, nowNS, nowNS}
+	}
+	rows, err := s.queryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := make(map[int64]AccountHealthSignals)
+	items := make(map[int64]AccountHealthSignals, len(ids))
 	for rows.Next() {
 		var item AccountHealthSignals
 		var expiry, archivedMax, demandedAt *int64

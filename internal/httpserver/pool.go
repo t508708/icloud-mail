@@ -559,6 +559,24 @@ func (s *Server) adminPoolAccounts(c *gin.Context) {
 		s.poolError(c, err)
 		return
 	}
+	var schedules map[int64]domain.AliasCreationSchedule
+	if s.autoCreate != nil && len(rows) > 0 {
+		ids := make([]int64, 0, len(rows))
+		for _, row := range rows {
+			ids = append(ids, row.AccountID)
+		}
+		if batch, ok := s.autoCreate.(interface {
+			GetSchedules(context.Context, []int64) (map[int64]domain.AliasCreationSchedule, error)
+		}); ok {
+			schedules, err = batch.GetSchedules(c.Request.Context(), ids)
+		} else {
+			schedules, err = s.store.ListAliasCreationSchedulesByAccountIDs(c.Request.Context(), ids)
+		}
+		if err != nil {
+			s.poolError(c, err)
+			return
+		}
+	}
 	result := make([]gin.H, 0, len(rows))
 	for _, v := range rows {
 		row := gin.H{
@@ -577,11 +595,7 @@ func (s *Server) adminPoolAccounts(c *gin.Context) {
 			"unenrolled_eligible": v.UnenrolledEligible,
 		}
 		if s.autoCreate != nil {
-			schedule, err := s.autoCreate.GetSchedule(c.Request.Context(), v.AccountID)
-			if err != nil {
-				s.poolError(c, err)
-				return
-			}
+			schedule := schedules[v.AccountID]
 			row["auto_create"] = schedule.Enabled
 			row["next_run_at"] = schedule.NextRunAt
 			row["last_error"] = schedule.LastError

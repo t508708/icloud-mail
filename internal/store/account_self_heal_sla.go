@@ -2,14 +2,27 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"weak"
 
 	"icloud-api/internal/domain"
+)
+
+const (
+	selfHealHealthyDeliveryMaxDelay = 30 * time.Minute
+	selfHealSLACacheTTL             = 30 * time.Second
+	selfHealSLACacheMaxEntries      = 32
 )
 
 type SelfHealSLAWindow struct {
@@ -40,14 +53,15 @@ type AccountSelfHealSLA struct {
 }
 
 type selfHealSLAAccount struct {
-	created     time.Time
-	account     domain.Account
-	enabled     bool
-	transitions []SelfHealTransition
+	created             time.Time
+	account             domain.Account
+	enabled             bool
+	nativeAuthenticated bool
+	transitions         []SelfHealTransition
 }
 
 func (a *selfHealSLAAccount) healthyDelivery(internal, archived time.Time) bool {
-	if !a.enabled || internal.Before(a.created) || archived.Sub(internal) > 30*time.Minute {
+	if !a.enabled || internal.Before(a.created) || archived.Sub(internal) > selfHealHealthyDeliveryMaxDelay {
 		return false
 	}
 	index := sort.Search(len(a.transitions), func(i int) bool {
@@ -67,48 +81,517 @@ func (a *selfHealSLAAccount) healthyDelivery(internal, archived time.Time) bool 
 	return true
 }
 
+type selfHealSLACacheKey struct {
+	delivery     bool
+	onDemandOnly bool
+	windowsKey   string
+	scopeSig     string
+}
+
+type selfHealSLACacheEntry struct {
+	report       AccountSelfHealSLA
+	cachedAt     time.Time
+	storeNow     time.Time
+	hasStoreNow  bool
+	knownIDs     []int64
+	visibleMask  []bool
+	allVisible   bool
+	cachedAtNano int64
+}
+
+type selfHealSLAFlight struct {
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	canceled bool
+	entry    selfHealSLACacheEntry
+	err      error
+}
+
+type selfHealSLACache struct {
+	mu       sync.Mutex
+	knownIDs []int64
+	entries  map[selfHealSLACacheKey]selfHealSLACacheEntry
+	flights  map[selfHealSLACacheKey]*selfHealSLAFlight
+}
+
+var selfHealSLACaches sync.Map // map[weak.Pointer[Store]]*selfHealSLACache
+
+func (s *Store) selfHealSLACache() *selfHealSLACache {
+	if s == nil {
+		return nil
+	}
+	wp := weak.Make(s)
+	if existing, ok := selfHealSLACaches.Load(wp); ok {
+		return existing.(*selfHealSLACache)
+	}
+	created := &selfHealSLACache{
+		entries: make(map[selfHealSLACacheKey]selfHealSLACacheEntry),
+		flights: make(map[selfHealSLACacheKey]*selfHealSLAFlight),
+	}
+	actual, loaded := selfHealSLACaches.LoadOrStore(wp, created)
+	if !loaded {
+		runtime.AddCleanup(s, func(key weak.Pointer[Store]) {
+			selfHealSLACaches.Delete(key)
+		}, wp)
+	}
+	return actual.(*selfHealSLACache)
+}
+
+func (s *Store) slaStoreClock() (time.Time, bool) {
+	if s == nil || s.now == nil {
+		return time.Time{}, false
+	}
+	return s.now().UTC(), true
+}
+
+func isSLACacheFresh(entry selfHealSLACacheEntry, reqNow, storeNow time.Time, hasStoreNow bool) bool {
+	delta := reqNow.Sub(entry.cachedAt)
+	if delta < 0 || delta >= selfHealSLACacheTTL {
+		return false
+	}
+	if entry.hasStoreNow && hasStoreNow {
+		storeDelta := storeNow.Sub(entry.storeNow)
+		if storeDelta < 0 || storeDelta >= selfHealSLACacheTTL {
+			return false
+		}
+	}
+	return true
+}
+
+func isSLAFlightReusable(entry selfHealSLACacheEntry, reqNow, storeNow time.Time, hasStoreNow bool) bool {
+	// Allow tiny sub-second scheduling skew between concurrent callers in the same
+	// singleflight wave while still rejecting deliberate clock rollbacks (>= 1s)
+	// or stale windows (>= TTL).
+	delta := reqNow.Sub(entry.cachedAt)
+	if delta < -time.Second || delta >= selfHealSLACacheTTL {
+		return false
+	}
+	if entry.hasStoreNow && hasStoreNow {
+		storeDelta := storeNow.Sub(entry.storeNow)
+		if storeDelta < -time.Second || storeDelta >= selfHealSLACacheTTL {
+			return false
+		}
+	}
+	return true
+}
+
+func formatSLAWindowsKey(windows map[string]time.Duration) string {
+	if len(windows) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(windows))
+	for name := range windows {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	for i, name := range names {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(name)
+		b.WriteByte('=')
+		b.WriteString(strconv.FormatInt(int64(windows[name]), 10))
+	}
+	return b.String()
+}
+
+func computeSLAVisibilitySignature(knownIDs []int64, visible func(int64) bool, allVisibleHint bool) (sig string, known bool) {
+	if allVisibleHint {
+		return "*", true
+	}
+	if len(knownIDs) == 0 {
+		return "cold", false
+	}
+	if visible == nil {
+		return "none", true
+	}
+	allTrue := true
+	anyTrue := false
+	h := sha256.New()
+	var buf [8]byte
+	for _, id := range knownIDs {
+		if visible(id) {
+			anyTrue = true
+			binary.LittleEndian.PutUint64(buf[:], uint64(id))
+			_, _ = h.Write(buf[:])
+		} else {
+			allTrue = false
+		}
+	}
+	if allTrue {
+		return "all", true
+	}
+	if !anyTrue {
+		return "none", true
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return "set:" + hex.EncodeToString(sum[:16]), true
+}
+
+func computeSLAMaskSignature(knownIDs []int64, mask []bool, allVisibleHint bool) string {
+	if allVisibleHint {
+		return "*"
+	}
+	if len(knownIDs) == 0 {
+		return "empty"
+	}
+	allTrue := true
+	anyTrue := false
+	h := sha256.New()
+	var buf [8]byte
+	for i, id := range knownIDs {
+		if i < len(mask) && mask[i] {
+			anyTrue = true
+			binary.LittleEndian.PutUint64(buf[:], uint64(id))
+			_, _ = h.Write(buf[:])
+		} else {
+			allTrue = false
+		}
+	}
+	if allTrue {
+		return "all"
+	}
+	if !anyTrue {
+		return "none"
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return "set:" + hex.EncodeToString(sum[:16])
+}
+
+func slaVisibilityMatches(knownIDs []int64, mask []bool, visible func(int64) bool, allVisibleHint bool) bool {
+	if allVisibleHint {
+		return true
+	}
+	for i, id := range knownIDs {
+		want := i < len(mask) && mask[i]
+		got := visible != nil && visible(id)
+		if got != want {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneFloat64Ptr(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	copied := *v
+	return &copied
+}
+
+func cloneTimePtr(v *time.Time) *time.Time {
+	if v == nil {
+		return nil
+	}
+	copied := *v
+	return &copied
+}
+
+func cloneAccountSelfHealSLA(src AccountSelfHealSLA) AccountSelfHealSLA {
+	dst := AccountSelfHealSLA{
+		Windows:           make(map[string]SelfHealSLAWindow, len(src.Windows)),
+		StateCounts:       make(map[string]int, len(src.StateCounts)),
+		Items:             make([]AccountSelfHeal, len(src.Items)),
+		RecentTransitions: make([]SelfHealTransition, len(src.RecentTransitions)),
+		GeneratedAt:       src.GeneratedAt,
+	}
+	for k, w := range src.Windows {
+		w.P95SyncDeliveryMS = cloneFloat64Ptr(w.P95SyncDeliveryMS)
+		w.AvailabilityPct = cloneFloat64Ptr(w.AvailabilityPct)
+		w.P95DeliveryMS = cloneFloat64Ptr(w.P95DeliveryMS)
+		w.P95ArchiveLagMS = cloneFloat64Ptr(w.P95ArchiveLagMS)
+		w.SelfHealSuccessRatePct = cloneFloat64Ptr(w.SelfHealSuccessRatePct)
+		dst.Windows[k] = w
+	}
+	for k, v := range src.StateCounts {
+		dst.StateCounts[k] = v
+	}
+	for i, item := range src.Items {
+		item.NextProbeAt = cloneTimePtr(item.NextProbeAt)
+		item.LastProbeAt = cloneTimePtr(item.LastProbeAt)
+		item.ProbeStartedAt = cloneTimePtr(item.ProbeStartedAt)
+		dst.Items[i] = item
+	}
+	copy(dst.RecentTransitions, src.RecentTransitions)
+	return dst
+}
+
+func (c *selfHealSLACache) storeEntryLocked(key selfHealSLACacheKey, entry selfHealSLACacheEntry, reqNow, storeNow time.Time, hasStoreNow bool) {
+	if len(entry.knownIDs) > 0 {
+		c.knownIDs = append(c.knownIDs[:0], entry.knownIDs...)
+	}
+	if len(c.entries) >= selfHealSLACacheMaxEntries {
+		for k, existing := range c.entries {
+			if !isSLACacheFresh(existing, reqNow, storeNow, hasStoreNow) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= selfHealSLACacheMaxEntries {
+			var oldestKey selfHealSLACacheKey
+			var oldestNano int64
+			first := true
+			for k, existing := range c.entries {
+				if first || existing.cachedAtNano < oldestNano {
+					oldestKey = k
+					oldestNano = existing.cachedAtNano
+					first = false
+				}
+			}
+			if !first {
+				delete(c.entries, oldestKey)
+			}
+		}
+	}
+	c.entries[key] = entry
+}
+
 // Reads one snapshot; visibility is applied before any samples or totals are accumulated.
 func (s *Store) AccountSelfHealSLA(ctx context.Context, now time.Time, visible func(int64) bool, onDemandOnly bool) (AccountSelfHealSLA, error) {
-	return s.accountSelfHealSLA(ctx, now, visible, map[string]time.Duration{"24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour}, true, onDemandOnly)
+	return s.accountSelfHealSLACached(ctx, now, visible, map[string]time.Duration{"24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour}, true, onDemandOnly, false)
 }
 
 // AccountAvailability24h reads account durations without scanning archived mail.
 func (s *Store) AccountAvailability24h(ctx context.Context, now time.Time, onDemandOnly bool) (SelfHealSLAWindow, error) {
-	report, err := s.accountSelfHealSLA(ctx, now, func(int64) bool { return true }, map[string]time.Duration{"24h": 24 * time.Hour}, false, onDemandOnly)
+	report, err := s.accountSelfHealSLACached(ctx, now, func(int64) bool { return true }, map[string]time.Duration{"24h": 24 * time.Hour}, false, onDemandOnly, true)
 	return report.Windows["24h"], err
 }
 
 func (s *Store) accountSelfHealSLA(ctx context.Context, now time.Time, visible func(int64) bool, windows map[string]time.Duration, delivery, onDemandOnly bool) (AccountSelfHealSLA, error) {
-	result := AccountSelfHealSLA{Windows: map[string]SelfHealSLAWindow{}, StateCounts: map[string]int{"healthy": 0, "quarantined": 0, "probing": 0, "manual_required": 0}, Items: []AccountSelfHeal{}, RecentTransitions: []SelfHealTransition{}, GeneratedAt: now.UTC()}
+	return s.accountSelfHealSLACached(ctx, now, visible, windows, delivery, onDemandOnly, false)
+}
+
+func (s *Store) accountSelfHealSLACached(ctx context.Context, now time.Time, visible func(int64) bool, windows map[string]time.Duration, delivery, onDemandOnly, allVisibleHint bool) (AccountSelfHealSLA, error) {
+	if err := ctx.Err(); err != nil {
+		return AccountSelfHealSLA{}, err
+	}
+	reqNow := now.UTC()
+	storeNow, hasStoreNow := s.slaStoreClock()
+	cache := s.selfHealSLACache()
+	if cache == nil {
+		entry, err := s.computeAccountSelfHealSLA(ctx, reqNow, storeNow, hasStoreNow, visible, windows, delivery, onDemandOnly)
+		if err != nil {
+			return AccountSelfHealSLA{}, err
+		}
+		return cloneAccountSelfHealSLA(entry.report), nil
+	}
+
+	windowsKey := formatSLAWindowsKey(windows)
+
+	cache.mu.Lock()
+	knownSnapshot := append([]int64(nil), cache.knownIDs...)
+	cache.mu.Unlock()
+
+	scopeSig, knownScope := computeSLAVisibilitySignature(knownSnapshot, visible, allVisibleHint)
+	key := selfHealSLACacheKey{
+		delivery:     delivery,
+		onDemandOnly: onDemandOnly,
+		windowsKey:   windowsKey,
+		scopeSig:     scopeSig,
+	}
+
+	cache.mu.Lock()
+	if knownScope {
+		if entry, ok := cache.entries[key]; ok &&
+			isSLACacheFresh(entry, reqNow, storeNow, hasStoreNow) &&
+			slaVisibilityMatches(entry.knownIDs, entry.visibleMask, visible, allVisibleHint) {
+			cache.mu.Unlock()
+			return cloneAccountSelfHealSLA(entry.report), nil
+		}
+	}
+	if flight, ok := cache.flights[key]; ok && !flight.canceled {
+		flight.waiters++
+		cache.mu.Unlock()
+		select {
+		case <-flight.done:
+			if flight.err != nil {
+				return AccountSelfHealSLA{}, flight.err
+			}
+			if isSLAFlightReusable(flight.entry, reqNow, storeNow, hasStoreNow) &&
+				slaVisibilityMatches(flight.entry.knownIDs, flight.entry.visibleMask, visible, allVisibleHint) {
+				return cloneAccountSelfHealSLA(flight.entry.report), nil
+			}
+			// Scope or clock diverged from the in-flight leader; compute an isolated snapshot.
+			entry, err := s.computeAccountSelfHealSLA(ctx, reqNow, storeNow, hasStoreNow, visible, windows, delivery, onDemandOnly)
+			if err != nil {
+				return AccountSelfHealSLA{}, err
+			}
+			actualKey := selfHealSLACacheKey{
+				delivery:     delivery,
+				onDemandOnly: onDemandOnly,
+				windowsKey:   windowsKey,
+				scopeSig:     computeSLAMaskSignature(entry.knownIDs, entry.visibleMask, allVisibleHint),
+			}
+			cache.mu.Lock()
+			cache.storeEntryLocked(actualKey, entry, reqNow, storeNow, hasStoreNow)
+			cache.mu.Unlock()
+			return cloneAccountSelfHealSLA(entry.report), nil
+		case <-ctx.Done():
+			cache.mu.Lock()
+			flight.waiters--
+			if flight.waiters == 0 && !flight.canceled {
+				flight.canceled = true
+				if cache.flights[key] == flight {
+					delete(cache.flights, key)
+				}
+				flight.cancel()
+			}
+			cache.mu.Unlock()
+			return AccountSelfHealSLA{}, ctx.Err()
+		}
+	}
+
+	leaderCtx, cancelLeader := context.WithCancel(context.WithoutCancel(ctx))
+	flight := &selfHealSLAFlight{
+		done:    make(chan struct{}),
+		cancel:  cancelLeader,
+		waiters: 1,
+	}
+	cache.flights[key] = flight
+	cache.mu.Unlock()
+
+	go func() {
+		completed := false
+		defer func() {
+			cancelLeader()
+			cache.mu.Lock()
+			if cache.flights[key] == flight {
+				delete(cache.flights, key)
+			}
+			if !completed && flight.err == nil {
+				flight.err = fmt.Errorf("self-heal sla computation aborted")
+			}
+			if completed && flight.err == nil && !flight.canceled {
+				actualKey := selfHealSLACacheKey{
+					delivery:     delivery,
+					onDemandOnly: onDemandOnly,
+					windowsKey:   windowsKey,
+					scopeSig:     computeSLAMaskSignature(flight.entry.knownIDs, flight.entry.visibleMask, allVisibleHint),
+				}
+				cache.storeEntryLocked(actualKey, flight.entry, reqNow, storeNow, hasStoreNow)
+			}
+			cache.mu.Unlock()
+			close(flight.done)
+		}()
+		flight.entry, flight.err = s.computeAccountSelfHealSLA(leaderCtx, reqNow, storeNow, hasStoreNow, visible, windows, delivery, onDemandOnly)
+		completed = true
+	}()
+
+	select {
+	case <-flight.done:
+		if flight.err != nil {
+			return AccountSelfHealSLA{}, flight.err
+		}
+		return cloneAccountSelfHealSLA(flight.entry.report), nil
+	case <-ctx.Done():
+		cache.mu.Lock()
+		flight.waiters--
+		if flight.waiters == 0 && !flight.canceled {
+			flight.canceled = true
+			if cache.flights[key] == flight {
+				delete(cache.flights, key)
+			}
+			flight.cancel()
+		}
+		cache.mu.Unlock()
+		return AccountSelfHealSLA{}, ctx.Err()
+	}
+}
+
+type slaDeliveryWindowStats struct {
+	total         int
+	delayed       int
+	live          int
+	p95ArchiveLag *float64
+	p95Delivery   *float64
+}
+
+func (s *Store) computeAccountSelfHealSLA(ctx context.Context, now, storeNow time.Time, hasStoreNow bool, visible func(int64) bool, windows map[string]time.Duration, delivery, onDemandOnly bool) (selfHealSLACacheEntry, error) {
+	result := AccountSelfHealSLA{
+		Windows:           map[string]SelfHealSLAWindow{},
+		StateCounts:       map[string]int{"healthy": 0, "quarantined": 0, "probing": 0, "manual_required": 0},
+		Items:             []AccountSelfHeal{},
+		RecentTransitions: []SelfHealTransition{},
+		GeneratedAt:       now.UTC(),
+	}
 	options := &sql.TxOptions{ReadOnly: true}
 	options.Isolation = sql.LevelRepeatableRead
 	tx, err := s.db.BeginTx(ctx, options)
 	if err != nil {
-		return result, err
+		return selfHealSLACacheEntry{}, err
 	}
 	defer tx.Rollback()
-	rows, err := s.txQueryContext(ctx, tx, `SELECT a.id,a.created_at,a.enabled,a.receive_mode,a.receiver_id,a.last_synced_at,COALESCE(h.state,'healthy'),COALESCE(h.consecutive_errors,0),COALESCE(h.probe_attempts,0),COALESCE(h.next_probe_at,0),COALESCE(h.last_probe_at,0),COALESCE(h.last_error_code,''),COALESCE(h.updated_at,a.created_at),a.email,COALESCE(a.last_sync_error,'') FROM accounts a LEFT JOIN account_self_heal h ON h.account_id=a.id ORDER BY a.id`)
+
+	rows, err := s.txQueryContext(ctx, tx, `SELECT a.id,a.created_at,a.enabled,a.receive_mode,a.receiver_id,a.last_synced_at,
+		COALESCE(h.state,'healthy'),COALESCE(h.consecutive_errors,0),COALESCE(h.probe_attempts,0),
+		COALESCE(h.next_probe_at,0),COALESCE(h.last_probe_at,0),COALESCE(h.last_error_code,''),
+		COALESCE(h.updated_at,a.created_at),a.email,COALESCE(a.last_sync_error,''),
+		COALESCE(a.last_sync_status,''),COALESCE(n.status,'')
+		FROM accounts a
+		LEFT JOIN account_self_heal h ON h.account_id=a.id
+		LEFT JOIN apple_native_sessions n ON n.account_id=a.id
+		ORDER BY a.id`)
 	if err != nil {
-		return result, err
+		return selfHealSLACacheEntry{}, err
 	}
+	cols, colErr := rows.Columns()
+	if colErr != nil {
+		rows.Close()
+		return selfHealSLACacheEntry{}, colErr
+	}
+	colCount := len(cols)
 	accounts := map[int64]*selfHealSLAAccount{}
+	knownIDs := make([]int64, 0, 64)
+	visibleMask := make([]bool, 0, 64)
+	visibleIDs := make([]int64, 0, 64)
+	allVisible := true
 	for rows.Next() {
 		var v AccountSelfHeal
 		var created, next, last, updated int64
 		var enabled bool
 		var account domain.Account
 		var lastSynced sql.NullInt64
-		if err = rows.Scan(&v.AccountID, &created, &enabled, &account.ReceiveMode, &account.ReceiverID, &lastSynced, &v.State, &v.ConsecutiveErrors, &v.ProbeAttempts, &next, &last, &v.LastErrorCode, &updated, &v.AccountEmail, &account.LastSyncError); err != nil {
-			rows.Close()
-			return result, err
+		var nativeStatus string
+		switch {
+		case colCount >= 17:
+			err = rows.Scan(&v.AccountID, &created, &enabled, &account.ReceiveMode, &account.ReceiverID, &lastSynced,
+				&v.State, &v.ConsecutiveErrors, &v.ProbeAttempts, &next, &last, &v.LastErrorCode,
+				&updated, &v.AccountEmail, &account.LastSyncError, &account.LastSyncStatus, &nativeStatus)
+		case colCount == 16:
+			err = rows.Scan(&v.AccountID, &created, &enabled, &account.ReceiveMode, &account.ReceiverID, &lastSynced,
+				&v.State, &v.ConsecutiveErrors, &v.ProbeAttempts, &next, &last, &v.LastErrorCode,
+				&updated, &v.AccountEmail, &account.LastSyncError, &account.LastSyncStatus)
+		default:
+			err = rows.Scan(&v.AccountID, &created, &enabled, &account.ReceiveMode, &account.ReceiverID, &lastSynced,
+				&v.State, &v.ConsecutiveErrors, &v.ProbeAttempts, &next, &last, &v.LastErrorCode,
+				&updated, &v.AccountEmail, &account.LastSyncError)
 		}
-		if visible == nil || !visible(v.AccountID) {
+		if err != nil {
+			rows.Close()
+			return selfHealSLACacheEntry{}, err
+		}
+		knownIDs = append(knownIDs, v.AccountID)
+		isVis := visible != nil && visible(v.AccountID)
+		visibleMask = append(visibleMask, isVis)
+		if !isVis {
+			allVisible = false
 			continue
 		}
+		visibleIDs = append(visibleIDs, v.AccountID)
 		v.NextProbeAt, v.LastProbeAt = batchTime(next), batchTime(last)
 		v.UpdatedAt = timeFromTimestamp(updated)
+		account.ID = v.AccountID
 		account.Enabled, account.CreatedAt, account.LastSyncedAt = enabled, timeFromTimestamp(created), timePtr(lastSynced)
-		accounts[v.AccountID] = &selfHealSLAAccount{created: account.CreatedAt, enabled: enabled, account: account}
+		accounts[v.AccountID] = &selfHealSLAAccount{
+			created:             account.CreatedAt,
+			enabled:             enabled,
+			nativeAuthenticated: nativeStatus == "authenticated",
+			account:             account,
+		}
 		result.Items = append(result.Items, v)
 		if enabled {
 			result.StateCounts[v.State]++
@@ -117,35 +600,38 @@ func (s *Store) accountSelfHealSLA(ctx context.Context, now time.Time, visible f
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return result, err
+		return selfHealSLACacheEntry{}, err
 	}
+
 	week := now.Add(-24 * time.Hour)
 	for _, duration := range windows {
 		if start := now.Add(-duration); start.Before(week) {
 			week = start
 		}
 	}
-	// Recent archives can contain much older arrivals, so replay their full span.
+	// healthyDelivery excludes any archive with (archived - internal) > 30m, so
+	// transitions older than (week - 30m) only need the latest state prior to that
+	// boundary. This avoids scanning archived_messages for MIN(internal_date).
 	historyStart := week
-	var earliest sql.NullInt64
 	if delivery {
-		if err := s.txQueryRowContext(ctx, tx, `SELECT MIN(m.internal_date) FROM archived_messages m JOIN accounts a ON a.id=m.account_id WHERE m.created_at>=? AND m.created_at<=? AND m.internal_date>0 AND m.internal_date<=m.created_at AND m.internal_date>=a.created_at`, timestamp(week), timestamp(now)).Scan(&earliest); err != nil {
-			return result, err
-		}
-		if earliest.Valid && earliest.Int64 < timestamp(historyStart) {
-			historyStart = timeFromTimestamp(earliest.Int64)
-		}
+		historyStart = week.Add(-selfHealHealthyDeliveryMaxDelay)
 	}
-	rows, err = s.txQueryContext(ctx, tx, `SELECT t.id,t.account_id,t.from_state,t.to_state,t.reason_code,t.created_at,a.email FROM account_self_heal_transitions t JOIN accounts a ON a.id=t.account_id WHERE t.created_at<=? AND (t.created_at>=? OR t.id IN (SELECT MAX(id) FROM account_self_heal_transitions WHERE created_at<? GROUP BY account_id)) ORDER BY t.created_at,t.id`, timestamp(now), timestamp(historyStart), timestamp(historyStart))
+
+	rows, err = s.txQueryContext(ctx, tx, `SELECT t.id,t.account_id,t.from_state,t.to_state,t.reason_code,t.created_at,a.email
+		FROM account_self_heal_transitions t
+		JOIN accounts a ON a.id=t.account_id
+		WHERE t.created_at<=?
+		  AND (t.created_at>=? OR t.id IN (SELECT MAX(id) FROM account_self_heal_transitions WHERE created_at<? GROUP BY account_id))
+		ORDER BY t.created_at,t.id`, timestamp(now), timestamp(historyStart), timestamp(historyStart))
 	if err != nil {
-		return result, err
+		return selfHealSLACacheEntry{}, err
 	}
 	for rows.Next() {
 		var v SelfHealTransition
 		var at int64
 		if err = rows.Scan(&v.ID, &v.AccountID, &v.FromState, &v.ToState, &v.ReasonCode, &at, &v.AccountEmail); err != nil {
 			rows.Close()
-			return result, err
+			return selfHealSLACacheEntry{}, err
 		}
 		if a := accounts[v.AccountID]; a != nil {
 			v.CreatedAt = timeFromTimestamp(at)
@@ -158,50 +644,30 @@ func (s *Store) accountSelfHealSLA(ctx context.Context, now time.Time, visible f
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return result, err
+		return selfHealSLACacheEntry{}, err
 	}
-	delays := map[string][]float64{"24h": {}, "7d": {}}
-	archiveLags := map[string][]float64{"24h": {}, "7d": {}}
-	excluded := map[string]int{}
-	delayed := map[string]int{}
-	if delivery {
-		rows, err = s.txQueryContext(ctx, tx, `SELECT account_id,internal_date,created_at FROM archived_messages WHERE created_at>=? AND created_at<=? AND internal_date>0 AND internal_date<=created_at`, timestamp(week), timestamp(now))
-		if err != nil {
-			return result, err
-		}
-		for rows.Next() {
-			var id, internal, created int64
-			if err = rows.Scan(&id, &internal, &created); err != nil {
-				rows.Close()
-				return result, err
-			}
+
+	deliveryStats := make(map[string]slaDeliveryWindowStats, len(windows))
+	if delivery && len(accounts) > 0 && len(windows) > 0 {
+		unhealthyIDs := make([]int64, 0)
+		for _, id := range visibleIDs {
 			a := accounts[id]
-			if a == nil {
+			if a == nil || !a.enabled {
 				continue
 			}
-			delay := float64(created-internal) / float64(time.Millisecond)
-			live := a.healthyDelivery(timeFromTimestamp(internal), timeFromTimestamp(created))
-			for name, duration := range windows {
-				if created < timestamp(now.Add(-duration)) {
-					continue
-				}
-				archiveLags[name] = append(archiveLags[name], delay)
-				if onDemandOnly && time.Duration(created-internal) > 30*time.Minute {
-					delayed[name]++
-				}
-				if live {
-					delays[name] = append(delays[name], delay)
-				} else {
-					excluded[name]++
+			for _, tr := range a.transitions {
+				if tr.ToState != "healthy" {
+					unhealthyIDs = append(unhealthyIDs, id)
+					break
 				}
 			}
 		}
-		err = rows.Err()
-		rows.Close()
+		deliveryStats, err = s.querySelfHealSLADeliveryStatsTx(ctx, tx, now, week, historyStart, windows, allVisible, visibleIDs, unhealthyIDs, onDemandOnly)
 		if err != nil {
-			return result, err
+			return selfHealSLACacheEntry{}, err
 		}
 	}
+
 	for name, duration := range windows {
 		var total, ready float64
 		evaluated, enabledEvaluated, disabledEvaluated, createdInWindow := 0, 0, 0, 0
@@ -253,8 +719,25 @@ func (s *Store) accountSelfHealSLA(ctx context.Context, now time.Time, visible f
 				}
 			}
 		}
-		basisZH, basisEN := formatSLAAccountDurationBasis(name, delivery, len(delays[name]), evaluated, enabledEvaluated, disabledEvaluated, createdInWindow)
-		w := SelfHealSLAWindow{EvaluatedAccounts: evaluated, EvaluationBasis: "account_online_duration", TotalDeliverySamples: len(archiveLags[name]), OnDemandDelayedSamples: delayed[name], DeliverySamples: len(delays[name]), BackfillExcludedSamples: excluded[name], CompletedProbes: completed, SampleCount: len(delays[name]), ExcludedSampleCount: excluded[name], SampleBasisZH: basisZH, SampleBasisEN: basisEN}
+		ds := deliveryStats[name]
+		excludedCount := ds.total - ds.live
+		if excludedCount < 0 {
+			excludedCount = 0
+		}
+		basisZH, basisEN := formatSLAAccountDurationBasis(name, delivery, ds.live, evaluated, enabledEvaluated, disabledEvaluated, createdInWindow)
+		w := SelfHealSLAWindow{
+			EvaluatedAccounts:       evaluated,
+			EvaluationBasis:         "account_online_duration",
+			TotalDeliverySamples:    ds.total,
+			OnDemandDelayedSamples:  ds.delayed,
+			DeliverySamples:         ds.live,
+			BackfillExcludedSamples: excludedCount,
+			CompletedProbes:         completed,
+			SampleCount:             ds.live,
+			ExcludedSampleCount:     excludedCount,
+			SampleBasisZH:           basisZH,
+			SampleBasisEN:           basisEN,
+		}
 		if total > 0 {
 			v := math.Round(10000*ready/total) / 100
 			w.AvailabilityPct = &v
@@ -263,15 +746,14 @@ func (s *Store) accountSelfHealSLA(ctx context.Context, now time.Time, visible f
 			v := math.Round(10000*float64(success)/float64(completed)) / 100
 			w.SelfHealSuccessRatePct = &v
 		}
-		if len(delays[name]) > 0 {
-			sort.Float64s(delays[name])
-			v := delays[name][int(math.Ceil(.95*float64(len(delays[name]))))-1]
+		if ds.p95Delivery != nil {
+			v := *ds.p95Delivery
 			w.P95DeliveryMS = &v
-			w.P95SyncDeliveryMS = &v
+			vSync := *ds.p95Delivery
+			w.P95SyncDeliveryMS = &vSync
 		}
-		if len(archiveLags[name]) > 0 {
-			sort.Float64s(archiveLags[name])
-			v := archiveLags[name][int(math.Ceil(.95*float64(len(archiveLags[name]))))-1]
+		if ds.p95ArchiveLag != nil {
+			v := *ds.p95ArchiveLag
 			w.P95ArchiveLagMS = &v
 		}
 		result.Windows[name] = w
@@ -288,7 +770,208 @@ func (s *Store) accountSelfHealSLA(ctx context.Context, now time.Time, visible f
 			result.RecentTransitions = result.RecentTransitions[:50]
 		}
 	}
-	return result, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return selfHealSLACacheEntry{}, err
+	}
+	return selfHealSLACacheEntry{
+		report:       result,
+		cachedAt:     now,
+		storeNow:     storeNow,
+		hasStoreNow:  hasStoreNow,
+		knownIDs:     knownIDs,
+		visibleMask:  visibleMask,
+		allVisible:   allVisible,
+		cachedAtNano: timestamp(now),
+	}, nil
+}
+
+const (
+	slaDeliveryAggregateSuffix = `
+	windows_def AS (
+		SELECT w.name, w.start_at
+		FROM UNNEST(?::text[], ?::bigint[]) AS w(name, start_at)
+	)
+	SELECT
+		w.name,
+		COUNT(s.created_at),
+		COUNT(s.created_at) FILTER (WHERE s.is_delayed),
+		COUNT(s.created_at) FILTER (WHERE s.is_live),
+		percentile_disc(0.95) WITHIN GROUP (ORDER BY s.delay_ms),
+		percentile_disc(0.95) WITHIN GROUP (ORDER BY s.delay_ms) FILTER (WHERE s.is_live)
+	FROM windows_def w
+	LEFT JOIN samples s ON s.created_at >= w.start_at
+	GROUP BY w.name`
+
+	slaDeliveryAllFastQuery = `WITH samples AS (
+		SELECT
+			m.created_at,
+			(m.created_at - m.internal_date)::double precision / 1000000.0 AS delay_ms,
+			(m.created_at - m.internal_date) > ? AS is_delayed,
+			(a.enabled = TRUE AND m.internal_date >= a.created_at AND (m.created_at - m.internal_date) <= ?) AS is_live
+		FROM archived_messages m
+		JOIN accounts a ON a.id = m.account_id
+		WHERE m.created_at >= ? AND m.created_at <= ?
+		  AND m.internal_date > 0 AND m.internal_date <= m.created_at
+	),` + slaDeliveryAggregateSuffix
+
+	slaDeliveryScopedFastQuery = `WITH samples AS (
+		SELECT
+			m.created_at,
+			(m.created_at - m.internal_date)::double precision / 1000000.0 AS delay_ms,
+			(m.created_at - m.internal_date) > ? AS is_delayed,
+			(a.enabled = TRUE AND m.internal_date >= a.created_at AND (m.created_at - m.internal_date) <= ?) AS is_live
+		FROM archived_messages m
+		JOIN accounts a ON a.id = m.account_id
+		WHERE m.account_id = ANY(?::bigint[])
+		  AND m.created_at >= ? AND m.created_at <= ?
+		  AND m.internal_date > 0 AND m.internal_date <= m.created_at
+	),` + slaDeliveryAggregateSuffix
+
+	slaDeliveryTransitionsCTE = `WITH scoped_transitions AS (
+		SELECT t.account_id, t.created_at, t.id, t.to_state
+		FROM account_self_heal_transitions t
+		WHERE t.account_id = ANY(?::bigint[])
+		  AND t.created_at <= ?
+		  AND (t.created_at >= ? OR t.id IN (
+		      SELECT MAX(id) FROM account_self_heal_transitions
+		      WHERE account_id = ANY(?::bigint[]) AND created_at < ?
+		      GROUP BY account_id
+		  ))
+	),
+	`
+
+	slaDeliveryLiveWithTransitionsExpr = `(
+		a.enabled = TRUE
+		AND m.internal_date >= a.created_at
+		AND (m.created_at - m.internal_date) <= ?
+		AND (
+			NOT (m.account_id = ANY(?::bigint[]))
+			OR (
+				COALESCE((
+					SELECT st.to_state
+					FROM scoped_transitions st
+					WHERE st.account_id = m.account_id AND st.created_at <= m.internal_date
+					ORDER BY st.created_at DESC, st.id DESC
+					LIMIT 1
+				), 'healthy') = 'healthy'
+				AND NOT EXISTS (
+					SELECT 1
+					FROM scoped_transitions st
+					WHERE st.account_id = m.account_id
+					  AND st.created_at > m.internal_date
+					  AND st.created_at <= m.created_at
+					  AND st.to_state <> 'healthy'
+				)
+			)
+		)
+	) AS is_live`
+
+	slaDeliveryAllWithTransitionsQuery = slaDeliveryTransitionsCTE + `samples AS (
+		SELECT
+			m.created_at,
+			(m.created_at - m.internal_date)::double precision / 1000000.0 AS delay_ms,
+			(m.created_at - m.internal_date) > ? AS is_delayed,
+			` + slaDeliveryLiveWithTransitionsExpr + `
+		FROM archived_messages m
+		JOIN accounts a ON a.id = m.account_id
+		WHERE m.created_at >= ? AND m.created_at <= ?
+		  AND m.internal_date > 0 AND m.internal_date <= m.created_at
+	),` + slaDeliveryAggregateSuffix
+
+	slaDeliveryScopedWithTransitionsQuery = slaDeliveryTransitionsCTE + `samples AS (
+		SELECT
+			m.created_at,
+			(m.created_at - m.internal_date)::double precision / 1000000.0 AS delay_ms,
+			(m.created_at - m.internal_date) > ? AS is_delayed,
+			` + slaDeliveryLiveWithTransitionsExpr + `
+		FROM archived_messages m
+		JOIN accounts a ON a.id = m.account_id
+		WHERE m.account_id = ANY(?::bigint[])
+		  AND m.created_at >= ? AND m.created_at <= ?
+		  AND m.internal_date > 0 AND m.internal_date <= m.created_at
+	),` + slaDeliveryAggregateSuffix
+)
+
+func (s *Store) querySelfHealSLADeliveryStatsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	now, week, historyStart time.Time,
+	windows map[string]time.Duration,
+	allVisible bool,
+	visibleIDs, unhealthyIDs []int64,
+	onDemandOnly bool,
+) (map[string]slaDeliveryWindowStats, error) {
+	windowNames := make([]string, 0, len(windows))
+	for name := range windows {
+		windowNames = append(windowNames, name)
+	}
+	sort.Strings(windowNames)
+	windowStarts := make([]int64, len(windowNames))
+	for i, name := range windowNames {
+		windowStarts[i] = timestamp(now.Add(-windows[name]))
+	}
+
+	maxDelayNS := int64(selfHealHealthyDeliveryMaxDelay)
+	weekNS := timestamp(week)
+	nowNS := timestamp(now)
+	historyStartNS := timestamp(historyStart)
+
+	var (
+		query string
+		args  []any
+	)
+	switch {
+	case len(unhealthyIDs) == 0 && allVisible:
+		query = slaDeliveryAllFastQuery
+		args = []any{maxDelayNS, maxDelayNS, weekNS, nowNS, windowNames, windowStarts}
+	case len(unhealthyIDs) == 0 && !allVisible:
+		query = slaDeliveryScopedFastQuery
+		args = []any{maxDelayNS, maxDelayNS, visibleIDs, weekNS, nowNS, windowNames, windowStarts}
+	case len(unhealthyIDs) > 0 && allVisible:
+		query = slaDeliveryAllWithTransitionsQuery
+		args = []any{unhealthyIDs, nowNS, historyStartNS, unhealthyIDs, historyStartNS, maxDelayNS, maxDelayNS, unhealthyIDs, weekNS, nowNS, windowNames, windowStarts}
+	default:
+		query = slaDeliveryScopedWithTransitionsQuery
+		args = []any{unhealthyIDs, nowNS, historyStartNS, unhealthyIDs, historyStartNS, maxDelayNS, maxDelayNS, unhealthyIDs, visibleIDs, weekNS, nowNS, windowNames, windowStarts}
+	}
+
+	rows, err := s.txQueryContext(ctx, tx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	stats := make(map[string]slaDeliveryWindowStats, len(windowNames))
+	for rows.Next() {
+		var (
+			name       string
+			total      int
+			delayed    int
+			live       int
+			p95Lag     sql.NullFloat64
+			p95Deliver sql.NullFloat64
+		)
+		if err := rows.Scan(&name, &total, &delayed, &live, &p95Lag, &p95Deliver); err != nil {
+			return nil, err
+		}
+		item := slaDeliveryWindowStats{
+			total: total,
+			live:  live,
+		}
+		if onDemandOnly {
+			item.delayed = delayed
+		}
+		if p95Lag.Valid {
+			v := p95Lag.Float64
+			item.p95ArchiveLag = &v
+		}
+		if p95Deliver.Valid {
+			v := p95Deliver.Float64
+			item.p95Delivery = &v
+		}
+		stats[name] = item
+	}
+	return stats, rows.Err()
 }
 
 func formatSLAAccountDurationBasis(windowName string, delivery bool, delaySamples, evaluated, enabledCount, disabledCount, createdInWindow int) (string, string) {
@@ -329,13 +1012,24 @@ func formatSLAAccountDurationBasis(windowName string, delivery bool, delaySample
 		fmt.Sprintf("No new inbound delivery samples in window; availability evaluated across %s online duration (%s)", accountScopeEN, startNoteEN)
 }
 
-// 按需收件及原生收件无同步错误时，空闲不扣除在线时长。
+// 按需收件、原生收件已就绪或同步状态已恢复时，空闲及历史残留错误不扣除在线时长。
 func (a *selfHealSLAAccount) availableSeconds(start, end time.Time, onDemandOnly bool) float64 {
-	idleHealthy := strings.TrimSpace(a.account.LastSyncError) == "" && (onDemandOnly || a.account.ReceiveMode == domain.ReceiveModeNative)
-	if domain.RequiresPeriodicMailboxSync(a.account) && !idleHealthy {
+	acct := a.account
+	acct.ReceiveMode = domain.NormalizeReceiveMode(acct.ReceiveMode)
+	if !domain.RequiresPeriodicMailboxSync(acct) {
+		return math.Max(0, end.Sub(start).Seconds())
+	}
+	syncStatus := strings.ToLower(strings.TrimSpace(acct.LastSyncStatus))
+	nativeReady := acct.ReceiveMode == domain.ReceiveModeNative && a.nativeAuthenticated
+	hasActiveSyncError := false
+	if !nativeReady && syncStatus != domain.SyncStatusOK {
+		hasActiveSyncError = syncStatus == domain.SyncStatusError || strings.TrimSpace(acct.LastSyncError) != ""
+	}
+	idleHealthy := nativeReady || (!hasActiveSyncError && (onDemandOnly || acct.ReceiveMode == domain.ReceiveModeNative))
+	if !idleHealthy {
 		last := a.created
-		if a.account.LastSyncedAt != nil {
-			last = *a.account.LastSyncedAt
+		if acct.LastSyncedAt != nil {
+			last = *acct.LastSyncedAt
 		}
 		until := last.Add(domain.MailboxSyncStaleAfter)
 		if until.Before(end) {

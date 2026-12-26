@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"icloud-api/internal/applenative"
@@ -14,6 +15,203 @@ import (
 	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 )
+
+// Each entry is also its own flight. Invalidating detaches even an unfinished
+// read, so it can finish for its waiters without repopulating the cache.
+type antiBanReadCache[T any] struct {
+	mu    sync.Mutex
+	entry *antiBanRead[T]
+}
+
+type antiBanRead[T any] struct {
+	done      chan struct{}
+	hasCipher bool
+	cachedAt  time.Time
+	expires   time.Time
+	value     T
+	err       error
+}
+
+func (c *antiBanReadCache[T]) invalidate() {
+	c.mu.Lock()
+	c.entry = nil
+	c.mu.Unlock()
+}
+
+func (c *antiBanReadCache[T]) get(ctx context.Context, s *Service, load func(context.Context) (T, bool, error), clone func(T) T) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	now := s.clock()
+	hasCipher := s.cipher != nil
+	c.mu.Lock()
+	e := c.entry
+	stale := e == nil || e.hasCipher != hasCipher ||
+		(!e.expires.IsZero() && (now.Before(e.cachedAt) || !now.Before(e.expires))) ||
+		(e.expires.IsZero() && now.Before(e.cachedAt))
+	if stale {
+		e = &antiBanRead[T]{done: make(chan struct{}), hasCipher: hasCipher, cachedAt: now}
+		c.entry = e
+		go func() {
+			runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			val, cacheable, err := load(runCtx)
+			if err == nil {
+				err = runCtx.Err()
+			}
+			completedAt := s.clock()
+			c.mu.Lock()
+			e.value = val
+			e.err = err
+			e.cachedAt = completedAt
+			e.expires = completedAt.Add(15 * time.Second)
+			if (e.err != nil || !cacheable) && c.entry == e {
+				c.entry = nil
+			}
+			close(e.done)
+			c.mu.Unlock()
+		}()
+	}
+	c.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case <-e.done:
+		if e.err != nil {
+			return e.value, e.err
+		}
+		if clone != nil {
+			return clone(e.value), nil
+		}
+		return e.value, nil
+	}
+}
+
+func cloneTimePtr(src *time.Time) *time.Time {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	return &cp
+}
+
+func cloneAntiBanRiskGraph(src domain.AntiBanRiskGraph) domain.AntiBanRiskGraph {
+	out := src
+	if src.EgressClusters != nil {
+		out.EgressClusters = make([]domain.EgressClusterRisk, len(src.EgressClusters))
+		for i, c := range src.EgressClusters {
+			c.AccountIDs = slices.Clone(c.AccountIDs)
+			c.AccountEmails = slices.Clone(c.AccountEmails)
+			out.EgressClusters[i] = c
+		}
+	}
+	if src.SubnetClusters != nil {
+		out.SubnetClusters = make([]domain.EgressClusterRisk, len(src.SubnetClusters))
+		for i, c := range src.SubnetClusters {
+			c.AccountIDs = slices.Clone(c.AccountIDs)
+			c.AccountEmails = slices.Clone(c.AccountEmails)
+			out.SubnetClusters[i] = c
+		}
+	}
+	out.GeoMismatches = slices.Clone(src.GeoMismatches)
+	out.ReprovisionAlerts = slices.Clone(src.ReprovisionAlerts)
+	if src.FamilyContagion != nil {
+		out.FamilyContagion = make([]domain.FamilyContagionRisk, len(src.FamilyContagion))
+		for i, f := range src.FamilyContagion {
+			f.FrozenMemberIDs = slices.Clone(f.FrozenMemberIDs)
+			f.FrozenMemberEmails = slices.Clone(f.FrozenMemberEmails)
+			f.ObservingAccountIDs = slices.Clone(f.ObservingAccountIDs)
+			f.ObserveUntil = cloneTimePtr(f.ObserveUntil)
+			out.FamilyContagion[i] = f
+		}
+	}
+	if src.HardwareClusters != nil {
+		out.HardwareClusters = make([]domain.HardwareClusterRisk, len(src.HardwareClusters))
+		for i, h := range src.HardwareClusters {
+			h.AccountIDs = slices.Clone(h.AccountIDs)
+			h.AccountEmails = slices.Clone(h.AccountEmails)
+			out.HardwareClusters[i] = h
+		}
+	}
+	out.VelocityAlerts = slices.Clone(src.VelocityAlerts)
+	if src.TrustedPhoneClusters != nil {
+		out.TrustedPhoneClusters = make([]domain.TrustedPhoneCluster, len(src.TrustedPhoneClusters))
+		for i, p := range src.TrustedPhoneClusters {
+			p.AccountIDs = slices.Clone(p.AccountIDs)
+			p.AccountEmails = slices.Clone(p.AccountEmails)
+			p.Sources = slices.Clone(p.Sources)
+			out.TrustedPhoneClusters[i] = p
+		}
+	}
+	return out
+}
+
+func cloneAccountRiskStates(src []domain.AccountRiskState) []domain.AccountRiskState {
+	if src == nil {
+		return nil
+	}
+	out := make([]domain.AccountRiskState, len(src))
+	for i, st := range src {
+		st.FrozenUntil = cloneTimePtr(st.FrozenUntil)
+		out[i] = st
+	}
+	return out
+}
+
+func cloneFrozenLabels(src map[int64]frozenAccountLabel) map[int64]frozenAccountLabel {
+	if src == nil {
+		return nil
+	}
+	out := make(map[int64]frozenAccountLabel, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneAntiBanGraphSnapshot(src antiBanGraphSnapshot) antiBanGraphSnapshot {
+	return antiBanGraphSnapshot{
+		graph:  cloneAntiBanRiskGraph(src.graph),
+		labels: cloneFrozenLabels(src.labels),
+		frozen: cloneAccountRiskStates(src.frozen),
+	}
+}
+
+func cloneAntiBanOverview(src AntiBanOverview) AntiBanOverview {
+	out := src
+	out.frozenLabels = cloneFrozenLabels(src.frozenLabels)
+	if src.ActiveBreakers != nil {
+		out.ActiveBreakers = make([]EgressSnapshot, len(src.ActiveBreakers))
+		for i, b := range src.ActiveBreakers {
+			b.TrippedAt = cloneTimePtr(b.TrippedAt)
+			b.OpenUntil = cloneTimePtr(b.OpenUntil)
+			out.ActiveBreakers[i] = b
+		}
+	}
+	out.FrozenAccounts = cloneAccountRiskStates(src.FrozenAccounts)
+	if src.Protections != nil {
+		out.Protections = make(map[string]bool, len(src.Protections))
+		for k, v := range src.Protections {
+			out.Protections[k] = v
+		}
+	}
+	out.RiskGraph = cloneAntiBanRiskGraph(src.RiskGraph)
+	return out
+}
+
+func (s *Service) invalidateAntiBanReads() {
+	s.antiBan.graphCache.invalidate()
+	s.antiBan.overviewCache.invalidate()
+}
+
+type frozenAccountLabel struct{ Email, Name string }
+
+type antiBanGraphSnapshot struct {
+	graph  domain.AntiBanRiskGraph
+	labels map[int64]frozenAccountLabel
+	frozen []domain.AccountRiskState
+}
 
 type riskGraphAccountListRepository interface {
 	ListAccounts(ctx context.Context) ([]domain.Account, error)
@@ -38,9 +236,29 @@ type riskGraphTrustedPhoneRepository interface {
 // AntiBanRiskGraph 批量无 N+1 聚合账号出口聚类、/24 网段密度、GeoIP 错配、
 // 设备重建告警、家庭组连坐半径、24h 高敏操作频控与预热阶段分布。
 func (s *Service) AntiBanRiskGraph(ctx context.Context) (domain.AntiBanRiskGraph, error) {
+	snapshot, err := s.antiBanGraphSnapshot(ctx)
+	return snapshot.graph, err
+}
+
+func (s *Service) antiBanGraphSnapshot(ctx context.Context) (antiBanGraphSnapshot, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if s == nil {
+		snapshot, _, err := s.loadAntiBanGraph(ctx)
+		return snapshot, err
+	}
+	return s.antiBan.graphCache.get(ctx, s, s.loadAntiBanGraph, cloneAntiBanGraphSnapshot)
+}
+
+func (s *Service) loadAntiBanGraph(ctx context.Context) (antiBanGraphSnapshot, bool, error) {
+	snapshot := antiBanGraphSnapshot{labels: make(map[int64]frozenAccountLabel)}
+	graph, err := s.buildAntiBanRiskGraph(ctx, &snapshot)
+	snapshot.graph = graph
+	return snapshot, err == nil, err
+}
+
+func (s *Service) buildAntiBanRiskGraph(ctx context.Context, snapshot *antiBanGraphSnapshot) (domain.AntiBanRiskGraph, error) {
 	now := s.clock()
 	graph := domain.AntiBanRiskGraph{
 		GeneratedAt:          now,
@@ -92,6 +310,7 @@ func (s *Service) AntiBanRiskGraph(ctx context.Context) (domain.AntiBanRiskGraph
 			return graph, err
 		}
 		frozenStates = list
+		snapshot.frozen = list
 	}
 	if repo, ok := s.repo.(antiBanEventRepository); ok {
 		kind := ""
@@ -156,6 +375,9 @@ func (s *Service) AntiBanRiskGraph(ctx context.Context) (domain.AntiBanRiskGraph
 	for _, st := range frozenStates {
 		if st.IsFrozen(now) {
 			frozenByAccount[st.AccountID] = st
+			if acc, ok := accountByID[st.AccountID]; ok {
+				snapshot.labels[st.AccountID] = frozenAccountLabel{Email: acc.Email, Name: acc.Name}
+			}
 		}
 	}
 

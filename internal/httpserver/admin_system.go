@@ -28,8 +28,22 @@ const systemChallengeExpiryInterval = 5 * time.Second
 const systemMaintenanceInterval = 30 * time.Second
 
 type systemMaintenanceState struct {
-	running atomic.Bool
-	nodes   atomic.Pointer[[]applenative.SidecarNodeDiagnostics]
+	running   atomic.Bool
+	nodes     atomic.Pointer[[]applenative.SidecarNodeDiagnostics]
+	probeOnce sync.Once
+	probes    *ttlSingleflightCache[struct{}, []applenative.SidecarNodeDiagnostics]
+}
+
+func (state *systemMaintenanceState) sidecarDiagnostics(ctx context.Context, now time.Time, probe func(context.Context) []applenative.SidecarNodeDiagnostics) ([]applenative.SidecarNodeDiagnostics, error) {
+	state.probeOnce.Do(func() {
+		state.probes = newTTLSingleflightCache[struct{}, []applenative.SidecarNodeDiagnostics](15*time.Second, 1)
+	})
+	return state.probes.GetOrLoad(ctx, struct{}{}, now, func(runCtx context.Context) ([]applenative.SidecarNodeDiagnostics, error) {
+		probeCtx, cancel := context.WithTimeout(runCtx, 10*time.Second)
+		defer cancel()
+		nodes := probe(probeCtx)
+		return nodes, probeCtx.Err()
+	})
 }
 
 // Run under the service worker context so a scrape never waits for maintenance
@@ -414,9 +428,6 @@ func (s *Server) adminSystemSelfCheck(c *gin.Context) {
 	if requirementsErr != nil {
 		local = append(local, systemCheck{"account_requirements", "unhealthy", "账号收件配置读取失败"})
 	}
-	if err := s.expireSystemChallenges(ctx); err != nil {
-		local = append(local, systemCheck{"challenges", "degraded", "过期验证码记录整理失败"})
-	}
 	keyringState := "healthy"
 	if s.cipher == nil {
 		keyringState = "unhealthy"
@@ -492,8 +503,10 @@ func (s *Server) adminSystemSelfCheck(c *gin.Context) {
 			schedulerState = "degraded"
 		}
 		local = append(local, systemCheck{"scheduler", schedulerState, "账号调度器运行状态"})
-		nodes = s.familyService.SidecarDiagnostics(ctx)
-		if len(nodes) == 0 {
+		nodes, err = s.systemMaintenance.sidecarDiagnostics(ctx, s.now(), s.familyService.SidecarDiagnostics)
+		if err != nil {
+			local = append(local, systemCheck{"sidecar", "degraded", "节点诊断未能及时完成"})
+		} else if len(nodes) == 0 {
 			state := "idle"
 			detail := "内嵌原生引擎（未外挂节点）"
 			if strings.EqualFold(strings.TrimSpace(s.cfg.StoreHTTPTransport), "sidecar") && requirements.RuntimeAccounts > 0 {
@@ -510,7 +523,6 @@ func (s *Server) adminSystemSelfCheck(c *gin.Context) {
 			local = append(local, systemCheck{"sidecar:" + node.Node, state, "本地节点诊断"})
 		}
 	}
-	s.reconcileStaleCapabilities(ctx)
 	m, err := s.store.SystemObservability(ctx, nil)
 	if err != nil {
 		recent = append(recent, systemCheck{"apple_capabilities", "degraded", "近期持久记录读取失败"})
@@ -676,12 +688,7 @@ func (s *Server) adminSystemAntiBanOverview(c *gin.Context) {
 	frozenViews := make([]antiBanFrozenAccountView, 0, len(overview.FrozenAccounts))
 	for _, st := range overview.FrozenAccounts {
 		item := antiBanFrozenAccountView{AccountRiskState: st}
-		if s.store != nil && st.AccountID > 0 {
-			if acc, getErr := s.store.GetAccount(c.Request.Context(), st.AccountID); getErr == nil {
-				item.Email = acc.Email
-				item.Name = acc.Name
-			}
-		}
+		item.Email, item.Name = overview.FrozenAccountLabel(st.AccountID)
 		frozenViews = append(frozenViews, item)
 	}
 	protections := overview.Protections

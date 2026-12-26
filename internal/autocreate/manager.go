@@ -277,6 +277,48 @@ func (m *Manager) GetSchedule(ctx context.Context, accountID int64) (domain.Alia
 	return schedule, nil
 }
 
+func (m *Manager) GetSchedules(ctx context.Context, accountIDs []int64) (map[int64]domain.AliasCreationSchedule, error) {
+	result := make(map[int64]domain.AliasCreationSchedule, len(accountIDs))
+	ids := make([]int64, 0, len(accountIDs))
+	for _, id := range accountIDs {
+		if err := validateAccountID(id); err != nil {
+			return nil, err
+		}
+		if _, seen := result[id]; !seen {
+			ids = append(ids, id)
+			result[id] = domain.AliasCreationSchedule{AccountID: id}
+		}
+	}
+	if len(ids) == 0 {
+		return result, nil
+	}
+	if ctx == nil {
+		return nil, errors.New("context is required")
+	}
+	if repo, ok := m.repo.(interface {
+		ListAliasCreationSchedulesByAccountIDs(context.Context, []int64) (map[int64]domain.AliasCreationSchedule, error)
+	}); ok {
+		rows, err := repo.ListAliasCreationSchedulesByAccountIDs(ctx, ids)
+		if err != nil {
+			return nil, fmt.Errorf("read alias creation schedules: %w", err)
+		}
+		for _, id := range ids {
+			if schedule, ok := rows[id]; ok {
+				result[id] = schedule
+			}
+		}
+		return result, nil
+	}
+	for _, id := range ids {
+		schedule, err := m.GetSchedule(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		result[id] = schedule
+	}
+	return result, nil
+}
+
 // SetEnabled enables or disables automatic creation for one account. Enabling
 // seeds a fresh absolute plan beginning at now; disabling leaves no future
 // work. Repeating the same operation is idempotent and does not reshuffle an

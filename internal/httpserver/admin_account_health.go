@@ -107,7 +107,8 @@ func (s *Server) accountHealth(account domain.Account, signals store.AccountHeal
 	legacyMailboxSyncSuperseded := account.ReceiverID == nil && (receiveMode == domain.ReceiveModeNone || receiveMode == domain.ReceiveModeNative && nativeAuthenticated)
 	silentOnDemandAccountWeb := !nativeAuthenticated && s.isSilentOnDemandAccountWebBase(account, signals)
 
-	authInvalid := signals.PendingChallenge || signals.SelfHealState == "manual_required" || signals.AutoLoginNeedsAction
+	autoLoginBlocking := signals.AutoLoginNeedsAction && (!nativeAuthenticated || webmailActive)
+	authInvalid := signals.PendingChallenge || signals.SelfHealState == "manual_required" || autoLoginBlocking
 	if signals.NativeStatus != "" && !nativeAuthenticated {
 		authInvalid = true
 	}
@@ -157,7 +158,7 @@ func (s *Server) accountHealth(account domain.Account, signals store.AccountHeal
 			silentOnDemandAccountWeb = false
 		}
 	}
-	if silentOnDemandAccountWeb {
+	if nativeAuthenticated || silentOnDemandAccountWeb {
 		if signals.CoreNonAccountWebCapabilityAbnormal {
 			authInvalid = true
 		}
@@ -186,7 +187,7 @@ func (s *Server) accountHealth(account domain.Account, signals store.AccountHeal
 	}
 	lastSyncErr := strings.TrimSpace(account.LastSyncError)
 	syncStatusErr := account.LastSyncStatus == domain.SyncStatusError
-	if legacyMailboxSyncSuperseded {
+	if legacyMailboxSyncSuperseded || strings.EqualFold(strings.TrimSpace(account.LastSyncStatus), domain.SyncStatusOK) {
 		lastSyncErr = ""
 		syncStatusErr = false
 	}
@@ -317,6 +318,27 @@ func accountMatchesBasicFilters(a domain.Account, role, mailboxType, normalizedQ
 	return true
 }
 
+var (
+	accountHealthListAccountsPageFunc = func(s *Server, ctx context.Context, filter store.AccountListFilter) (store.AccountPage, error) {
+		return s.store.ListAccountsPage(ctx, filter)
+	}
+	accountHealthListAccountsFunc = func(s *Server, ctx context.Context) ([]domain.Account, error) {
+		return s.store.ListAccounts(ctx)
+	}
+	accountHealthListSignalsFunc = func(s *Server, ctx context.Context, now time.Time) (map[int64]store.AccountHealthSignals, error) {
+		return s.store.ListAccountHealthSignals(ctx, now)
+	}
+	accountHealthListSignalsByIDsFunc = func(s *Server, ctx context.Context, now time.Time, ids []int64) (map[int64]store.AccountHealthSignals, error) {
+		return s.store.ListAccountHealthSignalsByIDs(ctx, now, ids)
+	}
+	accountHealthListCapabilitiesFunc = func(s *Server, ctx context.Context) (map[int64]map[string]store.CapabilitySession, error) {
+		return s.store.ListAllCapabilitySessions(ctx)
+	}
+	accountHealthPageStatesFunc = func(s *Server, ctx context.Context, ids []int64) (map[int64]store.AccountPageState, error) {
+		return s.store.AccountPageStates(ctx, ids)
+	}
+)
+
 func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType, query string, limit, offset int) {
 	spec, ok := adminListSort(c, "accounts")
 	if !ok {
@@ -340,9 +362,8 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 	}
 	var capSessions map[int64]map[string]store.CapabilitySession
 	if capability != "" {
-		s.reconcileStaleCapabilities(c.Request.Context())
 		var capErr error
-		capSessions, capErr = s.store.ListAllCapabilitySessions(c.Request.Context())
+		capSessions, capErr = accountHealthListCapabilitiesFunc(s, c.Request.Context())
 		if capErr != nil {
 			s.writeAdminAPIInternalError(c, capErr)
 			return
@@ -363,9 +384,9 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 	switch {
 	case !healthFilteringOrSorting && capability == "" && spec.Key == "" && grants.allows(0, adminPermissionView) && isASCIIWithoutNull(query):
 		// Fast path 1: default listing/search without health filters uses SQL
-		// pagination directly and only evaluates/decrypts health signals for
+		// pagination directly and only queries/evaluates health signals for
 		// the accounts on the current page.
-		accountPage, pageErr := s.store.ListAccountsPage(c.Request.Context(), store.AccountListFilter{
+		accountPage, pageErr := accountHealthListAccountsPageFunc(s, c.Request.Context(), store.AccountListFilter{
 			AccountRole: role,
 			MailboxType: mailboxType,
 			Query:       query,
@@ -381,7 +402,10 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 		pageAccounts = make([]domain.Account, 0, len(accountPage.Items))
 		pageIDs = make([]int64, 0, len(accountPage.Items))
 		if len(accountPage.Items) > 0 {
-			signals, sigErr := s.store.ListAccountHealthSignals(c.Request.Context(), now)
+			for _, a := range accountPage.Items {
+				pageIDs = append(pageIDs, a.ID)
+			}
+			signals, sigErr := accountHealthListSignalsByIDsFunc(s, c.Request.Context(), now, pageIDs)
 			if sigErr != nil {
 				s.writeAdminAPIInternalError(c, sigErr)
 				return
@@ -389,7 +413,6 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 			for _, a := range accountPage.Items {
 				item := s.accountHealth(a, signals[a.ID], now)
 				dto := s.accountMetadataFromSnapshot(a, domain.FamilySnapshot{})
-				pageIDs = append(pageIDs, a.ID)
 				dto.HealthBucket = item.bucket
 				if a.Enabled && item.expiresAt != nil {
 					value := item.expiresAt.UTC().Format(time.RFC3339)
@@ -403,9 +426,9 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 		}
 
 	case !healthFilteringOrSorting:
-		// Fast path 2: filter/sort metadata first and evaluate/decrypt health
+		// Fast path 2: filter/sort metadata first and query/evaluate health
 		// signals ONLY for the sliced page (<= limit accounts).
-		accounts, listErr := s.store.ListAccounts(c.Request.Context())
+		accounts, listErr := accountHealthListAccountsFunc(s, c.Request.Context())
 		if listErr != nil {
 			s.writeAdminAPIInternalError(c, listErr)
 			return
@@ -438,7 +461,10 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 		pageAccounts = make([]domain.Account, 0, len(window))
 		pageIDs = make([]int64, 0, len(window))
 		if len(window) > 0 {
-			signals, sigErr := s.store.ListAccountHealthSignals(c.Request.Context(), now)
+			for _, a := range window {
+				pageIDs = append(pageIDs, a.ID)
+			}
+			signals, sigErr := accountHealthListSignalsByIDsFunc(s, c.Request.Context(), now, pageIDs)
 			if sigErr != nil {
 				s.writeAdminAPIInternalError(c, sigErr)
 				return
@@ -446,7 +472,6 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 			for _, a := range window {
 				item := s.accountHealth(a, signals[a.ID], now)
 				dto := s.accountMetadataFromSnapshot(a, domain.FamilySnapshot{})
-				pageIDs = append(pageIDs, a.ID)
 				dto.HealthBucket = item.bucket
 				dto.CapabilityFocus = capByAccount[a.ID]
 				if a.Enabled && item.expiresAt != nil {
@@ -463,18 +488,14 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 	default:
 		// Health bucket / expiry filtering or sorting requires health evaluation
 		// on all metadata-matching visible accounts. Pre-filter metadata first to
-		// avoid unnecessary session decryption on excluded accounts.
-		accounts, listErr := s.store.ListAccounts(c.Request.Context())
+		// avoid unnecessary DB signal loading and session decryption on excluded accounts.
+		accounts, listErr := accountHealthListAccountsFunc(s, c.Request.Context())
 		if listErr != nil {
 			s.writeAdminAPIInternalError(c, listErr)
 			return
 		}
-		signals, sigErr := s.store.ListAccountHealthSignals(c.Request.Context(), now)
-		if sigErr != nil {
-			s.writeAdminAPIInternalError(c, sigErr)
-			return
-		}
-		items := make([]adminAccountHealth, 0, len(accounts))
+		candidates := make([]domain.Account, 0, len(accounts))
+		candidateIDs := make([]int64, 0, len(accounts))
 		capByAccount := make(map[int64]*adminAPIAccountCapabilityDTO)
 		for _, a := range accounts {
 			if !grants.allows(a.ID, adminPermissionView) || !accountMatchesBasicFilters(a, role, mailboxType, normalizedQuery) {
@@ -491,6 +512,26 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 				}
 				capByAccount[a.ID] = capFocus
 			}
+			candidates = append(candidates, a)
+			candidateIDs = append(candidateIDs, a.ID)
+		}
+		var (
+			signals map[int64]store.AccountHealthSignals
+			sigErr  error
+		)
+		if len(candidates) > 0 {
+			if len(candidates) == len(accounts) {
+				signals, sigErr = accountHealthListSignalsFunc(s, c.Request.Context(), now)
+			} else {
+				signals, sigErr = accountHealthListSignalsByIDsFunc(s, c.Request.Context(), now, candidateIDs)
+			}
+			if sigErr != nil {
+				s.writeAdminAPIInternalError(c, sigErr)
+				return
+			}
+		}
+		items := make([]adminAccountHealth, 0, len(candidates))
+		for _, a := range candidates {
 			item := s.accountHealth(a, signals[a.ID], now)
 			if bucket != "" && item.bucket != bucket {
 				continue
@@ -525,7 +566,7 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 		}
 	}
 
-	states, err := s.store.AccountPageStates(c.Request.Context(), pageIDs)
+	states, err := accountHealthPageStatesFunc(s, c.Request.Context(), pageIDs)
 	if err != nil {
 		s.writeAdminAPIInternalError(c, err)
 		return

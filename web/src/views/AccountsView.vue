@@ -12,7 +12,7 @@
     >
       <template #actions>
         <el-tooltip v-if="activeTab === 'list'" :content="t('accountsSec.list.refreshAria', {}, '刷新账号列表')" placement="bottom">
-          <el-button :icon="Refresh" circle :loading="loading" :aria-label="t('accountsSec.list.refreshAria', {}, '刷新账号列表')" @click="loadAccounts({ refreshHealth: true })" />
+          <el-button :icon="Refresh" circle :loading="loading" :aria-label="t('accountsSec.list.refreshAria', {}, '刷新账号列表')" @click="loadAccounts({ bypassCache: true, refreshHealth: true })" />
         </el-tooltip>
         <el-button v-if="canBatchCreate" plain :icon="Upload" @click="openBatchCreateDialog">{{ t("accountsSec.list.batchImportBtn", {}, "批量导入") }}</el-button>
         <el-button plain :icon="Operation" @click="openAccountBatchCenter">{{ t("accountsSec.list.batchBtn", {}, "批量任务") }}</el-button>
@@ -59,7 +59,7 @@
           <SortableColumnHeader :label="t('accountsSec.list.sortCredentialExpires', {}, '凭据到期')" sort-key="credential_expires_at" :sort-by="sortBy" :sort-order="sortOrder" pill @sort-change="handleSortChange" />
           <SortableColumnHeader :label="t('accountsSec.list.sortCreatedAt', {}, '创建时间')" sort-key="created_at" :sort-by="sortBy" :sort-order="sortOrder" pill @sort-change="handleSortChange" />
         </div>
-        <FamilyTreeModeBar v-model="viewMode" :collapsible-count="collapsibleGroupKeys.length" :all-collapsed="allTreeCollapsed" @update:model-value="handleViewModeChange" @toggle-all="toggleAllTreeGroups" />
+        <FamilyTreeModeBar :model-value="viewMode" :collapsible-count="collapsibleGroupKeys.length" :all-collapsed="allTreeCollapsed" @update:model-value="handleViewModeChange" @toggle-all="toggleAllTreeGroups" />
         <span v-if="(loading || !hasLoadedOnce) && total <= 0" class="accounts-count-pill is-loading" role="status" aria-live="polite">{{ t("common.loading", {}, "加载中…") }}</span>
         <span v-else-if="total > 0" class="accounts-count-pill" :aria-busy="loading ? 'true' : 'false'">{{ tt("共 {n} 个账号", "{n} accounts", { n: formatNum(total) }) }}<template v-if="loading"> · {{ tt("刷新中…", "Refreshing…") }}</template></span>
       </div>
@@ -183,7 +183,7 @@
 
       <div v-else-if="loadError && accounts.length === 0" class="load-failed">
         <RequestAlert :error="loadError" />
-        <el-button :icon="Refresh" @click="loadAccounts({ refreshHealth: true })">{{ t("accountsSec.common.reload", {}, "重新加载") }}</el-button>
+        <el-button :icon="Refresh" @click="loadAccounts({ bypassCache: true, refreshHealth: true })">{{ t("accountsSec.common.reload", {}, "重新加载") }}</el-button>
       </div>
 
       <EmptyState
@@ -760,7 +760,7 @@ function readHealthSummary(refresh, bypassCache) {
   return promise;
 }
 
-async function loadAccounts({ silent = false, bypassCache = true, refreshHealth = silent } = {}) {
+async function loadAccounts({ silent = false, bypassCache = false, refreshHealth = false } = {}) {
   if (!viewActive) return;
   const page = Math.max(1, Number(currentPage.value) || 1);
   const selectedPageSize = resolveAccountPageSize(pageSize.value);
@@ -825,7 +825,16 @@ async function loadAccounts({ silent = false, bypassCache = true, refreshHealth 
   }
 }
 
-function handleViewModeChange(next) { viewMode.value = next; currentPage.value = 1; accounts.value = []; total.value = 0; loadError.value = null; loadGate.invalidate(); void loadAccounts(); }
+function handleViewModeChange(next) {
+  if (next === viewMode.value) return;
+  viewMode.value = next;
+  currentPage.value = 1;
+  accounts.value = [];
+  total.value = 0;
+  loadError.value = null;
+  loadGate.invalidate();
+  void loadAccounts();
+}
 function handlePageChange(page) {
   if (pageSize.value === ALL_PAGE_SIZE) return;
   const nextPage = Math.max(1, Number(page) || 1);
@@ -849,20 +858,20 @@ function handleSortChange({ sort = "", order = "" } = {}) {
   void loadAccounts();
 }
 
-const liveRefresh = createLiveRefresh(() => loadAccounts({ silent: true }), {
+const liveRefresh = createLiveRefresh(() => loadAccounts({ silent: true, bypassCache: true, refreshHealth: true }), {
   getIntervalMs: () => keepaliveDueTracker.computeIntervalMs(accounts.value),
 });
 useApprovalViewAutoRefresh(() => {
   if (viewActive && activeTab.value === "list" && !batchCreateVisible.value && !batchDeleteVisible.value) {
     if (expandedAccountId.value != null) invalidateReadinessCache(expandedAccountId.value);
-    return loadAccounts({ silent: true, refreshHealth: true });
+    return loadAccounts({ silent: true, bypassCache: true, refreshHealth: true });
   }
 }, { ignoreSources: ["accounts"] });
 let stopSwrRevalidate = null;
 function handleSwrRevalidate(payload) {
   if (!viewActive || activeTab.value !== "list" || batchCreateVisible.value || batchDeleteVisible.value) return;
-  if (/\/(?:accounts|family|system|challenges|observability)(?:\/|\?|$)/i.test(String(payload?.path || ""))) {
-    void loadAccounts({ silent: true, bypassCache: true, refreshHealth: true });
+  if (/\/(?:accounts|family)(?:\/|\?|$)/i.test(String(payload?.path || ""))) {
+    void loadAccounts({ silent: true, bypassCache: false, refreshHealth: false });
     if (expandedAccountId.value != null) invalidateReadinessCache(expandedAccountId.value);
   }
 }
@@ -942,7 +951,7 @@ function selectTab(next) {
     delete query.roi;
     delete query.tier;
     if (!accounts.value.length && !loading.value) void loadAccounts();
-    liveRefresh.start({ immediate: Boolean(accounts.value.length) });
+    liveRefresh.start({ immediate: false });
   }
   void router.replace({ name: "accounts", query });
 }
@@ -976,7 +985,7 @@ function syncAccountRoute({ activated = false } = {}) {
     return;
   }
   if (activated || changed || tabChanged) {
-    void loadAccounts({ silent: activated && !changed && hasLoadedOnce.value, refreshHealth: activated });
+    void loadAccounts({ silent: activated && !changed && hasLoadedOnce.value, bypassCache: false, refreshHealth: false });
     if (activated && expandedAccountId.value != null) invalidateReadinessCache(expandedAccountId.value);
     liveRefresh.start({ immediate: false });
   }

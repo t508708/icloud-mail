@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql/driver"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -185,8 +186,7 @@ func TestPoolDashboardStatsIncludesSuspendedAndLeaseExclusion(t *testing.T) {
 			case strings.Contains(q, "FROM pool_clients"):
 				return &stubRows{cols: []string{"t", "e"}, data: [][]driver.Value{{int64(5), int64(3)}}}, nil
 			default:
-				t.Fatalf("unexpected query: %s", q)
-				return nil, nil
+				return nil, fmt.Errorf("unexpected query: %s", q)
 			}
 		},
 	}
@@ -231,8 +231,7 @@ func TestPublicPoolStatusMetricsAndWebhookExclusion(t *testing.T) {
 				}
 				return &stubRows{cols: []string{"total", "delivered", "failed"}, data: [][]driver.Value{{int64(5), int64(3), int64(1)}}}, nil
 			default:
-				t.Fatalf("unexpected query: %s", q)
-				return nil, nil
+				return nil, fmt.Errorf("unexpected query: %s", q)
 			}
 		},
 	}
@@ -260,7 +259,7 @@ func TestAccountSelfHealSLAExcludesDisabledAccounts(t *testing.T) {
 	conn := &stubConn{
 		queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
 			switch {
-			case strings.Contains(q, "FROM accounts a LEFT JOIN account_self_heal"):
+			case strings.Contains(q, "FROM accounts a") && strings.Contains(q, "LEFT JOIN account_self_heal"):
 				return &stubRows{
 					cols: []string{"id", "created_at", "enabled", "receive_mode", "receiver_id", "last_synced_at", "state", "ce", "pa", "np", "lp", "err", "upd", "email", "lse"},
 					data: [][]driver.Value{
@@ -271,8 +270,7 @@ func TestAccountSelfHealSLAExcludesDisabledAccounts(t *testing.T) {
 			case strings.Contains(q, "FROM account_self_heal_transitions"):
 				return &stubRows{cols: []string{"id", "acc", "from", "to", "reason", "at", "email"}}, nil
 			default:
-				t.Fatalf("unexpected query: %s", q)
-				return nil, nil
+				return nil, fmt.Errorf("unexpected query: %s", q)
 			}
 		},
 	}
@@ -333,8 +331,7 @@ func TestCommercialPoolUsageActiveIntervalsAndLiveOccupied(t *testing.T) {
 			case strings.Contains(q, "FROM pool_leases"):
 				return &stubRows{cols: []string{"id", "n"}}, nil
 			default:
-				t.Fatalf("unexpected query: %s", q)
-				return nil, nil
+				return nil, fmt.Errorf("unexpected query: %s", q)
 			}
 		},
 	}
@@ -400,8 +397,7 @@ func TestPoolIntentOverviewAggregatesHybridServices(t *testing.T) {
 					data: [][]driver.Value{{"openai-prod", int64(15), int64(5)}},
 				}, nil
 			default:
-				t.Fatalf("unexpected query: %s", q)
-				return nil, nil
+				return nil, fmt.Errorf("unexpected query: %s", q)
 			}
 		},
 	}

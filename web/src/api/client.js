@@ -1,13 +1,16 @@
 import { getCurrentLocale, t } from "../i18n/index.js";
 import { ADMIN_API_PREFIX } from "../utils/runtimePath.js";
 import {
+  DEFAULT_GET_TIMEOUT_MS, DEFAULT_MUTATION_TIMEOUT_MS, DIAGNOSTIC_SLOW_GET_TIMEOUT_MS, MEDIUM_SLOW_GET_TIMEOUT_MS,
   cachedJsonFetch, clearApiCache, executeWithSwr, getApiCachePrincipal, getApiCacheStats,
-  invalidateApiCache, invalidateMutation, isSwrMutationMethod, onSwrRevalidate, setApiCachePrincipal,
+  invalidateApiCache, invalidateMutation, isSwrCacheableRequest, isSwrDedupeableRequest,
+  isSwrMutationMethod, onSwrRevalidate, resolveRequestTimeoutMs, setApiCachePrincipal,
 } from "./swrCache.js";
 
 export {
+  DEFAULT_GET_TIMEOUT_MS, DEFAULT_MUTATION_TIMEOUT_MS, DIAGNOSTIC_SLOW_GET_TIMEOUT_MS, MEDIUM_SLOW_GET_TIMEOUT_MS,
   cachedJsonFetch, clearApiCache, getApiCachePrincipal, getApiCacheStats,
-  invalidateApiCache, onSwrRevalidate, setApiCachePrincipal,
+  invalidateApiCache, isSwrCacheableRequest, isSwrDedupeableRequest, onSwrRevalidate, resolveRequestTimeoutMs, setApiCachePrincipal,
 };
 
 let unauthorizedHandler = null;
@@ -142,6 +145,7 @@ export async function apiRequest(path, options = {}) {
       path,
       signal: options.signal,
       bypassCache: options.bypassCache,
+      bypassDedupe: options.bypassDedupe,
       cache: options.cache,
       freshTtlMs: options.freshTtlMs,
       staleTtlMs: options.staleTtlMs,
@@ -151,12 +155,14 @@ export async function apiRequest(path, options = {}) {
 }
 
 async function performTimedRequest(path, options = {}) {
-  const timeoutMs = options.timeoutMs ?? (String(options.method || "GET").toUpperCase() === "GET" ? 15_000 : 120_000);
-  const controller = new AbortController();
   const upstream = options.signal;
+  if (upstream?.aborted) {
+    throw new DOMException("Request aborted", "AbortError");
+  }
+  const timeoutMs = resolveRequestTimeoutMs(path, options);
+  const controller = new AbortController();
   const abort = () => controller.abort(upstream.reason);
-  if (upstream?.aborted) abort();
-  else upstream?.addEventListener("abort", abort, { once: true });
+  upstream?.addEventListener("abort", abort, { once: true });
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;

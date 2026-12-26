@@ -55,7 +55,7 @@ func (s *Server) clearSessionCookies(c *gin.Context) {
 }
 
 func (s *Server) audit(c *gin.Context, adminID *int64, username, action, resourceType, resourceID, result, detail string) {
-	if s == nil || s.store == nil {
+	if s == nil || s.store == nil || action == "key_rotation_status" || action == "key_rotation_inventory" {
 		return
 	}
 	entry := domain.AuditLog{AdminID: adminID, Username: username, Action: action, ResourceType: resourceType, ResourceID: resourceID, Result: result, IP: c.ClientIP(), RequestID: requestID(c), Detail: detail, CreatedAt: time.Now().UTC()}

@@ -142,6 +142,7 @@ type egressPersistLock struct {
 }
 
 type AntiBanOverview struct {
+	frozenLabels             map[int64]frozenAccountLabel
 	Policy                   domain.AntiBanPolicy      `json:"policy"`
 	ActiveBreakers           []EgressSnapshot          `json:"active_breakers"`
 	FrozenAccounts           []domain.AccountRiskState `json:"frozen_accounts"`
@@ -149,6 +150,11 @@ type AntiBanOverview struct {
 	Protections              map[string]bool           `json:"protections"`
 	RiskGraph                domain.AntiBanRiskGraph   `json:"risk_graph"`
 	TLSProfile               string                    `json:"tls_profile"`
+}
+
+func (o AntiBanOverview) FrozenAccountLabel(id int64) (email, name string) {
+	label := o.frozenLabels[id]
+	return label.Email, label.Name
 }
 
 type antiBanRepository interface {
@@ -177,6 +183,9 @@ type antiBanEventRepository interface {
 }
 
 type antiBanGuardState struct {
+	graphCache               antiBanReadCache[antiBanGraphSnapshot]
+	overviewCache            antiBanReadCache[AntiBanOverview]
+	policyVersion            uint64
 	mu                       sync.Mutex
 	policyCached             bool
 	policy                   domain.AntiBanPolicy
@@ -542,6 +551,7 @@ func (s *Service) clearLegacyUnsupportedDeviceRiskStatesOnce(ctx context.Context
 		return
 	}
 	if cleared > 0 {
+		s.invalidateAntiBanReads()
 		slog.InfoContext(cleanCtx, "antiban_cleared_legacy_unsupported_device_risk_states",
 			slog.Int64("cleared_count", cleared))
 	}
@@ -607,6 +617,7 @@ func (s *Service) AntiBanPolicy(ctx context.Context) domain.AntiBanPolicy {
 		return cached
 	}
 	hadCached := s.antiBan.policyCached
+	version := s.antiBan.policyVersion
 	cachedPolicy := s.antiBan.policy
 	s.antiBan.mu.Unlock()
 
@@ -626,6 +637,11 @@ func (s *Service) AntiBanPolicy(ctx context.Context) domain.AntiBanPolicy {
 	}
 
 	s.antiBan.mu.Lock()
+	if s.antiBan.policyVersion != version {
+		current := s.antiBan.policy
+		s.antiBan.mu.Unlock()
+		return current
+	}
 	s.antiBan.policy = policy
 	s.antiBan.policyCached = true
 	s.antiBan.policyLoadedAt = now
@@ -648,11 +664,13 @@ func (s *Service) UpdateAntiBanPolicy(ctx context.Context, policy domain.AntiBan
 		}
 	}
 	s.antiBan.mu.Lock()
+	s.antiBan.policyVersion++
 	s.antiBan.policy = normalized
 	s.antiBan.policyCached = true
 	s.antiBan.policyLoadedAt = s.clock()
 	s.antiBan.mu.Unlock()
 	s.syncBreakerRiskPolicy(normalized)
+	s.invalidateAntiBanReads()
 
 	if normalized.PanicStop {
 		s.CancelAllAPSWorkers()
@@ -975,6 +993,7 @@ func (s *Service) ClearFamilyRiskObservation(ctx context.Context, accountID int6
 		}
 	}
 	delete(s.antiBan.familyObservations, accountID)
+	s.invalidateAntiBanReads()
 	return nil
 }
 
@@ -1297,6 +1316,7 @@ func (s *Service) recordAccountRiskState(ctx context.Context, account domain.Acc
 	if !matched {
 		return
 	}
+	defer s.invalidateAntiBanReads()
 
 	if recordBreaker && triggerEgress && s.breaker != nil && idErr == nil {
 		s.breaker.RecordRiskEvent(identity, err)
@@ -1465,6 +1485,7 @@ func (s *Service) UnfreezeAccountRisk(ctx context.Context, accountID int64) erro
 			}
 		}
 	}
+	s.invalidateAntiBanReads()
 	s.antiBan.mu.Lock()
 	wake := s.antiBan.accountRiskWake
 	s.antiBan.mu.Unlock()
@@ -1485,6 +1506,7 @@ func (s *Service) ResetEgressBreaker(fingerprint string, all bool) int {
 	if s == nil || s.breaker == nil {
 		return 0
 	}
+	defer s.invalidateAntiBanReads()
 	if all {
 		return s.breaker.ResetAll()
 	}
@@ -1498,6 +1520,14 @@ func (s *Service) AntiBanOverview(ctx context.Context) (AntiBanOverview, error) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if s == nil {
+		overview, _, err := s.loadAntiBanOverview(ctx)
+		return overview, err
+	}
+	return s.antiBan.overviewCache.get(ctx, s, s.loadAntiBanOverview, cloneAntiBanOverview)
+}
+
+func (s *Service) loadAntiBanOverview(ctx context.Context) (AntiBanOverview, bool, error) {
 	s.ensureAntiBanPersistenceWired(ctx)
 	policy := s.AntiBanPolicy(ctx)
 	tlsProfile := netproxy.EffectiveAppleTLSProfile()
@@ -1531,7 +1561,7 @@ func (s *Service) AntiBanOverview(ctx context.Context) (AntiBanOverview, error) 
 		},
 	}
 	if s == nil {
-		return overview, nil
+		return overview, false, nil
 	}
 	if s.breaker != nil {
 		for _, snap := range s.breaker.Snapshots() {
@@ -1540,29 +1570,34 @@ func (s *Service) AntiBanOverview(ctx context.Context) (AntiBanOverview, error) 
 			}
 		}
 	}
-	if repo, ok := s.repo.(antiBanRepository); ok {
-		frozen, err := repo.ListFrozenAccountRiskStates(ctx, s.clock())
-		if err != nil {
-			return overview, err
-		}
-		if frozen != nil {
-			overview.FrozenAccounts = frozen
-		}
-	}
 	if repo, ok := s.repo.(antiBanDirectCountRepository); ok {
 		count, err := repo.CountDirectSharedAccounts(ctx)
 		if err != nil {
-			return overview, err
+			return overview, false, err
 		}
 		overview.DirectSharedAccountCount = count
 	}
-	graph, err := s.AntiBanRiskGraph(ctx)
+	degraded := false
+	snapshot, err := s.antiBanGraphSnapshot(ctx)
 	if err != nil {
+		degraded = true
 		slog.WarnContext(ctx, "antiban_overview_risk_graph_degraded", slog.String("error", err.Error()))
+		// Keep the freeze list available even when an unrelated graph query fails,
+		// but do not cache this degraded snapshot so healthy callers recover immediately.
+		if repo, ok := s.repo.(antiBanRepository); ok && snapshot.frozen == nil {
+			snapshot.frozen, err = repo.ListFrozenAccountRiskStates(ctx, s.clock())
+			if err != nil {
+				return overview, false, err
+			}
+		}
 	} else {
-		overview.RiskGraph = graph
+		overview.RiskGraph = snapshot.graph
 	}
-	return overview, nil
+	overview.frozenLabels = snapshot.labels
+	if snapshot.frozen != nil {
+		overview.FrozenAccounts = snapshot.frozen
+	}
+	return overview, !degraded, nil
 }
 
 func riskReasonCode(err error) string {
