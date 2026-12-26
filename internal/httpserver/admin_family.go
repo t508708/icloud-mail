@@ -403,7 +403,8 @@ func nativeAuthErrorDetails(err error) (gin.H, *applenative.GSAAuthError) {
 		ContentType: adminDiagnosticLabel(raw.ContentType, "text/html", "application/json", "text/xml", "application/xml", "application/x-apple-plist"),
 		Summary: adminDiagnosticLabel(raw.Summary, "empty_body", "apple_service_error", "html_challenge_or_access_denied",
 			"continuation_still_required", "terms_required",
-			"plist_status_error", "signin_restricted", "account_locked", "network_error", "http_status_error",
+			"plist_status_error", "invalid_credentials", "risk_blocked", "login_review", "device_attestation_failed",
+			"signin_restricted", "account_locked", "network_error", "http_status_error",
 			"read_error", "response_too_large", "missing_response", "invalid_plist_body", "invalid_json_body",
 			"repair_unauthorized", "repair_http_error", "repair_persisted", "apptoken_empty", "manual_repair_required",
 			"missing_repair_identity", "disallowed_repair_redirect", "marshal_consent_error", "repair_incomplete_after_phone_skip",
@@ -464,6 +465,57 @@ func (s *Server) writeGSAAuthDiagnosticError(c *gin.Context, action string, err 
 		writeAdminAPIErrorDetails(c, http.StatusUnprocessableEntity, "APPLE_ACCOUNT_REPAIR_REQUIRED", appleAccountRepairRequiredMessage, details)
 		return true
 	}
+	if errors.Is(err, applenative.ErrInvalidCredentials) {
+		codeHint := ""
+		if diagnostic != nil && diagnostic.AppleErrorCode != "" {
+			codeHint = diagnostic.AppleErrorCode
+		}
+		var gsaStatus *applenative.GSAStatusError
+		if codeHint == "" && errors.As(err, &gsaStatus) && gsaStatus != nil && gsaStatus.Code != 0 {
+			codeHint = strconv.FormatInt(gsaStatus.Code, 10)
+		}
+		if codeHint != "" {
+			if details == nil {
+				details = gin.H{"apple_error_code": codeHint}
+			} else if _, exists := details["apple_error_code"]; !exists || details["apple_error_code"] == "" {
+				details["apple_error_code"] = codeHint
+			}
+			writeAdminAPIErrorDetails(c, http.StatusUnauthorized, "INVALID_CREDENTIALS",
+				fmt.Sprintf("Apple ID 或密码未通过认证（错误码 %s），请检查账号和密码是否正确后重试", codeHint), details)
+			return true
+		}
+		writeAdminAPIErrorDetails(c, http.StatusUnauthorized, "INVALID_CREDENTIALS",
+			"Apple ID 或密码未通过认证，请检查账号和密码是否正确后重试", details)
+		return true
+	}
+	if errors.Is(err, applenative.ErrRiskBlocked) {
+		codeHint := ""
+		if diagnostic != nil && diagnostic.AppleErrorCode != "" {
+			codeHint = diagnostic.AppleErrorCode
+		}
+		var gsaStatus *applenative.GSAStatusError
+		if codeHint == "" && errors.As(err, &gsaStatus) && gsaStatus != nil && gsaStatus.Code != 0 {
+			codeHint = strconv.FormatInt(gsaStatus.Code, 10)
+		}
+		if codeHint != "" {
+			if details == nil {
+				details = gin.H{"apple_error_code": codeHint}
+			} else if _, exists := details["apple_error_code"]; !exists || details["apple_error_code"] == "" {
+				details["apple_error_code"] = codeHint
+			}
+			writeAdminAPIErrorDetails(c, http.StatusUnprocessableEntity, "APPLE_RISK_BLOCKED",
+				fmt.Sprintf("Apple 触发了该账号或当前出口的风控保护（错误码 %s），请更换干净代理出口或先在 Apple 官方确认账号安全状态后再试", codeHint), details)
+			return true
+		}
+		writeAdminAPIErrorDetails(c, http.StatusUnprocessableEntity, "APPLE_RISK_BLOCKED",
+			"Apple 触发了该账号或当前出口的风控保护，请更换干净代理出口或先在 Apple 官方确认账号安全状态后再试", details)
+		return true
+	}
+	if errors.Is(err, applenative.ErrGSALoginReview) {
+		writeAdminAPIErrorDetails(c, http.StatusUnprocessableEntity, "APPLE_LOGIN_REVIEW_REQUIRED",
+			"该 Apple ID 需要完成 Apple 官方登录安全审核，请先前往 account.apple.com 完成确认后再试", details)
+		return true
+	}
 	if errors.Is(err, applenative.ErrVerificationCode) && details != nil {
 		writeAdminAPIErrorDetails(c, http.StatusUnprocessableEntity, "INVALID_VERIFICATION_CODE",
 			"验证码无效或已过期，请确认后重试", details)
@@ -503,6 +555,7 @@ func (s *Server) writeGSAAuthDiagnosticError(c *gin.Context, action string, err 
 		if message == "" {
 			message = "Apple 原生认证服务暂时不可用，请稍后重试"
 		}
+		var gsaStatus *applenative.GSAStatusError
 		if diagnostic != nil && (diagnostic.HTTPStatus >= 400 && diagnostic.HTTPStatus < 500 || diagnostic.HTTPStatus == http.StatusOK && diagnostic.AppleErrorCode != "") {
 			status, code = http.StatusUnprocessableEntity, "APPLE_NATIVE_UPSTREAM_REJECTED"
 			if diagnostic.HTTPStatus == http.StatusOK && diagnostic.AppleErrorCode != "" {
@@ -515,6 +568,15 @@ func (s *Server) writeGSAAuthDiagnosticError(c *gin.Context, action string, err 
 				message = fmt.Sprintf("Apple 原生协议修复接口拒绝了本次请求（HTTP %d），请检查账号安全状态或代理出口后重试", diagnostic.HTTPStatus)
 			} else {
 				message = fmt.Sprintf("Apple 原生认证接口拒绝了本次请求（HTTP %d），请检查账号安全状态或代理出口后重试", diagnostic.HTTPStatus)
+			}
+		} else if errors.As(err, &gsaStatus) && gsaStatus != nil && gsaStatus.Code != 0 {
+			status, code = http.StatusUnprocessableEntity, "APPLE_NATIVE_UPSTREAM_REJECTED"
+			codeStr := strconv.FormatInt(gsaStatus.Code, 10)
+			message = fmt.Sprintf("Apple 原生接口返回协议状态错误（错误码 %s）", codeStr)
+			if details == nil {
+				details = gin.H{"apple_error_code": codeStr}
+			} else if _, exists := details["apple_error_code"]; !exists || details["apple_error_code"] == "" {
+				details["apple_error_code"] = codeStr
 			}
 		}
 		writeAdminAPIErrorDetails(c, status, code, message, details)

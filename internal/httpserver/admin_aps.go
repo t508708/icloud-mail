@@ -180,11 +180,6 @@ func (s *Server) writeAPSError(c *gin.Context, err error) {
 		)
 		return
 	}
-	if _, diag := nativeAuthErrorDetails(err); diag != nil {
-		if s.writeGSAAuthDiagnosticError(c, "apple_aps", err, "Apple 原生设备服务暂时不可用，请稍后重试") {
-			return
-		}
-	}
 	var circleErr *applenative.CircleStepError
 	if errors.As(err, &circleErr) && !errors.Is(err, applenative.ErrRateLimited) && !errors.Is(err, applenative.ErrNativeSessionExpired) {
 		details := gin.H{
@@ -208,11 +203,20 @@ func (s *Server) writeAPSError(c *gin.Context, err error) {
 		writeAdminAPIErrorDetails(c, http.StatusBadGateway, applenative.ErrUpstreamService.Error(), "Apple Circle 配对步骤未获确认，请重试或重新发起配对", details)
 		return
 	}
+	defaultGSAMessage := ""
+	if _, diag := nativeAuthErrorDetails(err); diag != nil {
+		defaultGSAMessage = "Apple 原生设备服务暂时不可用，请稍后重试"
+	}
+	if s.writeGSAAuthDiagnosticError(c, "apple_aps", err, defaultGSAMessage) {
+		return
+	}
 	var gsaStatus *applenative.GSAStatusError
-	if errors.As(err, &gsaStatus) && gsaStatus != nil && gsaStatus.Code != 0 {
+	if errors.As(err, &gsaStatus) && gsaStatus != nil && gsaStatus.Code != 0 &&
+		(gsaStatus.Kind == nil || errors.Is(gsaStatus.Kind, applenative.ErrUpstreamService)) {
 		s.logAdminUpstreamError(c, "apple_aps", http.StatusUnprocessableEntity, "APPLE_NATIVE_UPSTREAM_REJECTED", err)
+		codeStr := strconv.FormatInt(gsaStatus.Code, 10)
 		writeAdminAPIErrorDetails(c, http.StatusUnprocessableEntity, "APPLE_NATIVE_UPSTREAM_REJECTED",
-			"Apple 原生接口返回协议状态错误", gin.H{"apple_error_code": strconv.FormatInt(gsaStatus.Code, 10)})
+			"Apple 原生接口返回协议状态错误（错误码 "+codeStr+"）", gin.H{"apple_error_code": codeStr})
 		return
 	}
 	var famUp *applenative.FamilyUpstreamError

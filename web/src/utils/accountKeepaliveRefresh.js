@@ -2,10 +2,10 @@
 // Prevents list rows from lagging behind background native-assisted web session renewals
 // without requiring manual reload or route navigation.
 
-export const KEEPALIVE_FAST_POLL_MS = 2_500;
-export const KEEPALIVE_STEADY_POLL_MS = 10_000;
-export const KEEPALIVE_IDLE_POLL_MS = 30_000;
-export const KEEPALIVE_SYNC_ACTIVE_POLL_MS = 3_000;
+export const KEEPALIVE_FAST_POLL_MS = 10_000;
+export const KEEPALIVE_STEADY_POLL_MS = 60_000;
+export const KEEPALIVE_IDLE_POLL_MS = 120_000;
+export const KEEPALIVE_SYNC_ACTIVE_POLL_MS = 6_000;
 export const KEEPALIVE_INFLIGHT_WINDOW_AFTER_DUE_MS = 65_000;
 export const KEEPALIVE_PRE_DUE_LEAD_MS = 2_000;
 

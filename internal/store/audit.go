@@ -222,12 +222,10 @@ func auditLogWhere(filter AuditLogFilter) (string, []any) {
 		conditions = append(conditions, "action = ?")
 		args = append(args, filter.Action)
 	} else {
-		conditions = append(conditions, "action NOT IN (?, ?)")
-		args = append(args, "key_rotation_status", "key_rotation_inventory")
+		conditions = append(conditions, auditDefaultHiddenActionsPredicate)
 	}
 	if filter.ExcludePoolAPI {
-		conditions = append(conditions, "action NOT IN (?, ?)")
-		args = append(args, "pool_claim", "pool_commit")
+		conditions = append(conditions, auditPoolAPIHiddenActionsPredicate)
 	}
 	if filter.ExcludeRoutine {
 		conditions = append(conditions, "NOT ("+auditRoutinePredicate+")")
@@ -253,6 +251,11 @@ func auditLogWhere(filter AuditLogFilter) (string, []any) {
 	}
 	return " WHERE " + strings.Join(conditions, " AND "), args
 }
+
+const (
+	auditDefaultHiddenActionsPredicate = `action NOT IN ('key_rotation_status', 'key_rotation_inventory')`
+	auditPoolAPIHiddenActionsPredicate = `action NOT IN ('pool_claim', 'pool_commit')`
+)
 
 const auditRoutinePredicate = `LOWER(action) IN ('login','admin.login','auth.login','admin_login','logout','admin.logout','auth.logout','admin_logout')
 	OR LOWER(action) LIKE 'session.%' OR LOWER(action) LIKE 'probe.%'

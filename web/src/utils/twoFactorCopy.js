@@ -548,6 +548,39 @@ export function normalizeNativeAuthError(
   const localTipZh = localCodeEligible ? "，或点「填入本机 6 位码」" : "";
   const localTipEn = localCodeEligible ? ", or click 'Fill Local 6-Digit Code'" : "";
 
+  if (code === "INVALID_CREDENTIALS") {
+    const tag = buildUpstreamStatusTag(details, 0);
+    return wrapActionableError(
+      error,
+      tt(
+        `Apple ID 或密码未通过认证${tag}，请核对账号与密码是否正确后重试。`,
+        `Apple ID or password was rejected${tag}. Check your credentials and try again.`,
+      ),
+    );
+  }
+
+  if (code === "APPLE_RISK_BLOCKED") {
+    const tag = buildUpstreamStatusTag(details, 0);
+    return wrapActionableError(
+      error,
+      tt(
+        `Apple 触发了该账号或当前出口的风控保护${tag}，请更换干净代理出口或先在 Apple 官方确认账号安全状态后再试。`,
+        `Apple triggered a security or risk block${tag}. Switch to a clean proxy exit or check the account status with Apple first.`,
+      ),
+    );
+  }
+
+  if (code === "APPLE_LOGIN_REVIEW_REQUIRED") {
+    const tag = buildUpstreamStatusTag(details, 0);
+    return wrapActionableError(
+      error,
+      tt(
+        `该 Apple ID 需要完成 Apple 官方登录安全审核${tag}，请先前往 account.apple.com 完成确认后再试。`,
+        `This Apple ID requires an Apple sign-in review${tag}. Confirm the account at account.apple.com first.`,
+      ),
+    );
+  }
+
   if (code === "APPLE_ACCOUNT_LOCKED") {
     const tag = buildUpstreamStatusTag(details, 0);
     return wrapActionableError(

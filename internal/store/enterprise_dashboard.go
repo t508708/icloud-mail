@@ -193,12 +193,21 @@ func (s *Store) GetDashboardSummary(ctx context.Context, now, todayStart, recent
 	summary.Accounts.WebKeepaliveTotal = keepalive.TotalCount
 
 	if err := s.queryRowContext(ctx, `
+		WITH biz_mail AS (
+			SELECT am.alias_id,
+			       BOOL_OR(m.internal_date >= ? AND m.internal_date <= ?) AS has_mail_24h
+			FROM alias_messages am
+			JOIN archived_messages m ON m.id = am.message_id
+			WHERE `+aliasBusinessMailSubjectFilter+`
+			GROUP BY am.alias_id
+		)
 		SELECT COUNT(*),
 		       COALESCE(SUM(CASE WHEN al.enabled = TRUE AND ac.enabled = TRUE THEN 1 ELSE 0 END), 0),
-		       COALESCE(SUM(CASE WHEN EXISTS (SELECT 1`+aliasBusinessMailRows+`) THEN 1 ELSE 0 END), 0),
-		       COALESCE(SUM(CASE WHEN EXISTS (SELECT 1`+aliasBusinessMailRows+` AND m.internal_date>=? AND m.internal_date<=?) THEN 1 ELSE 0 END), 0)
+		       COALESCE(SUM(CASE WHEN bm.alias_id IS NOT NULL THEN 1 ELSE 0 END), 0),
+		       COALESCE(SUM(CASE WHEN COALESCE(bm.has_mail_24h, FALSE) THEN 1 ELSE 0 END), 0)
 		FROM aliases al
 		JOIN accounts ac ON ac.id = al.account_id
+		LEFT JOIN biz_mail bm ON bm.alias_id = al.id
 		WHERE COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'`,
 		timestamp(now.Add(-24*time.Hour)), timestamp(now),
 	).Scan(&summary.Aliases.Total, &summary.Aliases.Enabled, &summary.Aliases.WithMail, &summary.Aliases.WithMail24h); err != nil {

@@ -13,8 +13,10 @@ import (
 )
 
 // Apple sends a receipt for creating an address before it receives business mail.
+const aliasBusinessMailSubjectFilter = `LOWER(TRIM(m.subject)) NOT IN ('hide my email address created','已创建“隐藏邮件地址”','已创建隐藏邮件地址')`
+
 const aliasBusinessMailRows = ` FROM alias_messages am JOIN archived_messages m ON m.id=am.message_id
-	WHERE am.alias_id=al.id AND LOWER(TRIM(m.subject)) NOT IN ('hide my email address created','已创建“隐藏邮件地址”','已创建隐藏邮件地址')`
+	WHERE am.alias_id=al.id AND ` + aliasBusinessMailSubjectFilter
 
 const aliasLatestBusinessMail = `(SELECT MAX(m.internal_date)` + aliasBusinessMailRows + `)`
 

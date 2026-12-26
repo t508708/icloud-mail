@@ -231,3 +231,47 @@ test("resolveActionableApiErrorMessage preserves specific anti-ban details and h
 
   setLocale("zh-CN");
 });
+
+test("normalizeNativeAuthError maps INVALID_CREDENTIALS and APPLE_RISK_BLOCKED without blaming proxy", () => {
+  setLocale("zh-CN");
+
+  const invalidCred = normalizeNativeAuthError({
+    code: "INVALID_CREDENTIALS",
+    status: 401,
+    message: "raw",
+    details: { apple_error_code: "-22406", stage: "gsa_complete" },
+  });
+  assert.match(invalidCred.message, /Apple ID 或密码未通过认证/);
+  assert.match(invalidCred.message, /-22406/);
+  assert.doesNotMatch(invalidCred.message, /代理/);
+
+  const riskBlocked = normalizeNativeAuthError({
+    code: "APPLE_RISK_BLOCKED",
+    status: 422,
+    message: "raw",
+    details: { apple_error_code: "-28044" },
+  });
+  assert.match(riskBlocked.message, /风控保护/);
+  assert.match(riskBlocked.message, /-28044/);
+
+  const loginReview = normalizeNativeAuthError({
+    code: "APPLE_LOGIN_REVIEW_REQUIRED",
+    status: 422,
+    message: "raw",
+    details: { apple_error_code: "-22421" },
+  });
+  assert.match(loginReview.message, /登录安全审核/);
+
+  setLocale("en-US");
+  const enInvalidCred = normalizeNativeAuthError({
+    code: "INVALID_CREDENTIALS",
+    status: 401,
+    message: "raw",
+    details: { apple_error_code: "-22406" },
+  });
+  assert.match(enInvalidCred.message, /Apple ID or password was rejected/i);
+  assert.match(enInvalidCred.message, /-22406/);
+  assert.doesNotMatch(enInvalidCred.message, /proxy/i);
+
+  setLocale("zh-CN");
+});

@@ -19,4 +19,7 @@ var performanceQueryIndexes = []queryIndex{
 	{"credential_publish_leases_expires_at_idx", "ON credential_publish_leases(expires_at)"},
 	{"account_jobs_status_updated_at_idx", "ON account_jobs(status, updated_at)"},
 	{"archived_messages_evicted_search_body_idx", "ON archived_messages(synced_at, id) WHERE content_state = 'evicted' AND search_body <> ''"},
+	{"audit_logs_routine_created_idx", "ON audit_logs(created_at DESC, id DESC) INCLUDE (action) WHERE (" + auditRoutinePredicate + ")"},
+	{"audit_logs_non_routine_created_idx", "ON audit_logs(created_at DESC, id DESC) INCLUDE (action) WHERE " + auditDefaultHiddenActionsPredicate + " AND NOT (" + auditRoutinePredicate + ")"},
+	{"audit_logs_visible_created_idx", "ON audit_logs(created_at DESC, id DESC) INCLUDE (action) WHERE " + auditDefaultHiddenActionsPredicate},
 }

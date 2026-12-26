@@ -12,12 +12,12 @@ import (
 	"icloud-api/internal/domain"
 )
 
-const accountColumns = `
+const accountBaseColumns = `
 	a.id, a.receiver_id, a.receiver_migrated, a.name, a.email, a.account_role, a.apple_login_id, a.receive_mode, a.imap_host, a.imap_port, a.imap_username,
 	a.password_ciphertext, a.enabled, a.last_sync_status, a.last_sync_error,
-	a.last_synced_at, a.created_at, a.updated_at,
-	(SELECT COUNT(*) FROM aliases al WHERE al.account_id = a.id AND al.enabled = TRUE AND COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING') AS alias_count,
-	(SELECT COUNT(*) FROM aliases al WHERE al.account_id = a.id AND al.enabled = FALSE AND COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING') AS disabled_alias_count,
+	a.last_synced_at, a.created_at, a.updated_at,`
+
+const accountTrailingColumns = `
 	COALESCE(ams.mailbox_type, 'icloud') AS mailbox_type,
 	COALESCE(ams.email_suffix, '') AS email_suffix,
 	COALESCE(ams.updated_at, 0),
@@ -32,8 +32,26 @@ const accountColumns = `
 	COALESCE(hfs.selected_forward_to, ''),
 	COALESCE(hfs.forward_to_emails_json, '[]')`
 
+const accountColumns = accountBaseColumns + `
+	(SELECT COUNT(*) FROM aliases al WHERE al.account_id = a.id AND al.enabled = TRUE AND COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING') AS alias_count,
+	(SELECT COUNT(*) FROM aliases al WHERE al.account_id = a.id AND al.enabled = FALSE AND COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING') AS disabled_alias_count,` + accountTrailingColumns
+
+const accountListColumns = accountBaseColumns + `
+	COALESCE(acnt.alias_count, 0) AS alias_count,
+	COALESCE(acnt.disabled_alias_count, 0) AS disabled_alias_count,` + accountTrailingColumns
+
 const accountJoins = `
 	FROM accounts a` + accountExtraJoins
+
+const accountListJoins = accountJoins + `
+	LEFT JOIN (
+		SELECT account_id,
+		       COALESCE(SUM(CASE WHEN enabled = TRUE THEN 1 ELSE 0 END), 0) AS alias_count,
+		       COALESCE(SUM(CASE WHEN enabled = FALSE THEN 1 ELSE 0 END), 0) AS disabled_alias_count
+		FROM aliases
+		WHERE COALESCE(last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'
+		GROUP BY account_id
+	) acnt ON acnt.account_id = a.id`
 
 const accountExtraJoins = `
 	LEFT JOIN account_mailbox_settings ams ON ams.account_id = a.id
@@ -122,7 +140,7 @@ func (s *Store) ListAccountsPage(ctx context.Context, filter AccountListFilter) 
 		return AccountPage{}, fmt.Errorf("count accounts page: %w", err)
 	}
 
-	query := `SELECT ` + accountColumns + accountJoins + predicate +
+	query := `SELECT ` + accountListColumns + accountListJoins + predicate +
 		` ORDER BY CASE WHEN a.account_role = 'primary' THEN 0 ELSE 1 END, a.id ASC LIMIT ? OFFSET ?`
 	args := append(append([]any{}, filterArgs...), filter.Limit, filter.Offset)
 	rows, err := s.queryContext(ctx, query, args...)
@@ -150,7 +168,7 @@ func (s *Store) ListEnabledAccounts(ctx context.Context) ([]domain.Account, erro
 }
 
 func (s *Store) listAccounts(ctx context.Context, enabledOnly bool) ([]domain.Account, error) {
-	query := `SELECT ` + accountColumns + accountJoins
+	query := `SELECT ` + accountListColumns + accountListJoins
 	if enabledOnly {
 		query += ` WHERE a.enabled = TRUE`
 	}

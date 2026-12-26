@@ -145,3 +145,27 @@ func TestGrandSlamTransientRetryStopsAtThree(t *testing.T) {
 		t.Fatalf("expected 3 attempts, got %d", got)
 	}
 }
+
+func TestGSALoginOnceWrapsInvalidCredentialsWithStageDiagnostic(t *testing.T) {
+	client := NewGSAClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := `<?xml version="1.0"?><plist version="1.0"><dict><key>Response</key><dict><key>Status</key><dict><key>ec</key><integer>-22406</integer></dict></dict></dict></plist>`
+		h := make(http.Header)
+		h.Set("Content-Type", "application/x-apple-plist")
+		return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	}), 5*time.Second, func(context.Context) (map[string]string, error) {
+		return map[string]string{"X-Mme-Client-Info": "<MacBookPro18,3> <Mac OS X;15.2;24C101> <com.apple.akd/1.0>"}, nil
+	})
+
+	_, _, err := client.loginOnce(context.Background(), "user@example.com", []byte("wrong-pass"), false)
+	if !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("expected ErrInvalidCredentials, got %v", err)
+	}
+	var status *GSAStatusError
+	if !errors.As(err, &status) || status.Code != -22406 {
+		t.Fatalf("expected GSAStatusError -22406, got %v", err)
+	}
+	var diag *GSAAuthError
+	if !errors.As(err, &diag) || diag.Stage != "gsa_init" || diag.Summary != "invalid_credentials" || diag.AppleErrorCode != "-22406" {
+		t.Fatalf("expected GSAAuthError stage=gsa_init summary=invalid_credentials code=-22406, got %+v", diag)
+	}
+}

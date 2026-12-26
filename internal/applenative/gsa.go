@@ -1150,6 +1150,9 @@ func (c *GSAClient) loginOnce(ctx context.Context, email string, password []byte
 	initialStatus, err := gsaLoginStatus(initial)
 	if err != nil {
 		code := strconv.FormatInt(familyInt(initialStatus["ec"]), 10)
+		if errors.Is(err, ErrInvalidCredentials) {
+			return nil, nil, newGSAProtocolError("gsa_init", "", gsaPath, http.StatusOK, initialHeaders, code, "invalid_credentials", err)
+		}
 		if errors.Is(err, ErrGSALoginReview) {
 			return nil, nil, newGSAProtocolError("gsa_init", "", gsaPath, http.StatusOK, initialHeaders, code, "login_review", err)
 		}
@@ -1200,6 +1203,9 @@ func (c *GSAClient) loginOnce(ctx context.Context, email string, password []byte
 	status, err := gsaLoginStatus(done)
 	if err != nil {
 		code := strconv.FormatInt(familyInt(status["ec"]), 10)
+		if errors.Is(err, ErrInvalidCredentials) {
+			return nil, nil, newGSAProtocolError("gsa_complete", "", gsaPath, http.StatusOK, headers, code, "invalid_credentials", err)
+		}
 		if errors.Is(err, ErrGSALoginReview) {
 			return nil, nil, newGSAProtocolError("gsa_complete", "", gsaPath, http.StatusOK, headers, code, "login_review", err)
 		}

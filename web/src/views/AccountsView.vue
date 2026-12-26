@@ -745,6 +745,7 @@ function buildLoadKey() {
 }
 
 let healthRequest = null;
+let healthRequestSeq = 0;
 function readHealthSummary(refresh, bypassCache) {
   if (!refresh && !bypassCache && healthRequest) return healthRequest.promise;
   if (!refresh && !bypassCache && healthSummary.value) return Promise.resolve(healthSummary.value);
@@ -752,10 +753,18 @@ function readHealthSummary(refresh, bypassCache) {
     healthRequest.controller.abort();
     healthRequest = null;
   }
+  const seq = ++healthRequestSeq;
   const controller = new AbortController();
-  const promise = getAccountHealthSummary({ signal: controller.signal, bypassCache }).finally(() => {
-    if (healthRequest?.controller === controller) healthRequest = null;
-  });
+  const promise = getAccountHealthSummary({ signal: controller.signal, bypassCache })
+    .then((data) => {
+      if (viewActive && seq === healthRequestSeq && data) {
+        healthSummary.value = data;
+      }
+      return data;
+    })
+    .finally(() => {
+      if (healthRequest?.controller === controller) healthRequest = null;
+    });
   healthRequest = { controller, promise };
   return promise;
 }
@@ -777,16 +786,13 @@ async function loadAccounts({ silent = false, bypassCache = false, refreshHealth
   if (!silent) { loading.value = true; loadError.value = null; }
   try {
     const listParams = { query, accountRole: selectedRole, healthBucket: selectedHealth, capability: selectedCap, capabilityState: selectedCapState, sort, order, signal: abortController.signal, bypassCache };
-    const [listRes, healthRes] = await Promise.allSettled([
+    const [listRes] = await Promise.allSettled([
       (treeMode || selectedPageSize === ALL_PAGE_SIZE)
         ? getAllAccounts(listParams).then((items) => ({ items }))
         : getAccountPage({ limit: selectedPageSize, offset: (page - 1) * selectedPageSize, ...listParams }),
-      readHealthSummary(refreshHealth, bypassCache),
+      readHealthSummary(refreshHealth, refreshHealth && bypassCache),
     ]);
     if (!viewActive || abortController.signal.aborted || !loadGate.isCurrent(ticket, buildLoadKey())) return true;
-    if (healthRes.status === "fulfilled" && healthRes.value) {
-      healthSummary.value = healthRes.value;
-    }
     if (listRes.status === "rejected") {
       throw listRes.reason;
     }
@@ -858,7 +864,12 @@ function handleSortChange({ sort = "", order = "" } = {}) {
   void loadAccounts();
 }
 
-const liveRefresh = createLiveRefresh(() => loadAccounts({ silent: true, bypassCache: true, refreshHealth: true }), {
+let liveRefreshTick = 0;
+const liveRefresh = createLiveRefresh(() => {
+  liveRefreshTick += 1;
+  const shouldRefreshHealth = !healthSummary.value || liveRefreshTick % 3 === 0;
+  return loadAccounts({ silent: true, bypassCache: true, refreshHealth: shouldRefreshHealth });
+}, {
   getIntervalMs: () => keepaliveDueTracker.computeIntervalMs(accounts.value),
 });
 useApprovalViewAutoRefresh(() => {
