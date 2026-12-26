@@ -195,3 +195,149 @@ func TestPendingOldRouteLeavesCurrentMailReadable(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedIMAPForwardDrainUsesNegativeCarrierAndPreservesMemberAccountID(t *testing.T) {
+	ownerID := int64(10)
+	receiverID := int64(77)
+	until := time.Now().Add(time.Hour)
+
+	repo := newSyncerRegressionRepo()
+	repo.accounts[10] = domain.Account{
+		ID:      10,
+		Email:   "member-a@icloud.com",
+		Enabled: true,
+		Proxy: &domain.AccountProxyConfig{
+			AccountID:          10,
+			Enabled:            true,
+			EndpointCiphertext: "enc-proxy-a",
+		},
+	}
+	repo.accounts[20] = domain.Account{
+		ID:      20,
+		Email:   "member-b@icloud.com",
+		Enabled: true,
+		Proxy: &domain.AccountProxyConfig{
+			AccountID:          20,
+			Enabled:            true,
+			EndpointCiphertext: "enc-proxy-b",
+		},
+	}
+	repo.aliases[20] = []domain.Alias{{ID: 201, AccountID: 20, Address: "b@icloud.com", Enabled: true}}
+	repo.receivers[receiverID] = domain.MailReceiver{
+		ID:             receiverID,
+		Enabled:        true,
+		Shared:         true,
+		ReceiverType:   domain.ReceiveModeIMAP,
+		OwnerAccountID: &ownerID,
+		SourceVersion:  1,
+		IMAPHost:       "imap.example.net",
+		IMAPPort:       993,
+		IMAPUsername:   "shared@example.net",
+	}
+	repo.routes[20] = []domain.ForwardRoute{{
+		AccountID:  20,
+		State:      store.ForwardRouteDraining,
+		ReceiverID: &receiverID,
+		DrainUntil: &until,
+	}}
+
+	var gotCarrier domain.Account
+	sharedCalled := false
+	incrementalCalled := false
+	fetcher := &regressionFetcher{
+		fetchFn: func(context.Context, domain.Account, string, []domain.Alias, *domain.IMAPSyncState, map[int64]domain.MailboxSnapshotPosition) (domain.MailboxSyncResult, error) {
+			incrementalCalled = true
+			return domain.MailboxSyncResult{}, errors.New("shared IMAP drain must not call FetchIncremental")
+		},
+		sharedFetchFn: func(_ context.Context, _ domain.MailReceiver, carrier domain.Account, _ string, _ []domain.Alias, _ *domain.IMAPSyncState) (mail.SharedReceiverBatch, error) {
+			sharedCalled = true
+			gotCarrier = carrier
+			return mail.SharedReceiverBatch{
+				State:    domain.IMAPSyncState{AccountID: carrier.ID, UIDValidity: 5, LastUID: 88},
+				Messages: []domain.ArchivedMessage{{AccountID: 20, UID: 88, AliasIDs: []int64{201}}},
+			}, nil
+		},
+	}
+	m := New(repo, plainCipher{}, fetcher, nil, time.Minute, 2)
+	m.SetSyncTimeout(5 * time.Second)
+	m.SetDecryptReceiverPassword(func(int64, string) (string, error) { return "recv-pass", nil })
+
+	if err := m.SyncForwardDrains(context.Background(), 20); err != nil {
+		t.Fatalf("shared IMAP forward drain failed: %v", err)
+	}
+	if !sharedCalled || incrementalCalled {
+		t.Fatalf("expected FetchSharedReceiver only, got shared=%v incremental=%v", sharedCalled, incrementalCalled)
+	}
+	if gotCarrier.ID != -receiverID {
+		t.Fatalf("expected shared carrier ID %d, got %d", -receiverID, gotCarrier.ID)
+	}
+	if gotCarrier.Proxy == nil || gotCarrier.Proxy.AccountID != 10 || gotCarrier.Proxy.EndpointCiphertext != "enc-proxy-a" {
+		t.Fatalf("expected member A's proxy (AccountID=10), got %+v", gotCarrier.Proxy)
+	}
+}
+
+type sharedDrainPreferredFetcher struct {
+	*regressionFetcher
+	drainCalled bool
+	gotCarrier  domain.Account
+}
+
+func (f *sharedDrainPreferredFetcher) FetchSharedReceiverDrain(_ context.Context, _ domain.MailReceiver, carrier domain.Account, _ string, _ []domain.Alias, _ *domain.IMAPSyncState) (mail.SharedReceiverBatch, error) {
+	f.drainCalled = true
+	f.gotCarrier = carrier
+	return mail.SharedReceiverBatch{
+		State:    domain.IMAPSyncState{AccountID: carrier.ID, UIDValidity: 9, LastUID: 101},
+		Messages: []domain.ArchivedMessage{{AccountID: 20, UID: 101, AliasIDs: []int64{201}}},
+	}, nil
+}
+
+func TestSyncForwardDrainsPrefersFetchSharedReceiverDrainWhenAvailable(t *testing.T) {
+	repo := newSyncerRegressionRepo()
+	ownerID := int64(10)
+	receiverID := int64(56)
+	until := time.Now().Add(time.Hour)
+
+	repo.accounts[10] = domain.Account{ID: 10, Email: "owner@icloud.com", Enabled: true}
+	repo.accounts[20] = domain.Account{ID: 20, Email: "member-b@icloud.com", Enabled: true}
+	repo.aliases[20] = []domain.Alias{{ID: 201, AccountID: 20, Address: "b@icloud.com", Enabled: true}}
+	repo.receivers[receiverID] = domain.MailReceiver{
+		ID:             receiverID,
+		Enabled:        true,
+		Shared:         true,
+		ReceiverType:   domain.ReceiveModeIMAP,
+		OwnerAccountID: &ownerID,
+		SourceVersion:  1,
+		IMAPHost:       "imap.example.net",
+		IMAPPort:       993,
+		IMAPUsername:   "shared@example.net",
+	}
+	repo.routes[20] = []domain.ForwardRoute{{
+		AccountID:  20,
+		State:      store.ForwardRouteDraining,
+		ReceiverID: &receiverID,
+		DrainUntil: &until,
+	}}
+
+	sharedCalled := false
+	fetcher := &sharedDrainPreferredFetcher{
+		regressionFetcher: &regressionFetcher{
+			sharedFetchFn: func(context.Context, domain.MailReceiver, domain.Account, string, []domain.Alias, *domain.IMAPSyncState) (mail.SharedReceiverBatch, error) {
+				sharedCalled = true
+				return mail.SharedReceiverBatch{}, errors.New("must prefer FetchSharedReceiverDrain")
+			},
+		},
+	}
+	m := New(repo, plainCipher{}, fetcher, nil, time.Minute, 2)
+	m.SetSyncTimeout(5 * time.Second)
+	m.SetDecryptReceiverPassword(func(int64, string) (string, error) { return "recv-pass", nil })
+
+	if err := m.SyncForwardDrains(context.Background(), 20); err != nil {
+		t.Fatalf("shared IMAP forward drain failed: %v", err)
+	}
+	if !fetcher.drainCalled || sharedCalled {
+		t.Fatalf("expected FetchSharedReceiverDrain only, got drain=%v shared=%v", fetcher.drainCalled, sharedCalled)
+	}
+	if fetcher.gotCarrier.ID != -receiverID {
+		t.Fatalf("expected carrier ID %d, got %d", -receiverID, fetcher.gotCarrier.ID)
+	}
+}

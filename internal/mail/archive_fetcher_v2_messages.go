@@ -213,9 +213,33 @@ func fetchArchiveCandidateHeaders(
 		return nil, fmt.Errorf("fetch candidate headers omitted %d requested UID(s)", len(requested)-len(seen))
 	}
 	for _, item := range truncatedList {
+		candidate := archiveCandidate{
+			uid:          item.uid,
+			internalDate: item.internalDate,
+			rawSize:      item.rawSize,
+			upstreamSeen: item.upstreamSeen,
+		}
 		narrowHeader, narrowErr := fetchMinimalCandidateHeader(client, item.uid, settings.maxHeaderBytes)
 		if errors.Is(narrowErr, errMinimalHeaderExceeded) {
-			slog.Warn("跳过精简头部仍超限的候选邮件", "account_id", account.ID, "uid", item.uid, "limit_bytes", max(settings.maxHeaderBytes, 256<<10))
+			fallbackHeader, fallbackErr := fetchNoCCStrongCandidateHeader(client, item.uid, settings.maxHeaderBytes)
+			if errors.Is(fallbackErr, errMinimalHeaderExceeded) {
+				slog.Warn("跳过剥离Cc后仍超限的候选邮件", "account_id", account.ID, "uid", item.uid, "limit_bytes", max(settings.maxHeaderBytes, 512<<10))
+				continue
+			}
+			if fallbackErr != nil {
+				return nil, fmt.Errorf("fetch no-Cc strong candidate header for UID %d: %w", item.uid, fallbackErr)
+			}
+			if len(fallbackHeader) == 0 {
+				slog.Warn("跳过剥离Cc降级头部为空的候选邮件", "account_id", account.ID, "uid", item.uid)
+				continue
+			}
+			matchedCandidate, include, err := classifyStrongOnlyCandidateFromHeader(candidate, fallbackHeader, aliases, account, settings)
+			if err != nil {
+				return nil, err
+			}
+			if include {
+				candidates = append(candidates, matchedCandidate)
+			}
 			continue
 		}
 		if narrowErr != nil {
@@ -224,12 +248,6 @@ func fetchArchiveCandidateHeaders(
 		if len(narrowHeader) == 0 {
 			slog.Warn("跳过精简头部为空的候选邮件", "account_id", account.ID, "uid", item.uid)
 			continue
-		}
-		candidate := archiveCandidate{
-			uid:          item.uid,
-			internalDate: item.internalDate,
-			rawSize:      item.rawSize,
-			upstreamSeen: item.upstreamSeen,
 		}
 		matchedCandidate, include, err := classifyCandidateFromHeader(candidate, narrowHeader, aliases, account, settings)
 		if err != nil {
@@ -252,6 +270,31 @@ func classifyCandidateFromHeader(
 	account domain.Account,
 	settings fetchSettings,
 ) (archiveCandidate, bool, error) {
+	return classifyCandidateFromHeaderWithMode(candidate, header, aliases, account, settings, false)
+}
+
+// classifyStrongOnlyCandidateFromHeader classifies a message fetched via the
+// bounded Cc-stripped fallback. It only permits archival when trusted strong
+// delivery headers (X-ICLOUD-HME or strong envelope headers) uniquely and
+// unambiguously resolve to a single alias without weak fallback or conflict.
+func classifyStrongOnlyCandidateFromHeader(
+	candidate archiveCandidate,
+	header []byte,
+	aliases map[string][]int64,
+	account domain.Account,
+	settings fetchSettings,
+) (archiveCandidate, bool, error) {
+	return classifyCandidateFromHeaderWithMode(candidate, header, aliases, account, settings, true)
+}
+
+func classifyCandidateFromHeaderWithMode(
+	candidate archiveCandidate,
+	header []byte,
+	aliases map[string][]int64,
+	account domain.Account,
+	settings fetchSettings,
+	strongOnly bool,
+) (archiveCandidate, bool, error) {
 	if len(header) == 0 {
 		slog.Warn("跳过空头部候选邮件", "account_id", account.ID, "uid", candidate.uid)
 		return archiveCandidate{}, false, nil
@@ -262,8 +305,17 @@ func classifyCandidateFromHeader(
 		return archiveCandidate{}, false, nil
 	}
 	trustedHeader := trustedDeliveryHeader(header, parsedHeader.Header)
+	allowWeak := settings.allowWeakRecipientHeaders
+	if strongOnly {
+		allowWeak = false
+		if !hasAnyHeader(trustedHeader, []string{icloudHMEHeaderField}) &&
+			!hasAnyHeader(trustedHeader, strongRecipientHeaderFields) {
+			slog.Warn("跳过剥离Cc降级后缺少强投递头的候选邮件", "account_id", account.ID, "uid", candidate.uid)
+			return archiveCandidate{}, false, nil
+		}
+	}
 	var determinate bool
-	candidate.aliasIDs, determinate = classifyArchiveRecipientAliases(trustedHeader, aliases, account, settings.allowWeakRecipientHeaders)
+	candidate.aliasIDs, determinate = classifyArchiveRecipientAliases(trustedHeader, aliases, account, allowWeak)
 	if !determinate {
 		// Never abort the entire mailbox batch on a single spam/malformed or
 		// ambiguous message; skipping prevents permanent cursor stalls while
@@ -271,7 +323,13 @@ func classifyCandidateFromHeader(
 		slog.Warn("跳过收件归属不明确的候选邮件", "account_id", account.ID, "uid", candidate.uid)
 		return archiveCandidate{}, false, nil
 	}
-	if len(candidate.aliasIDs) == 0 && settings.targetAliasID > 0 &&
+	if strongOnly && len(candidate.aliasIDs) != 1 {
+		if len(candidate.aliasIDs) > 1 {
+			slog.Warn("跳过剥离Cc降级后存在多别名冲突的候选邮件", "account_id", account.ID, "uid", candidate.uid)
+		}
+		return archiveCandidate{}, false, nil
+	}
+	if !strongOnly && len(candidate.aliasIDs) == 0 && settings.targetAliasID > 0 &&
 		matchesDirectICloudTargetFallback(trustedHeader, aliases, account, settings.targetAliasID) {
 		candidate.aliasIDs = []int64{settings.targetAliasID}
 	}
@@ -350,10 +408,27 @@ func fetchMinimalCandidateHeader(client *imapclientv2.Client, uid uint32, maxByt
 	narrowLimit := max(maxBytes, 256<<10)
 	fields := recipientHeaderFieldsForFetch()
 	fields = append(fields, "Message-ID", "Date", "From", "Subject")
+	return fetchSingleCandidateHeader(client, uid, uniqueHeaderFields(fields), narrowLimit)
+}
+
+// fetchNoCCStrongCandidateHeader is a bounded fallback used only when a
+// legitimate mass-Cc message still exceeds fetchMinimalCandidateHeader's limit.
+// It strips Cc/Resent-Cc while retaining Received, X-ICLOUD-HME, all strong
+// delivery headers, To, and basic metadata; callers must only accept a unique,
+// unambiguous strong-header attribution.
+func fetchNoCCStrongCandidateHeader(client *imapclientv2.Client, uid uint32, maxBytes int) ([]byte, error) {
+	fallbackLimit := max(maxBytes, 512<<10)
+	fields := []string{"Received", icloudHMEHeaderField}
+	fields = append(fields, strongRecipientHeaderFields...)
+	fields = append(fields, "To", "From", "Subject", "Date", "Message-ID")
+	return fetchSingleCandidateHeader(client, uid, uniqueHeaderFields(fields), fallbackLimit)
+}
+
+func fetchSingleCandidateHeader(client *imapclientv2.Client, uid uint32, fields []string, limit int) ([]byte, error) {
 	section := &imapv2.FetchItemBodySection{
 		Specifier:    imapv2.PartSpecifierHeader,
-		HeaderFields: uniqueHeaderFields(fields),
-		Partial:      &imapv2.SectionPartial{Offset: 0, Size: int64(narrowLimit) + 1},
+		HeaderFields: fields,
+		Partial:      &imapv2.SectionPartial{Offset: 0, Size: int64(limit) + 1},
 		Peek:         true,
 	}
 	set := imapv2.UIDSet{}
@@ -391,14 +466,14 @@ func fetchMinimalCandidateHeader(client *imapclientv2.Client, uid uint32, maxByt
 					return nil, fmt.Errorf("minimal candidate header returned duplicate header section for UID %d", uid)
 				}
 				msgGotHeader = true
-				raw, err := io.ReadAll(io.LimitReader(item.Literal, int64(narrowLimit)+1))
+				raw, err := io.ReadAll(io.LimitReader(item.Literal, int64(limit)+1))
 				if err != nil {
 					return nil, err
 				}
 				if _, err := io.Copy(io.Discard, item.Literal); err != nil {
 					return nil, err
 				}
-				if len(raw) > narrowLimit {
+				if len(raw) > limit {
 					msgExceeded = true
 					continue
 				}

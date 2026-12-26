@@ -192,6 +192,12 @@ func pinSharedReceiverAccount(ctx context.Context, repo any, receiver domain.Mai
 		return fallback, nil
 	}
 	pinned := fallback
+	// Use -receiver.ID as the shared physical connection carrier ID (mirroring
+	// mailbox_events.go) so a proxy owned by another member passes ownership
+	// checks, decrypts with proxy.AccountID as AAD, and pools stably by receiver.
+	if receiver.ID > 0 {
+		pinned.ID = -receiver.ID
+	}
 	pinned.Proxy = nil
 	assignProxy := func(owner domain.Account) {
 		if owner.Proxy != nil && owner.Proxy.Enabled {

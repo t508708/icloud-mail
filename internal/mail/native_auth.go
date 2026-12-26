@@ -263,10 +263,11 @@ func authenticatePreparedNativeIMAP(client *imapclient.Client, prepared prepared
 // Keep typed IMAP errors and sentinel matching without exposing raw unredacted
 // credentials via errors.Unwrap.
 type nativeRedactedError struct {
-	cause   error
-	text    string
-	imapErr *imap.Error
-	netErr  *redactedNetError
+	cause          error
+	text           string
+	imapErr        *imap.Error
+	netErr         *redactedNetError
+	uidValidityErr *UIDValidityMismatchError
 }
 
 type redactedNetError struct {
@@ -302,6 +303,12 @@ func (e *nativeRedactedError) As(target any) bool {
 	case *net.Error:
 		if e.netErr != nil {
 			copied := *e.netErr
+			*dst = &copied
+			return true
+		}
+	case **UIDValidityMismatchError:
+		if e.uidValidityErr != nil {
+			copied := *e.uidValidityErr
 			*dst = &copied
 			return true
 		}
@@ -366,7 +373,19 @@ func redactNativeError(err error, auths ...NativeIMAPAuth) error {
 			temporary: rawNet.Temporary(),
 		}
 	}
-	return &nativeRedactedError{cause: err, text: text, imapErr: redactedIMAP, netErr: redactedNet}
+	var redactedUIDValidity *UIDValidityMismatchError
+	var rawUIDValidity *UIDValidityMismatchError
+	if errors.As(err, &rawUIDValidity) && rawUIDValidity != nil {
+		copied := *rawUIDValidity
+		redactedUIDValidity = &copied
+	}
+	return &nativeRedactedError{
+		cause:          err,
+		text:           text,
+		imapErr:        redactedIMAP,
+		netErr:         redactedNet,
+		uidValidityErr: redactedUIDValidity,
+	}
 }
 
 // Try the other delegated token before refreshing the native session once.

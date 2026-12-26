@@ -89,6 +89,32 @@ func TestIssue85_ProjectAndRequestOTPFilterIntersectionAndDomainStrictness(t *te
 	}
 }
 
+func TestIssue85_HMESenderFiltersUseRestoredAddressWithoutTrustingSpoofedName(t *testing.T) {
+	for _, sender := range []domain.MailAddress{
+		{Email: "noreply_at_tm_openai_com_s82z54a7sr6w1c_c5tc4323@icloud.com", DisplayEmail: "noreply@tm.openai.com"},
+		{Email: "noreply_at_tm_openai_com_s82z54a7sr6w1c_c5tc4323@icloud.com"},
+	} {
+		for _, token := range []string{"openai.com", "tm.openai.com", "noreply@tm.openai.com"} {
+			if !sendersMatchTokens([]domain.MailAddress{sender}, []string{token}) {
+				t.Fatalf("HME sender=%+v token=%q should match", sender, token)
+			}
+		}
+	}
+
+	for _, token := range []string{"openai.com", "@openai.com", "noreply@openai.com"} {
+		if sendersMatchTokens([]domain.MailAddress{{
+			Email:        "evil@attacker.org",
+			Name:         "openai.com",
+			DisplayEmail: "noreply@openai.com",
+		}}, []string{token}) {
+			t.Fatalf("non-HME sender must not match spoofed token=%q", token)
+		}
+	}
+	if sendersMatchTokens([]domain.MailAddress{{Email: "otp@notopenai.com"}}, []string{"openai.com"}) {
+		t.Fatal("fake domain suffix must not match openai.com")
+	}
+}
+
 func TestIssue86_EvictionUpdatesDBBeforeRemovingDiskFile(t *testing.T) {
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 

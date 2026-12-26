@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	stdmail "net/mail"
 	"slices"
@@ -239,6 +240,17 @@ func (index sharedRecipientIndex) recipient(header stdmail.Header, allowWeak boo
 
 // FetchSharedReceiver reads a source once, including headers that cannot be routed.
 func (f *Fetcher) FetchSharedReceiver(ctx context.Context, receiver domain.MailReceiver, account domain.Account, password string, aliases []domain.Alias, previous *domain.IMAPSyncState) (out SharedReceiverBatch, retErr error) {
+	return f.fetchSharedReceiver(ctx, receiver, account, password, aliases, previous, true)
+}
+
+// FetchSharedReceiverDrain reads a shared source strictly for the supplied
+// draining account's aliases without downloading or quarantining unrelated
+// members' messages, while preserving bounded oversized-header fallback.
+func (f *Fetcher) FetchSharedReceiverDrain(ctx context.Context, receiver domain.MailReceiver, account domain.Account, password string, aliases []domain.Alias, previous *domain.IMAPSyncState) (out SharedReceiverBatch, retErr error) {
+	return f.fetchSharedReceiver(ctx, receiver, account, password, aliases, previous, false)
+}
+
+func (f *Fetcher) fetchSharedReceiver(ctx context.Context, receiver domain.MailReceiver, account domain.Account, password string, aliases []domain.Alias, previous *domain.IMAPSyncState, collectPending bool) (out SharedReceiverBatch, retErr error) {
 	if receiver.ID < 1 || receiver.SourceVersion < 1 || !receiver.Enabled || (receiver.ReceiverType != domain.ReceiveModeIMAP && receiver.ReceiverType != domain.ReceiveModeNative) {
 		return out, ErrInvalidIMAPConfig
 	}
@@ -250,6 +262,11 @@ func (f *Fetcher) FetchSharedReceiver(ctx context.Context, receiver domain.MailR
 			return out, errors.New("native shared receiver owner is unavailable")
 		}
 		account.ID = *receiver.OwnerAccountID
+	} else if receiver.Shared {
+		// Pin the shared physical connection carrier to -receiver.ID so a proxy
+		// owned by another member passes ownership checks while preserving
+		// proxy.AccountID for AAD decryption.
+		account.ID = -receiver.ID
 	}
 	account.IMAPHost, account.IMAPPort = receiver.IMAPHost, receiver.IMAPPort
 	account.IMAPUsername = receiver.IMAPUsername
@@ -296,15 +313,17 @@ func (f *Fetcher) FetchSharedReceiver(ctx context.Context, receiver domain.MailR
 		deliveryAddresses = append(deliveryAddresses, settings.nativeAuth.DeliveryEmails...)
 	}
 	recipients := newSharedRecipientIndex(aliases, sharedReceiverAddresses(receiver, deliveryAddresses...))
-	candidates, pending, owners, err := sharedCandidateHeaders(client, uids, recipients, box.UIDValidity, settings)
+	candidates, pending, owners, err := sharedCandidateHeaders(client, uids, recipients, box.UIDValidity, settings, collectPending)
 	if err != nil {
 		return out, err
 	}
-	out.Pending = pending
+	if collectPending {
+		out.Pending = pending
+	}
 	// Quarantine content is fetched under the same per-message limit as routed
 	// content. A partial literal aborts the whole batch before cursor publication.
-	pendingByUID := make(map[uint32]int, len(pending))
-	for i, p := range pending {
+	pendingByUID := make(map[uint32]int, len(out.Pending))
+	for i, p := range out.Pending {
 		pendingByUID[p.UID] = i
 		candidates = append(candidates, archiveCandidate{uid: p.UID, rawSize: p.RawBytes, internalDate: p.InternalDate})
 	}
@@ -383,7 +402,7 @@ func reanchorSharedReceiverUpperUID(ctx context.Context, last, count uint32, pro
 	return max(last, tail), nil
 }
 
-func sharedCandidateHeaders(client *imapclient.Client, uids []uint32, recipients sharedRecipientIndex, validity uint32, settings fetchSettings) ([]archiveCandidate, []SharedPendingMessage, map[uint32]int64, error) {
+func sharedCandidateHeaders(client *imapclient.Client, uids []uint32, recipients sharedRecipientIndex, validity uint32, settings fetchSettings, collectPending bool) ([]archiveCandidate, []SharedPendingMessage, map[uint32]int64, error) {
 	set := imap.UIDSet{}
 	requested := make(map[uint32]bool, len(uids))
 	for _, uid := range uids {
@@ -396,6 +415,7 @@ func sharedCandidateHeaders(client *imapclient.Client, uids []uint32, recipients
 	defer command.Close()
 	var candidates []archiveCandidate
 	var pending []SharedPendingMessage
+	var truncatedList []archiveCandidate
 	owners := make(map[uint32]int64)
 	seen := make(map[uint32]bool)
 	for message := command.Next(); message != nil; message = command.Next() {
@@ -435,6 +455,10 @@ func sharedCandidateHeaders(client *imapclient.Client, uids []uint32, recipients
 		if c.internalDate.IsZero() {
 			c.internalDate = settings.now().UTC()
 		}
+		if len(raw) > settings.maxHeaderBytes && !collectPending {
+			truncatedList = append(truncatedList, c)
+			continue
+		}
 		p := SharedPendingMessage{UID: c.uid, UIDValidity: validity, InternalDate: c.internalDate, ReceivedAt: c.internalDate, ToHeadersJSON: "[]", Reason: "malformed_header", RawBytes: c.rawSize}
 		if len(raw) > 0 && len(raw) <= settings.maxHeaderBytes {
 			parsed, err := stdmail.ReadMessage(bytes.NewReader(raw))
@@ -458,13 +482,59 @@ func sharedCandidateHeaders(client *imapclient.Client, uids []uint32, recipients
 				}
 			}
 		}
-		pending = append(pending, p)
+		if collectPending {
+			pending = append(pending, p)
+		}
 	}
 	if err := command.Close(); err != nil {
 		return nil, nil, nil, err
 	}
 	if len(seen) != len(requested) {
 		return nil, nil, nil, errors.New("shared receiver header response omitted requested UID")
+	}
+	for _, c := range truncatedList {
+		strongOnly := false
+		narrowHeader, narrowErr := fetchMinimalCandidateHeader(client, c.uid, settings.maxHeaderBytes)
+		if errors.Is(narrowErr, errMinimalHeaderExceeded) {
+			strongOnly = true
+			fallbackHeader, fallbackErr := fetchNoCCStrongCandidateHeader(client, c.uid, settings.maxHeaderBytes)
+			if errors.Is(fallbackErr, errMinimalHeaderExceeded) {
+				continue
+			}
+			if fallbackErr != nil {
+				return nil, nil, nil, fmt.Errorf("fetch no-Cc strong shared candidate header for UID %d: %w", c.uid, fallbackErr)
+			}
+			narrowHeader = fallbackHeader
+		} else if narrowErr != nil {
+			return nil, nil, nil, fmt.Errorf("fetch minimal shared candidate header for UID %d: %w", c.uid, narrowErr)
+		}
+		if len(narrowHeader) == 0 {
+			continue
+		}
+		parsed, err := stdmail.ReadMessage(bytes.NewReader(narrowHeader))
+		if err != nil {
+			continue
+		}
+		trustedHeader := trustedDeliveryHeader(narrowHeader, parsed.Header)
+		allowWeak := settings.allowWeakRecipientHeaders
+		if strongOnly {
+			allowWeak = false
+			if !hasAnyHeader(trustedHeader, []string{icloudHMEHeaderField}) &&
+				!hasAnyHeader(trustedHeader, strongRecipientHeaderFields) {
+				continue
+			}
+		}
+		alias, reason := recipients.recipient(trustedHeader, allowWeak)
+		if reason != "" {
+			continue
+		}
+		c.parsed, err = parseMIMEMessageWithOptions(narrowHeader, defaultMIMELimits(0, defaultMetadataResultBytes), true)
+		if err != nil {
+			continue
+		}
+		c.aliasIDs = []int64{alias.ID}
+		owners[c.uid] = alias.AccountID
+		candidates = append(candidates, c)
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].uid < candidates[j].uid })
 	sort.Slice(pending, func(i, j int) bool { return pending[i].UID < pending[j].UID })

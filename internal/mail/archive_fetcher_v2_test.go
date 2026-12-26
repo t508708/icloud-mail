@@ -1,6 +1,7 @@
 package mail
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -9,11 +10,16 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
+
+	imap "github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
 
 	"icloud-api/internal/domain"
 	"icloud-api/internal/netproxy"
@@ -195,4 +201,212 @@ func TestDialArchiveIMAP_UsesUTLSForAppleHostsOnly(t *testing.T) {
 			t.Fatalf("non-Apple IMAP host should stay on stdlib TLS without Safari GREASE, got %x", otherCHI.CipherSuites)
 		}
 	}
+}
+
+func TestFetchArchiveCandidateHeadersNoCCStrongFallback(t *testing.T) {
+	account := domain.Account{
+		ID:          12,
+		Email:       "owner@icloud.com",
+		MailboxType: domain.MailboxTypeICloud,
+		ReceiveMode: domain.ReceiveModeNative,
+		Enabled:     true,
+	}
+	aliases := map[string][]int64{
+		"alias-a@icloud.com": {101},
+		"alias-b@icloud.com": {102},
+	}
+
+	oversized128 := "Cc: " + strings.Repeat("a@example.com, ", 10000) + "\r\n\r\n"
+	oversized256 := "Cc: " + strings.Repeat("b@example.com, ", 20000) + "\r\n\r\n"
+	oversized512 := "Subject: " + strings.Repeat("C", (512<<10)+64) + "\r\n\r\n"
+
+	runFallback := func(t *testing.T, allowWeak bool, thirdHeader string, thirdStatus string) ([]archiveCandidate, []string, error) {
+		t.Helper()
+		conn, peer := net.Pipe()
+		deadline := time.Now().Add(5 * time.Second)
+		_ = conn.SetDeadline(deadline)
+		_ = peer.SetDeadline(deadline)
+		client := imapclient.New(conn, nil)
+		defer client.Close()
+		defer peer.Close()
+
+		var cmds []string
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer peer.Close()
+			_, _ = fmt.Fprint(peer, "* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
+			r := bufio.NewReader(peer)
+			for step := 0; step < 3; step++ {
+				line, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				cmds = append(cmds, line)
+				tag, _, _ := strings.Cut(strings.TrimSpace(line), " ")
+				switch step {
+				case 0:
+					_, _ = fmt.Fprintf(peer, "* 1 FETCH (UID 42 RFC822.SIZE 900000 BODY[HEADER] {%d}\r\n%s)\r\n%s OK initial truncated\r\n", len(oversized128), oversized128, tag)
+				case 1:
+					_, _ = fmt.Fprintf(peer, "* 1 FETCH (UID 42 BODY[HEADER] {%d}\r\n%s)\r\n%s OK minimal still oversized\r\n", len(oversized256), oversized256, tag)
+				case 2:
+					if thirdHeader != "" {
+						_, _ = fmt.Fprintf(peer, "* 1 FETCH (UID 42 BODY[HEADER] {%d}\r\n%s)\r\n%s %s\r\n", len(thirdHeader), thirdHeader, tag, thirdStatus)
+					} else {
+						_, _ = fmt.Fprintf(peer, "%s %s\r\n", tag, thirdStatus)
+					}
+				}
+			}
+		}()
+
+		settings := NewFetcher().settings()
+		settings.allowWeakRecipientHeaders = allowWeak
+		got, err := fetchArchiveCandidateHeaders(client, []uint32{42}, aliases, account, settings)
+		_ = client.Close()
+		_ = peer.Close()
+		<-done
+		return got, cmds, err
+	}
+
+	t.Run("accepts unique strong Delivered-To after stripping oversized Cc and verifies requested fields", func(t *testing.T) {
+		hdr := strings.Join([]string{
+			"Delivered-To: alias-a@icloud.com",
+			"Received: from p00-icloudmta-smtpin-us-west-1a-1 by p204-mailgateway-smtp-1 (mailgateway 2646B208)",
+			"From: sender@example.com",
+			"To: group@example.com",
+			"Subject: Mass Cc Announcement",
+			"Date: Sat, 26 Dec 2026 08:00:00 +0000",
+			"Message-ID: <mass-cc-1@example.com>",
+			"",
+			"",
+		}, "\r\n")
+		candidates, cmds, err := runFallback(t, false, hdr, "OK fallback done")
+		if err != nil {
+			t.Fatalf("expected fallback archival to succeed, got %v", err)
+		}
+		if len(candidates) != 1 || candidates[0].uid != 42 || len(candidates[0].aliasIDs) != 1 || candidates[0].aliasIDs[0] != 101 {
+			t.Fatalf("unexpected archived candidates: %+v", candidates)
+		}
+		if len(cmds) != 3 {
+			t.Fatalf("expected 3 FETCH rounds (128K -> 256K -> 512K no-Cc), got %d", len(cmds))
+		}
+		third := strings.ToLower(cmds[2])
+		for _, mustHave := range []string{
+			"received", "x-icloud-hme", "delivered-to", "x-original-to",
+			"envelope-to", "x-forwarded-to", "x-envelope-to", "to", "from", "subject", "date", "message-id",
+		} {
+			if !strings.Contains(third, mustHave) {
+				t.Fatalf("expected no-Cc fallback FETCH command to include %q, got %s", mustHave, third)
+			}
+		}
+		if strings.Contains(third, " cc ") || strings.Contains(third, "(cc ") || strings.Contains(third, " cc)") || strings.Contains(third, "resent-cc") {
+			t.Fatalf("expected no-Cc fallback FETCH command to strip Cc/Resent-Cc, got %s", third)
+		}
+	})
+
+	t.Run("accepts unique trusted Apple X-ICLOUD-HME in no-Cc fallback", func(t *testing.T) {
+		hdr := strings.Join([]string{
+			"Original-recipient: rfc822;owner@icloud.com",
+			"Received: from p00-icloudmta-smtpin-us-west-1a-1 by p204-mailgateway-smtp-1 (mailgateway 2646B208)",
+			"Received: from mail.sender.example ([198.51.100.8]) by p00-icloudmta-smtpin-us-west-1a-1",
+			"From: sender@example.com",
+			"To: alias-a@icloud.com",
+			"Subject: Mass Cc HME",
+			"Date: Sat, 26 Dec 2026 08:00:00 +0000",
+			"Message-ID: <mass-cc-2@example.com>",
+			"X-ICLOUD-HME: p=alias-a@icloud.com; d=; f=owner@icloud.com; r=to; s=sender@example.com",
+			"",
+			"",
+		}, "\r\n")
+		candidates, _, err := runFallback(t, false, hdr, "OK fallback done")
+		if err != nil {
+			t.Fatalf("expected trusted HME fallback to succeed, got %v", err)
+		}
+		if len(candidates) != 1 || len(candidates[0].aliasIDs) != 1 || candidates[0].aliasIDs[0] != 101 {
+			t.Fatalf("unexpected HME fallback candidates: %+v", candidates)
+		}
+	})
+
+	t.Run("rejects weak To-only match even when allowWeakRecipientHeaders is enabled", func(t *testing.T) {
+		hdr := strings.Join([]string{
+			"Received: from sender.example ([198.51.100.8]) by p00-icloudmta-smtpin-us-west-1a-1",
+			"From: sender@example.com",
+			"To: alias-a@icloud.com",
+			"Subject: Weak only",
+			"Date: Sat, 26 Dec 2026 08:00:00 +0000",
+			"Message-ID: <mass-cc-weak@example.com>",
+			"",
+			"",
+		}, "\r\n")
+		candidates, _, err := runFallback(t, true, hdr, "OK fallback done")
+		if err != nil {
+			t.Fatalf("expected weak-only fallback to be skipped cleanly, got err=%v", err)
+		}
+		if len(candidates) != 0 {
+			t.Fatalf("expected weak-only no-Cc fallback to be rejected, got %+v", candidates)
+		}
+	})
+
+	t.Run("rejects multi-alias conflict in no-Cc fallback", func(t *testing.T) {
+		hdr := strings.Join([]string{
+			"Delivered-To: alias-a@icloud.com",
+			"X-Original-To: alias-b@icloud.com",
+			"From: sender@example.com",
+			"To: alias-a@icloud.com, alias-b@icloud.com",
+			"Subject: Conflict",
+			"Date: Sat, 26 Dec 2026 08:00:00 +0000",
+			"Message-ID: <mass-cc-conflict@example.com>",
+			"",
+			"",
+		}, "\r\n")
+		candidates, _, err := runFallback(t, true, hdr, "OK fallback done")
+		if err != nil {
+			t.Fatalf("expected multi-alias conflict to be skipped cleanly, got err=%v", err)
+		}
+		if len(candidates) != 0 {
+			t.Fatalf("expected multi-alias conflict to be rejected, got %+v", candidates)
+		}
+	})
+
+	t.Run("rejects spoofed trailing X-ICLOUD-HME without top Apple Received in no-Cc fallback", func(t *testing.T) {
+		hdr := strings.Join([]string{
+			"Received: from attacker.evil ([203.0.113.5]) by mx.example.net",
+			"From: attacker@evil.example",
+			"To: alias-a@icloud.com",
+			"Subject: Spoofed HME",
+			"Date: Sat, 26 Dec 2026 08:00:00 +0000",
+			"Message-ID: <mass-cc-spoof@example.com>",
+			"X-ICLOUD-HME: p=alias-a@icloud.com; d=; f=owner@icloud.com; r=to; s=attacker@evil.example",
+			"",
+			"",
+		}, "\r\n")
+		candidates, _, err := runFallback(t, true, hdr, "OK fallback done")
+		if err != nil {
+			t.Fatalf("expected spoofed HME to be skipped cleanly, got err=%v", err)
+		}
+		if len(candidates) != 0 {
+			t.Fatalf("expected spoofed HME without trusted Apple hop to be rejected, got %+v", candidates)
+		}
+	})
+
+	t.Run("skips cleanly when header still exceeds 512 KiB after stripping Cc", func(t *testing.T) {
+		candidates, _, err := runFallback(t, false, oversized512, "OK still oversized")
+		if err != nil {
+			t.Fatalf("expected >512KiB no-Cc header to be skipped without batch failure, got %v", err)
+		}
+		if len(candidates) != 0 {
+			t.Fatalf("expected >512KiB no-Cc header to be skipped, got %+v", candidates)
+		}
+	})
+
+	t.Run("propagates IMAP NO error during no-Cc fallback instead of silently skipping", func(t *testing.T) {
+		_, _, err := runFallback(t, false, oversized512, "NO temporary backend failure")
+		if err == nil {
+			t.Fatal("expected IMAP NO error to be returned")
+		}
+		var imapErr *imap.Error
+		if !errors.As(err, &imapErr) || imapErr.Type != imap.StatusResponseTypeNo {
+			t.Fatalf("expected *imap.Error NO, got %v", err)
+		}
+	})
 }

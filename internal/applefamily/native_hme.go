@@ -12,10 +12,18 @@ import (
 )
 
 func (s *Service) withRecoverableNativeHME(ctx context.Context, id int64, operation func(*applenative.HMEClient) error) error {
+	return s.withRecoverableNativeHMEMode(ctx, id, true, operation)
+}
+
+func (s *Service) withRecoverableNativeHMERead(ctx context.Context, id int64, operation func(*applenative.HMEClient) error) error {
+	return s.withRecoverableNativeHMEMode(ctx, id, false, operation)
+}
+
+func (s *Service) withRecoverableNativeHMEMode(ctx context.Context, id int64, writeOp bool, operation func(*applenative.HMEClient) error) error {
 	var nonReplayable error
 	err := s.WithNativeSessionRecovery(ctx, id, func() error {
 		canRetry := true
-		err := s.withNativeHMEOnce(ctx, id, func(client *applenative.HMEClient) error {
+		err := s.withNativeHMEOnceMode(ctx, id, writeOp, func(client *applenative.HMEClient) error {
 			err := operation(client)
 			// Accept wrapped ErrNativeSessionExpired (e.g., HME HTTP 401/403) while
 			// honoring stop-loss errors; WithNativeSessionRecovery replays at most once.
@@ -34,7 +42,15 @@ func (s *Service) withRecoverableNativeHME(ctx context.Context, id int64, operat
 	return err
 }
 
-func (s *Service) withNativeHMEOnce(ctx context.Context, accountID int64, operation func(*applenative.HMEClient) error) (upstreamErr error) {
+func (s *Service) withNativeHMEOnce(ctx context.Context, accountID int64, operation func(*applenative.HMEClient) error) error {
+	return s.withNativeHMEOnceMode(ctx, accountID, true, operation)
+}
+
+func (s *Service) withNativeHMEReadOnce(ctx context.Context, accountID int64, operation func(*applenative.HMEClient) error) error {
+	return s.withNativeHMEOnceMode(ctx, accountID, false, operation)
+}
+
+func (s *Service) withNativeHMEOnceMode(ctx context.Context, accountID int64, writeOp bool, operation func(*applenative.HMEClient) error) (upstreamErr error) {
 	local, err := s.nativeCapabilitySession(ctx, accountID)
 	if err != nil {
 		return err
@@ -51,7 +67,12 @@ func (s *Service) withNativeHMEOnce(ctx context.Context, accountID int64, operat
 		})
 	}
 	ctx = withEgressObservation(ctx)
-	ctx, finish, err := s.guardAccountEgress(ctx, accountID)
+	var finish func(error)
+	if writeOp {
+		ctx, finish, err = s.guardAccountEgress(ctx, accountID)
+	} else {
+		ctx, finish, err = s.guardAccountReadOnlyEgress(ctx, accountID)
+	}
 	if err != nil {
 		return err
 	}
@@ -108,7 +129,7 @@ func (s *Service) DiscoverNativeHME(ctx context.Context, id int64) (bool, error)
 	if err != nil || !available {
 		return false, err
 	}
-	err = s.withRecoverableNativeHME(ctx, id, func(client *applenative.HMEClient) error {
+	err = s.withRecoverableNativeHMERead(ctx, id, func(client *applenative.HMEClient) error {
 		return client.Discover(ctx)
 	})
 	if errors.Is(err, applenative.ErrNativeHMEUnavailable) {
@@ -146,7 +167,7 @@ func (s *Service) RefreshNativeHMEOnDemand(ctx context.Context, id int64) (bool,
 	// Retry discovery once on the existing session and verify the directory.
 	s.clearNativeHMEUnavailableFlag(ctx, id)
 	termsPending := false
-	err = s.withNativeHMEOnce(ctx, id, func(client *applenative.HMEClient) error {
+	err = s.withNativeHMEReadOnce(ctx, id, func(client *applenative.HMEClient) error {
 		err := client.Discover(ctx)
 		if errors.Is(err, applenative.ErrNativeHMEUnavailable) {
 			urls := client.ServiceDataURLs()
@@ -164,7 +185,7 @@ func (s *Service) RefreshNativeHMEOnDemand(ctx context.Context, id int64) (bool,
 	if termsPending {
 		if repaired, repErr := s.repairNativeAccountTermsForSession(ctx, id, ""); repaired {
 			s.clearNativeHMEUnavailableFlag(ctx, id)
-			err = s.withNativeHMEOnce(ctx, id, func(client *applenative.HMEClient) error {
+			err = s.withNativeHMEReadOnce(ctx, id, func(client *applenative.HMEClient) error {
 				if dErr := client.Discover(ctx); dErr != nil {
 					return dErr
 				}
@@ -183,7 +204,7 @@ func (s *Service) RefreshNativeHMEOnDemand(ctx context.Context, id int64) (bool,
 
 func (s *Service) NativeHMEList(ctx context.Context, id int64) (result apple.ListResult, err error) {
 	err = s.WithNativeSessionRecovery(ctx, id, func() error {
-		return s.withNativeHMEOnce(ctx, id, func(client *applenative.HMEClient) error {
+		return s.withNativeHMEReadOnce(ctx, id, func(client *applenative.HMEClient) error {
 			var err error
 			result, err = client.ListAliases(ctx)
 			return err

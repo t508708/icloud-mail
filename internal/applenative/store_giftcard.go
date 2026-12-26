@@ -901,6 +901,29 @@ func giftCardCurrencyMinorDigits(currency string) int {
 	}
 }
 
+func isAllZeroGiftCardFraction(s string) bool {
+	return s == "0" || s == "00"
+}
+
+func parseGiftCardGroupedInteger(intPart string, grpSep byte) (string, bool) {
+	groups := strings.Split(intPart, string(grpSep))
+	if len(groups) < 2 || len(groups[0]) < 1 || len(groups[0]) > 3 || !isAllASCIIDigits(groups[0]) {
+		return "", false
+	}
+	var digits strings.Builder
+	digits.WriteString(groups[0])
+	for _, g := range groups[1:] {
+		if len(g) != 3 || !isAllASCIIDigits(g) {
+			return "", false
+		}
+		digits.WriteString(g)
+	}
+	if digits.Len() < 1 || digits.Len() > 14 {
+		return "", false
+	}
+	return digits.String(), true
+}
+
 func parseGiftCardAmount(numPart string, maxFracDigits int) (int64, bool) {
 	if numPart == "" || maxFracDigits < 0 || maxFracDigits > 3 {
 		return 0, false
@@ -921,28 +944,57 @@ func parseGiftCardAmount(numPart string, maxFracDigits int) (int64, bool) {
 			}
 			n, err := strconv.ParseInt(numPart+"000", 10, 64)
 			return n, err == nil
-		case (commas >= 1 && dots == 0) || (dots >= 1 && commas == 0):
-			grpSep := ","
-			if dots > 0 {
-				grpSep = "."
-			}
-			groups := strings.Split(numPart, grpSep)
-			if len(groups) < 2 || len(groups[0]) < 1 || len(groups[0]) > 3 || !isAllASCIIDigits(groups[0]) {
-				return 0, false
-			}
-			var digits strings.Builder
-			digits.WriteString(groups[0])
-			for _, g := range groups[1:] {
-				if len(g) != 3 || !isAllASCIIDigits(g) {
+		case dots > 0 && commas > 0:
+			// Grouped zero-decimal amount with explicit all-zero fractional suffix
+			// (e.g. "1,000.00", "1.000,00", "1,000.0").
+			lastDot := strings.LastIndexByte(numPart, '.')
+			lastComma := strings.LastIndexByte(numPart, ',')
+			var decPos int
+			var grpSep byte
+			if lastDot > lastComma {
+				if dots != 1 || lastComma >= lastDot {
 					return 0, false
 				}
-				digits.WriteString(g)
+				decPos, grpSep = lastDot, ','
+			} else {
+				if commas != 1 || lastDot >= lastComma {
+					return 0, false
+				}
+				decPos, grpSep = lastComma, '.'
 			}
-			if digits.Len() < 1 || digits.Len() > 14 {
+			intPart := numPart[:decPos]
+			fracPart := numPart[decPos+1:]
+			if !isAllZeroGiftCardFraction(fracPart) {
 				return 0, false
 			}
-			n, err := strconv.ParseInt(digits.String()+"000", 10, 64)
+			digits, ok := parseGiftCardGroupedInteger(intPart, grpSep)
+			if !ok {
+				return 0, false
+			}
+			n, err := strconv.ParseInt(digits+"000", 10, 64)
 			return n, err == nil
+		case (commas >= 1 && dots == 0) || (dots >= 1 && commas == 0):
+			sep := byte(',')
+			sepCount := commas
+			if dots > 0 {
+				sep = '.'
+				sepCount = dots
+			}
+			if digits, ok := parseGiftCardGroupedInteger(numPart, sep); ok {
+				n, err := strconv.ParseInt(digits+"000", 10, 64)
+				return n, err == nil
+			}
+			// Also accept plain integer with 1..2 all-zero fractional digits
+			// (e.g. "150.00", "150.0", "150,00") without allowing non-zero fractions
+			// or malformed grouping.
+			if sepCount == 1 {
+				intPart, fracPart, ok := strings.Cut(numPart, string(sep))
+				if ok && len(intPart) >= 1 && len(intPart) <= 14 && isAllASCIIDigits(intPart) && isAllZeroGiftCardFraction(fracPart) {
+					n, err := strconv.ParseInt(intPart+"000", 10, 64)
+					return n, err == nil
+				}
+			}
+			return 0, false
 		default:
 			return 0, false
 		}

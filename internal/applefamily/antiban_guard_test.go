@@ -10,7 +10,9 @@ import (
 
 	"icloud-api/internal/apple"
 	"icloud-api/internal/applenative"
+	"icloud-api/internal/config"
 	"icloud-api/internal/domain"
+	"icloud-api/internal/store"
 )
 
 type fakeAntiBanRepo struct {
@@ -399,4 +401,343 @@ func TestWaitSensitiveOpPaceAndStoreClientLimits(t *testing.T) {
 	if err := s.WaitSensitiveOpPace(cctx, 77); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
+}
+
+type readOnlyGuardTestRepo struct {
+	*fakePhase2Repo
+	nativeSessions map[int64]domain.NativeSession
+}
+
+func (r *readOnlyGuardTestRepo) GetNativeSession(_ context.Context, id int64) (domain.NativeSession, error) {
+	if s, ok := r.nativeSessions[id]; ok {
+		return s, nil
+	}
+	return r.fakePhase2Repo.GetNativeSession(context.Background(), id)
+}
+
+func TestAntiBanGuardFirstLoginGeoAndUnknownASNAndReadOnlyEgress(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	t.Run("cross_region_allows_first_login_unknown_without_binding_and_blocks_bound_or_mismatch", func(t *testing.T) {
+		repo := newFakePhase2Repo()
+		svc := New(repo, nil, config.Config{NativeTimeout: 5 * time.Second}, nil)
+		svc.now = func() time.Time { return now }
+		defer svc.Close()
+
+		pol := domain.DefaultAntiBanPolicy()
+		pol.BlockCrossRegionSensitive = true
+		if _, err := svc.UpdateAntiBanPolicy(ctx, pol, "test"); err != nil {
+			t.Fatalf("UpdateAntiBanPolicy: %v", err)
+		}
+
+		accNew := domain.Account{ID: 101, Email: "new101@icloud.com", Enabled: true}
+		repo.accounts[101] = accNew
+		repo.profiles[101] = domain.ProxyEgressProfile{
+			AccountID:        101,
+			RouteFingerprint: "direct",
+			ExitIP:           "203.0.113.10",
+			CountryCode:      "US",
+			IPType:           domain.ProxyIPTypeResidential,
+			MatchStatus:      domain.GeoMatchStatusUnknown,
+			ProbedAt:         now,
+		}
+
+		// 新账号无持久化权威区域绑定 + 合法非空 CountryCode：即使 ctx 注入了 onboarding 瞬态区域，首次登录写操作必须放行。
+		onboardingCtx := context.WithValue(ctx, nativeRegionContextKey{}, "us")
+		if err := svc.CheckAntiBanGuard(onboardingCtx, accNew, true); err != nil {
+			t.Fatalf("first-login account with unknown match and valid country code should pass, got %v", err)
+		}
+
+		// 代理国家码为空时仍严格拦截。
+		repo.profiles[101] = domain.ProxyEgressProfile{
+			AccountID:        101,
+			RouteFingerprint: "direct",
+			ExitIP:           "203.0.113.10",
+			CountryCode:      "",
+			IPType:           domain.ProxyIPTypeResidential,
+			MatchStatus:      domain.GeoMatchStatusUnknown,
+			ProbedAt:         now,
+		}
+		if err := svc.CheckAntiBanGuard(ctx, accNew, true); !errors.Is(err, ErrCrossRegionSensitiveBlocked) {
+			t.Fatalf("empty country code must be blocked, got %v", err)
+		}
+
+		// 真正跨区不匹配仍严格拦截（即便账号尚未建立区域绑定）。
+		repo.profiles[101] = domain.ProxyEgressProfile{
+			AccountID:        101,
+			RouteFingerprint: "direct",
+			ExitIP:           "203.0.113.10",
+			CountryCode:      "JP",
+			IPType:           domain.ProxyIPTypeResidential,
+			MatchStatus:      domain.GeoMatchStatusRegionMismatch,
+			ProbedAt:         now,
+		}
+		if err := svc.CheckAntiBanGuard(ctx, accNew, true); !errors.Is(err, ErrCrossRegionSensitiveBlocked) {
+			t.Fatalf("region mismatch must be blocked, got %v", err)
+		}
+
+		// 已建立权威区域绑定（AutoLoginConfig.Region）但画像仍为 unknown -> 严格拦截。
+		repo.autoLoginCfg[102] = domain.AccountAutoLoginConfig{AccountID: 102, Region: "cn"}
+		accBoundCfg := domain.Account{ID: 102, Email: "bound102@icloud.com", Enabled: true}
+		repo.accounts[102] = accBoundCfg
+		repo.profiles[102] = domain.ProxyEgressProfile{
+			AccountID:        102,
+			RouteFingerprint: "direct",
+			ExitIP:           "203.0.113.11",
+			CountryCode:      "US",
+			IPType:           domain.ProxyIPTypeResidential,
+			MatchStatus:      domain.GeoMatchStatusUnknown,
+			ProbedAt:         now,
+		}
+		if err := svc.CheckAntiBanGuard(ctx, accBoundCfg, true); !errors.Is(err, ErrCrossRegionSensitiveBlocked) {
+			t.Fatalf("bound account (autoLoginCfg.Region) with unknown geo match must be blocked, got %v", err)
+		}
+
+		// 已建立权威区域绑定（AppleStoreSession.StoreFront）但画像仍为 unknown -> 严格拦截。
+		repo.storeSess[103] = store.AppleStoreSession{AccountID: 103, StoreFront: "143441-1,29"}
+		accBoundStore := domain.Account{ID: 103, Email: "bound103@icloud.com", Enabled: true}
+		repo.accounts[103] = accBoundStore
+		repo.profiles[103] = domain.ProxyEgressProfile{
+			AccountID:        103,
+			RouteFingerprint: "direct",
+			ExitIP:           "203.0.113.12",
+			CountryCode:      "US",
+			IPType:           domain.ProxyIPTypeResidential,
+			MatchStatus:      domain.GeoMatchStatusUnknown,
+			ProbedAt:         now,
+		}
+		if err := svc.CheckAntiBanGuard(ctx, accBoundStore, true); !errors.Is(err, ErrCrossRegionSensitiveBlocked) {
+			t.Fatalf("bound account (storeSess.StoreFront) with unknown geo match must be blocked, got %v", err)
+		}
+	})
+
+	t.Run("datacenter_guard_allows_unknown_with_non_dc_asn_or_org_and_blocks_dc_or_empty", func(t *testing.T) {
+		repo := newFakePhase2Repo()
+		svc := New(repo, nil, config.Config{NativeTimeout: 5 * time.Second}, nil)
+		svc.now = func() time.Time { return now }
+		defer svc.Close()
+
+		pol := domain.DefaultAntiBanPolicy()
+		pol.BlockDatacenterSensitive = true
+		if _, err := svc.UpdateAntiBanPolicy(ctx, pol, "test"); err != nil {
+			t.Fatalf("UpdateAntiBanPolicy: %v", err)
+		}
+
+		acc := domain.Account{ID: 201, Email: "asn201@icloud.com", Enabled: true}
+		repo.accounts[201] = acc
+
+		cases := []struct {
+			name    string
+			profile domain.ProxyEgressProfile
+			wantErr error
+		}{
+			{
+				name: "unknown_with_asn_and_local_org_allowed",
+				profile: domain.ProxyEgressProfile{
+					AccountID: 201, RouteFingerprint: "direct", CountryCode: "JP",
+					ASN: "AS17676", ASOrg: "Local Regional FTTH Network", IPType: domain.ProxyIPTypeUnknown, MatchStatus: domain.GeoMatchStatusMatched,
+				},
+			},
+			{
+				name: "unknown_with_asn_only_allowed",
+				profile: domain.ProxyEgressProfile{
+					AccountID: 201, RouteFingerprint: "direct", CountryCode: "US",
+					ASN: "AS16509", ASOrg: "", IPType: domain.ProxyIPTypeUnknown, MatchStatus: domain.GeoMatchStatusMatched,
+				},
+				wantErr: ErrDatacenterSensitiveBlocked,
+			},
+			{
+				name: "unknown_with_asn_and_non_dc_org_allowed",
+				profile: domain.ProxyEgressProfile{
+					AccountID: 201, RouteFingerprint: "direct", CountryCode: "JP",
+					ASN: "AS17676", ASOrg: "SoftBank BB Corp", IPType: domain.ProxyIPTypeUnknown, MatchStatus: domain.GeoMatchStatusMatched,
+				},
+			},
+			{
+				name: "unknown_with_org_only_allowed",
+				profile: domain.ProxyEgressProfile{
+					AccountID: 201, RouteFingerprint: "direct", CountryCode: "JP",
+					ASN: "", ASOrg: "Regional Home Fiber Co", IPType: domain.ProxyIPTypeUnknown, MatchStatus: domain.GeoMatchStatusMatched,
+				},
+			},
+			{
+				name: "unknown_without_asn_and_org_blocked",
+				profile: domain.ProxyEgressProfile{
+					AccountID: 201, RouteFingerprint: "direct", CountryCode: "JP",
+					ASN: "", ASOrg: "", IPType: domain.ProxyIPTypeUnknown, MatchStatus: domain.GeoMatchStatusMatched,
+				},
+				wantErr: ErrDatacenterSensitiveBlocked,
+			},
+			{
+				name: "empty_iptype_even_with_asn_blocked",
+				profile: domain.ProxyEgressProfile{
+					AccountID: 201, RouteFingerprint: "direct", CountryCode: "JP",
+					ASN: "AS17676", ASOrg: "Regional Home Fiber Co", IPType: "", MatchStatus: domain.GeoMatchStatusMatched,
+				},
+				wantErr: ErrDatacenterSensitiveBlocked,
+			},
+			{
+				name: "explicit_datacenter_blocked",
+				profile: domain.ProxyEgressProfile{
+					AccountID: 201, RouteFingerprint: "direct", CountryCode: "US",
+					ASN: "AS24940", ASOrg: "Hetzner Online GmbH", IPType: domain.ProxyIPTypeDatacenter, MatchStatus: domain.GeoMatchStatusDatacenterRisk,
+				},
+				wantErr: ErrDatacenterSensitiveBlocked,
+			},
+			{
+				name: "unknown_with_datacenter_org_keyword_blocked",
+				profile: domain.ProxyEgressProfile{
+					AccountID: 201, RouteFingerprint: "direct", CountryCode: "US",
+					ASN: "AS20473", ASOrg: "Vultr Cloud Hosting LLC", IPType: domain.ProxyIPTypeUnknown, MatchStatus: domain.GeoMatchStatusMatched,
+				},
+				wantErr: ErrDatacenterSensitiveBlocked,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				repo.profiles[201] = tc.profile
+				err := svc.CheckAntiBanGuard(ctx, acc, true)
+				if tc.wantErr == nil {
+					if err != nil {
+						t.Fatalf("expected nil error, got %v", err)
+					}
+				} else if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("expected %v, got %v", tc.wantErr, err)
+				}
+			})
+		}
+	})
+
+	t.Run("read_only_egress_guard_separates_reads_from_writes_while_enforcing_global_stops", func(t *testing.T) {
+		baseRepo := newFakePhase2Repo()
+		repo := &readOnlyGuardTestRepo{
+			fakePhase2Repo: baseRepo,
+			nativeSessions: make(map[int64]domain.NativeSession),
+		}
+		cipher := newRefinementCipher(t)
+		svc := New(repo, cipher, config.Config{NativeTimeout: 5 * time.Second}, nil)
+		svc.now = func() time.Time { return now }
+		svc.breaker.now = func() time.Time { return now }
+		defer svc.Close()
+
+		pol := domain.DefaultAntiBanPolicy()
+		pol.RequireDedicatedProxy = true
+		pol.BlockCrossRegionSensitive = true
+		pol.BlockDatacenterSensitive = true
+		if _, err := svc.UpdateAntiBanPolicy(ctx, pol, "test"); err != nil {
+			t.Fatalf("UpdateAntiBanPolicy: %v", err)
+		}
+
+		// 无独立代理且无 GeoIP 画像的账号：只读守卫应放行，写守卫应拦截。
+		acc := domain.Account{
+			ID:           301,
+			Email:        "ro301@icloud.com",
+			AppleLoginID: "ro301@icloud.com",
+			Enabled:      true,
+			MailboxType:  domain.MailboxTypeICloud,
+		}
+		repo.accounts[301] = acc
+		sessionCT, err := cipher.EncryptNativeSession(acc.ID, domain.NativeSessionSecrets{
+			AppleID:      acc.AppleLoginID,
+			ADSID:        "adsid-301",
+			DSID:         "12345",
+			MMEAuthToken: "mme-tok-301",
+		}, acc.AppleLoginID)
+		if err != nil {
+			t.Fatalf("EncryptNativeSession: %v", err)
+		}
+		repo.nativeSessions[acc.ID] = domain.NativeSession{
+			AccountID:         acc.ID,
+			AppleID:           acc.AppleLoginID,
+			Status:            "authenticated",
+			SessionCiphertext: sessionCT,
+		}
+
+		if _, finish, err := svc.guardReadOnlyEgress(ctx, acc); err != nil {
+			t.Fatalf("guardReadOnlyEgress should allow unproxied read op, got %v", err)
+		} else {
+			finish(nil)
+		}
+		if _, finish, err := svc.guardAccountReadOnlyEgress(ctx, acc.ID); err != nil {
+			t.Fatalf("guardAccountReadOnlyEgress should allow unproxied read op, got %v", err)
+		} else {
+			finish(nil)
+		}
+		if _, _, err := svc.guardEgress(ctx, acc); !errors.Is(err, ErrDedicatedProxyRequired) {
+			t.Fatalf("guardEgress should block unproxied write op with ErrDedicatedProxyRequired, got %v", err)
+		}
+		if _, _, err := svc.guardAccountEgress(ctx, acc.ID); !errors.Is(err, ErrDedicatedProxyRequired) {
+			t.Fatalf("guardAccountEgress should block unproxied write op with ErrDedicatedProxyRequired, got %v", err)
+		}
+
+		// 验证带真实 authenticated NativeSession 时：
+		// - 写入口（withNativeHMEOnce / NativeHMEGenerate）在 guardAccountEgress 精确被 ErrDedicatedProxyRequired 拦截；
+		// - 当仅启用 Geo/Datacenter 写拦截（无 GeoIP 画像）时，写入口被 ErrProxyGeoNotReady 拦截，
+		//   而只读入口（withNativeHMEReadOnce / NativeHMEList / ResolveNativeIMAPAuth / RefreshFamilyStatus）均越过只读守卫不被写策略误拦。
+		if err := svc.withNativeHMEOnce(ctx, acc.ID, func(*applenative.HMEClient) error {
+			t.Fatalf("write callback must not execute when blocked by guardAccountEgress")
+			return nil
+		}); !errors.Is(err, ErrDedicatedProxyRequired) {
+			t.Fatalf("withNativeHMEOnce (write op) must be blocked by ErrDedicatedProxyRequired, got %v", err)
+		}
+
+		polGeoOnly := pol
+		polGeoOnly.RequireDedicatedProxy = false
+		if _, err := svc.UpdateAntiBanPolicy(ctx, polGeoOnly, "test"); err != nil {
+			t.Fatalf("UpdateAntiBanPolicy geo-only: %v", err)
+		}
+		if err := svc.withNativeHMEOnce(ctx, acc.ID, func(*applenative.HMEClient) error {
+			t.Fatalf("write callback must not execute when blocked by ErrProxyGeoNotReady")
+			return nil
+		}); !errors.Is(err, ErrProxyGeoNotReady) {
+			t.Fatalf("withNativeHMEOnce (write op) must be blocked by ErrProxyGeoNotReady, got %v", err)
+		}
+		if err := svc.withNativeHMEReadOnce(ctx, acc.ID, func(*applenative.HMEClient) error { return nil }); errors.Is(err, ErrProxyGeoNotReady) || errors.Is(err, ErrCrossRegionSensitiveBlocked) || errors.Is(err, ErrDatacenterSensitiveBlocked) {
+			t.Fatalf("withNativeHMEReadOnce must bypass write-only Geo/DC guards, got %v", err)
+		}
+		if _, err := svc.NativeHMEList(ctx, acc.ID); errors.Is(err, ErrProxyGeoNotReady) || errors.Is(err, ErrCrossRegionSensitiveBlocked) || errors.Is(err, ErrDatacenterSensitiveBlocked) {
+			t.Fatalf("NativeHMEList must use read-only egress guard, got %v", err)
+		}
+		if _, err := svc.ResolveNativeIMAPAuth(ctx, acc.ID, false); errors.Is(err, ErrProxyGeoNotReady) || errors.Is(err, ErrCrossRegionSensitiveBlocked) || errors.Is(err, ErrDatacenterSensitiveBlocked) {
+			t.Fatalf("ResolveNativeIMAPAuth must use read-only egress guard, got %v", err)
+		}
+		if _, err := svc.RefreshFamilyStatus(ctx, acc.ID); errors.Is(err, ErrProxyGeoNotReady) || errors.Is(err, ErrCrossRegionSensitiveBlocked) || errors.Is(err, ErrDatacenterSensitiveBlocked) {
+			t.Fatalf("RefreshFamilyStatus must use read-only egress guard, got %v", err)
+		}
+
+		// 全局红线（PanicStop / 账号冻结 / 出口熔断）对 guardReadOnlyEgress 依然生效。
+		polPanic := pol
+		polPanic.PanicStop = true
+		polPanic.PanicStopReason = "drill"
+		if _, err := svc.UpdateAntiBanPolicy(ctx, polPanic, "test"); err != nil {
+			t.Fatalf("enable panic stop: %v", err)
+		}
+		if _, _, err := svc.guardReadOnlyEgress(ctx, acc); !errors.Is(err, ErrAntiBanPanicStop) {
+			t.Fatalf("guardReadOnlyEgress must still enforce PanicStop, got %v", err)
+		}
+		if _, err := svc.UpdateAntiBanPolicy(ctx, pol, "test"); err != nil {
+			t.Fatalf("disable panic stop: %v", err)
+		}
+
+		// 账号冻结
+		if err := repo.UpsertAccountRiskState(ctx, domain.AccountRiskState{
+			AccountID: acc.ID, State: domain.RiskStateFrozenLocked, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("UpsertAccountRiskState: %v", err)
+		}
+		if _, _, err := svc.guardReadOnlyEgress(ctx, acc); !errors.Is(err, ErrAccountRiskFrozen) {
+			t.Fatalf("guardReadOnlyEgress must still enforce account risk freeze, got %v", err)
+		}
+		if err := repo.ClearAccountRiskState(ctx, acc.ID); err != nil {
+			t.Fatalf("ClearAccountRiskState: %v", err)
+		}
+
+		// 出口熔断
+		svc.breaker.RecordRiskEvent(EgressIdentity{AccountID: acc.ID}, applenative.ErrAccountLocked)
+		if _, _, err := svc.guardReadOnlyEgress(ctx, acc); !errors.Is(err, ErrEgressOpen) {
+			t.Fatalf("guardReadOnlyEgress must still enforce open egress breaker, got %v", err)
+		}
+	})
 }

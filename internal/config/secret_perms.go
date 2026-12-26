@@ -68,6 +68,150 @@ func secretFileCandidates(cfg Config) []secretFileCandidate {
 	return out
 }
 
+func checkSecretParentDirSafe(dir string) error {
+	return checkSecretParentDirSafeVisited(dir, make(map[string]struct{}), 0)
+}
+
+func checkSecretParentDirSafeVisited(dir string, visited map[string]struct{}, depth int) error {
+	if depth > 40 {
+		return fmt.Errorf("directory symlink depth limit exceeded at %s", dir)
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return fmt.Errorf("cannot resolve directory %s: %w", dir, err)
+	}
+	cur := filepath.Clean(absDir)
+	for {
+		if _, seen := visited[cur]; seen {
+			return nil
+		}
+		visited[cur] = struct{}{}
+
+		linfo, lerr := os.Lstat(cur)
+		if lerr != nil {
+			return fmt.Errorf("cannot inspect directory %s: %w", cur, lerr)
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			// Follow directory symlinks one hop at a time so every intermediate
+			// symlink node's own parent/ancestor chain is also verified.
+			target, rerr := os.Readlink(cur)
+			if rerr != nil {
+				return fmt.Errorf("cannot read directory symlink %s: %w", cur, rerr)
+			}
+			if !filepath.IsAbs(target) {
+				baseDir := filepath.Dir(cur)
+				if realBase, evalErr := filepath.EvalSymlinks(baseDir); evalErr == nil {
+					baseDir = realBase
+				}
+				target = filepath.Join(baseDir, target)
+			}
+			if err := checkSecretParentDirSafeVisited(filepath.Clean(target), visited, depth+1); err != nil {
+				return err
+			}
+		}
+		info, err := os.Stat(cur)
+		if err != nil {
+			return fmt.Errorf("cannot inspect directory %s: %w", cur, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%s is not a directory", cur)
+		}
+		perm := info.Mode().Perm()
+		if perm&0o002 != 0 && info.Mode()&os.ModeSticky == 0 {
+			return fmt.Errorf("directory %s is world-writable (%04o) without sticky bit", cur, perm)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return nil
+}
+
+// validateSecretSymlink safely resolves a symbolic link secret file (supporting
+// Let's Encrypt /etc/letsencrypt/live/... and Kubernetes Secret ..data/... mounts)
+// without ever mutating the link target. It rejects dangling/cyclic/unreadable
+// links, non-regular targets, targets wider than 0600, and links or targets
+// residing in world-writable directories lacking the sticky bit.
+func validateSecretSymlink(item secretFileCandidate, linkInfo os.FileInfo) *SecretFilePermissionIssue {
+	// Verify the directory containing the symlink itself and any intermediate
+	// symlink hops before trusting the resolved target.
+	cur := item.path
+	for hop := 0; hop < 40; hop++ {
+		dir := filepath.Dir(cur)
+		if err := checkSecretParentDirSafe(dir); err != nil {
+			return &SecretFilePermissionIssue{
+				Name:    item.name,
+				Path:    item.path,
+				Mode:    linkInfo.Mode().String(),
+				Message: fmt.Sprintf("secret file %s is a symbolic link in an unsafe directory: %v", item.path, err),
+			}
+		}
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			break
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			break
+		}
+		nextTarget, err := os.Readlink(cur)
+		if err != nil {
+			return &SecretFilePermissionIssue{
+				Name:    item.name,
+				Path:    item.path,
+				Mode:    linkInfo.Mode().String(),
+				Message: fmt.Sprintf("secret file %s is an unreadable symbolic link: %v", item.path, err),
+			}
+		}
+		if !filepath.IsAbs(nextTarget) {
+			baseDir := dir
+			if realBase, evalErr := filepath.EvalSymlinks(dir); evalErr == nil {
+				baseDir = realBase
+			}
+			nextTarget = filepath.Join(baseDir, nextTarget)
+		}
+		cur = filepath.Clean(nextTarget)
+	}
+
+	resolved, err := filepath.EvalSymlinks(item.path)
+	if err != nil {
+		return &SecretFilePermissionIssue{
+			Name:    item.name,
+			Path:    item.path,
+			Mode:    linkInfo.Mode().String(),
+			Message: fmt.Sprintf("secret file %s is a broken or unresolvable symbolic link: %v", item.path, err),
+		}
+	}
+	if err := checkSecretParentDirSafe(filepath.Dir(resolved)); err != nil {
+		return &SecretFilePermissionIssue{
+			Name:    item.name,
+			Path:    item.path,
+			Mode:    linkInfo.Mode().String(),
+			Message: fmt.Sprintf("secret file %s (symbolic link -> %s) target resides in an unsafe directory: %v", item.path, resolved, err),
+		}
+	}
+	targetInfo, err := os.Lstat(resolved)
+	if err != nil {
+		return &SecretFilePermissionIssue{
+			Name:    item.name,
+			Path:    item.path,
+			Mode:    linkInfo.Mode().String(),
+			Message: fmt.Sprintf("secret file %s (symbolic link -> %s) target cannot be inspected: %v", item.path, resolved, err),
+		}
+	}
+	perm := targetInfo.Mode().Perm()
+	if !targetInfo.Mode().IsRegular() || perm&0o077 != 0 {
+		return &SecretFilePermissionIssue{
+			Name:    item.name,
+			Path:    item.path,
+			Mode:    fmt.Sprintf("%04o", perm),
+			Message: fmt.Sprintf("secret file %s (symbolic link -> %s) has mode %04o; regular file with chmod 600 recommended", item.path, resolved, perm),
+		}
+	}
+	return nil
+}
+
 // AuditSecretFilePermissions inspects all configured secret files without
 // mutating filesystem metadata. It is safe for read-only health/self-check
 // endpoints and skips permission checks on Windows.
@@ -78,24 +222,34 @@ func AuditSecretFilePermissions(cfg Config) []SecretFilePermissionIssue {
 	var issues []SecretFilePermissionIssue
 	for _, item := range secretFileCandidates(cfg) {
 		linkInfo, lstatErr := os.Lstat(item.path)
-		if lstatErr == nil && linkInfo.Mode()&os.ModeSymlink != 0 {
-			issues = append(issues, SecretFilePermissionIssue{Name: item.name, Path: item.path, Mode: linkInfo.Mode().String(), Message: fmt.Sprintf("secret file %s must not be a symbolic link", item.path)})
+		if os.IsNotExist(lstatErr) {
 			continue
 		}
-		info, err := os.Stat(item.path)
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
+		if lstatErr != nil {
 			issues = append(issues, SecretFilePermissionIssue{
 				Name:    item.name,
 				Path:    item.path,
-				Message: fmt.Sprintf("无法读取密钥文件权限: %v", err),
+				Message: fmt.Sprintf("无法读取密钥文件权限: %v", lstatErr),
 			})
 			continue
 		}
-		perm := info.Mode().Perm()
-		if !info.Mode().IsRegular() || perm&0o077 != 0 {
+		if err := checkSecretParentDirSafe(filepath.Dir(item.path)); err != nil {
+			issues = append(issues, SecretFilePermissionIssue{
+				Name:    item.name,
+				Path:    item.path,
+				Mode:    fmt.Sprintf("%04o", linkInfo.Mode().Perm()),
+				Message: fmt.Sprintf("secret file %s resides in an unsafe directory: %v", item.path, err),
+			})
+			continue
+		}
+		if linkInfo.Mode()&os.ModeSymlink != 0 {
+			if issue := validateSecretSymlink(item, linkInfo); issue != nil {
+				issues = append(issues, *issue)
+			}
+			continue
+		}
+		perm := linkInfo.Mode().Perm()
+		if !linkInfo.Mode().IsRegular() || perm&0o077 != 0 {
 			issues = append(issues, SecretFilePermissionIssue{
 				Name:    item.name,
 				Path:    item.path,
@@ -126,31 +280,58 @@ func EnforceSecretFilePermissions(cfg Config, readOnly bool, logger *slog.Logger
 	var issues []SecretFilePermissionIssue
 	for _, item := range secretFileCandidates(cfg) {
 		linkInfo, lstatErr := os.Lstat(item.path)
-		if lstatErr == nil && linkInfo.Mode()&os.ModeSymlink != 0 {
-			issue := SecretFilePermissionIssue{Name: item.name, Path: item.path, Mode: linkInfo.Mode().String(), Message: fmt.Sprintf("secret file %s must not be a symbolic link", item.path)}
-			issues = append(issues, issue)
-			logger.Warn("密钥文件为符号链接，拒绝使用", "secret_name", item.name, "path", item.path, "read_only_process", readOnly)
+		if os.IsNotExist(lstatErr) {
 			continue
 		}
-		info, err := os.Stat(item.path)
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
+		if lstatErr != nil {
 			issue := SecretFilePermissionIssue{
 				Name:    item.name,
 				Path:    item.path,
-				Message: fmt.Sprintf("无法读取密钥文件权限: %v", err),
+				Message: fmt.Sprintf("无法读取密钥文件权限: %v", lstatErr),
 			}
 			issues = append(issues, issue)
 			logger.Warn("密钥文件权限检查失败",
 				"secret_name", item.name,
 				"path", item.path,
 				"read_only_process", readOnly,
-				"error", err,
+				"error", lstatErr,
 			)
 			continue
 		}
+		if err := checkSecretParentDirSafe(filepath.Dir(item.path)); err != nil {
+			issue := SecretFilePermissionIssue{
+				Name:    item.name,
+				Path:    item.path,
+				Mode:    fmt.Sprintf("%04o", linkInfo.Mode().Perm()),
+				Message: fmt.Sprintf("secret file %s resides in an unsafe directory: %v", item.path, err),
+			}
+			issues = append(issues, issue)
+			logger.Warn("密钥文件所在目录权限不安全",
+				"secret_name", item.name,
+				"path", item.path,
+				"mode", issue.Mode,
+				"message", issue.Message,
+				"read_only_process", readOnly,
+				"strict_secret_perms", cfg.StrictSecretPerms,
+			)
+			continue
+		}
+		if linkInfo.Mode()&os.ModeSymlink != 0 {
+			// Never auto-chmod through a symbolic link; only validate the resolved target.
+			if issue := validateSecretSymlink(item, linkInfo); issue != nil {
+				issues = append(issues, *issue)
+				logger.Warn("密钥符号链接校验未通过",
+					"secret_name", item.name,
+					"path", item.path,
+					"mode", issue.Mode,
+					"message", issue.Message,
+					"read_only_process", readOnly,
+					"strict_secret_perms", cfg.StrictSecretPerms,
+				)
+			}
+			continue
+		}
+		info := linkInfo
 		perm := info.Mode().Perm()
 		if info.Mode().IsRegular() && perm&0o077 == 0 {
 			continue

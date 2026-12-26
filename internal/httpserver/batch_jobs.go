@@ -39,12 +39,31 @@ func batchPermission(kind string, heal bool) string {
 	}
 	return map[string]string{"alias_create": adminPermissionWriteHMEFamily, "alias_delete": adminPermissionWriteHMEFamily, "account_sync": adminPermissionManageAccount, "account_doctor": adminPermissionView}[kind]
 }
+
+type batchJobCreateStore interface {
+	adminGrantRepository
+	GetAdminByID(context.Context, int64) (domain.Admin, error)
+	GetBatchJobByIdempotency(context.Context, int64, string) (store.BatchJob, error)
+	GetBatchJob(context.Context, int64) (store.BatchJob, []store.BatchJobItem, error)
+	GetAlias(context.Context, int64) (domain.Alias, error)
+	GetAccount(context.Context, int64) (domain.Account, error)
+	GetMailGroup(context.Context, int64) (domain.MailGroup, error)
+	CreateBatchJob(context.Context, store.BatchJob, []store.BatchJobItem) (store.BatchJob, bool, error)
+}
+
 func (s *Server) batchAuthorized(ctx context.Context, adminID int64, job store.BatchJob, items []store.BatchJobItem, read bool) (bool, error) {
-	admin, err := s.store.GetAdminByID(ctx, adminID)
+	return batchAuthorizedWithStore(ctx, s.store, adminID, job, items, read)
+}
+
+func batchAuthorizedWithStore(ctx context.Context, st interface {
+	adminGrantRepository
+	GetAdminByID(context.Context, int64) (domain.Admin, error)
+}, adminID int64, job store.BatchJob, items []store.BatchJobItem, read bool) (bool, error) {
+	admin, err := st.GetAdminByID(ctx, adminID)
 	if err != nil || admin.Disabled {
 		return false, err
 	}
-	grants, err := loadAdminGrantSnapshot(ctx, s.store, adminID)
+	grants, err := loadAdminGrantSnapshot(ctx, st, adminID)
 	if err != nil {
 		return false, err
 	}
@@ -66,6 +85,20 @@ func (s *Server) batchAuthorized(ctx context.Context, adminID int64, job store.B
 	}
 	return true, nil
 }
+
+func batchCreateAggregateAllowed(grants *adminGrantSnapshot, kind string, autoHeal bool) bool {
+	for _, permission := range []string{batchPermission(kind, autoHeal), adminPermissionView} {
+		if grants.allows(0, permission) || grants.unlistedAccountAllows(permission) {
+			return true
+		}
+		for accountID := range grants.permissions {
+			if accountID > 0 && grants.allows(accountID, permission) {
+				return true
+			}
+		}
+	}
+	return false
+}
 func batchIDs(ids []int64) ([]int64, error) {
 	slices.Sort(ids)
 	for _, id := range ids {
@@ -76,6 +109,10 @@ func batchIDs(ids []int64) ([]int64, error) {
 	return slices.Compact(ids), nil
 }
 func (s *Server) adminAPICreateBatchJob(c *gin.Context) {
+	s.adminAPICreateBatchJobWithStore(c, s.store)
+}
+
+func (s *Server) adminAPICreateBatchJobWithStore(c *gin.Context, st batchJobCreateStore) {
 	input := batchJobRequest{ShardSize: 10, MaxAttempts: 3, CountPerAccount: 1}
 	if !decodeAdminAPIJSON(c, &input) {
 		return
@@ -98,23 +135,7 @@ func (s *Server) adminAPICreateBatchJob(c *gin.Context) {
 		s.writeAdminAPIInternalError(c, grantErr)
 		return
 	}
-	aggregateAllowed := false
-	for _, permission := range []string{batchPermission(input.Kind, input.AutoHeal), adminPermissionView} {
-		if grants.allows(0, permission) {
-			aggregateAllowed = true
-			break
-		}
-		for accountID := range grants.permissions {
-			if accountID > 0 && grants.allows(accountID, permission) {
-				aggregateAllowed = true
-				break
-			}
-		}
-		if aggregateAllowed {
-			break
-		}
-	}
-	if !aggregateAllowed {
+	if !batchCreateAggregateAllowed(grants, input.Kind, input.AutoHeal) {
 		s.adminAPIDenyResourcePermission(c, 0, batchPermission(input.Kind, input.AutoHeal))
 		return
 	}
@@ -123,14 +144,14 @@ func (s *Server) adminAPICreateBatchJob(c *gin.Context) {
 	digest := sha256.Sum256(options)
 	session := mustSession(c)
 	job := store.BatchJob{Kind: input.Kind, CreatedByAdminID: session.AdminID, CreatedByUsername: session.Username, IdempotencyKey: input.IdempotencyKey, PayloadFingerprint: hex.EncodeToString(digest[:]), OptionsJSON: string(options), ShardSize: input.ShardSize, MaxAttempts: input.MaxAttempts}
-	existing, e := s.store.GetBatchJobByIdempotency(c.Request.Context(), session.AdminID, input.IdempotencyKey)
+	existing, e := st.GetBatchJobByIdempotency(c.Request.Context(), session.AdminID, input.IdempotencyKey)
 	reused := e == nil
 	if reused {
 		if existing.PayloadFingerprint != job.PayloadFingerprint {
 			s.batchError(c, store.ErrBatchIdempotencyConflict)
 			return
 		}
-		job, items, err = s.store.GetBatchJob(c.Request.Context(), existing.ID)
+		job, items, err = st.GetBatchJob(c.Request.Context(), existing.ID)
 	} else if !errors.Is(e, store.ErrNotFound) {
 		err = e
 	}
@@ -152,11 +173,11 @@ func (s *Server) adminAPICreateBatchJob(c *gin.Context) {
 		item := store.BatchJobItem{AccountID: id, TargetID: id}
 		if input.Kind == "alias_delete" {
 			var alias domain.Alias
-			alias, err = s.store.GetAlias(c.Request.Context(), id)
+			alias, err = st.GetAlias(c.Request.Context(), id)
 			item.AccountID, item.TargetLabel = alias.AccountID, alias.Address
 		} else {
 			var account domain.Account
-			account, err = s.store.GetAccount(c.Request.Context(), id)
+			account, err = st.GetAccount(c.Request.Context(), id)
 			item.TargetLabel = account.Name
 		}
 		if err != nil {
@@ -172,12 +193,12 @@ func (s *Server) adminAPICreateBatchJob(c *gin.Context) {
 		return
 	}
 	if input.GroupID != nil && !reused {
-		if _, e := s.store.GetMailGroup(c.Request.Context(), *input.GroupID); e != nil {
+		if _, e := st.GetMailGroup(c.Request.Context(), *input.GroupID); e != nil {
 			writeAdminAPIError(c, 400, "VALIDATION_FAILED", "邮箱分组无效")
 			return
 		}
 	}
-	allowed, e := s.batchAuthorized(c.Request.Context(), session.AdminID, job, items, false)
+	allowed, e := batchAuthorizedWithStore(c.Request.Context(), st, session.AdminID, job, items, false)
 	if e != nil {
 		s.writeAdminAPIInternalError(c, e)
 		return
@@ -187,7 +208,7 @@ func (s *Server) adminAPICreateBatchJob(c *gin.Context) {
 		return
 	}
 	if !reused {
-		job, reused, e = s.store.CreateBatchJob(c.Request.Context(), job, items)
+		job, reused, e = st.CreateBatchJob(c.Request.Context(), job, items)
 	}
 	if e != nil {
 		s.batchError(c, e)

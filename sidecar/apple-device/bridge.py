@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes as C
 import hashlib
+import logging
 import os
 import pathlib
 import queue
@@ -16,6 +17,23 @@ import uuid
 EXPECTED_LINUX_SHA256 = "ce260415598b78c0810ae6b917145fbca804f6f19385ca9d34d55921d38210cf"
 EXPECTED_CONTENT_HASH = -208244658
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_LOG = logging.getLogger(__name__)
+
+# Exact bidirectional compatibility allowlists for historical preset corrections
+# and legacy profile defaults. Never widen beyond these exact pairs.
+_COMPATIBLE_BOARD_ID_PAIRS: frozenset[frozenset[str]] = frozenset({
+    frozenset({"J623AP", "J624AP"}),
+    frozenset({"J614cAP", "J614sAP"}),
+    frozenset({"J616cAP", "J616sAP"}),
+    frozenset({"J414cAP", "J414sAP"}),
+    frozenset({"J456AP", "J434AP"}),
+})
+_DARWIN22_OS_BUILD_RE = re.compile(r"^22[A-Z][0-9A-Za-z]+$")
+_COMPATIBLE_LEGACY_OS_BUILD_NUM_PAIR: frozenset[int] = frozenset({1800, 2000})
+_COMPATIBLE_LEGACY_HELPER_UA_PAIR: frozenset[str] = frozenset({
+    "com.apple.iCloudHelper/282 CFNetwork/1408.0.4 Darwin/22.5.0",
+    "com.apple.iCloudHelper/282 CFNetwork/1399 Darwin/22.1.0",
+})
 
 
 def expected_linux_sha256() -> str:
@@ -206,6 +224,75 @@ def _matches_os_build_value(val, hardware_profile: dict) -> bool:
     return False
 
 
+def _is_compatible_board_id_pair(existing: object, expected: object) -> bool:
+    if not isinstance(existing, str) or not isinstance(expected, str):
+        return False
+    left = existing.strip()
+    right = expected.strip()
+    if not left or not right or left == right:
+        return False
+    return frozenset({left, right}) in _COMPATIBLE_BOARD_ID_PAIRS
+
+
+def _parse_legacy_os_build_num(val: object) -> int | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        clean = val.strip()
+        if clean in ("1800", "2000"):
+            return int(clean)
+    return None
+
+
+def _is_legacy_darwin22_profile(
+    cfg_map: dict,
+    inner_map: dict,
+    hardware_profile: dict,
+) -> bool:
+    model = str(hardware_profile.get("model_identifier") or inner_map.get("product_name") or "").strip()
+    if not model.startswith("MacBookPro"):
+        return False
+    build_candidates = (
+        hardware_profile.get("os_build"),
+        inner_map.get("os_build"),
+        inner_map.get("os_build_num") if isinstance(inner_map.get("os_build_num"), str) else None,
+    )
+    return any(
+        isinstance(candidate, str) and bool(_DARWIN22_OS_BUILD_RE.match(candidate.strip()))
+        for candidate in build_candidates
+    )
+
+
+def _is_compatible_legacy_os_build_num(
+    existing_val: object,
+    cfg_map: dict,
+    inner_map: dict,
+    hardware_profile: dict,
+) -> bool:
+    existing_num = _parse_legacy_os_build_num(existing_val)
+    if existing_num is None:
+        return False
+    try:
+        expected_num = int(hardware_profile["os_build_num"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if frozenset({existing_num, expected_num}) != _COMPATIBLE_LEGACY_OS_BUILD_NUM_PAIR:
+        return False
+    return _is_legacy_darwin22_profile(cfg_map, inner_map, hardware_profile)
+
+
+def _is_compatible_legacy_helper_ua_pair(existing: object, expected: object) -> bool:
+    if not isinstance(existing, str) or not isinstance(expected, str):
+        return False
+    left = existing.strip()
+    right = expected.strip()
+    if not left or not right or left == right:
+        return False
+    return frozenset({left, right}) == _COMPATIBLE_LEGACY_HELPER_UA_PAIR
+
+
 def validate_hw_info_plist(
     hw: dict,
     *,
@@ -275,18 +362,56 @@ def validate_hw_info_plist(
     if explicit_profile:
         if inner_map.get("product_name") != hardware_profile["model_identifier"]:
             raise RuntimeError("native hardware preset mismatch")
-        if inner_map.get("board_id") not in (None, "", hardware_profile["board_id"]):
-            raise RuntimeError("native hardware board_id mismatch")
-        if not _matches_os_build_value(inner_map.get("os_build_num"), hardware_profile):
-            raise RuntimeError("native hardware os_build mismatch")
+        existing_board = inner_map.get("board_id")
+        expected_board = hardware_profile["board_id"]
+        if existing_board not in (None, "", expected_board):
+            if _is_compatible_board_id_pair(existing_board, expected_board):
+                _LOG.warning(
+                    "hw_info.plist compatibility allowlist matched board_id existing=%s requested=%s device_id=%s",
+                    existing_board,
+                    expected_board,
+                    device_id,
+                )
+            else:
+                raise RuntimeError("native hardware board_id mismatch")
+        existing_inner_build_num = inner_map.get("os_build_num")
+        if not _matches_os_build_value(existing_inner_build_num, hardware_profile):
+            if _is_compatible_legacy_os_build_num(existing_inner_build_num, cfg_map, inner_map, hardware_profile):
+                _LOG.warning(
+                    "hw_info.plist compatibility allowlist matched inner.os_build_num existing=%r requested=%r device_id=%s",
+                    existing_inner_build_num,
+                    hardware_profile["os_build_num"],
+                    device_id,
+                )
+            else:
+                raise RuntimeError("native hardware os_build mismatch")
         if inner_map.get("os_build") not in (None, "", hardware_profile["os_build"]):
             raise RuntimeError("native hardware os_build mismatch")
         if cfg_map.get("os_version") not in (None, "", hardware_profile["os_version"]):
             raise RuntimeError("native hardware os_version mismatch")
-        if not _matches_os_build_value(cfg_map.get("os_build_num"), hardware_profile):
-            raise RuntimeError("native hardware os_build_num mismatch")
-        if cfg_map.get("helper_user_agent") not in (None, "", hardware_profile["helper_user_agent"]):
-            raise RuntimeError("native hardware helper_user_agent mismatch")
+        existing_cfg_build_num = cfg_map.get("os_build_num")
+        if not _matches_os_build_value(existing_cfg_build_num, hardware_profile):
+            if _is_compatible_legacy_os_build_num(existing_cfg_build_num, cfg_map, inner_map, hardware_profile):
+                _LOG.warning(
+                    "hw_info.plist compatibility allowlist matched os_config.os_build_num existing=%r requested=%r device_id=%s",
+                    existing_cfg_build_num,
+                    hardware_profile["os_build_num"],
+                    device_id,
+                )
+            else:
+                raise RuntimeError("native hardware os_build_num mismatch")
+        existing_ua = cfg_map.get("helper_user_agent")
+        expected_ua = hardware_profile["helper_user_agent"]
+        if existing_ua not in (None, "", expected_ua):
+            if _is_compatible_legacy_helper_ua_pair(existing_ua, expected_ua):
+                _LOG.warning(
+                    "hw_info.plist compatibility allowlist matched helper_user_agent existing=%r requested=%r device_id=%s",
+                    existing_ua,
+                    expected_ua,
+                    device_id,
+                )
+            else:
+                raise RuntimeError("native hardware helper_user_agent mismatch")
         if cfg_map.get("helper_version") not in (None, "", hardware_profile["helper_version"]):
             raise RuntimeError("native hardware helper_version mismatch")
 

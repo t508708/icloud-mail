@@ -447,3 +447,67 @@ func TestDelegate409NeverCallsBaselineNAC(t *testing.T) {
 		t.Fatal("must never invoke baseline-* NAC fallback after 409")
 	}
 }
+
+func TestPersistentDeviceMACBackwardCompatibility(t *testing.T) {
+	svc, repo, cipher := newTestDeviceService(t, nil)
+	ctx := context.Background()
+
+	rawID, _ := hex.DecodeString("00112233445566778899aabbccddeeff")
+	idB64 := base64.StdEncoding.EncodeToString(rawID)
+	wantV1 := applenative.DeriveProfileMAC(rawID, 1)
+	wantV2 := applenative.DeriveProfileMAC(rawID, 2)
+	wantV3 := applenative.DeriveProfileMAC(rawID, 3)
+
+	cases := []struct {
+		name            string
+		accountID       int64
+		identityVersion int
+		profileVersion  int
+		wantMAC         []byte
+	}{
+		{"v2_profile0_keeps_v1", 101, 2, 0, wantV1},
+		{"v2_profile1_keeps_v1", 102, 2, 1, wantV1},
+		{"v2_profile2_keeps_v2", 103, 2, 2, wantV2},
+		{"v3_profile0_uses_v3", 104, 3, 0, wantV3},
+		{"v3_profile1_uses_v3", 105, 3, 1, wantV3},
+		{"v3_profile3_uses_v3", 106, 3, 3, wantV3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := svc.persistentDeviceMAC(ctx, tc.accountID, domain.NativeDeviceSecrets{
+				IdentifierB64:   idB64,
+				IdentityVersion: tc.identityVersion,
+				ProfileVersion:  tc.profileVersion,
+			})
+			if err != nil {
+				t.Fatalf("persistentDeviceMAC failed: %v", err)
+			}
+			if !bytes.Equal(got, tc.wantMAC) {
+				t.Fatalf("got MAC %x, want %x", got, tc.wantMAC)
+			}
+		})
+	}
+
+	// Persisted APS MAC must take precedence over derived MAC even for legacy IdentityVersion=2/ProfileVersion=1.
+	savedMAC := []byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
+	apsCT, err := cipher.EncryptAppleAPS(107, secure.AppleAPSSecrets{
+		CertificatePEM: "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----",
+		PrivateKeyPEM:  "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----",
+		MACAddress:     savedMAC,
+	})
+	if err != nil {
+		t.Fatalf("EncryptAppleAPS: %v", err)
+	}
+	repo.aps[107] = store.AppleAPSDevice{AccountID: 107, Ciphertext: apsCT}
+	gotSaved, err := svc.persistentDeviceMAC(ctx, 107, domain.NativeDeviceSecrets{
+		IdentifierB64:   idB64,
+		IdentityVersion: 2,
+		ProfileVersion:  1,
+	})
+	if err != nil {
+		t.Fatalf("persistentDeviceMAC with saved APS failed: %v", err)
+	}
+	if !bytes.Equal(gotSaved, savedMAC) {
+		t.Fatalf("saved APS MAC drifted: got %x want %x", gotSaved, savedMAC)
+	}
+}

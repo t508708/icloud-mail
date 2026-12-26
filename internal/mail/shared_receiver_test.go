@@ -171,3 +171,155 @@ func serveSharedReceiverUIDFixture(peer net.Conn, uids []uint32) {
 		}
 	}
 }
+
+func TestFetchSharedReceiverNormalizesNonNativeCarrierForCrossMemberProxy(t *testing.T) {
+	sentinel := errors.New("proxy decrypt reached")
+	var gotOwnerID int64
+	f := NewFetcher()
+	f.ProxyAccountDecrypt = func(ownerID int64, field, ciphertext string) (string, error) {
+		gotOwnerID = ownerID
+		return "", sentinel
+	}
+
+	receiver := domain.MailReceiver{
+		ID:            77,
+		Enabled:       true,
+		Shared:        true,
+		SourceVersion: 1,
+		ReceiverType:  domain.ReceiveModeIMAP,
+		IMAPHost:      "imap.example.net",
+		IMAPPort:      993,
+		IMAPUsername:  "shared@example.net",
+	}
+	// Triggered by member B (ID=20) while pinned proxy belongs to member A (AccountID=10).
+	memberB := domain.Account{
+		ID:          20,
+		Email:       "member-b@icloud.com",
+		Enabled:     true,
+		ReceiveMode: domain.ReceiveModeIMAP,
+		Proxy: &domain.AccountProxyConfig{
+			AccountID:          10,
+			Enabled:            true,
+			EndpointCiphertext: "enc-endpoint",
+		},
+	}
+
+	_, err := f.FetchSharedReceiver(context.Background(), receiver, memberB, "secret-pass", []domain.Alias{
+		{ID: 1, AccountID: 20, Address: "alias-b@icloud.com", Enabled: true},
+	}, nil)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected non-native shared receiver to pass proxy ownership check and reach decryptor, got %v", err)
+	}
+	if gotOwnerID != 10 {
+		t.Fatalf("expected proxy AAD ownerID=10, got %d", gotOwnerID)
+	}
+}
+
+func TestSharedCandidateHeadersDrainSkipsUnrelatedAndHandlesOversizedHeader(t *testing.T) {
+	conn, peer := net.Pipe()
+	t.Cleanup(func() { _ = conn.Close(); _ = peer.Close() })
+	deadline := time.Now().Add(5 * time.Second)
+	_ = conn.SetDeadline(deadline)
+	_ = peer.SetDeadline(deadline)
+
+	const maxHdr = 512
+	matchingHeader := "From: sender@example.org\r\nSubject: Normal\r\nDelivered-To: target@icloud.com\r\nMessage-ID: <m1@example.org>\r\n\r\n"
+	unrelatedHeader := "From: sender@example.org\r\nSubject: Other Member\r\nDelivered-To: someone-else@icloud.com\r\nMessage-ID: <m2@example.org>\r\n\r\n"
+	hugeCC := strings.Repeat("peer@example.org, ", 16000)
+	oversizedHeader := "From: sender@example.org\r\nSubject: Big CC\r\nX-ICLOUD-HME: p=target@icloud.com; f=shared@example.net; r=to\r\nCc: " + hugeCC + "tail@example.org\r\nMessage-ID: <m3@example.org>\r\n\r\n"
+	noCCHeader := "From: sender@example.org\r\nSubject: Big CC\r\nX-ICLOUD-HME: p=target@icloud.com; f=shared@example.net; r=to\r\nMessage-ID: <m3@example.org>\r\n\r\n"
+
+	respSection := func(rawRest string) string {
+		start := strings.Index(rawRest, "BODY.PEEK[")
+		if start < 0 {
+			return "BODY[HEADER.FIELDS (TO)]<0>"
+		}
+		end := strings.IndexByte(rawRest[start:], ']')
+		if end < 0 {
+			return "BODY[HEADER.FIELDS (TO)]<0>"
+		}
+		return "BODY" + rawRest[start+len("BODY.PEEK"):start+end+1] + "<0>"
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = fmt.Fprint(peer, "* OK ready\r\n")
+		reader := bufio.NewReader(peer)
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			line = strings.TrimRight(line, "\r\n")
+			parts := strings.SplitN(line, " ", 3)
+			if len(parts) < 2 {
+				continue
+			}
+			tag, cmd := parts[0], strings.ToUpper(parts[1])
+			rest := ""
+			if len(parts) == 3 {
+				rest = parts[2]
+			}
+			switch cmd {
+			case "LOGOUT":
+				_, _ = fmt.Fprintf(peer, "* BYE\r\n%s OK logged out\r\n", tag)
+				return
+			case "UID":
+				upper := strings.ToUpper(rest)
+				sec := respSection(rest)
+				switch {
+				case strings.HasPrefix(upper, "FETCH 10:12 ") || strings.HasPrefix(upper, "FETCH 10,11,12 "):
+					trunc := oversizedHeader[:maxHdr+1]
+					_, _ = fmt.Fprintf(peer, "* 1 FETCH (UID 10 INTERNALDATE \"01-Jan-2026 00:00:00 +0000\" RFC822.SIZE 128 FLAGS () %s {%d}\r\n%s)\r\n", sec, len(matchingHeader), matchingHeader)
+					_, _ = fmt.Fprintf(peer, "* 2 FETCH (UID 11 INTERNALDATE \"01-Jan-2026 00:00:00 +0000\" RFC822.SIZE 99999 FLAGS () %s {%d}\r\n%s)\r\n", sec, len(unrelatedHeader), unrelatedHeader)
+					_, _ = fmt.Fprintf(peer, "* 3 FETCH (UID 12 INTERNALDATE \"01-Jan-2026 00:00:00 +0000\" RFC822.SIZE 4096 FLAGS () %s {%d}\r\n%s)\r\n", sec, len(trunc), trunc)
+					_, _ = fmt.Fprintf(peer, "%s OK fetched\r\n", tag)
+				case strings.HasPrefix(upper, "FETCH 12 ") && strings.Contains(upper, "\"CC\""):
+					// Minimal header fetch with CC still exceeds narrowLimit (256 KiB).
+					trunc := oversizedHeader[:(256<<10)+1]
+					_, _ = fmt.Fprintf(peer, "* 3 FETCH (UID 12 %s {%d}\r\n%s)\r\n", sec, len(trunc), trunc)
+					_, _ = fmt.Fprintf(peer, "%s OK fetched\r\n", tag)
+				case strings.HasPrefix(upper, "FETCH 12 "):
+					// No-CC strong fallback header fits comfortably.
+					_, _ = fmt.Fprintf(peer, "* 3 FETCH (UID 12 %s {%d}\r\n%s)\r\n", sec, len(noCCHeader), noCCHeader)
+					_, _ = fmt.Fprintf(peer, "%s OK fetched\r\n", tag)
+				default:
+					_, _ = fmt.Fprintf(peer, "%s BAD unexpected UID command: %s\r\n", tag, rest)
+				}
+			default:
+				_, _ = fmt.Fprintf(peer, "%s BAD unexpected command\r\n", tag)
+			}
+		}
+	}()
+
+	client := imapclient.New(conn, nil)
+	if err := client.WaitGreeting(); err != nil {
+		t.Fatal(err)
+	}
+	recipients := newSharedRecipientIndex([]domain.Alias{
+		{ID: 7, AccountID: 20, Address: "target@icloud.com", Enabled: true},
+	}, sharedReceiverAddresses(domain.MailReceiver{Email: "shared@example.net"}))
+	settings := NewFetcher().settings()
+	settings.maxHeaderBytes = maxHdr
+
+	candidates, pending, owners, err := sharedCandidateHeaders(client, []uint32{10, 11, 12}, recipients, 99, settings, false)
+	if err != nil {
+		t.Fatalf("sharedCandidateHeaders drain failed: %v", err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("drain mode must never collect unrelated pending messages, got %d pending", len(pending))
+	}
+	var gotUIDs []uint32
+	for _, c := range candidates {
+		gotUIDs = append(gotUIDs, c.uid)
+		if owners[c.uid] != 20 {
+			t.Fatalf("expected owner 20 for UID %d, got %d", c.uid, owners[c.uid])
+		}
+	}
+	if !slices.Equal(gotUIDs, []uint32{10, 12}) {
+		t.Fatalf("expected matched UIDs [10 12] (skipping unrelated UID 11 and recovering oversized Cc UID 12), got %v", gotUIDs)
+	}
+	_ = client.Logout().Wait()
+	<-done
+}

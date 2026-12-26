@@ -10,6 +10,8 @@ import (
 	"strings"
 	"unicode"
 
+	"golang.org/x/net/publicsuffix"
+
 	"icloud-api/internal/domain"
 )
 
@@ -343,21 +345,50 @@ func parseReceivedIP(token string) (netip.Addr, bool) {
 	return addr, true
 }
 
+var appleIPv6Prefix = netip.MustParsePrefix("2620:149::/32")
+
 func isApplePublicIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
 	if addr.Is4() {
 		// Apple owns the entire 17.0.0.0/8 allocation.
 		return addr.As4()[0] == 17
 	}
-	return false
+	return appleIPv6Prefix.Contains(addr)
 }
 
-// fromCommentsValidatePeer inspects MTA-recorded parenthesized peer metadata
-// (reverse DNS and IP literals) in a Received "from" clause. It defeats EHLO
-// spoofing such as "from mail.icloud.com (attacker.evil [203.0.113.5])" or
-// "from localhost ([203.0.113.5])".
-func fromCommentsValidatePeer(comments []string, allowApplePeer bool) (hasUntrusted, hasAppleRDNS bool) {
-	var sawNonLoopbackIP bool
-	var sawNonApplePublicIP bool
+func isInternalPeerIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast()
+}
+
+type receivedPeerCommentInfo struct {
+	totalIPs              int
+	allInternalIPs        bool
+	hasNonLoopbackIP      bool
+	hasApplePublicIP      bool
+	hasExternalNonAppleIP bool
+	hasAppleRDNS          bool
+	nonAppleRDNS          []string
+	hasUnknown            bool
+}
+
+func inspectReceivedPeerComments(comments []string) receivedPeerCommentInfo {
+	var info receivedPeerCommentInfo
+	recordIP := func(addr netip.Addr) {
+		addr = addr.Unmap()
+		info.totalIPs++
+		if !addr.IsLoopback() {
+			info.hasNonLoopbackIP = true
+		}
+		if isInternalPeerIP(addr) {
+			return
+		}
+		if isApplePublicIP(addr) {
+			info.hasApplePublicIP = true
+			return
+		}
+		info.hasExternalNonAppleIP = true
+	}
 	for _, comment := range comments {
 		fields := strings.FieldsFunc(comment, func(r rune) bool {
 			return unicode.IsSpace(r) || r == '(' || r == ')' || r == ',' || r == ';'
@@ -370,52 +401,103 @@ func fromCommentsValidatePeer(comments []string, allowApplePeer bool) (hasUntrus
 			// Ignore key=value annotations like helo=... or ehlo=... when checking
 			// reverse DNS, except inspect IP values if present (e.g. client-ip=...).
 			if k, v, hasEq := strings.Cut(tok, "="); hasEq {
-				if addr, ok := parseReceivedIP(v); ok && !addr.IsLoopback() {
-					sawNonLoopbackIP = true
-					if !isApplePublicIP(addr) {
-						sawNonApplePublicIP = true
-					}
+				if addr, ok := parseReceivedIP(v); ok {
+					recordIP(addr)
 				}
 				if k == "unknown" || v == "unknown" {
-					hasUntrusted = true
+					info.hasUnknown = true
 				}
 				continue
 			}
 			if tok == "unknown" {
-				hasUntrusted = true
+				info.hasUnknown = true
 				continue
 			}
 			if addr, ok := parseReceivedIP(tok); ok {
-				if !addr.IsLoopback() {
-					sawNonLoopbackIP = true
-					if !isApplePublicIP(addr) {
-						sawNonApplePublicIP = true
-					}
-				}
+				recordIP(addr)
 				continue
 			}
 			if tok == "localhost" {
 				continue
 			}
 			if strings.Contains(tok, ".") {
-				if allowApplePeer && isAppleRelayHost(tok) {
-					hasAppleRDNS = true
+				if isAppleRelayHost(tok) {
+					info.hasAppleRDNS = true
 				} else {
-					hasUntrusted = true
+					info.nonAppleRDNS = append(info.nonAppleRDNS, tok)
 				}
 			}
 		}
 	}
-	if sawNonLoopbackIP {
-		if !allowApplePeer {
-			hasUntrusted = true
-		} else if sawNonApplePublicIP && !hasAppleRDNS {
-			hasUntrusted = true
-		} else if !hasAppleRDNS && !sawNonApplePublicIP {
-			// Apple 17.0.0.0/8 peer IP is acceptable even if reverse DNS was omitted.
-		}
+	info.allInternalIPs = info.totalIPs > 0 && !info.hasApplePublicIP && !info.hasExternalNonAppleIP
+	return info
+}
+
+// fromCommentsValidatePeer inspects MTA-recorded parenthesized peer metadata
+// (reverse DNS and IP literals) in a Received "from" clause. It defeats EHLO
+// spoofing such as "from mail.icloud.com (attacker.evil [203.0.113.5])" or
+// "from localhost ([203.0.113.5])".
+func fromCommentsValidatePeer(comments []string, allowApplePeer bool, trustedAppleByHost bool) (hasUntrusted, hasAppleRDNS bool) {
+	info := inspectReceivedPeerComments(comments)
+	// Any external non-Apple public IP is always untrusted.
+	if info.hasExternalNonAppleIP {
+		return true, info.hasAppleRDNS
 	}
-	return hasUntrusted, hasAppleRDNS
+	if allowApplePeer {
+		// Apple-to-Apple internal hops (e.g. internal 10.x.x.x or pod hops into
+		// mailgateway) are trusted so long as no external non-Apple public IP appears.
+		if trustedAppleByHost {
+			return false, info.hasAppleRDNS
+		}
+		if info.hasUnknown || len(info.nonAppleRDNS) > 0 {
+			return true, info.hasAppleRDNS
+		}
+		return false, info.hasAppleRDNS
+	}
+	if info.hasApplePublicIP || info.hasUnknown || len(info.nonAppleRDNS) > 0 || info.hasAppleRDNS {
+		return true, info.hasAppleRDNS
+	}
+	if info.hasNonLoopbackIP && !info.allInternalIPs {
+		return true, info.hasAppleRDNS
+	}
+	return false, info.hasAppleRDNS
+}
+
+func shareInternalMailDomain(fromHost, byHost string) bool {
+	fromHost = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fromHost)), ".")
+	byHost = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(byHost)), ".")
+	if fromHost == "" || byHost == "" {
+		return false
+	}
+	if _, ok := parseReceivedIP(fromHost); ok {
+		return false
+	}
+	if _, ok := parseReceivedIP(byHost); ok {
+		return false
+	}
+	if !strings.Contains(fromHost, ".") || !strings.Contains(byHost, ".") {
+		return false
+	}
+	fromDomain, err1 := publicsuffix.EffectiveTLDPlusOne(fromHost)
+	byDomain, err2 := publicsuffix.EffectiveTLDPlusOne(byHost)
+	return err1 == nil && err2 == nil && fromDomain != "" && fromDomain == byDomain
+}
+
+func isInternalRelayHostMatch(host, byHost string) bool {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" || host == "unknown" {
+		return false
+	}
+	if !strings.Contains(host, ".") {
+		return true
+	}
+	if strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".lan") ||
+		strings.HasSuffix(host, ".home.arpa") {
+		return true
+	}
+	return shareInternalMailDomain(host, byHost)
 }
 
 func isAppleRelayReceived(value string) bool {
@@ -426,9 +508,19 @@ func isAppleRelayReceived(value string) bool {
 	if isAppleRelayHost(p.byHost) {
 		return true
 	}
-	if p.hasFrom && isAppleRelayHost(p.fromHost) {
-		untrusted, _ := fromCommentsValidatePeer(p.fromComments, true)
-		return !untrusted
+	if p.hasFrom {
+		if isAppleRelayHost(p.fromHost) {
+			untrusted, _ := fromCommentsValidatePeer(p.fromComments, true, false)
+			return !untrusted
+		}
+		if addr, ok := parseReceivedIP(p.fromHost); ok && isApplePublicIP(addr) {
+			untrusted, _ := fromCommentsValidatePeer(p.fromComments, true, false)
+			return !untrusted
+		}
+		peer := inspectReceivedPeerComments(p.fromComments)
+		if peer.hasApplePublicIP && !peer.hasExternalNonAppleIP && !peer.hasUnknown && len(peer.nonAppleRDNS) == 0 {
+			return true
+		}
 	}
 	return false
 }
@@ -445,20 +537,68 @@ func isTrustedRelayReceived(value string) bool {
 	if p.fromHost == "" {
 		return false
 	}
-	if addr, ok := parseReceivedIP(p.fromHost); ok {
-		if !addr.IsLoopback() {
-			return false
+	peer := inspectReceivedPeerComments(p.fromComments)
+	// Hard security floor: any external non-Apple public IP immediately marks
+	// this Received hop as crossing an untrusted boundary.
+	if peer.hasExternalNonAppleIP {
+		return false
+	}
+	cleanInternalPeer := peer.allInternalIPs && !peer.hasUnknown && !peer.hasAppleRDNS
+	if cleanInternalPeer {
+		for _, rdns := range peer.nonAppleRDNS {
+			if !isInternalRelayHostMatch(rdns, p.byHost) {
+				cleanInternalPeer = false
+				break
+			}
 		}
-		untrusted, _ := fromCommentsValidatePeer(p.fromComments, false)
-		return !untrusted
+	}
+	if addr, ok := parseReceivedIP(p.fromHost); ok {
+		if isInternalPeerIP(addr) {
+			if peer.hasApplePublicIP {
+				return false
+			}
+			if cleanInternalPeer {
+				return true
+			}
+			untrusted, _ := fromCommentsValidatePeer(p.fromComments, false, false)
+			return !untrusted
+		}
+		if isApplePublicIP(addr) {
+			untrusted, _ := fromCommentsValidatePeer(p.fromComments, true, isAppleRelayHost(p.byHost))
+			return !untrusted
+		}
+		return false
 	}
 	if p.fromHost == "localhost" {
-		untrusted, _ := fromCommentsValidatePeer(p.fromComments, false)
+		if cleanInternalPeer {
+			return true
+		}
+		untrusted, _ := fromCommentsValidatePeer(p.fromComments, false, false)
 		return !untrusted
 	}
 	if isAppleRelayHost(p.fromHost) {
-		untrusted, _ := fromCommentsValidatePeer(p.fromComments, true)
+		untrusted, _ := fromCommentsValidatePeer(p.fromComments, true, isAppleRelayHost(p.byHost))
 		return !untrusted
+	}
+	// Legitimate receiver-side internal LDA/anti-spam/delivery hops whose peer
+	// IPs are exclusively private/ULA/loopback/link-local without unknown or
+	// foreign RDNS/hostnames (prevents Docker/NAT edge spoofing such as
+	// "from attacker.evil (unknown [172.18.0.1]) by mx.internal").
+	if cleanInternalPeer && isInternalRelayHostMatch(p.fromHost, p.byHost) {
+		return true
+	}
+	// Same-provider internal datacenter handoff (e.g. *.prod.outlook.com -> *.outlook.com)
+	// when no external public IP or foreign peer metadata is present.
+	if !peer.hasApplePublicIP && !peer.hasUnknown && shareInternalMailDomain(p.fromHost, p.byHost) {
+		for _, rdns := range peer.nonAppleRDNS {
+			if !shareInternalMailDomain(rdns, p.byHost) {
+				return false
+			}
+		}
+		if peer.hasAppleRDNS && !isAppleRelayHost(p.byHost) {
+			return false
+		}
+		return true
 	}
 	return false
 }

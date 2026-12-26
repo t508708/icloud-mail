@@ -69,6 +69,16 @@ func (s *Service) checkAccountEgressAvailable(ctx context.Context, accountID int
 // guardAccountEgress is intended for entry points that have not loaded an account.
 // Call finish for every granted permit, passing the actual upstream error.
 func (s *Service) guardAccountEgress(ctx context.Context, accountID int64) (context.Context, func(error), error) {
+	return s.guardAccountEgressWithMode(ctx, accountID, true)
+}
+
+// guardAccountReadOnlyEgress applies read-only anti-ban/egress guards for entry
+// points that have not loaded an account.
+func (s *Service) guardAccountReadOnlyEgress(ctx context.Context, accountID int64) (context.Context, func(error), error) {
+	return s.guardAccountEgressWithMode(ctx, accountID, false)
+}
+
+func (s *Service) guardAccountEgressWithMode(ctx context.Context, accountID int64, writeOp bool) (context.Context, func(error), error) {
 	if err := ctx.Err(); err != nil {
 		return ctx, nil, err
 	}
@@ -76,18 +86,31 @@ func (s *Service) guardAccountEgress(ctx context.Context, accountID int64) (cont
 	if err != nil {
 		return ctx, nil, err
 	}
-	return s.guardEgress(ctx, account)
+	if writeOp {
+		return s.guardEgress(ctx, account)
+	}
+	return s.guardReadOnlyEgress(ctx, account)
 }
 
 // guardEgress uses the same account revision as the caller's transport.
 func (s *Service) guardEgress(ctx context.Context, account domain.Account) (context.Context, func(error), error) {
+	return s.guardEgressWithMode(ctx, account, true)
+}
+
+// guardReadOnlyEgress applies egress breaker, panic-stop, and risk-freeze guards
+// for pure read-only queries without enforcing write-only proxy/geo restrictions.
+func (s *Service) guardReadOnlyEgress(ctx context.Context, account domain.Account) (context.Context, func(error), error) {
+	return s.guardEgressWithMode(ctx, account, false)
+}
+
+func (s *Service) guardEgressWithMode(ctx context.Context, account domain.Account, writeOp bool) (context.Context, func(error), error) {
 	if err := ctx.Err(); err != nil {
 		return ctx, nil, err
 	}
 	if domain.NormalizeMailboxType(account.MailboxType) != domain.MailboxTypeICloud {
 		return ctx, nil, ErrAccountUnavailable
 	}
-	if err := s.CheckAntiBanGuard(ctx, account, true); err != nil {
+	if err := s.CheckAntiBanGuard(ctx, account, writeOp); err != nil {
 		return ctx, nil, err
 	}
 	region, _ := ctx.Value(nativeRegionContextKey{}).(string)

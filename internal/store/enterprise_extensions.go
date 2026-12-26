@@ -429,6 +429,16 @@ func sendersMatchTokens(senders []domain.MailAddress, tokens []string) bool {
 			if senderMatchesSingleToken(email, name, token) {
 				return true
 			}
+			// HME relay addresses encode the original sender in Email. Only
+			// relay domains are allowed to use DisplayEmail or its encoded form;
+			// the restored address never participates in display-name matching.
+			_, host, hasHost := strings.Cut(email, "@")
+			if hasHost && (host == "icloud.com" || host == "me.com" || host == "icloud.com.cn") {
+				original := domain.NormalizeAppleHMESender(email, sender.DisplayEmail)
+				if senderMatchesSingleToken(original, "", token) {
+					return true
+				}
+			}
 		}
 	}
 	return false

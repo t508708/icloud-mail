@@ -946,4 +946,89 @@ func TestReplayProtectionFakeSuccessAndPrivacyConsentBoundary(t *testing.T) {
 	})
 }
 
+func TestGiftCardZeroDecimalTrailingZerosAndMalformedReject(t *testing.T) {
+	t.Run("accepts_zero_decimal_currencies_with_all_zero_fraction_suffix", func(t *testing.T) {
+		validCases := []struct {
+			name     string
+			text     string
+			currency string
+			want     int64
+		}{
+			{name: "twd_plain_two_zeros", text: "NT$150.00", currency: "TWD", want: 150000},
+			{name: "twd_grouped_two_zeros", text: "NT$1,000.00", currency: "TWD", want: 1000000},
+			{name: "twd_plain_one_zero", text: "NT$150.0", currency: "TWD", want: 150000},
+			{name: "twd_dollar_symbol_grouped", text: "$1,000.00", currency: "TWD", want: 1000000},
+			{name: "jpy_plain_two_zeros", text: "¥150.00", currency: "JPY", want: 150000},
+			{name: "jpy_grouped_two_zeros", text: "¥1,000.00", currency: "JPY", want: 1000000},
+			{name: "krw_grouped_two_zeros", text: "₩1,000.00", currency: "KRW", want: 1000000},
+			{name: "krw_multi_group_two_zeros", text: "₩1,000,000.00", currency: "KRW", want: 1000000000},
+			{name: "isk_eu_grouped_comma_zeros", text: "1.000,00 kr", currency: "ISK", want: 1000000},
+			{name: "isk_plain_comma_zeros", text: "150,00 kr", currency: "ISK", want: 150000},
+			{name: "clp_eu_grouped_comma_zeros", text: "$10.000,00", currency: "CLP", want: 10000000},
+			{name: "twd_plain_integer", text: "NT$150", currency: "TWD", want: 150000},
+			{name: "jpy_grouped_integer", text: "¥1,000", currency: "JPY", want: 1000000},
+		}
+		for _, tc := range validCases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, ok := giftCardMoney(tc.text, tc.currency)
+				if !ok || got != tc.want {
+					t.Fatalf("giftCardMoney(%q, %q) = (%d, %v), want (%d, true)", tc.text, tc.currency, got, ok, tc.want)
+				}
+			})
+		}
+
+		// End-to-end redeem classification with TWD/JPY .00 balance & credit strings.
+		res, err := classifyGiftCardRedeemDocument(map[string]any{
+			"status":         0,
+			"currency":       "TWD",
+			"creditDisplay":  "NT$150.00",
+			"balanceDisplay": "NT$1,000.00",
+		}, "TWD")
+		if err != nil {
+			t.Fatalf("classifyGiftCardRedeemDocument TWD .00 failed: %v", err)
+		}
+		if res.Outcome != "completed" || res.CreditDisplay != "NT$150.00" || res.BalanceDisplay != "NT$1,000.00" || res.Currency != "TWD" {
+			t.Fatalf("unexpected TWD redeem result: %+v", res)
+		}
+	})
+
+	t.Run("rejects_nonzero_fraction_and_malformed_grouping_for_zero_decimal", func(t *testing.T) {
+		invalidCases := []struct {
+			name     string
+			text     string
+			currency string
+		}{
+			{name: "twd_nonzero_two_digits", text: "NT$150.50", currency: "TWD"},
+			{name: "twd_grouped_nonzero", text: "NT$1,000.25", currency: "TWD"},
+			{name: "jpy_nonzero_cent", text: "¥150.01", currency: "JPY"},
+			{name: "isk_eu_nonzero", text: "1.000,50 kr", currency: "ISK"},
+			{name: "twd_nonzero_one_digit", text: "NT$150.5", currency: "TWD"},
+			{name: "malformed_two_digit_group_with_zeros", text: "NT$1,00.00", currency: "TWD"},
+			{name: "malformed_four_digit_leading_group", text: "NT$1234,000.00", currency: "TWD"},
+			{name: "malformed_same_sep_comma_trailing_zeros", text: "NT$1,000,00", currency: "TWD"},
+			{name: "malformed_same_sep_dot_trailing_zeros", text: "NT$1.000.00", currency: "TWD"},
+			{name: "malformed_three_trailing_zeros_after_group", text: "NT$1,000.000", currency: "TWD"},
+			{name: "malformed_four_digit_trailing_group", text: "NT$1,2345", currency: "TWD"},
+			{name: "malformed_middle_two_digit_group", text: "NT$1,00,000", currency: "TWD"},
+		}
+		for _, tc := range invalidCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got, ok := giftCardMoney(tc.text, tc.currency); ok {
+					t.Fatalf("giftCardMoney(%q, %q) unexpectedly succeeded with %d", tc.text, tc.currency, got)
+				}
+			})
+		}
+
+		// End-to-end redeem classification must stay unconfirmed on non-zero TWD fraction.
+		if res, err := classifyGiftCardRedeemDocument(map[string]any{
+			"status":         0,
+			"currency":       "TWD",
+			"creditDisplay":  "NT$150.50",
+			"balanceDisplay": "NT$1,000.00",
+		}, "TWD"); !errors.Is(err, ErrStoreRedeemUnconfirmed) || res.Outcome != "unknown" {
+			t.Fatalf("expected ErrStoreRedeemUnconfirmed on TWD .50, got res=%+v err=%v", res, err)
+		}
+	})
+}
+
 var _ = strconv.Itoa

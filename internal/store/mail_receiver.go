@@ -48,6 +48,12 @@ func (s *Store) migrateMailReceivers(ctx context.Context, tx *sql.Tx) error {
 		source_version BIGINT NOT NULL, account_id BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
 		uid_validity BIGINT NOT NULL, last_uid BIGINT NOT NULL, updated_at BIGINT NOT NULL,
 		active_window_since BIGINT NOT NULL DEFAULT 0, PRIMARY KEY(receiver_id,source_version))`,
+		`CREATE TABLE IF NOT EXISTS forward_drain_sync_states (
+		account_id BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+		receiver_id BIGINT NOT NULL REFERENCES mail_receivers(id) ON DELETE CASCADE,
+		source_version BIGINT NOT NULL,
+		uid_validity BIGINT NOT NULL, last_uid BIGINT NOT NULL, updated_at BIGINT NOT NULL,
+		active_window_since BIGINT NOT NULL DEFAULT 0, PRIMARY KEY(account_id,receiver_id,source_version))`,
 	} {
 		if _, err := tx.ExecContext(ctx, query); err != nil {
 			return err

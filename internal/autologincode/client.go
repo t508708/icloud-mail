@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -232,7 +233,7 @@ func validateURL(raw string, allowHTTP bool) error {
 	case "https":
 	case "http":
 		if !allowHTTP {
-			return ErrInvalidURL
+			return fmt.Errorf("%w: plain HTTP code URL is disabled by default; use HTTPS or set ICLOUD_API_AUTOLOGIN_ALLOW_INSECURE_HTTP=true", ErrInvalidURL)
 		}
 	default:
 		return ErrInvalidURL
@@ -361,8 +362,8 @@ func dialThroughProxy(ctx context.Context, network, address string, proxy netpro
 
 func (c *Client) Fetch(ctx context.Context, rawURL string) (Result, error) {
 	allowHTTP := allowInsecureHTTP(ctx)
-	if validateURL(rawURL, allowHTTP) != nil {
-		return Result{}, ErrInvalidURL
+	if err := validateURL(rawURL, allowHTTP); err != nil {
+		return Result{}, err
 	}
 	if c == nil || c.httpClient == nil {
 		return Result{}, ErrUnavailable
@@ -392,7 +393,7 @@ func (c *Client) Fetch(ctx context.Context, rawURL string) (Result, error) {
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
 			if target, parseErr := req.URL.Parse(loc); parseErr == nil && target.Scheme == "http" && req.URL.Scheme == "https" {
-				return Result{}, ErrInvalidURL
+				return Result{}, fmt.Errorf("%w: refused HTTPS to HTTP redirect downgrade", ErrInvalidURL)
 			}
 		}
 		return Result{}, ErrUnavailable

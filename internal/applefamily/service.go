@@ -990,7 +990,7 @@ func (s *Service) RefreshFamilyStatus(ctx context.Context, accountID int64) (Fam
 	}
 	err := s.WithNativeSessionRecovery(ctx, accountID, func() error {
 		ctx = withEgressObservation(ctx)
-		ctx, finish, err := s.guardAccountEgress(ctx, accountID)
+		ctx, finish, err := s.guardAccountReadOnlyEgress(ctx, accountID)
 		if err != nil {
 			return err
 		}

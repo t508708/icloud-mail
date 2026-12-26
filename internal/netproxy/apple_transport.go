@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -343,12 +344,37 @@ func GuardedDirectDialContext(ctx context.Context, network, addr string) (net.Co
 	return guardedDirectDialContext(ctx, network, addr)
 }
 
+var tunFakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
+
 // GuardedPublicDialContext dials a direct TCP connection with strict private
 // range blocking enabled (blocking loopback, link-local, metadata, RFC 1918,
 // ULA, CGNAT, and reserved ranges unless explicitly allow-listed in DefaultPolicy).
 func GuardedPublicDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	policy := DefaultPolicy()
 	policy.BlockPrivate = true
+	d := net.Dialer{
+		Timeout:   appleDefaultDialTimeout,
+		KeepAlive: appleDefaultDialKeepAlive,
+		Control:   guardControl(policy, nil),
+	}
+	return d.DialContext(ctx, network, addr)
+}
+
+// GuardedIMAPDirectDialContext dials a direct IMAP TCP connection while
+// blocking loopback, link-local, metadata, RFC 1918, ULA, CGNAT, and other
+// non-public ranges against DNS-rebinding SSRF unless explicitly allow-listed
+// via ICLOUD_API_PROXY_ALLOW_CIDRS. When strict BlockPrivate mode is not
+// enabled, it additionally permits 198.18.0.0/15 (RFC 2544 / Clash·mihomo·sing-box
+// TUN Fake-IP) so transparent TUN proxy hosts keep working out of the box.
+func GuardedIMAPDirectDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	base := DefaultPolicy()
+	policy := Policy{
+		BlockPrivate: true,
+		Allow:        append([]netip.Prefix(nil), base.Allow...),
+	}
+	if !base.BlockPrivate {
+		policy.Allow = append(policy.Allow, tunFakeIPPrefix)
+	}
 	d := net.Dialer{
 		Timeout:   appleDefaultDialTimeout,
 		KeepAlive: appleDefaultDialKeepAlive,

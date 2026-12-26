@@ -46,6 +46,7 @@ type SidecarDeviceOptions struct {
 	OSVersion        string `json:"os_version,omitempty"`
 	RequireProxy     bool   `json:"require_proxy,omitempty"`
 	IdentityVersion  int    `json:"identity_version,omitempty"`
+	ProfileVersion   int    `json:"-"`
 	MACAddress       []byte `json:"-"`
 }
 
@@ -532,8 +533,16 @@ func (c *DeviceSidecarClient) addDeviceOptions(payload map[string]any, identifie
 		payload["identity_version"] = c.deviceOptions.IdentityVersion
 		if len(c.deviceOptions.MACAddress) == 6 {
 			payload["mac_address_b64"] = base64.StdEncoding.EncodeToString(c.deviceOptions.MACAddress)
-		} else if c.deviceOptions.IdentityVersion >= 2 && len(identifier) == 16 {
-			payload["mac_address_b64"] = base64.StdEncoding.EncodeToString(DeriveProfileMAC(identifier, c.deviceOptions.IdentityVersion))
+		} else if len(identifier) == 16 {
+			// Preserve v1 MAC derivation for legacy IdentityVersion==2 && ProfileVersion<=1
+			// devices unless ProfileVersion>=2 or IdentityVersion>=3 is explicitly set.
+			macVersion := c.deviceOptions.ProfileVersion
+			if c.deviceOptions.IdentityVersion >= 3 && macVersion < 3 {
+				macVersion = 3
+			}
+			if macVersion >= 2 {
+				payload["mac_address_b64"] = base64.StdEncoding.EncodeToString(DeriveProfileMAC(identifier, macVersion))
+			}
 		}
 	}
 	return nil

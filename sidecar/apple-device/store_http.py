@@ -44,6 +44,7 @@ ALLOWED_STORE_HOSTS = frozenset(
         "auth.itunes.apple.com",
         "buy.itunes.apple.com",
         "speedysub.itunes.apple.com",
+        "finance-app.itunes.apple.com",
         "fpinit.itunes.apple.com",
         "s.mzstatic.com",
     }
@@ -113,6 +114,33 @@ def _remaining_seconds(deadline: float | None, fallback: float) -> float:
     return min(fallback, rem) if fallback > 0 else rem
 
 
+def _matches_allowed_finance_app_prefix(path: str) -> bool:
+    return (
+        path == "/redeem"
+        or path.startswith("/redeem/")
+        or path.startswith("/WebObjects/MZFinance.woa/wa/")
+        or path == "/WebObjects/MZFinance.woa/DirectAction/termsPage"
+        or path.startswith("/account/")
+        or path == "/bag.xml"
+    )
+
+
+def _is_allowed_finance_app_path(path: str) -> bool:
+    if not path or not _matches_allowed_finance_app_prefix(path):
+        return False
+    cur = path
+    for _ in range(4):
+        if ".." in cur or "\\" in cur or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cur):
+            return False
+        if not _matches_allowed_finance_app_prefix(cur):
+            return False
+        nxt = unquote(cur)
+        if nxt == cur:
+            return True
+        cur = nxt
+    return False
+
+
 def validate_store_url(raw_url: str) -> tuple[str, int, str]:
     if not isinstance(raw_url, str) or not raw_url.strip() or len(raw_url) > 4096:
         raise StoreRequestRejectedError("unsupported_store_endpoint")
@@ -132,6 +160,8 @@ def validate_store_url(raw_url: str) -> tuple[str, int, str]:
         raise StoreRequestRejectedError("unsupported_store_endpoint")
     path = parsed.path or "/"
     if not path.startswith("/") or "\r" in path or "\n" in path or " " in path:
+        raise StoreRequestRejectedError("unsupported_store_endpoint")
+    if host == "finance-app.itunes.apple.com" and not _is_allowed_finance_app_path(path):
         raise StoreRequestRejectedError("unsupported_store_endpoint")
     if parsed.query:
         if "\r" in parsed.query or "\n" in parsed.query or " " in parsed.query:

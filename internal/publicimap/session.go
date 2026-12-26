@@ -500,23 +500,53 @@ func (s *Session) Fetch(writer *imapserver.FetchWriter, numberSet imap.NumSet, o
 	if err := s.refreshBinding(); err != nil {
 		return err
 	}
-	for _, index := range s.messageIndexes(numberSet) {
+	indexes := s.messageIndexes(numberSet)
+	var maxMsgSize int64
+	for _, index := range indexes {
+		if msgSize := s.messageSize(s.messages[index]); msgSize > maxMsgSize {
+			maxMsgSize = msgSize
+		}
+	}
+	scanBudget := min(max(int64(maxFetchScanBytes), maxMsgSize*2), int64(maxSearchBytes))
+	for _, index := range indexes {
 		if err := s.ctx.Err(); err != nil {
 			return err
 		}
 		message := s.messages[index]
 		sequence := uint32(index + 1)
-		if err := s.fetchMessage(writer, message, sequence, options); err != nil {
+		if err := s.fetchMessage(writer, message, sequence, options, &scanBudget); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Session) fetchMessage(writer *imapserver.FetchWriter, message domain.ArchivedMailboxMessage, sequence uint32, options *imap.FetchOptions) error {
+type preparedBodySection struct {
+	section   *imap.FetchItemBodySection
+	streaming bool
+	offset    int64
+	length    int64
+	data      []byte
+}
+
+type preparedBinarySection struct {
+	section *imap.FetchItemBinarySection
+	data    []byte
+}
+
+type preparedBinarySectionSize struct {
+	section *imap.FetchItemBinarySectionSize
+	size    uint32
+}
+
+func (s *Session) fetchMessage(writer *imapserver.FetchWriter, message domain.ArchivedMailboxMessage, sequence uint32, options *imap.FetchOptions, scanBudget *int64) error {
+	totalSections := len(options.BodySection) + len(options.BinarySection) + len(options.BinarySectionSize)
+	if totalSections > maxFetchSections {
+		return limitError("FETCH section count limit exceeded")
+	}
 	var reader readSeekCloser
 	var size int64
-	if options.BodyStructure != nil || len(options.BodySection)+len(options.BinarySection)+len(options.BinarySectionSize) > 0 {
+	if options.BodyStructure != nil || totalSections > 0 {
 		var err error
 		reader, size, err = s.openMessage(message)
 		if err != nil {
@@ -524,6 +554,53 @@ func (s *Session) fetchMessage(writer *imapserver.FetchWriter, message domain.Ar
 		}
 		defer reader.Close()
 	}
+
+	// Validate and prepare every body/binary section BEFORE CreateMessage so an
+	// oversized part returns NO [LIMIT] cleanly without leaving a truncated FETCH
+	// response frame on the wire for this batch.
+	extractBudget := int64(maxFetchExtractBytes)
+	preparedBodies := make([]preparedBodySection, 0, len(options.BodySection))
+	for _, section := range options.BodySection {
+		prepared, err := s.prepareBodySection(reader, size, section, &extractBudget, scanBudget)
+		if err != nil {
+			return err
+		}
+		preparedBodies = append(preparedBodies, prepared)
+	}
+	preparedBinaries := make([]preparedBinarySection, 0, len(options.BinarySection))
+	for _, section := range options.BinarySection {
+		data, err := s.extractBinarySectionBounded(reader, size, section, &extractBudget, scanBudget)
+		if err != nil {
+			return err
+		}
+		preparedBinaries = append(preparedBinaries, preparedBinarySection{section: section, data: data})
+	}
+	preparedBinarySizes := make([]preparedBinarySectionSize, 0, len(options.BinarySectionSize))
+	for _, section := range options.BinarySectionSize {
+		sectionSize, err := s.extractBinarySectionSizeBounded(reader, size, section, scanBudget)
+		if err != nil {
+			return err
+		}
+		preparedBinarySizes = append(preparedBinarySizes, preparedBinarySectionSize{section: section, size: sectionSize})
+	}
+
+	var preparedBodyStructure imap.BodyStructure
+	if options.BodyStructure != nil {
+		bsMetered := &fetchScanReader{
+			ctx:       s.ctx,
+			src:       io.NewSectionReader(reader, 0, size),
+			remaining: scanBudget,
+			limitMsg:  "FETCH scan limit exceeded",
+		}
+		preparedBodyStructure = imapserver.ExtractBodyStructure(bsMetered)
+		if bsMetered.exceeded {
+			return limitError("FETCH scan limit exceeded")
+		}
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+	}
+
 	response := writer.CreateMessage(sequence)
 	response.WriteUID(imap.UID(message.MailboxUID))
 	if options.Flags {
@@ -543,20 +620,16 @@ func (s *Session) fetchMessage(writer *imapserver.FetchWriter, message domain.Ar
 		response.WriteEnvelope(messageEnvelope(message))
 	}
 	if options.BodyStructure != nil {
-		response.WriteBodyStructure(imapserver.ExtractBodyStructure(io.NewSectionReader(reader, 0, size)))
+		response.WriteBodyStructure(preparedBodyStructure)
 	}
-	for _, section := range options.BodySection {
-		if err := s.writeBodySection(response, io.NewSectionReader(reader, 0, size), size, section); err != nil {
+	for _, prepared := range preparedBodies {
+		if err := writePreparedBodySection(response, reader, prepared); err != nil {
 			return err
 		}
 	}
-	for _, section := range options.BinarySection {
-		if size > maxFetchExtractBytes {
-			return limitError("FETCH binary section exceeds limit")
-		}
-		content := imapserver.ExtractBinarySection(io.NewSectionReader(reader, 0, size), section)
-		literal := response.WriteBinarySection(section, int64(len(content)))
-		if _, err := literal.Write(content); err != nil {
+	for _, prepared := range preparedBinaries {
+		literal := response.WriteBinarySection(prepared.section, int64(len(prepared.data)))
+		if _, err := literal.Write(prepared.data); err != nil {
 			_ = literal.Close()
 			return err
 		}
@@ -564,12 +637,8 @@ func (s *Session) fetchMessage(writer *imapserver.FetchWriter, message domain.Ar
 			return err
 		}
 	}
-	for _, section := range options.BinarySectionSize {
-		if size > maxFetchExtractBytes {
-			return limitError("FETCH binary section exceeds limit")
-		}
-		sectionSize := imapserver.ExtractBinarySectionSize(io.NewSectionReader(reader, 0, size), section)
-		response.WriteBinarySectionSize(section, sectionSize)
+	for _, prepared := range preparedBinarySizes {
+		response.WriteBinarySectionSize(prepared.section, prepared.size)
 	}
 	if err := response.Close(); err != nil {
 		return err
@@ -578,40 +647,649 @@ func (s *Session) fetchMessage(writer *imapserver.FetchWriter, message domain.Ar
 }
 
 func (s *Session) writeBodySection(response *imapserver.FetchResponseWriter, reader *io.SectionReader, size int64, section *imap.FetchItemBodySection) error {
-	wholeMessage := len(section.Part) == 0 && section.Specifier == imap.PartSpecifierNone &&
-		len(section.HeaderFields) == 0 && len(section.HeaderFieldsNot) == 0
-	if wholeMessage {
-		offset, length := int64(0), size
-		if section.Partial != nil {
-			offset = section.Partial.Offset
-			if offset > size {
-				offset = size
-			}
-			length = min(section.Partial.Size, size-offset)
-		}
-		if _, err := reader.Seek(offset, io.SeekStart); err != nil {
-			return err
-		}
-		literal := response.WriteBodySection(section, length)
-		_, writeErr := io.CopyN(literal, reader, length)
+	budget := int64(maxFetchExtractBytes)
+	scanBudget := min(max(int64(maxFetchScanBytes), size*2), int64(maxSearchBytes))
+	prepared, err := s.prepareBodySection(reader, size, section, &budget, &scanBudget)
+	if err != nil {
+		return err
+	}
+	return writePreparedBodySection(response, reader, prepared)
+}
+
+func writePreparedBodySection(response *imapserver.FetchResponseWriter, reader io.ReaderAt, prepared preparedBodySection) error {
+	if prepared.streaming {
+		src := io.NewSectionReader(reader, prepared.offset, prepared.length)
+		literal := response.WriteBodySection(prepared.section, prepared.length)
+		_, writeErr := io.CopyN(literal, src, prepared.length)
 		closeErr := literal.Close()
 		return errors.Join(writeErr, closeErr)
 	}
-	extractReader := reader
-	if size > maxFetchExtractBytes {
-		if section.Specifier == imap.PartSpecifierHeader && len(section.Part) == 0 {
-			extractReader = io.NewSectionReader(reader, 0, min(size, maxHeaderBytes))
-		} else {
-			return limitError("FETCH body section exceeds limit")
-		}
-	}
-	content := imapserver.ExtractBodySection(extractReader, section)
-	literal := response.WriteBodySection(section, int64(len(content)))
-	if _, err := literal.Write(content); err != nil {
+	literal := response.WriteBodySection(prepared.section, int64(len(prepared.data)))
+	if _, err := literal.Write(prepared.data); err != nil {
 		_ = literal.Close()
 		return err
 	}
 	return literal.Close()
+}
+
+func clampPartialWindow(baseOffset, totalLen int64, partial *imap.SectionPartial) (int64, int64) {
+	if totalLen < 0 {
+		totalLen = 0
+	}
+	if partial == nil {
+		return baseOffset, totalLen
+	}
+	off := partial.Offset
+	if off < 0 {
+		off = 0
+	}
+	if off > totalLen {
+		off = totalLen
+	}
+	length := min(partial.Size, totalLen-off)
+	if length < 0 {
+		length = 0
+	}
+	return baseOffset + off, length
+}
+
+// findHeaderBodyOffset scans up to maxHeaderBytes from the beginning of a raw
+// RFC 5322 message to locate the first empty line separating headers and body
+// (\r\n\r\n, \n\n, or a leading empty line \r\n / \n).
+func findHeaderBodyOffset(reader io.ReaderAt, size int64) (int64, bool, error) {
+	limit := min(size, maxHeaderBytes)
+	if limit <= 0 {
+		return 0, false, nil
+	}
+	const (
+		stateLineStart = iota
+		stateLineStartCR
+		stateInLine
+	)
+	state := stateLineStart
+	src := io.NewSectionReader(reader, 0, limit)
+	var buf [8192]byte
+	var pos int64
+	for {
+		n, err := src.Read(buf[:])
+		for i := 0; i < n; i++ {
+			b := buf[i]
+			switch state {
+			case stateLineStart:
+				switch b {
+				case '\n':
+					return pos + int64(i) + 1, true, nil
+				case '\r':
+					state = stateLineStartCR
+				default:
+					state = stateInLine
+				}
+			case stateLineStartCR:
+				if b == '\n' {
+					return pos + int64(i) + 1, true, nil
+				}
+				state = stateInLine
+			case stateInLine:
+				if b == '\n' {
+					state = stateLineStart
+				}
+			}
+		}
+		pos += int64(n)
+		if err == io.EOF {
+			return 0, false, nil
+		}
+		if err != nil {
+			return 0, false, err
+		}
+	}
+}
+
+func (s *Session) prepareBodySection(reader io.ReaderAt, size int64, section *imap.FetchItemBodySection, budget *int64, scanBudget *int64) (preparedBodySection, error) {
+	wholeMessage := len(section.Part) == 0 && section.Specifier == imap.PartSpecifierNone &&
+		len(section.HeaderFields) == 0 && len(section.HeaderFieldsNot) == 0
+	if wholeMessage {
+		offset, length := clampPartialWindow(0, size, section.Partial)
+		return preparedBodySection{section: section, streaming: true, offset: offset, length: length}, nil
+	}
+	// Top-level BODY[TEXT] streams directly from the body offset with O(1) memory,
+	// supporting partial previews (e.g. BODY.PEEK[TEXT]<0.1024>) on 100 MiB mail.
+	if len(section.Part) == 0 && section.Specifier == imap.PartSpecifierText {
+		bodyOffset, found, err := findHeaderBodyOffset(reader, size)
+		if err != nil {
+			return preparedBodySection{}, err
+		}
+		if !found {
+			if size > maxHeaderBytes {
+				return preparedBodySection{}, limitError("FETCH header limit exceeded")
+			}
+			bodyOffset = size
+		}
+		offset, length := clampPartialWindow(bodyOffset, size-bodyOffset, section.Partial)
+		return preparedBodySection{section: section, streaming: true, offset: offset, length: length}, nil
+	}
+	if len(section.Part) == 0 && (section.Specifier == imap.PartSpecifierHeader || section.Specifier == imap.PartSpecifierMIME) {
+		bodyOffset, found, err := findHeaderBodyOffset(reader, size)
+		if err != nil {
+			return preparedBodySection{}, err
+		}
+		if !found && size > maxHeaderBytes {
+			return preparedBodySection{}, limitError("FETCH header limit exceeded")
+		}
+		headerLen := min(size, maxHeaderBytes)
+		if found {
+			headerLen = bodyOffset
+		}
+		content := imapserver.ExtractBodySection(io.NewSectionReader(reader, 0, headerLen), section)
+		if int64(len(content)) > *budget {
+			return preparedBodySection{}, limitError("FETCH body section exceeds limit")
+		}
+		*budget -= int64(len(content))
+		return preparedBodySection{section: section, data: bytes.Clone(content)}, nil
+	}
+	data, err := s.extractBodyPartBounded(reader, size, section, budget, scanBudget)
+	if err != nil {
+		return preparedBodySection{}, err
+	}
+	return preparedBodySection{section: section, data: data}, nil
+}
+
+type rawHeaderField struct {
+	key string
+	raw []byte
+}
+
+type fetchMIMEHeader struct {
+	fields     []rawHeaderField
+	fromMap    textproto.MIMEHeader
+	byLowerKey map[string][]string
+}
+
+func fetchMIMEHeaderFromMap(h textproto.MIMEHeader) fetchMIMEHeader {
+	byLower := make(map[string][]string, len(h))
+	for k, vals := range h {
+		lk := strings.ToLower(k)
+		byLower[lk] = append(byLower[lk], vals...)
+	}
+	return fetchMIMEHeader{fromMap: h, byLowerKey: byLower}
+}
+
+func (h fetchMIMEHeader) has(key string) bool {
+	return len(h.byLowerKey[strings.ToLower(key)]) > 0
+}
+
+func (h fetchMIMEHeader) get(key string) string {
+	vals := h.byLowerKey[strings.ToLower(key)]
+	if len(vals) == 0 {
+		return ""
+	}
+	return vals[0]
+}
+
+func (h fetchMIMEHeader) contentType() (string, map[string]string) {
+	raw := strings.TrimSpace(h.get("content-type"))
+	if raw == "" {
+		return "text/plain", nil
+	}
+	mediaType, params, err := mime.ParseMediaType(raw)
+	if err != nil || mediaType == "" {
+		return "text/plain", nil
+	}
+	return strings.ToLower(strings.TrimSpace(mediaType)), params
+}
+
+func (h fetchMIMEHeader) serialize(keepFields, dropFields []string) []byte {
+	var keep map[string]struct{}
+	if len(keepFields) > 0 {
+		keep = make(map[string]struct{}, len(keepFields))
+		for _, k := range keepFields {
+			keep[strings.ToLower(k)] = struct{}{}
+		}
+	}
+	var drop map[string]struct{}
+	if len(dropFields) > 0 {
+		drop = make(map[string]struct{}, len(dropFields))
+		for _, k := range dropFields {
+			drop[strings.ToLower(k)] = struct{}{}
+		}
+	}
+	allowKey := func(k string) bool {
+		lk := strings.ToLower(k)
+		if keep != nil {
+			if _, ok := keep[lk]; !ok {
+				return false
+			}
+		}
+		if drop != nil {
+			if _, ok := drop[lk]; ok {
+				return false
+			}
+		}
+		return true
+	}
+
+	var buf bytes.Buffer
+	if len(h.fields) > 0 {
+		for _, f := range h.fields {
+			if !allowKey(f.key) {
+				continue
+			}
+			buf.Write(f.raw)
+		}
+		buf.WriteString("\r\n")
+		return buf.Bytes()
+	}
+	if len(h.fromMap) > 0 {
+		keys := make([]string, 0, len(h.fromMap))
+		for k := range h.fromMap {
+			if allowKey(k) {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			for _, v := range h.fromMap[k] {
+				buf.WriteString(k)
+				buf.WriteString(": ")
+				buf.WriteString(v)
+				buf.WriteString("\r\n")
+			}
+		}
+	}
+	buf.WriteString("\r\n")
+	return buf.Bytes()
+}
+
+func readBoundedMIMEHeader(br *bufio.Reader, limit int64) (fetchMIMEHeader, error) {
+	hdr := fetchMIMEHeader{byLowerKey: make(map[string][]string)}
+	var total int64
+	for {
+		line, err := readLineBounded(br, limit-total)
+		if err != nil {
+			return fetchMIMEHeader{}, err
+		}
+		total += int64(len(line))
+		if len(line) == 0 {
+			// EOF before header terminator.
+			if len(hdr.fields) == 0 {
+				return fetchMIMEHeader{}, io.EOF
+			}
+			return hdr, nil
+		}
+		if bytes.Equal(line, []byte("\r\n")) || bytes.Equal(line, []byte("\n")) {
+			return hdr, nil
+		}
+		trimmed := strings.TrimRight(string(line), "\r\n")
+		if (line[0] == ' ' || line[0] == '\t') && len(hdr.fields) > 0 {
+			last := &hdr.fields[len(hdr.fields)-1]
+			last.raw = append(last.raw, line...)
+			lk := strings.ToLower(last.key)
+			vals := hdr.byLowerKey[lk]
+			if len(vals) > 0 {
+				vals[len(vals)-1] += " " + strings.TrimSpace(trimmed)
+			}
+			continue
+		}
+		colon := strings.IndexByte(trimmed, ':')
+		if colon <= 0 {
+			// Malformed header line; preserve raw line without indexing.
+			continue
+		}
+		key := strings.TrimSpace(trimmed[:colon])
+		val := strings.TrimSpace(trimmed[colon+1:])
+		lineCopy := append([]byte(nil), line...)
+		hdr.fields = append(hdr.fields, rawHeaderField{key: key, raw: lineCopy})
+		lk := strings.ToLower(key)
+		hdr.byLowerKey[lk] = append(hdr.byLowerKey[lk], val)
+	}
+}
+
+func readLineBounded(br *bufio.Reader, remaining int64) ([]byte, error) {
+	if remaining <= 0 {
+		return nil, limitError("FETCH header limit exceeded")
+	}
+	var out []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if int64(len(out)+len(frag)) > remaining {
+			return nil, limitError("FETCH header limit exceeded")
+		}
+		out = append(out, frag...)
+		if err == nil {
+			return out, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return out, nil
+		}
+		return nil, err
+	}
+}
+
+func openFetchMessagePart(header fetchMIMEHeader, body io.Reader, parentMediaType string) (fetchMIMEHeader, io.Reader, error) {
+	mediaType, _ := header.contentType()
+	if !header.has("content-type") && parentMediaType == "multipart/digest" {
+		mediaType = "message/rfc822"
+	}
+	if mediaType == "message/rfc822" || mediaType == "message/global" {
+		br := bufio.NewReader(body)
+		childHeader, err := readBoundedMIMEHeader(br, maxHeaderBytes)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return fetchMIMEHeader{byLowerKey: make(map[string][]string)}, br, nil
+			}
+			return fetchMIMEHeader{}, nil, err
+		}
+		return childHeader, br, nil
+	}
+	return header, body, nil
+}
+
+type fetchScanReader struct {
+	ctx       context.Context
+	src       io.Reader
+	remaining *int64
+	limitMsg  string
+	exceeded  bool
+}
+
+func (r *fetchScanReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if r.remaining == nil {
+		return r.src.Read(p)
+	}
+	if *r.remaining < 0 {
+		r.exceeded = true
+		return 0, limitError(r.limitMsg)
+	}
+	maxRead := *r.remaining + 1
+	if int64(len(p)) > maxRead {
+		p = p[:maxRead]
+	}
+	n, err := r.src.Read(p)
+	if n > 0 {
+		*r.remaining -= int64(n)
+		if *r.remaining < 0 {
+			r.exceeded = true
+			return n, limitError(r.limitMsg)
+		}
+	}
+	return n, err
+}
+
+// locateMIMEPart streams through MIME multipart containers with O(1) memory
+// while skipping unrelated sibling parts (including >16 MiB attachments).
+// Every raw byte read (including skipped sibling parts and pre-error reads) is
+// metered against scanBudget with live context cancellation checks.
+func (s *Session) locateMIMEPart(reader io.ReaderAt, size int64, partPath []int, scanBudget *int64, scanLimitMsg string) (string, fetchMIMEHeader, io.Reader, *fetchScanReader, error) {
+	if len(partPath) > maxFetchMIMEDepth {
+		return "", fetchMIMEHeader{}, nil, nil, limitError("FETCH MIME nesting limit exceeded")
+	}
+	for _, num := range partPath {
+		if num < 1 {
+			return "", fetchMIMEHeader{}, nil, nil, nil
+		}
+	}
+	metered := &fetchScanReader{
+		ctx:       s.ctx,
+		src:       io.NewSectionReader(reader, 0, size),
+		remaining: scanBudget,
+		limitMsg:  scanLimitMsg,
+	}
+	br := bufio.NewReader(metered)
+	header, err := readBoundedMIMEHeader(br, maxHeaderBytes)
+	if err != nil {
+		if metered.exceeded {
+			return "", fetchMIMEHeader{}, nil, metered, limitError(scanLimitMsg)
+		}
+		if ctxErr := s.ctx.Err(); ctxErr != nil {
+			return "", fetchMIMEHeader{}, nil, metered, ctxErr
+		}
+		if errors.Is(err, io.EOF) {
+			return "", fetchMIMEHeader{}, nil, metered, nil
+		}
+		return "", fetchMIMEHeader{}, nil, metered, err
+	}
+	var body io.Reader = br
+
+	// RFC 3501 / go-imap semantics: part 1 of a non-multipart message refers to
+	// the message itself.
+	mediaType, _ := header.contentType()
+	if !strings.HasPrefix(mediaType, "multipart/") && len(partPath) > 0 && partPath[0] == 1 {
+		partPath = partPath[1:]
+	}
+
+	var parentMediaType string
+	partsScanned := 0
+	for i := 0; i < len(partPath); i++ {
+		if err := s.ctx.Err(); err != nil {
+			return "", fetchMIMEHeader{}, nil, metered, err
+		}
+		partNum := partPath[i]
+		header, body, err = openFetchMessagePart(header, body, parentMediaType)
+		if err != nil {
+			if metered.exceeded {
+				return "", fetchMIMEHeader{}, nil, metered, limitError(scanLimitMsg)
+			}
+			return "", fetchMIMEHeader{}, nil, metered, err
+		}
+		mediaType, params := header.contentType()
+		if !strings.HasPrefix(mediaType, "multipart/") {
+			if partNum != 1 {
+				return "", fetchMIMEHeader{}, nil, metered, nil
+			}
+			continue
+		}
+		boundary := strings.TrimSpace(params["boundary"])
+		if boundary == "" {
+			return "", fetchMIMEHeader{}, nil, metered, nil
+		}
+		mr := multipart.NewReader(body, boundary)
+		found := false
+		for j := 1; j <= partNum; j++ {
+			if err := s.ctx.Err(); err != nil {
+				return "", fetchMIMEHeader{}, nil, metered, err
+			}
+			partsScanned++
+			if partsScanned > maxFetchMIMEParts {
+				return "", fetchMIMEHeader{}, nil, metered, limitError("FETCH MIME part count limit exceeded")
+			}
+			p, nextErr := mr.NextRawPart()
+			if nextErr != nil {
+				if metered.exceeded {
+					return "", fetchMIMEHeader{}, nil, metered, limitError(scanLimitMsg)
+				}
+				if ctxErr := s.ctx.Err(); ctxErr != nil {
+					return "", fetchMIMEHeader{}, nil, metered, ctxErr
+				}
+				var limit *imap.Error
+				if errors.As(nextErr, &limit) {
+					return "", fetchMIMEHeader{}, nil, metered, nextErr
+				}
+				return "", fetchMIMEHeader{}, nil, metered, nil
+			}
+			if j == partNum {
+				parentMediaType = mediaType
+				header = fetchMIMEHeaderFromMap(p.Header)
+				body = p
+				found = true
+				break
+			}
+			_ = p.Close()
+		}
+		if !found {
+			return "", fetchMIMEHeader{}, nil, metered, nil
+		}
+	}
+	return parentMediaType, header, body, metered, nil
+}
+
+func readBoundedWithPartial(src io.Reader, partial *imap.SectionPartial, budget *int64, limitMsg string) ([]byte, error) {
+	if *budget < 0 {
+		return nil, limitError(limitMsg)
+	}
+	if partial != nil {
+		off := max(partial.Offset, 0)
+		want := max(partial.Size, 0)
+		if off > 0 {
+			if _, err := io.CopyN(io.Discard, src, off); err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil, nil
+				}
+				return nil, err
+			}
+		}
+		if want == 0 {
+			return nil, nil
+		}
+		readCap := min(want, *budget+1)
+		var buf bytes.Buffer
+		if _, err := io.Copy(&buf, io.LimitReader(src, readCap)); err != nil {
+			return nil, err
+		}
+		if int64(buf.Len()) > *budget {
+			return nil, limitError(limitMsg)
+		}
+		*budget -= int64(buf.Len())
+		return buf.Bytes(), nil
+	}
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, io.LimitReader(src, *budget+1)); err != nil {
+		return nil, err
+	}
+	if int64(buf.Len()) > *budget {
+		return nil, limitError(limitMsg)
+	}
+	*budget -= int64(buf.Len())
+	return buf.Bytes(), nil
+}
+
+func (s *Session) extractBodyPartBounded(reader io.ReaderAt, size int64, section *imap.FetchItemBodySection, budget *int64, scanBudget *int64) ([]byte, error) {
+	const scanLimitMsg = "FETCH scan limit exceeded"
+	parentMediaType, header, body, metered, err := s.locateMIMEPart(reader, size, section.Part, scanBudget, scanLimitMsg)
+	if err != nil || body == nil {
+		return nil, err
+	}
+	if len(section.Part) > 0 {
+		switch section.Specifier {
+		case imap.PartSpecifierHeader, imap.PartSpecifierText:
+			header, body, err = openFetchMessagePart(header, body, parentMediaType)
+			if err != nil {
+				if metered != nil && metered.exceeded {
+					return nil, limitError(scanLimitMsg)
+				}
+				return nil, err
+			}
+		}
+	}
+
+	writeHeader := true
+	switch section.Specifier {
+	case imap.PartSpecifierNone:
+		writeHeader = len(section.Part) == 0
+	case imap.PartSpecifierText:
+		writeHeader = false
+	}
+
+	var readers []io.Reader
+	if writeHeader {
+		hdrBytes := header.serialize(section.HeaderFields, section.HeaderFieldsNot)
+		readers = append(readers, bytes.NewReader(hdrBytes))
+	}
+	switch section.Specifier {
+	case imap.PartSpecifierNone, imap.PartSpecifierText:
+		readers = append(readers, body)
+	}
+	if len(readers) == 0 {
+		return nil, nil
+	}
+	var src io.Reader = readers[0]
+	if len(readers) > 1 {
+		src = io.MultiReader(readers...)
+	}
+	data, err := readBoundedWithPartial(src, section.Partial, budget, "FETCH body section exceeds limit")
+	if metered != nil && metered.exceeded {
+		return nil, limitError(scanLimitMsg)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func (s *Session) extractBinarySectionBounded(reader io.ReaderAt, size int64, section *imap.FetchItemBinarySection, budget *int64, scanBudget *int64) ([]byte, error) {
+	const scanLimitMsg = "FETCH scan limit exceeded"
+	_, header, body, metered, err := s.locateMIMEPart(reader, size, section.Part, scanBudget, scanLimitMsg)
+	if err != nil || body == nil {
+		return nil, err
+	}
+	decoded := decodeTransferEncoding(body, header.get("content-transfer-encoding"))
+	var src io.Reader = decoded
+	if len(section.Part) == 0 {
+		src = io.MultiReader(bytes.NewReader(header.serialize(nil, nil)), decoded)
+	}
+	data, err := readBoundedWithPartial(src, section.Partial, budget, "FETCH binary section exceeds limit")
+	if metered != nil && metered.exceeded {
+		return nil, limitError(scanLimitMsg)
+	}
+	if err != nil {
+		var limit *imap.Error
+		if errors.As(err, &limit) || s.ctx.Err() != nil {
+			return nil, err
+		}
+		// Match go-imap's graceful empty result on malformed CTE payloads.
+		return nil, nil
+	}
+	return data, nil
+}
+
+func (s *Session) extractBinarySectionSizeBounded(reader io.ReaderAt, size int64, section *imap.FetchItemBinarySectionSize, scanBudget *int64) (uint32, error) {
+	const scanLimitMsg = "FETCH binary section size exceeds limit"
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if scanBudget == nil || *scanBudget < 0 {
+		return 0, limitError(scanLimitMsg)
+	}
+	_, header, body, metered, err := s.locateMIMEPart(reader, size, section.Part, scanBudget, scanLimitMsg)
+	if err != nil || body == nil {
+		return 0, err
+	}
+	decoded := decodeTransferEncoding(body, header.get("content-transfer-encoding"))
+	var src io.Reader = decoded
+	if len(section.Part) == 0 {
+		src = io.MultiReader(bytes.NewReader(header.serialize(nil, nil)), decoded)
+	}
+	var buf [32 << 10]byte
+	var n int64
+	for {
+		if err := s.ctx.Err(); err != nil {
+			return 0, err
+		}
+		readN, readErr := src.Read(buf[:])
+		n += int64(readN)
+		if metered != nil && metered.exceeded {
+			return 0, limitError(scanLimitMsg)
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			var limit *imap.Error
+			if errors.As(readErr, &limit) || s.ctx.Err() != nil {
+				return 0, readErr
+			}
+			return 0, nil
+		}
+	}
+	if n > int64(^uint32(0)) {
+		return ^uint32(0), nil
+	}
+	return uint32(n), nil
 }
 
 func (s *Session) Search(kind imapserver.NumKind, criteria *imap.SearchCriteria, _ *imap.SearchOptions) (*imap.SearchData, error) {

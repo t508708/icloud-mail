@@ -291,7 +291,7 @@ func (m *Manager) syncSharedReceiverForTarget(ctx context.Context, account domai
 				trackedOwner = &existing
 			}
 		}
-		account, err = pinSharedReceiverAccount(ctx, m.repo, current, account)
+		pinned, err := pinSharedReceiverAccount(ctx, m.repo, current, account)
 		if err != nil {
 			m.recordSharedReceiverFailure(ctx, accounts, trackedOwner, err)
 			return err
@@ -309,7 +309,7 @@ func (m *Manager) syncSharedReceiverForTarget(ctx context.Context, account domai
 		if err = m.waitForFetchInterval(ctx, -current.ID); err != nil {
 			return err
 		}
-		batch, err := fetcher.FetchSharedReceiver(ctx, current, account, password, aliases, previous)
+		batch, err := fetcher.FetchSharedReceiver(ctx, current, pinned, password, aliases, previous)
 		password = ""
 		published := false
 		defer func() {

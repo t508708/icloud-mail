@@ -25,6 +25,19 @@ const (
 	aliasDeletionSaveTimeout = 5 * time.Second
 )
 
+type aliasDeletionJobStore interface {
+	adminGrantRepository
+	InterruptAliasDeletionJobs(context.Context) error
+	GetAliasDeletionJob(context.Context, string, int64) (domain.AliasDeletionJob, error)
+	GetActiveAliasDeletionJob(context.Context, int64) (domain.AliasDeletionJob, error)
+	GetLatestAliasDeletionJob(context.Context, int64) (domain.AliasDeletionJob, error)
+	CreateAliasDeletionJob(context.Context, domain.AliasDeletionJob) error
+	SaveAliasDeletionJob(context.Context, domain.AliasDeletionJob, *domain.AuditLog) error
+	GetAlias(context.Context, int64) (domain.Alias, error)
+	GetSessionByHash(context.Context, []byte) (domain.Session, error)
+	GetAdminByID(context.Context, int64) (domain.Admin, error)
+}
+
 type aliasDeletionJobRuntime struct {
 	mu              sync.Mutex
 	ctx             context.Context
@@ -34,6 +47,14 @@ type aliasDeletionJobRuntime struct {
 	stopping        bool
 	rotationPending bool
 	wg              sync.WaitGroup
+	store           aliasDeletionJobStore
+}
+
+func (s *Server) aliasDeletionStore() aliasDeletionJobStore {
+	if s.aliasDeletionJobs.store != nil {
+		return s.aliasDeletionJobs.store
+	}
+	return s.store
 }
 
 type aliasDeletionJobKey struct {
@@ -75,7 +96,7 @@ func (s *Server) StartAliasDeletionJobs(ctx context.Context) error {
 	if runtime.ctx != nil {
 		return errors.New("alias deletion jobs already started")
 	}
-	if err := s.store.InterruptAliasDeletionJobs(ctx); err != nil {
+	if err := s.aliasDeletionStore().InterruptAliasDeletionJobs(ctx); err != nil {
 		return err
 	}
 	runtime.ctx = netproxy.WithoutManualEgress(ctx)
@@ -156,9 +177,10 @@ func (s *Server) adminAPIStartAliasDeletionJob(c *gin.Context, admin domain.Sess
 		writeAdminAPIError(c, apiErr.Status, apiErr.Code, apiErr.Message)
 		return
 	}
+	st := s.aliasDeletionStore()
 	// Consult the idempotency key before looking up aliases: completed jobs
 	// have already removed some or all of those local IDs.
-	job, err := s.store.GetAliasDeletionJob(c.Request.Context(), input.OperationID, admin.AdminID)
+	job, err := st.GetAliasDeletionJob(c.Request.Context(), input.OperationID, admin.AdminID)
 	if err == nil {
 		s.adminAPIReplyExistingAliasDeletionJob(c, job, input.AliasIDs)
 		return
@@ -167,7 +189,7 @@ func (s *Server) adminAPIStartAliasDeletionJob(c *gin.Context, admin domain.Sess
 		s.writeAdminAPIInternalError(c, err)
 		return
 	}
-	latest, err := s.store.GetActiveAliasDeletionJob(c.Request.Context(), admin.AdminID)
+	latest, err := st.GetActiveAliasDeletionJob(c.Request.Context(), admin.AdminID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		s.writeAdminAPIInternalError(c, err)
 		return
@@ -180,13 +202,16 @@ func (s *Server) adminAPIStartAliasDeletionJob(c *gin.Context, admin domain.Sess
 	if !ok {
 		return
 	}
+	aliasAccountIDs := make(map[int64]int64, len(input.AliasIDs))
 	job = domain.AliasDeletionJob{
 		ID: input.OperationID, AdminID: admin.AdminID, RequestID: requestID(c),
 		Status: domain.AliasDeletionJobQueued, CreatedAt: s.now().UTC(), UpdatedAt: s.now().UTC(),
 		Items: make([]domain.AliasDeletionJobItem, 0, len(input.AliasIDs)),
 	}
 	for _, id := range input.AliasIDs {
-		job.Items = append(job.Items, domain.AliasDeletionJobItem{ID: id, Address: aliases[id].Address})
+		alias := aliases[id]
+		aliasAccountIDs[id] = alias.AccountID
+		job.Items = append(job.Items, domain.AliasDeletionJobItem{ID: id, Address: alias.Address})
 	}
 	rawSession, err := c.Cookie(sessionCookie)
 	if err != nil {
@@ -215,12 +240,12 @@ func (s *Server) adminAPIStartAliasDeletionJob(c *gin.Context, admin domain.Sess
 	// cancellation: a disconnect just after INSERT must not strand a queued
 	// task without its in-process owner.
 	admissionContext, cancelAdmission := context.WithTimeout(context.WithoutCancel(c.Request.Context()), aliasDeletionSaveTimeout)
-	err = s.store.CreateAliasDeletionJob(admissionContext, job)
+	err = st.CreateAliasDeletionJob(admissionContext, job)
 	cancelAdmission()
 	if err != nil {
 		runtime.mu.Unlock()
 		if errors.Is(err, store.ErrAliasDeletionJobConflict) {
-			existing, lookupErr := s.store.GetAliasDeletionJob(c.Request.Context(), input.OperationID, admin.AdminID)
+			existing, lookupErr := st.GetAliasDeletionJob(c.Request.Context(), input.OperationID, admin.AdminID)
 			if lookupErr == nil {
 				s.adminAPIReplyExistingAliasDeletionJob(c, existing, input.AliasIDs)
 			} else {
@@ -246,7 +271,7 @@ func (s *Server) adminAPIStartAliasDeletionJob(c *gin.Context, admin domain.Sess
 			runtime.mu.Unlock()
 			runtime.wg.Done()
 		}()
-		s.runAliasDeletionJob(workerContext, job, admin, sessionHash, ip)
+		s.runAliasDeletionJob(workerContext, job, admin, sessionHash, ip, aliasAccountIDs)
 	}()
 	c.Set(publicationDetachedAdmissionKey, true)
 	writeAdminAPIData(c, http.StatusAccepted, dto)
@@ -432,23 +457,36 @@ func (s *Server) recordAliasDeletionWait(job domain.AliasDeletionJob, wait hmesy
 func (s *Server) saveAliasDeletionJob(job domain.AliasDeletionJob, audit *domain.AuditLog) error {
 	ctx, cancel := context.WithTimeout(context.Background(), aliasDeletionSaveTimeout)
 	defer cancel()
-	return s.store.SaveAliasDeletionJob(ctx, job, audit)
+	return s.aliasDeletionStore().SaveAliasDeletionJob(ctx, job, audit)
 }
 
-func (s *Server) aliasDeletionSessionValid(ctx context.Context, sessionHash []byte, admin domain.Session, accountID int64) bool {
-	current, err := s.store.GetSessionByHash(ctx, sessionHash)
+func (s *Server) aliasDeletionAuthorized(ctx context.Context, sessionHash []byte, admin domain.Session, accountIDs []int64) bool {
+	st := s.aliasDeletionStore()
+	current, err := st.GetSessionByHash(ctx, sessionHash)
 	if err != nil || current.AdminID != admin.AdminID || current.PasswordVersion != admin.PasswordVersion {
 		return false
 	}
-	operator, err := s.store.GetAdminByID(ctx, admin.AdminID)
+	operator, err := st.GetAdminByID(ctx, admin.AdminID)
 	if err != nil || operator.Disabled {
 		return false
 	}
-	grants, err := loadAdminGrantSnapshot(ctx, s.store, admin.AdminID)
-	return err == nil && grants.allows(accountID, adminPermissionWriteHMEFamily)
+	grants, err := loadAdminGrantSnapshot(ctx, st, admin.AdminID)
+	if err != nil {
+		return false
+	}
+	for _, accountID := range accountIDs {
+		if accountID < 1 || !grants.allows(accountID, adminPermissionWriteHMEFamily) {
+			return false
+		}
+	}
+	return true
 }
 
-func (s *Server) runAliasDeletionJob(parent context.Context, job domain.AliasDeletionJob, admin domain.Session, sessionHash []byte, ip string) {
+func (s *Server) aliasDeletionSessionValid(ctx context.Context, sessionHash []byte, admin domain.Session, accountID int64) bool {
+	return s.aliasDeletionAuthorized(ctx, sessionHash, admin, []int64{accountID})
+}
+
+func (s *Server) runAliasDeletionJob(parent context.Context, job domain.AliasDeletionJob, admin domain.Session, sessionHash []byte, ip string, aliasAccountIDs map[int64]int64) {
 	ctx, cancel := context.WithTimeout(netproxy.WithoutManualEgress(parent), aliasDeletionJobTimeout)
 	defer cancel()
 	defer func() {
@@ -459,6 +497,7 @@ func (s *Server) runAliasDeletionJob(parent context.Context, job domain.AliasDel
 	}()
 	var progressMu sync.Mutex
 	var persistenceErr error
+	var authRevoked bool
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			// Never log a panic value: Apple/session adapters can embed secrets.
@@ -481,8 +520,30 @@ func (s *Server) runAliasDeletionJob(parent context.Context, job domain.AliasDel
 	if ctx.Err() != nil {
 		return
 	}
-	current, err := s.store.GetSessionByHash(ctx, sessionHash)
-	if err != nil || current.AdminID != admin.AdminID || current.PasswordVersion != admin.PasswordVersion {
+	st := s.aliasDeletionStore()
+	// Pre-collect and retain alias -> accountID mapping before any deletion occurs.
+	// Once an alias is physically deleted locally, GetAlias would return ErrNotFound.
+	accountByAlias := make(map[int64]int64, len(job.Items))
+	accountSeen := make(map[int64]struct{}, len(job.Items))
+	allAccountIDs := make([]int64, 0, len(job.Items))
+	for _, item := range job.Items {
+		accountID := aliasAccountIDs[item.ID]
+		if accountID < 1 {
+			alias, aliasErr := st.GetAlias(ctx, item.ID)
+			if aliasErr != nil || alias.AccountID < 1 {
+				s.logger.Warn("删除任务预检隐私邮箱所属主号失败", "job_id", job.ID, "alias_id", item.ID)
+				return
+			}
+			accountID = alias.AccountID
+		}
+		accountByAlias[item.ID] = accountID
+		if _, exists := accountSeen[accountID]; !exists {
+			accountSeen[accountID] = struct{}{}
+			allAccountIDs = append(allAccountIDs, accountID)
+		}
+	}
+	if !s.aliasDeletionAuthorized(ctx, sessionHash, admin, allAccountIDs) {
+		s.logger.Warn("删除任务启动前因会话或权限失效而终止", "job_id", job.ID)
 		return
 	}
 	job.Status = domain.AliasDeletionJobRunning
@@ -499,16 +560,10 @@ func (s *Server) runAliasDeletionJob(parent context.Context, job domain.AliasDel
 		indices[item.ID] = i
 	}
 	report := func(outcome hmesync.AliasDeletionOutcome) {
-		alias, aliasErr := s.store.GetAlias(ctx, outcome.AliasID)
-		if aliasErr != nil || !s.aliasDeletionSessionValid(ctx, sessionHash, admin, alias.AccountID) {
-			cancel()
-			s.logger.Warn("删除任务因会话或权限失效而终止", "job_id", job.ID, "alias_id", outcome.AliasID)
-			return
-		}
 		progressMu.Lock()
-		defer progressMu.Unlock()
 		index, exists := indices[outcome.AliasID]
 		if !exists || job.Items[index].Done || persistenceErr != nil {
+			progressMu.Unlock()
 			return
 		}
 		item := job.Items[index]
@@ -543,10 +598,25 @@ func (s *Server) runAliasDeletionJob(parent context.Context, job domain.AliasDel
 			// mutations, while in-flight calls still get bounded reconciliation.
 			job.Items[index] = previous
 			persistenceErr = err
+			progressMu.Unlock()
 			cancel()
 			s.logger.Error("保存后台删除任务进度失败，已停止后续删除", "job_id", job.ID, "alias_id", item.ID, "request_id", job.RequestID)
 			return
 		}
+		var pendingAccounts []int64
+		pendingSeen := make(map[int64]struct{})
+		for _, candidate := range job.Items {
+			if candidate.Done {
+				continue
+			}
+			accID := accountByAlias[candidate.ID]
+			if _, ok := pendingSeen[accID]; !ok {
+				pendingSeen[accID] = struct{}{}
+				pendingAccounts = append(pendingAccounts, accID)
+			}
+		}
+		progressMu.Unlock()
+
 		if outcome.Err != nil && item.Code != "APPLE_BATCH_DEFERRED" {
 			// Keep concrete upstream evidence without logging response bodies,
 			// URLs, cookies or the wrapped error's text.
@@ -563,6 +633,19 @@ func (s *Server) runAliasDeletionJob(parent context.Context, job domain.AliasDel
 				"code", item.Code, "job_id", job.ID, "request_id", job.RequestID,
 				"operation", operation, "upstream_status", httpStatus, "upstream_code", serviceCode)
 		}
+
+		// Persist completed outcomes and audits first; then recheck session and
+		// grants for remaining pending items using cached accountIDs (never
+		// querying deleted alias rows) and cancel further deletions if revoked.
+		if len(pendingAccounts) > 0 && ctx.Err() == nil {
+			if !s.aliasDeletionAuthorized(ctx, sessionHash, admin, pendingAccounts) {
+				progressMu.Lock()
+				authRevoked = true
+				progressMu.Unlock()
+				cancel()
+				s.logger.Warn("删除任务因会话或权限失效而终止", "job_id", job.ID, "alias_id", outcome.AliasID)
+			}
+		}
 	}
 	ctx = hmesync.WithAliasDeletionProgress(ctx, report)
 	// Recovery is enabled only for background jobs. The synchronous compatibility
@@ -577,15 +660,7 @@ func (s *Server) runAliasDeletionJob(parent context.Context, job domain.AliasDel
 	if hme == nil {
 		runErr = errors.New("HME service unavailable")
 	} else if batch, ok := hme.(HMEBatchDeletionService); ok {
-		valid := true
-		for _, aliasID := range ids {
-			alias, aliasErr := s.store.GetAlias(ctx, aliasID)
-			if aliasErr != nil || !s.aliasDeletionSessionValid(ctx, sessionHash, admin, alias.AccountID) {
-				valid = false
-				break
-			}
-		}
-		if !valid {
+		if !s.aliasDeletionAuthorized(ctx, sessionHash, admin, allAccountIDs) {
 			runErr = errors.New("alias deletion authorization expired")
 			cancel()
 		} else {
@@ -594,6 +669,12 @@ func (s *Server) runAliasDeletionJob(parent context.Context, job domain.AliasDel
 	} else {
 		for _, id := range ids {
 			if ctx.Err() != nil {
+				break
+			}
+			if !s.aliasDeletionAuthorized(ctx, sessionHash, admin, []int64{accountByAlias[id]}) {
+				runErr = errors.New("alias deletion authorization expired")
+				cancel()
+				s.logger.Warn("删除任务因会话或权限失效而终止", "job_id", job.ID, "alias_id", id)
 				break
 			}
 			err := hme.DeleteAlias(ctx, id)
@@ -607,7 +688,7 @@ func (s *Server) runAliasDeletionJob(parent context.Context, job domain.AliasDel
 	}
 	progressMu.Lock()
 	defer progressMu.Unlock()
-	complete := persistenceErr == nil && runErr == nil && ctx.Err() == nil
+	complete := persistenceErr == nil && runErr == nil && !authRevoked && ctx.Err() == nil
 	for _, item := range job.Items {
 		complete = complete && item.Done
 	}

@@ -1469,7 +1469,11 @@ func (c *Client) ActivateICloudEmail(ctx context.Context, session Session, email
 	if response.status == http.StatusRequestTimeout || response.status >= http.StatusInternalServerError {
 		return result, "", errors.Join(ErrMailActivationUnconfirmed, nonRetryableAppleError(responseError("activate iCloud email", ErrService, response)))
 	}
-	if response.status < 200 || response.status >= 300 {
+	// Apple /setup/web/activate_email may return a standard 303/302 Post-Redirect-Get
+	// after accepting activation; never replay the write, skip JSON body parsing, and
+	// proceed directly to read-only c.Validate() readback confirmation.
+	postRedirectGet := postWriteRedirected && (response.status == http.StatusSeeOther || response.status == http.StatusFound)
+	if !postRedirectGet && (response.status < 200 || response.status >= 300) {
 		return result, "", wrapWriteStatus(response.status, nonRetryableAppleError(responseError("activate iCloud email", ErrService, response)))
 	}
 

@@ -325,9 +325,20 @@ func (s *Store) prepareForwardReceiverSwitchTx(ctx context.Context, tx *sql.Tx, 
 		if _, err := s.txExecContext(ctx, tx, `INSERT INTO receiver_imap_sync_states(receiver_id,source_version,account_id,uid_validity,last_uid,updated_at,active_window_since)
 			SELECT r.id,r.source_version,s.account_id,s.uid_validity,s.last_uid,s.updated_at,COALESCE(w.since_at,0)
 			FROM mail_receivers r JOIN imap_sync_states s ON s.account_id=?
-			LEFT JOIN imap_active_windows w ON w.account_id=s.account_id AND w.uid_validity=s.uid_validity WHERE r.id=?
+			LEFT JOIN imap_active_windows w ON w.account_id=s.account_id AND w.uid_validity=s.uid_validity WHERE r.id=? AND r.shared=FALSE
 			ON CONFLICT(receiver_id,source_version) DO UPDATE SET uid_validity=excluded.uid_validity,last_uid=excluded.last_uid,updated_at=excluded.updated_at,active_window_since=excluded.active_window_since
 			WHERE NOT EXISTS(SELECT 1 FROM mail_receivers WHERE id=excluded.receiver_id AND shared=TRUE)`, accountID, *oldID); err != nil {
+			return err
+		}
+		// Snapshot the shared receiver's current cursor at switch time into the
+		// departing member's isolated forward_drain_sync_states row so initial
+		// drain starts from the exact cutover watermark rather than falling back
+		// to a truncated recent window or racing with post-switch shared syncs.
+		if _, err := s.txExecContext(ctx, tx, `INSERT INTO forward_drain_sync_states(account_id,receiver_id,source_version,uid_validity,last_uid,updated_at,active_window_since)
+			SELECT ?,r.id,r.source_version,s.uid_validity,s.last_uid,s.updated_at,0
+			FROM mail_receivers r JOIN shared_receiver_sync_states s ON s.receiver_id=r.id AND s.source_version=r.source_version
+			WHERE r.id=? AND r.shared=TRUE
+			ON CONFLICT(account_id,receiver_id,source_version) DO UPDATE SET uid_validity=excluded.uid_validity,last_uid=excluded.last_uid,updated_at=excluded.updated_at,active_window_since=excluded.active_window_since`, accountID, *oldID); err != nil {
 			return err
 		}
 	}

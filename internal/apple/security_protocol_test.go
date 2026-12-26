@@ -269,3 +269,208 @@ func TestCheckAvailabilityAndActivateRejectInvalidResponses(t *testing.T) {
 		t.Fatalf("expected 307 POST redirect not to replay write request, got %d calls", activateCalls)
 	}
 }
+
+func TestActivateICloudEmailPostRedirectGetReadback(t *testing.T) {
+	sess := Session{
+		Region:          RegionGlobal,
+		SetupServiceURL: "https://setup.icloud.com",
+		DSID:            "12345",
+		PrimaryEmail:    "alice@example.com",
+		Cookies: []PersistentCookie{
+			{Name: "X-APPLE-WEBAUTH-LOGIN", Value: "tok", Domain: ".icloud.com", Path: "/"},
+		},
+	}
+
+	validateOKBody := `{"dsInfo":{"dsid":"12345","primaryEmail":"alice@example.com","iCloudAppleIdAlias":"alice@icloud.com"},"webservices":{"mail":{"status":"active","url":"https://p55-mailws.icloud.com:443"}}}`
+	validateInactiveBody := `{"dsInfo":{"dsid":"12345","primaryEmail":"alice@example.com"},"webservices":{"mail":{"status":"inactive","url":"https://p55-mailws.icloud.com:443"}}}`
+
+	t.Run("303_See_Other_on_setup_web_confirms_via_validate_readback", func(t *testing.T) {
+		var mccCalls, setupPostCalls, validateCallsAfterPost int
+		client, err := NewClient(Config{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.URL.Path == "/mailacct/v1/web/activateEmail":
+					mccCalls++
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{}`)),
+					}, nil
+				case strings.HasPrefix(r.URL.Path, "/setup/web/activate_email/"):
+					setupPostCalls++
+					return &http.Response{
+						StatusCode: http.StatusSeeOther,
+						Header:     http.Header{"Location": {"https://setup.icloud.com/setup/web/validate"}},
+						Body:       io.NopCloser(strings.NewReader(`<html><body>Redirecting...</body></html>`)),
+					}, nil
+				case r.URL.Path == "/setup/ws/1/validate":
+					body := validateInactiveBody
+					if setupPostCalls > 0 {
+						validateCallsAfterPost++
+						body = validateOKBody
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+					}, nil
+				default:
+					t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
+					return nil, nil
+				}
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		gotSess, addr, err := client.ActivateICloudEmail(context.Background(), sess, "alice@icloud.com", "")
+		if err != nil {
+			t.Fatalf("expected PRG 303 activation confirmed via Validate, got err=%v", err)
+		}
+		if addr != "alice@icloud.com" || !gotSess.HasICloudMail {
+			t.Fatalf("unexpected confirmed result: addr=%q hasMail=%v", addr, gotSess.HasICloudMail)
+		}
+		if mccCalls != 1 || setupPostCalls != 1 {
+			t.Fatalf("expected 1 MCC attempt + 1 setup/web POST without replay, got mcc=%d setup=%d", mccCalls, setupPostCalls)
+		}
+		if validateCallsAfterPost < 1 {
+			t.Fatalf("expected post-write Validate readback to be called, got %d", validateCallsAfterPost)
+		}
+	})
+
+	t.Run("302_Found_on_mcc_activate_confirms_via_validate_readback", func(t *testing.T) {
+		var postCalls, validateCallsAfterPost int
+		client, err := NewClient(Config{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.URL.Path == "/mailacct/v1/web/activateEmail":
+					postCalls++
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": {"https://setup.icloud.com/done"}},
+						Body:       io.NopCloser(strings.NewReader(`<html><body>Found</body></html>`)),
+					}, nil
+				case r.URL.Path == "/setup/ws/1/validate":
+					body := validateInactiveBody
+					if postCalls > 0 {
+						validateCallsAfterPost++
+						body = validateOKBody
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+					}, nil
+				default:
+					t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
+					return nil, nil
+				}
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		gotSess, addr, err := client.ActivateICloudEmail(context.Background(), sess, "alice@icloud.com", "pat1")
+		if err != nil {
+			t.Fatalf("expected PRG 302 activation confirmed via Validate, got err=%v", err)
+		}
+		if addr != "alice@icloud.com" || !gotSess.HasICloudMail {
+			t.Fatalf("unexpected confirmed result: addr=%q hasMail=%v", addr, gotSess.HasICloudMail)
+		}
+		if postCalls != 1 {
+			t.Fatalf("expected exactly 1 POST activation write without replay, got %d", postCalls)
+		}
+		if validateCallsAfterPost < 1 {
+			t.Fatalf("expected post-write Validate readback to be called, got %d", validateCallsAfterPost)
+		}
+	})
+
+	t.Run("303_unconfirmed_by_validate_returns_ErrMailActivationUnconfirmed", func(t *testing.T) {
+		var setupPostCalls, validateCallsAfterPost int
+		client, err := NewClient(Config{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.URL.Path == "/mailacct/v1/web/activateEmail":
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{}`)),
+					}, nil
+				case strings.HasPrefix(r.URL.Path, "/setup/web/activate_email/"):
+					setupPostCalls++
+					return &http.Response{
+						StatusCode: http.StatusSeeOther,
+						Header:     http.Header{"Location": {"https://setup.icloud.com/done"}},
+						Body:       io.NopCloser(strings.NewReader("")),
+					}, nil
+				case r.URL.Path == "/setup/ws/1/validate":
+					if setupPostCalls > 0 {
+						validateCallsAfterPost++
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(validateInactiveBody)),
+					}, nil
+				default:
+					t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
+					return nil, nil
+				}
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		_, _, err = client.ActivateICloudEmail(context.Background(), sess, "alice@icloud.com", "")
+		if !errors.Is(err, ErrMailActivationUnconfirmed) {
+			t.Fatalf("expected ErrMailActivationUnconfirmed when Validate does not confirm activation, got %v", err)
+		}
+		if setupPostCalls != 1 {
+			t.Fatalf("expected exactly 1 setup/web POST call, got %d", setupPostCalls)
+		}
+		if validateCallsAfterPost < 1 {
+			t.Fatalf("expected post-write Validate readback attempts, got %d", validateCallsAfterPost)
+		}
+	})
+
+	t.Run("308_permanent_redirect_never_replays_and_returns_ErrMailActivationUnconfirmed", func(t *testing.T) {
+		var postCalls, validateCallsAfterPost int
+		client, err := NewClient(Config{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.URL.Path == "/mailacct/v1/web/activateEmail":
+					postCalls++
+					return &http.Response{
+						StatusCode: http.StatusPermanentRedirect,
+						Header:     http.Header{"Location": {"https://p56-mccgateway.icloud.com/mailacct/v1/web/activateEmail"}},
+						Body:       io.NopCloser(strings.NewReader(`{}`)),
+					}, nil
+				case r.URL.Path == "/setup/ws/1/validate":
+					if postCalls > 0 {
+						validateCallsAfterPost++
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(validateOKBody)),
+					}, nil
+				default:
+					t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
+					return nil, nil
+				}
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		_, _, err = client.ActivateICloudEmail(context.Background(), sess, "alice@icloud.com", "pat1")
+		if !errors.Is(err, ErrMailActivationUnconfirmed) {
+			t.Fatalf("expected ErrMailActivationUnconfirmed on 308 redirect, got %v", err)
+		}
+		if postCalls != 1 || validateCallsAfterPost != 0 {
+			t.Fatalf("expected 308 not to replay POST or enter post-write PRG readback: postCalls=%d validateCallsAfterPost=%d", postCalls, validateCallsAfterPost)
+		}
+	})
+}

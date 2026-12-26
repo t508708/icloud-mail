@@ -87,4 +87,32 @@ func TestClientFetchBlocksHTTPSDowngradeRedirectAndSupportsOptInLocalHTTP(t *tes
 			t.Fatalf("https->http redirect = %v, want ErrInvalidURL", err)
 		}
 	})
+
+	t.Run("plain_http_rejection_includes_clear_guidance_without_leaking_url_secret", func(t *testing.T) {
+		rawSecretURL := "http://codes.example.com/poll?token=super-secret-provider-token"
+		validateErr := ValidateURL(rawSecretURL)
+		if !errors.Is(validateErr, ErrInvalidURL) {
+			t.Fatalf("ValidateURL plain http = %v, want ErrInvalidURL", validateErr)
+		}
+		msg := validateErr.Error()
+		if !strings.Contains(msg, "ICLOUD_API_AUTOLOGIN_ALLOW_INSECURE_HTTP=true") || !strings.Contains(msg, "HTTPS") {
+			t.Fatalf("ValidateURL plain http error missing actionable guidance: %q", msg)
+		}
+		if strings.Contains(msg, "super-secret-provider-token") {
+			t.Fatalf("ValidateURL error must not leak URL secret: %q", msg)
+		}
+
+		client := NewClient()
+		_, fetchErr := client.Fetch(context.Background(), rawSecretURL)
+		if !errors.Is(fetchErr, ErrInvalidURL) {
+			t.Fatalf("Fetch plain http = %v, want ErrInvalidURL", fetchErr)
+		}
+		fetchMsg := fetchErr.Error()
+		if !strings.Contains(fetchMsg, "ICLOUD_API_AUTOLOGIN_ALLOW_INSECURE_HTTP=true") || !strings.Contains(fetchMsg, "HTTPS") {
+			t.Fatalf("Fetch plain http error missing actionable guidance: %q", fetchMsg)
+		}
+		if strings.Contains(fetchMsg, "super-secret-provider-token") {
+			t.Fatalf("Fetch error must not leak URL secret: %q", fetchMsg)
+		}
+	})
 }

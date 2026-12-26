@@ -300,7 +300,7 @@ func (m *Manager) syncForwardDrainRoute(ctx context.Context, repo forwardDrainRe
 		if receiver.ReceiverType == domain.ReceiveModeNative && (receiver.OwnerAccountID == nil || *receiver.OwnerAccountID < 1 || !receiver.Shared && *receiver.OwnerAccountID != account.ID) {
 			return errors.New("forward drain native owner mismatch")
 		}
-		account, err = pinSharedReceiverAccount(ctx, m.repo, receiver, account)
+		pinned, err := pinSharedReceiverAccount(ctx, m.repo, receiver, account)
 		if err != nil {
 			return err
 		}
@@ -308,19 +308,28 @@ func (m *Manager) syncForwardDrainRoute(ctx context.Context, repo forwardDrainRe
 		if err != nil {
 			return errors.New("forward drain credentials unavailable")
 		}
-		// Preserve the original account identity and use only the old source's
-		// connection settings. Never pass current-source snapshot positions.
-		account.ReceiverID = route.ReceiverID
-		account.ReceiveMode = receiver.ReceiverType
-		account.IMAPHost, account.IMAPPort = receiver.IMAPHost, receiver.IMAPPort
-		account.IMAPUsername, account.PasswordCiphertext = receiver.IMAPUsername, receiver.PasswordCiphertext
-		ctx = withNativeRoute(ctx, m.repo, m.cipher, account, &receiver)
-		if receiver.ReceiverType == domain.ReceiveModeNative && receiver.Shared {
-			fetcher, ok := m.fetcher.(sharedReceiverFetcher)
-			if !ok {
+		// Preserve the original account identity for cursor/result ownership and
+		// apply the old source's connection settings to the pinned transport carrier.
+		// Never pass current-source snapshot positions.
+		pinned.ReceiverID = route.ReceiverID
+		pinned.ReceiveMode = receiver.ReceiverType
+		pinned.IMAPHost, pinned.IMAPPort = receiver.IMAPHost, receiver.IMAPPort
+		pinned.IMAPUsername, pinned.PasswordCiphertext = receiver.IMAPUsername, receiver.PasswordCiphertext
+		ctx = withNativeRoute(ctx, m.repo, m.cipher, pinned, &receiver)
+		if receiver.Shared {
+			var (
+				batch    mail.SharedReceiverBatch
+				fetchErr error
+			)
+			if drainFetcher, ok := m.fetcher.(interface {
+				FetchSharedReceiverDrain(context.Context, domain.MailReceiver, domain.Account, string, []domain.Alias, *domain.IMAPSyncState) (mail.SharedReceiverBatch, error)
+			}); ok {
+				batch, fetchErr = drainFetcher.FetchSharedReceiverDrain(ctx, receiver, pinned, password, aliases, previous)
+			} else if fetcher, ok := m.fetcher.(sharedReceiverFetcher); ok {
+				batch, fetchErr = fetcher.FetchSharedReceiver(ctx, receiver, pinned, password, aliases, previous)
+			} else {
 				return ErrForwardDrainUnavailable
 			}
-			batch, fetchErr := fetcher.FetchSharedReceiver(ctx, receiver, account, "", aliases, previous)
 			defer cleanupPendingMIMEPaths(batch.Pending)
 			err = fetchErr
 			result.State, result.Reset, result.HasMore = batch.State, batch.Reset, batch.HasMore
@@ -328,7 +337,7 @@ func (m *Manager) syncForwardDrainRoute(ctx context.Context, repo forwardDrainRe
 			result.State.AccountID = account.ID
 			result.ArchivedMessages = batch.Messages
 		} else {
-			result, err = m.fetcher.FetchIncremental(ctx, account, password, aliases, previous, nil)
+			result, err = m.fetcher.FetchIncremental(ctx, pinned, password, aliases, previous, nil)
 		}
 		password = ""
 		if err != nil {

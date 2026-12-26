@@ -56,6 +56,10 @@ func (s *Store) GetForwardDrainState(ctx context.Context, accountID, receiverID,
 	if accountID < 1 || receiverID < 1 || sourceVersion < 1 {
 		return nil, fmt.Errorf("invalid drain source identity")
 	}
+	state, err := scanForwardDrainState(s.queryRowContext(ctx, `SELECT account_id,uid_validity,last_uid,updated_at,active_window_since FROM forward_drain_sync_states WHERE account_id=? AND receiver_id=? AND source_version=?`, accountID, receiverID, sourceVersion))
+	if err != nil || state != nil {
+		return state, err
+	}
 	return scanForwardDrainState(s.queryRowContext(ctx, `SELECT account_id,uid_validity,last_uid,updated_at,active_window_since FROM receiver_imap_sync_states WHERE account_id=? AND receiver_id=? AND source_version=?`, accountID, receiverID, sourceVersion))
 }
 
@@ -149,7 +153,7 @@ func (s *Store) ApplyForwardDrain(ctx context.Context, route domain.ForwardRoute
 	if !currentReceiver.Enabled {
 		return ErrReceiverDisabled
 	}
-	if currentReceiver.SourceVersion != receiver.SourceVersion || currentReceiver.ReceiverType != receiver.ReceiverType || (currentReceiver.OwnerAccountID != nil && *currentReceiver.OwnerAccountID != route.AccountID) {
+	if currentReceiver.SourceVersion != receiver.SourceVersion || currentReceiver.ReceiverType != receiver.ReceiverType || (!currentReceiver.Shared && currentReceiver.OwnerAccountID != nil && *currentReceiver.OwnerAccountID != route.AccountID) {
 		return ErrForwardDrainStale
 	}
 	var enabled bool
@@ -159,9 +163,15 @@ func (s *Store) ApplyForwardDrain(ctx context.Context, route domain.ForwardRoute
 	if !enabled {
 		return ErrAccountDisabled
 	}
-	current, err := scanForwardDrainState(s.txQueryRowContext(ctx, tx, `SELECT account_id,uid_validity,last_uid,updated_at,active_window_since FROM receiver_imap_sync_states WHERE account_id=? AND receiver_id=? AND source_version=?`, route.AccountID, receiver.ID, receiver.SourceVersion))
+	current, err := scanForwardDrainState(s.txQueryRowContext(ctx, tx, `SELECT account_id,uid_validity,last_uid,updated_at,active_window_since FROM forward_drain_sync_states WHERE account_id=? AND receiver_id=? AND source_version=?`, route.AccountID, receiver.ID, receiver.SourceVersion))
 	if err != nil {
 		return err
+	}
+	if current == nil {
+		current, err = scanForwardDrainState(s.txQueryRowContext(ctx, tx, `SELECT account_id,uid_validity,last_uid,updated_at,active_window_since FROM receiver_imap_sync_states WHERE account_id=? AND receiver_id=? AND source_version=?`, route.AccountID, receiver.ID, receiver.SourceVersion))
+		if err != nil {
+			return err
+		}
 	}
 	if !webmail && (current == nil) != (previous == nil) {
 		return ErrForwardDrainStale
@@ -209,9 +219,16 @@ func (s *Store) ApplyForwardDrain(ctx context.Context, route domain.ForwardRoute
 		window = timestamp(result.State.ActiveWindowSince)
 	}
 	if !webmail {
-		if _, err = s.txExecContext(ctx, tx, `INSERT INTO receiver_imap_sync_states(receiver_id,source_version,account_id,uid_validity,last_uid,updated_at,active_window_since) VALUES(?,?,?,?,?,?,?)
-		ON CONFLICT(receiver_id,source_version) DO UPDATE SET uid_validity=excluded.uid_validity,last_uid=excluded.last_uid,updated_at=excluded.updated_at,active_window_since=excluded.active_window_since`, receiver.ID, receiver.SourceVersion, route.AccountID, int64(result.State.UIDValidity), int64(result.State.LastUID), timestamp(observed), window); err != nil {
-			return err
+		if currentReceiver.Shared {
+			if _, err = s.txExecContext(ctx, tx, `INSERT INTO forward_drain_sync_states(account_id,receiver_id,source_version,uid_validity,last_uid,updated_at,active_window_since) VALUES(?,?,?,?,?,?,?)
+			ON CONFLICT(account_id,receiver_id,source_version) DO UPDATE SET uid_validity=excluded.uid_validity,last_uid=excluded.last_uid,updated_at=excluded.updated_at,active_window_since=excluded.active_window_since`, route.AccountID, receiver.ID, receiver.SourceVersion, int64(result.State.UIDValidity), int64(result.State.LastUID), timestamp(observed), window); err != nil {
+				return err
+			}
+		} else {
+			if _, err = s.txExecContext(ctx, tx, `INSERT INTO receiver_imap_sync_states(receiver_id,source_version,account_id,uid_validity,last_uid,updated_at,active_window_since) VALUES(?,?,?,?,?,?,?)
+			ON CONFLICT(receiver_id,source_version) DO UPDATE SET uid_validity=excluded.uid_validity,last_uid=excluded.last_uid,updated_at=excluded.updated_at,active_window_since=excluded.active_window_since`, receiver.ID, receiver.SourceVersion, route.AccountID, int64(result.State.UIDValidity), int64(result.State.LastUID), timestamp(observed), window); err != nil {
+				return err
+			}
 		}
 	}
 	if err = publication.Commit(); err != nil {

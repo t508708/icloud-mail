@@ -199,7 +199,7 @@ func (s *Server) adminEventsStreamWithHeartbeat(c *gin.Context, heartbeat <-chan
 							errStatus, errCode, errMsg = http.StatusForbidden, "FORBIDDEN", "缺少查看权限"
 						}
 					}
-					return false
+					break
 				}
 				grants = current
 				session = currentSession

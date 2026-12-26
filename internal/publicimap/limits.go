@@ -25,7 +25,11 @@ const (
 	maxSearchBytes       = 256 << 20
 	maxSearchDecodeBytes = 4 << 20
 	maxFetchExtractBytes = 16 << 20
+	maxFetchScanBytes    = 64 << 20
 	maxHeaderBytes       = 256 << 10
+	maxFetchMIMEDepth    = 32
+	maxFetchMIMEParts    = 4096
+	maxFetchSections     = 64
 )
 
 type authWindow struct {

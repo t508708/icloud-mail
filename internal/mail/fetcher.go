@@ -237,7 +237,7 @@ func (settings fetchSettings) dialContext(ctx context.Context, address string) (
 	if settings.proxy != nil {
 		return settings.proxy.DialContext(dialCtx, "tcp", address)
 	}
-	return netproxy.GuardedPublicDialContext(dialCtx, "tcp", address)
+	return netproxy.GuardedIMAPDirectDialContext(dialCtx, "tcp", address)
 }
 
 func (f *Fetcher) settings() fetchSettings {

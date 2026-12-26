@@ -732,6 +732,24 @@ func (s *Service) IsAccountEgressOpen(account domain.Account) bool {
 	return s.breaker.IsOpen(identity)
 }
 
+func (s *Service) accountHasAuthoritativeRegionBinding(ctx context.Context, accountID int64) bool {
+	if s == nil || accountID <= 0 {
+		return false
+	}
+	lookupCtx := ctx
+	if lookupCtx == nil {
+		lookupCtx = context.Background()
+	}
+	// Strip transient form/call-site region hints so first-time onboarding checks
+	// only persisted authoritative account region/country bindings.
+	lookupCtx = context.WithValue(lookupCtx, nativeRegionContextKey{}, "")
+	region := s.resolveAccountNativeRegion(lookupCtx, accountID)
+	if domain.NormalizeAuthoritativeRegion(region) != "" || strings.TrimSpace(region) != "" {
+		return true
+	}
+	return strings.TrimSpace(s.resolveAccountCountryCode(lookupCtx, accountID, region)) != ""
+}
+
 func (s *Service) CheckAntiBanGuard(ctx context.Context, account domain.Account, writeOp bool) error {
 	if s == nil {
 		return nil
@@ -775,15 +793,31 @@ func (s *Service) CheckAntiBanGuard(ctx context.Context, account domain.Account,
 				}
 				return errors.Join(ErrProxyGeoNotReady, ErrDatacenterSensitiveBlocked)
 			}
-			if policy.BlockCrossRegionSensitive && (profile.MatchStatus == domain.GeoMatchStatusRegionMismatch ||
-				profile.MatchStatus == domain.GeoMatchStatusUnknown ||
-				strings.TrimSpace(profile.CountryCode) == "") {
-				return ErrCrossRegionSensitiveBlocked
+			if policy.BlockCrossRegionSensitive {
+				exitCC := strings.TrimSpace(profile.CountryCode)
+				switch {
+				case exitCC == "" || profile.MatchStatus == domain.GeoMatchStatusRegionMismatch:
+					return ErrCrossRegionSensitiveBlocked
+				case profile.MatchStatus == domain.GeoMatchStatusUnknown:
+					// 新账号尚未建立任何权威区域绑定且代理探测已拿到合法非空国家码时，放行首次登录/初始化以建立区域绑定；
+					// 若账号已有权威区域绑定但画像仍为 unknown，仍 fail-closed 拦截。
+					if s.accountHasAuthoritativeRegionBinding(ctx, account.ID) {
+						return ErrCrossRegionSensitiveBlocked
+					}
+				}
 			}
-			if policy.BlockDatacenterSensitive && (profile.IPType == domain.ProxyIPTypeDatacenter ||
-				profile.IPType == "" ||
-				profile.IPType == domain.ProxyIPTypeUnknown) {
-				return ErrDatacenterSensitiveBlocked
+			if policy.BlockDatacenterSensitive {
+				asOrg := strings.TrimSpace(profile.ASOrg)
+				switch profile.IPType {
+				case domain.ProxyIPTypeDatacenter, "":
+					return ErrDatacenterSensitiveBlocked
+				case domain.ProxyIPTypeUnknown:
+					// 仅当画像已成功探测到非空 ASOrg 且未命中机房关键词黑名单时放行，
+					// 避免仅有纯机房 ASN（如 AS16509）而缺少 ASOrg 时绕过机房拦截。
+					if asOrg == "" || classifyProxyIPType(asOrg, "", "") == domain.ProxyIPTypeDatacenter {
+						return ErrDatacenterSensitiveBlocked
+					}
+				}
 			}
 		}
 	}

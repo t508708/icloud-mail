@@ -361,31 +361,7 @@ func run() error {
 		applefamily.NewRemoteAnisetteHeaders(cfg.AnisetteServers, cfg.NativeTimeout))
 	defer familyService.Close()
 	fetcher.SetNativeAuthProvider(familyService)
-	mailEgressGuard := func(ctx context.Context, accountID int64) error {
-		// PanicStop applies globally to every outbound IMAP/mail call,
-		// including shared receivers and non-account-scoped callers (accountID < 1).
-		if familyService.IsPanicStopActive(ctx) {
-			fetcher.EvictAllIdleConnections()
-			return applefamily.ErrAntiBanPanicStop
-		}
-		if accountID < 1 {
-			return nil
-		}
-		account, err := db.GetAccount(ctx, accountID)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil
-			}
-			return fmt.Errorf("read account for mail egress guard: %w", err)
-		}
-		if err := familyService.CheckAntiBanGuard(ctx, account, false); err != nil {
-			return err
-		}
-		if familyService.IsAccountEgressOpen(account) {
-			return applefamily.ErrEgressOpen
-		}
-		return nil
-	}
+	mailEgressGuard := newMailEgressGuard(db, familyService, fetcher.EvictAllIdleConnections)
 	fetcher.SetEgressGuard(mailEgressGuard)
 	seenWorker.SetEgressGuard(mailEgressGuard)
 	hmeService.SetAntiBanGuard(familyService)
@@ -822,4 +798,45 @@ type startupStore interface {
 		[]byte,
 		store.MasterKeyCipherValidator,
 	) error
+}
+
+type mailEgressAccountReader interface {
+	GetAccount(context.Context, int64) (domain.Account, error)
+}
+
+type mailEgressAntiBanChecker interface {
+	IsPanicStopActive(context.Context) bool
+	CheckAntiBanGuard(context.Context, domain.Account, bool) error
+}
+
+func newMailEgressGuard(
+	accounts mailEgressAccountReader,
+	antiBan mailEgressAntiBanChecker,
+	evictIdle func(),
+) func(context.Context, int64) error {
+	return func(ctx context.Context, accountID int64) error {
+		if antiBan != nil && antiBan.IsPanicStopActive(ctx) {
+			if evictIdle != nil {
+				evictIdle()
+			}
+			return applefamily.ErrAntiBanPanicStop
+		}
+		if accountID < 1 || accounts == nil || antiBan == nil {
+			return nil
+		}
+		account, err := accounts.GetAccount(ctx, accountID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
+			}
+			return fmt.Errorf("read account for mail egress guard: %w", err)
+		}
+		if domain.NormalizeMailboxType(account.MailboxType) == domain.MailboxTypeCustom {
+			return nil
+		}
+		if err := antiBan.CheckAntiBanGuard(ctx, account, false); err != nil {
+			return err
+		}
+		return nil
+	}
 }

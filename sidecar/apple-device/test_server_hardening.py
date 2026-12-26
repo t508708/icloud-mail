@@ -3128,5 +3128,366 @@ class Wave1Package5SidecarPolishTest(unittest.TestCase):
                     server.verify_and_record_library(str(so_path), expected_sha256="")
 
 
+class BackwardCompatAndSecurityRegressionTest(unittest.TestCase):
+    def _make_hw_plist(
+        self,
+        *,
+        dev_id: str,
+        serial: str,
+        mac: bytes,
+        hp: dict,
+        identity_version: int = 0,
+        board_id=None,
+        inner_os_build_num=None,
+        cfg_os_build_num=None,
+        helper_ua=None,
+        product_name=None,
+        platform_uuid=None,
+        root_disk_uuid=None,
+        rom=None,
+    ) -> dict:
+        plat_u, root_u = bridge.device_hardware_uuids(dev_id, identity_version)
+        inner = {
+            "product_name": hp["model_identifier"] if product_name is None else product_name,
+            "mac_address": mac,
+            "platform_serial_number": serial,
+            "platform_uuid": plat_u if platform_uuid is None else platform_uuid,
+            "root_disk_uuid": root_u if root_disk_uuid is None else root_disk_uuid,
+            "board_id": hp["board_id"] if board_id is None else board_id,
+            "os_build": hp["os_build"],
+            "os_build_num": hp["os_build"] if inner_os_build_num is None else inner_os_build_num,
+        }
+        if rom is not None:
+            inner["rom"] = rom
+        return {
+            "os_config": {
+                "device_id": dev_id,
+                "os_version": hp["os_version"],
+                "os_build_num": hp["os_build_num"] if cfg_os_build_num is None else cfg_os_build_num,
+                "helper_user_agent": hp["helper_user_agent"] if helper_ua is None else helper_ua,
+                "helper_version": hp["helper_version"],
+                "inner": inner,
+            }
+        }
+
+    def test_validate_hw_info_plist_historical_board_id_pairs_and_strict_rejections(self):
+        dev_id = "11111111-2222-3333-4444-555555555555"
+        serial = "C02TESTSERIAL"
+        mac = b"\x38\xf9\xd3\x11\x22\x33"
+        pairs = (
+            ("Mac16,3", "J623AP", "J624AP"),
+            ("Mac16,6", "J614cAP", "J614sAP"),
+            ("Mac16,7", "J616cAP", "J616sAP"),
+            ("Mac14,9", "J414cAP", "J414sAP"),
+            ("Mac15,5", "J456AP", "J434AP"),
+        )
+        for model, old_b, new_b in pairs:
+            for existing_b, requested_b in ((old_b, new_b), (new_b, old_b)):
+                with self.subTest(model=model, existing=existing_b, requested=requested_b):
+                    hp = bridge.normalize_hardware_profile({
+                        "model_identifier": model,
+                        "board_id": requested_b,
+                        "os_version": "15.2",
+                        "os_build": "24C101",
+                        "os_build_num": 2100,
+                        "helper_user_agent": "com.apple.iCloudHelper/282 CFNetwork/1568.300.101 Darwin/24.2.0",
+                        "helper_version": "282",
+                    })
+                    hw = self._make_hw_plist(
+                        dev_id=dev_id,
+                        serial=serial,
+                        mac=mac,
+                        hp=hp,
+                        identity_version=2,
+                        board_id=existing_b,
+                    )
+                    with self.assertLogs(bridge.__name__, level="WARNING") as cm:
+                        bridge.validate_hw_info_plist(
+                            hw,
+                            device_id=dev_id,
+                            serial=serial,
+                            mac_address=mac,
+                            hardware_profile=hp,
+                            explicit_profile=True,
+                            identity_version=2,
+                        )
+                    self.assertTrue(any("board_id" in msg and existing_b in msg and requested_b in msg for msg in cm.output))
+
+        # Cross-pair, arbitrary, or non-string board_id MUST continue to fail closed.
+        hp_m4 = bridge.normalize_hardware_profile({
+            "model_identifier": "Mac16,3",
+            "board_id": "J624AP",
+            "os_version": "15.2",
+            "os_build": "24C101",
+            "os_build_num": 2100,
+            "helper_user_agent": "com.apple.iCloudHelper/282 CFNetwork/1568.300.101 Darwin/24.2.0",
+            "helper_version": "282",
+        })
+        for bad_board in ("J614sAP", "J614cAP", "J434AP", "J999AP", "Mac-937A206F2EE63C01", 12345):
+            with self.subTest(bad_board=bad_board):
+                hw = self._make_hw_plist(
+                    dev_id=dev_id, serial=serial, mac=mac, hp=hp_m4, identity_version=2, board_id=bad_board,
+                )
+                with self.assertRaisesRegex(RuntimeError, "native hardware board_id mismatch"):
+                    bridge.validate_hw_info_plist(
+                        hw,
+                        device_id=dev_id,
+                        serial=serial,
+                        mac_address=mac,
+                        hardware_profile=hp_m4,
+                        explicit_profile=True,
+                        identity_version=2,
+                    )
+
+        # Immutable device identity anchors MUST remain strictly rejected.
+        anchor_mutations = (
+            ("device_id", lambda d: d["os_config"].update({"device_id": "22222222-2222-3333-4444-555555555555"})),
+            ("serial", lambda d: d["os_config"]["inner"].update({"platform_serial_number": "C02DIFFERENT"})),
+            ("product_name", lambda d: d["os_config"]["inner"].update({"product_name": "Mac16,6"})),
+            ("platform_uuid", lambda d: d["os_config"]["inner"].update({"platform_uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"})),
+            ("root_disk_uuid", lambda d: d["os_config"]["inner"].update({"root_disk_uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"})),
+            ("mac_address", lambda d: d["os_config"]["inner"].update({"mac_address": b"\x02\x00\x00\x00\x00\x01"})),
+        )
+        for label, mutate in anchor_mutations:
+            with self.subTest(anchor=label):
+                hw = self._make_hw_plist(dev_id=dev_id, serial=serial, mac=mac, hp=hp_m4, identity_version=2)
+                mutate(hw)
+                with self.assertRaises(RuntimeError):
+                    bridge.validate_hw_info_plist(
+                        hw,
+                        device_id=dev_id,
+                        serial=serial,
+                        mac_address=mac,
+                        hardware_profile=hp_m4,
+                        explicit_profile=True,
+                        identity_version=2,
+                    )
+
+    def test_validate_hw_info_plist_legacy_os_build_num_and_helper_ua_compat_pairs(self):
+        dev_id = "11111111-2222-3333-4444-555555555555"
+        serial = "C02LEGACY123"
+        mac = b"\x38\xf9\xd3\xaa\xbb\xcc"
+        ua_old = "com.apple.iCloudHelper/282 CFNetwork/1408.0.4 Darwin/22.5.0"
+        ua_new = "com.apple.iCloudHelper/282 CFNetwork/1399 Darwin/22.1.0"
+
+        legacy_1800 = bridge.normalize_hardware_profile({
+            "model_identifier": "MacBookPro15,1",
+            "board_id": "Mac-937A206F2EE63C01",
+            "os_version": "13.1",
+            "os_build": "22C65",
+            "os_build_num": 1800,
+            "helper_user_agent": ua_new,
+            "helper_version": "282",
+        })
+        legacy_2000 = dict(legacy_1800, os_build_num=2000, helper_user_agent=ua_old)
+
+        # Bidirectional os_build_num (int and str) + helper_user_agent compat on Legacy MacBookPro / Darwin 22.
+        compat_cases = (
+            ("cfg_2000_to_1800_int", legacy_1800, 2000, None, ua_old),
+            ("cfg_1800_to_2000_int", legacy_2000, 1800, None, ua_new),
+            ("cfg_2000_to_1800_str", legacy_1800, "2000", None, ua_new),
+            ("cfg_1800_to_2000_str", legacy_2000, "1800", None, ua_old),
+            ("inner_2000_to_1800_int", legacy_1800, 1800, 2000, ua_new),
+            ("inner_1800_to_2000_str", legacy_2000, 2000, "1800", ua_old),
+        )
+        for label, req_hp, cfg_bn, inner_bn, existing_ua in compat_cases:
+            with self.subTest(case=label):
+                hw = self._make_hw_plist(
+                    dev_id=dev_id,
+                    serial=serial,
+                    mac=mac,
+                    hp=req_hp,
+                    identity_version=1,
+                    cfg_os_build_num=cfg_bn,
+                    inner_os_build_num=inner_bn,
+                    helper_ua=existing_ua,
+                )
+                with self.assertLogs(bridge.__name__, level="WARNING") as cm:
+                    bridge.validate_hw_info_plist(
+                        hw,
+                        device_id=dev_id,
+                        serial=serial,
+                        mac_address=mac,
+                        hardware_profile=req_hp,
+                        explicit_profile=True,
+                        identity_version=1,
+                    )
+                self.assertTrue(len(cm.output) >= 1)
+
+        # Non-Darwin-22 profiles MUST NOT accept 2000 <-> 1800 drift.
+        sonoma_mbp = bridge.normalize_hardware_profile(None)  # MacBookPro15,1 / 14.6.1 / 23G93 / 2000
+        hw_sonoma_tampered = self._make_hw_plist(
+            dev_id=dev_id, serial=serial, mac=mac, hp=sonoma_mbp, cfg_os_build_num=1800,
+        )
+        with self.assertRaisesRegex(RuntimeError, "native hardware os_build_num mismatch"):
+            bridge.validate_hw_info_plist(
+                hw_sonoma_tampered,
+                device_id=dev_id,
+                serial=serial,
+                mac_address=mac,
+                hardware_profile=sonoma_mbp,
+                explicit_profile=True,
+            )
+
+        # Arbitrary os_build_num values (or bool) on Legacy Darwin 22 MUST still be rejected.
+        for bad_bn in (1660, 2100, "1660", "2100", True, False):
+            with self.subTest(bad_bn=bad_bn):
+                hw_bad = self._make_hw_plist(
+                    dev_id=dev_id, serial=serial, mac=mac, hp=legacy_1800, cfg_os_build_num=bad_bn,
+                )
+                with self.assertRaisesRegex(RuntimeError, "native hardware os_build_num mismatch"):
+                    bridge.validate_hw_info_plist(
+                        hw_bad,
+                        device_id=dev_id,
+                        serial=serial,
+                        mac_address=mac,
+                        hardware_profile=legacy_1800,
+                        explicit_profile=True,
+                    )
+
+        # Arbitrary helper_user_agent MUST still be rejected.
+        for bad_ua in (
+            "com.apple.iCloudHelper/282 CFNetwork/1498.700.2 Darwin/23.6.0",
+            "com.apple.iCloudHelper/282 CFNetwork/9999 Darwin/22.1.0",
+            "EvilAgent/1.0",
+        ):
+            with self.subTest(bad_ua=bad_ua):
+                hw_bad_ua = self._make_hw_plist(
+                    dev_id=dev_id, serial=serial, mac=mac, hp=legacy_1800, helper_ua=bad_ua,
+                )
+                with self.assertRaisesRegex(RuntimeError, "native hardware helper_user_agent mismatch"):
+                    bridge.validate_hw_info_plist(
+                        hw_bad_ua,
+                        device_id=dev_id,
+                        serial=serial,
+                        mac_address=mac,
+                        hardware_profile=legacy_1800,
+                        explicit_profile=True,
+                    )
+
+    def test_store_http_allows_finance_app_giftcard_paths_and_rejects_untrusted(self):
+        self.assertIn("finance-app.itunes.apple.com", store_http.ALLOWED_STORE_HOSTS)
+        allowed_urls = (
+            ("https://finance-app.itunes.apple.com/redeem", "/redeem"),
+            ("https://finance-app.itunes.apple.com/redeem/landing?mt=8", "/redeem/landing?mt=8"),
+            ("https://finance-app.itunes.apple.com/WebObjects/MZFinance.woa/wa/redeemCodeSrv", "/WebObjects/MZFinance.woa/wa/redeemCodeSrv"),
+            ("https://finance-app.itunes.apple.com/WebObjects/MZFinance.woa/DirectAction/termsPage", "/WebObjects/MZFinance.woa/DirectAction/termsPage"),
+            ("https://finance-app.itunes.apple.com/account/profile", "/account/profile"),
+            ("https://finance-app.itunes.apple.com/bag.xml", "/bag.xml"),
+            ("https://FINANCE-APP.ITUNES.APPLE.COM:443/redeem/submit", "/redeem/submit"),
+        )
+        for url, want_target in allowed_urls:
+            with self.subTest(allowed=url):
+                host, port, target = store_http.validate_store_url(url)
+                self.assertEqual((host, port, target), ("finance-app.itunes.apple.com", 443, want_target))
+
+        rejected_urls = (
+            "http://finance-app.itunes.apple.com/redeem",
+            "https://finance-app.itunes.apple.com:8443/redeem",
+            "https://finance-app.itunes.apple.com",
+            "https://finance-app.itunes.apple.com/",
+            "https://finance-app.itunes.apple.com/arbitrary/path",
+            "https://finance-app.itunes.apple.com/redeem/../admin",
+            "https://finance-app.itunes.apple.com/redeem/%2e%2e/admin",
+            "https://finance-app.itunes.apple.com/redeem/%252e%252e/admin",
+            "https://finance-app.itunes.apple.com/redeem/%25252e%25252e/admin",
+            "https://finance-app.itunes.apple.com/redeem/%00admin",
+            "https://finance-app.itunes.apple.com/redeem/..%5cadmin",
+            "https://finance-app.itunes.apple.com/redeem\\admin",
+            "https://user:pass@finance-app.itunes.apple.com/redeem",
+            "https://finance-app.itunes.apple.com/redeem#frag",
+            "https://evil.apple.com/redeem",
+            "https://finance-app.itunes.apple.com.evil.com/redeem",
+        )
+        for bad_url in rejected_urls:
+            with self.subTest(rejected=bad_url):
+                with self.assertRaisesRegex(store_http.StoreRequestRejectedError, "unsupported_store_endpoint"):
+                    store_http.validate_store_url(bad_url)
+
+    def test_fence_c_allows_af_unspec_and_kernel_netlink_while_blocking_nonkernel_and_external(self):
+        gcc = shutil.which("gcc")
+        if not gcc:
+            self.skipTest("gcc is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            fence_so = pathlib.Path(tmp) / "libfence.so"
+            subprocess.run(
+                [
+                    gcc, "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-O2",
+                    str(pathlib.Path(__file__).resolve().parent / "fence.c"),
+                    "-o", str(fence_so), "-ldl", "-lpthread",
+                ],
+                check=True,
+            )
+            env = dict(os.environ)
+            env["LD_PRELOAD"] = str(fence_so)
+            env["SIDECAR_FENCE_BLOCK_NON_LOOPBACK"] = "1"
+            probe = textwrap.dedent(
+                """
+                import ctypes, errno, socket, struct
+                libc = ctypes.CDLL(None, use_errno=True)
+                libc.connect.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+                libc.connect.restype = ctypes.c_int
+
+                # 1) AF_UNSPEC UDP disconnect MUST be allowed (no EACCES).
+                udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                udp.connect(("127.0.0.1", 5353))
+                unspec_buf = ctypes.create_string_buffer(struct.pack("=H14s", socket.AF_UNSPEC, b"\\x00" * 14))
+                ctypes.set_errno(0)
+                rc_unspec = libc.connect(udp.fileno(), unspec_buf, 16)
+                err_unspec = ctypes.get_errno()
+                udp.close()
+                assert err_unspec != errno.EACCES, f"AF_UNSPEC must not be blocked by fence, rc={rc_unspec} errno={err_unspec}"
+
+                # 2) AF_NETLINK kernel query (nl_pid == 0) MUST be allowed.
+                nl = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+                nl_kernel = ctypes.create_string_buffer(struct.pack("=HHII", socket.AF_NETLINK, 0, 0, 0))
+                ctypes.set_errno(0)
+                rc_nl_ok = libc.connect(nl.fileno(), nl_kernel, 12)
+                err_nl_ok = ctypes.get_errno()
+                assert rc_nl_ok == 0, f"AF_NETLINK nl_pid=0 expected 0, got rc={rc_nl_ok} errno={err_nl_ok}"
+
+                # 3) AF_NETLINK non-kernel peer (nl_pid != 0) MUST be blocked with EACCES.
+                nl_peer = ctypes.create_string_buffer(struct.pack("=HHII", socket.AF_NETLINK, 0, 1234, 0))
+                ctypes.set_errno(0)
+                rc_nl_bad = libc.connect(nl.fileno(), nl_peer, 12)
+                err_nl_bad = ctypes.get_errno()
+                assert rc_nl_bad == -1 and err_nl_bad == errno.EACCES, f"AF_NETLINK nl_pid!=0 expected EACCES, got rc={rc_nl_bad} errno={err_nl_bad}"
+
+                # 4) AF_NETLINK truncated addrlen MUST be blocked with EACCES.
+                ctypes.set_errno(0)
+                rc_nl_trunc = libc.connect(nl.fileno(), nl_kernel, 4)
+                err_nl_trunc = ctypes.get_errno()
+                nl.close()
+                assert rc_nl_trunc == -1 and err_nl_trunc == errno.EACCES, f"AF_NETLINK truncated expected EACCES, got rc={rc_nl_trunc} errno={err_nl_trunc}"
+
+                # 5) External IPv4/IPv6 (port 0, port 5223, port 443) and unknown family MUST stay blocked.
+                for fam, target in (
+                    (socket.AF_INET, ("8.8.8.8", 0)),
+                    (socket.AF_INET, ("17.57.144.1", 5223)),
+                    (socket.AF_INET, ("1.1.1.1", 443)),
+                    (socket.AF_INET6, ("2606:4700:4700::1111", 0)),
+                    (socket.AF_INET6, ("2620:149:a44::1", 5223)),
+                ):
+                    s = socket.socket(fam, socket.SOCK_STREAM)
+                    err = s.connect_ex(target)
+                    s.close()
+                    assert err == errno.EACCES, f"external {target} expected EACCES, got {err}"
+
+                s_unk = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                buf_unk = ctypes.create_string_buffer(struct.pack("=H14s", 42, b"\\x00" * 14))
+                ctypes.set_errno(0)
+                rc_unk = libc.connect(s_unk.fileno(), buf_unk, 16)
+                err_unk = ctypes.get_errno()
+                s_unk.close()
+                assert rc_unk == -1 and err_unk == errno.EACCES, f"unknown family expected EACCES, got rc={rc_unk} errno={err_unk}"
+
+                print("FENCE_NETLINK_UNSPEC_OK")
+                """
+            )
+            res = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout} stderr={res.stderr}")
+            self.assertEqual(res.stdout.strip(), "FENCE_NETLINK_UNSPEC_OK")
+
+
 if __name__ == "__main__":
     unittest.main()

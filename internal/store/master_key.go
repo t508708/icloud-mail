@@ -345,16 +345,55 @@ func (s *Store) validateStoredCiphertexts(ctx context.Context, tx *sql.Tx, valid
 
 		var decryptErr error
 		switch kind {
-		case "apple_app_password", "store_framework":
-			bound, ok := validator.(accountBoundAppleSessionCipherValidator)
-			if !ok {
-				return fmt.Errorf("validate stored %s ciphertext for account %d: validator does not support account-bound sessions", kind, accountID)
+		case "apple_app_password":
+			if strings.HasPrefix(ciphertext, "app2.") {
+				bound, ok := validator.(interface {
+					DecryptAppPassword(int64, string) (string, error)
+				})
+				if !ok {
+					return fmt.Errorf("validate stored apple_app_password ciphertext for account %d: validator does not support app2", accountID)
+				}
+				_, decryptErr = bound.DecryptAppPassword(accountID, ciphertext)
+				break
 			}
-			channel := storeFrameworkStateChannel
-			if kind == "apple_app_password" {
-				channel = appleAppPasswordChannel(identity.AppleLoginID)
+			if strings.HasPrefix(ciphertext, "as1.") || strings.HasPrefix(ciphertext, "as2.") {
+				bound, ok := validator.(accountBoundAppleSessionCipherValidator)
+				if !ok {
+					return fmt.Errorf("validate stored apple_app_password ciphertext for account %d: validator does not support account-bound sessions", accountID)
+				}
+				_, decryptErr = bound.DecryptAppleSessionForAccount(accountID, identity.Email, appleAppPasswordChannel(identity.AppleLoginID), ciphertext)
+				break
 			}
-			_, decryptErr = bound.DecryptAppleSessionForAccount(accountID, identity.Email, channel, ciphertext)
+			if identity.AppleLoginID == "" {
+				bound, ok := validator.(interface {
+					DecryptAppPassword(int64, string) (string, error)
+				})
+				if !ok {
+					return fmt.Errorf("validate stored apple_app_password ciphertext for account %d: validator does not support legacy app password", accountID)
+				}
+				_, decryptErr = bound.DecryptAppPassword(accountID, ciphertext)
+				break
+			}
+			decryptErr = fmt.Errorf("unexpected apple app password envelope")
+		case "store_framework":
+			switch {
+			case strings.HasPrefix(ciphertext, "al1."), strings.HasPrefix(ciphertext, "al2."):
+				bound, ok := validator.(autoLoginCipherValidator)
+				if !ok {
+					return fmt.Errorf("validate stored store framework ciphertext for account %d: validator does not support auto-login credentials", accountID)
+				}
+				payload, err := bound.DecryptAutoLoginCredentialsV2(accountID, storeFrameworkStateChannel+":"+strings.ToLower(strings.TrimSpace(identity.Email)), ciphertext)
+				clear(payload)
+				decryptErr = err
+			case strings.HasPrefix(ciphertext, "as1."), strings.HasPrefix(ciphertext, "as2."):
+				bound, ok := validator.(accountBoundAppleSessionCipherValidator)
+				if !ok {
+					return fmt.Errorf("validate stored store framework ciphertext for account %d: validator does not support account-bound sessions", accountID)
+				}
+				_, decryptErr = bound.DecryptAppleSessionForAccount(accountID, strings.ToLower(strings.TrimSpace(identity.Email)), storeFrameworkStateChannel, ciphertext)
+			default:
+				decryptErr = fmt.Errorf("unexpected store framework envelope")
+			}
 		case "device_app_password":
 			bound, ok := validator.(interface {
 				DecryptAppPassword(int64, string) (string, error)

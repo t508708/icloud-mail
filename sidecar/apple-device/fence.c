@@ -13,6 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <netinet/in.h>
+#include <linux/netlink.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <arpa/inet.h>
@@ -609,6 +610,17 @@ static int fence_should_block(const struct sockaddr *addr, socklen_t addrlen) {
     }
     if (addr->sa_family == AF_UNIX) {
         return 0;
+    }
+    if (addr->sa_family == AF_UNSPEC) {
+        /* POSIX UDP connect(AF_UNSPEC) dissolves an association and emits no outbound traffic. */
+        return 0;
+    }
+    if (addr->sa_family == AF_NETLINK) {
+        /* Only allow local kernel netlink queries (nl_pid == 0); reject truncated or non-kernel peers. */
+        if (addrlen < (socklen_t)sizeof(struct sockaddr_nl)) {
+            return 1;
+        }
+        return ((const struct sockaddr_nl *)addr)->nl_pid != 0;
     }
     if (addr->sa_family == AF_INET && addrlen < (socklen_t)sizeof(struct sockaddr_in)) {
         return 1;

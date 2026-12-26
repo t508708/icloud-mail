@@ -381,6 +381,7 @@ func (s *Service) accountSidecar(ctx context.Context, account domain.Account, id
 		OSVersion:        hwProfile.OSVersion,
 		RequireProxy:     requireProxy,
 		IdentityVersion:  identity.IdentityVersion,
+		ProfileVersion:   identity.ProfileVersion,
 		MACAddress:       mac,
 	}).
 		WithOperationTimeouts(applenative.SidecarOperationTimeouts{
@@ -414,9 +415,13 @@ func (s *Service) persistentDeviceMAC(ctx context.Context, accountID int64, iden
 	if err != nil || len(raw) != 16 {
 		return nil, ErrAuthRequired
 	}
+	// Legacy devices with IdentityVersion==2 and ProfileVersion<=1 (e.g.
+	// upgraded accounts retaining older APS/hw_info.plist state) must keep
+	// their v1 MAC derivation; only explicit ProfileVersion>=2 or
+	// IdentityVersion>=3 advances the MAC formula.
 	macVersion := identity.ProfileVersion
-	if identity.IdentityVersion >= 2 && macVersion < identity.IdentityVersion {
-		macVersion = identity.IdentityVersion
+	if identity.IdentityVersion >= 3 && macVersion < 3 {
+		macVersion = 3
 	}
 	mac := applenative.DeriveProfileMAC(raw, macVersion)
 	if mac == nil {
