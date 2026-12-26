@@ -192,12 +192,23 @@ func (s *Service) seedAPSConnectionJobs(ctx context.Context, accountID int64) er
 		r.mu.Unlock()
 		return ErrRuntimeNotOwner
 	}
-	lease, group := a.lease, a.group
+	lease, group, accountEnabled := a.lease, a.group, a.account.Enabled
 	r.mu.Unlock()
+	if s.repo != nil {
+		current, err := s.repo.GetAccount(ctx, accountID)
+		if err != nil {
+			return err
+		}
+		accountEnabled = current.Enabled
+	}
 	// The first plan may have been seeded while APS was disabled. Publish these
 	// recurring jobs separately so enabling it does not leave keepalive unscheduled.
 	for _, plan := range runtimeJobPlans {
-		if plan.kind != RuntimeJobAPSHeartbeat && plan.kind != RuntimeJobDeviceRegistration && plan.kind != RuntimeJobAPSCertificate {
+		if !accountEnabled {
+			if plan.kind != RuntimeJobAPSHeartbeat {
+				continue
+			}
+		} else if plan.kind != RuntimeJobAPSHeartbeat && plan.kind != RuntimeJobDeviceRegistration && plan.kind != RuntimeJobAPSCertificate {
 			continue
 		}
 		_, err := r.repo.SeedRuntimeJob(ctx, lease, store.AccountJob{AccountID: accountID, JobType: plan.kind,

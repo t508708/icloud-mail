@@ -934,6 +934,7 @@ func LoginDelegatesWithRegion(ctx context.Context, transport http.RoundTripper, 
 			req.Header.Set("X-Apple-ADSID", altDSID)
 			req.Header.Set("X-MMe-LoggedIn-AppleID", email)
 			if st.china {
+				req.Header.Set("X-Apple-Requested-Partition", "1")
 				req.Header.Set("X-MMe-Country", "CN")
 				req.Header.Set("X-MMe-Language", "zh-CN")
 				if req.Header.Get("X-Apple-I-Locale") == "" {

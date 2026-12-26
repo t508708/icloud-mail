@@ -74,7 +74,7 @@ type Repository interface {
 	GetAppleAPSDevice(context.Context, int64) (store.AppleAPSDevice, error)
 	SaveAppleAPSDevice(context.Context, store.AppleAPSDevice, string, int64) error
 	UpdateAppleAPSConnection(context.Context, store.AppleAPSDevice, string, string, int64) error
-	UpdateAppleAPSRegistration(context.Context, int64, string, time.Time, string, int64) error
+	UpdateAppleAPSRegistration(context.Context, int64, string, time.Time, string, bool, string, int64) error
 	DeleteAppleAPSDevice(context.Context, int64) error
 	GetAppleDeviceListSnapshot(context.Context, int64) (domain.AppleDeviceListSnapshot, error)
 	SaveAppleDeviceListSnapshot(context.Context, domain.AppleDeviceListSnapshot, string, int64) error
@@ -142,6 +142,58 @@ type Service struct {
 	deviceCodeReservations  map[int64]deviceCodeReservation
 	deviceCodeRetryInterval time.Duration
 	deviceCodeWindow        time.Duration
+	deviceOpMu              sync.Mutex
+	deviceOps               map[int64]*codePermit
+}
+
+type deviceOpPermitContextKey struct{}
+type deviceOpPermitContext struct {
+	service   *Service
+	accountID int64
+	active    *atomic.Bool
+}
+
+// withDeviceOpPermit serializes upstream Apple trusted-device registration and
+// unregistration per account so a stale background RegisterDevice cannot race
+// past a foreground RemoveTrustedDevices and re-register an unbound device.
+func (s *Service) withDeviceOpPermit(ctx context.Context, accountID int64, operation func(context.Context) error) error {
+	if held, ok := ctx.Value(deviceOpPermitContextKey{}).(deviceOpPermitContext); ok &&
+		held.service == s && held.accountID == accountID && held.active != nil && held.active.Load() {
+		return operation(ctx)
+	}
+	s.deviceOpMu.Lock()
+	if s.deviceOps == nil {
+		s.deviceOps = make(map[int64]*codePermit)
+	}
+	p := s.deviceOps[accountID]
+	if p == nil {
+		p = &codePermit{token: make(chan struct{}, 1)}
+		s.deviceOps[accountID] = p
+	}
+	p.users++
+	s.deviceOpMu.Unlock()
+	defer func() {
+		s.deviceOpMu.Lock()
+		p.users--
+		if p.users == 0 {
+			delete(s.deviceOps, accountID)
+		}
+		s.deviceOpMu.Unlock()
+	}()
+	select {
+	case p.token <- struct{}{}:
+		defer func() { <-p.token }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	var active atomic.Bool
+	active.Store(true)
+	defer active.Store(false)
+	return operation(context.WithValue(ctx, deviceOpPermitContextKey{}, deviceOpPermitContext{
+		service:   s,
+		accountID: accountID,
+		active:    &active,
+	}))
 }
 
 type deviceCodeReservation struct {

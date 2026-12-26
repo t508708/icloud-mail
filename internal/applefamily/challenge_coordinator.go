@@ -630,8 +630,15 @@ func (s *Service) registeredChallenge(ctx context.Context, id string, adminID in
 
 // RecordSubmittedCode keeps only a short-lived keyed digest, including manual codes.
 func (s *Service) RecordSubmittedCode(ctx context.Context, accountID int64, code string) error {
+	_, err := s.ReserveSubmittedCode(ctx, accountID, code)
+	return err
+}
+
+// ReserveSubmittedCode atomically checks and records a verification code within
+// the replay window, returning used=true when the same code was already submitted.
+func (s *Service) ReserveSubmittedCode(ctx context.Context, accountID int64, code string) (bool, error) {
 	if !validChallengeCode(code) {
-		return applenative.ErrVerificationCode
+		return false, applenative.ErrVerificationCode
 	}
 	generation := 0
 	if repo, ok := s.repo.(interface {
@@ -643,12 +650,11 @@ func (s *Service) RecordSubmittedCode(ctx context.Context, accountID int64, code
 			row, err = repo.GetLatestDeviceGeneration(ctx, accountID)
 		}
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return err
+			return false, err
 		}
 		generation = row.GenerationNo
 	}
-	_, err := s.reserveCode(accountID, generation, code)
-	return err
+	return s.reserveCode(accountID, generation, code)
 }
 
 func (s *Service) reserveCode(accountID int64, generation int, code string) (bool, error) {
@@ -994,7 +1000,11 @@ type ChallengeSubmit struct {
 
 func (s *Service) SubmitChallenge(ctx context.Context, id string, adminID int64, input ChallengeSubmit) (any, error) {
 	if repo, ok := s.repo.(challengeRepository); ok {
-		if row, err := repo.GetAuthChallenge(ctx, id); err == nil && row.Purpose == "family_member_add" {
+		row, err := repo.GetAuthChallenge(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if row.Purpose == "family_member_add" {
 			organizerID := s.memberAddOrganizer(row.AccountID, adminID, id)
 			if organizerID == 0 {
 				return nil, ErrChallengeExpired
@@ -1012,8 +1022,12 @@ func (s *Service) SubmitChallenge(ctx context.Context, id string, adminID int64,
 }
 
 func (s *Service) submitChallengeWithCodePermit(ctx context.Context, id string, adminID int64, input ChallengeSubmit) (any, error) {
+	accountID, err := challengeAccountID(s, ctx, id)
+	if err != nil {
+		return nil, err
+	}
 	var result any
-	err := s.WithCodePermit(ctx, challengeAccountID(s, ctx, id), func(ctx context.Context) error {
+	err = s.WithCodePermit(ctx, accountID, func(ctx context.Context) error {
 		row, summary, err := s.registeredChallenge(ctx, id, adminID)
 		if err != nil {
 			return err
@@ -1102,7 +1116,7 @@ func (s *Service) submitChallengeWithCodePermit(ctx context.Context, id string, 
 			if input.Method != "" {
 				method, phone = &input.Method, &input.PhoneID
 			}
-			result, err = s.verifyStoreSessionWithMethod(ctx, row.AccountID, row.InitiatorAdminID, id, []byte(input.Code), method, phone)
+			result, err = s.verifyStoreSessionWithMethod(ctx, row.AccountID, row.InitiatorAdminID, id, []byte(input.Code), method, phone, input.UseLocalDeviceCode)
 		case "family_member_add":
 			organizerID := s.memberAddOrganizer(row.AccountID, row.InitiatorAdminID, id)
 			if organizerID == 0 {
@@ -1143,13 +1157,19 @@ func (s *Service) submitChallengeWithCodePermit(ctx context.Context, id string, 
 	return result, err
 }
 
-func challengeAccountID(s *Service, ctx context.Context, id string) int64 {
-	if repo, ok := s.repo.(challengeRepository); ok {
-		if row, err := repo.GetAuthChallenge(ctx, id); err == nil {
-			return row.AccountID
-		}
+func challengeAccountID(s *Service, ctx context.Context, id string) (int64, error) {
+	repo, ok := s.repo.(challengeRepository)
+	if !ok {
+		return 0, ErrChallengeExpired
 	}
-	return 0
+	row, err := repo.GetAuthChallenge(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	if row.AccountID <= 0 {
+		return 0, ErrChallengeExpired
+	}
+	return row.AccountID, nil
 }
 
 func (s *Service) DecideChallenge(ctx context.Context, id string, adminID int64, approve bool) (any, error) {

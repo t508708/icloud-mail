@@ -36,18 +36,19 @@ func TestPoolEnrollDirtyGatingFastBailAndReconcileFallback(t *testing.T) {
 		poolMemberScans   atomic.Int64
 		poolMemberInserts atomic.Int64
 		lastCandidateSQL  atomic.Value
+		lastInsertSQL     atomic.Value
 	)
 
 	conn := &stubConn{
 		queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
 			switch {
-			case strings.Contains(q, "FROM pool_accounts p") && !strings.Contains(q, "FROM aliases al"):
+			case strings.Contains(q, "FROM pool_accounts p") && !strings.Contains(q, "WITH eligible_accounts"):
 				poolAccountChecks.Add(1)
 				if failPoolAccount.Load() {
 					return nil, errors.New("transient db error")
 				}
 				return &stubRows{cols: []string{"exists"}, data: [][]driver.Value{{hasAutoEnroll.Load()}}}, nil
-			case strings.Contains(q, "FROM aliases al") && strings.Contains(q, "pool_members"):
+			case strings.Contains(q, "WITH eligible_accounts") && strings.Contains(q, "candidate_ids") && strings.Contains(q, "pool_members"):
 				poolMemberScans.Add(1)
 				lastCandidateSQL.Store(q)
 				return &stubRows{cols: []string{"exists"}, data: [][]driver.Value{{hasPending.Load()}}}, nil
@@ -60,6 +61,7 @@ func TestPoolEnrollDirtyGatingFastBailAndReconcileFallback(t *testing.T) {
 		execFn: func(q string, _ []driver.NamedValue) (driver.Result, error) {
 			if strings.Contains(q, "INSERT INTO pool_members") {
 				poolMemberInserts.Add(1)
+				lastInsertSQL.Store(q)
 			}
 			return driver.RowsAffected(1), nil
 		},
@@ -107,7 +109,16 @@ func TestPoolEnrollDirtyGatingFastBailAndReconcileFallback(t *testing.T) {
 			poolAccountChecks.Load(), poolMemberScans.Load(), poolMemberInserts.Load())
 	}
 	candSQL, _ := lastCandidateSQL.Load().(string)
+	insertSQL, _ := lastInsertSQL.Load().(string)
 	for _, want := range []string{
+		"WITH eligible_accounts AS MATERIALIZED",
+		"candidate_ids AS",
+		"EXCEPT",
+		"COALESCE((SELECT MIN(enroll_after) FROM eligible_accounts), 0)",
+		"FROM candidate_ids c",
+		"JOIN pool_accounts p ON p.account_id=al.account_id",
+		"JOIN accounts a ON a.id=al.account_id",
+		"LEFT JOIN account_mailbox_settings ms ON ms.account_id=a.id",
 		"al.enabled=TRUE",
 		"al.auto_enroll_eligible=TRUE",
 		"al.credential_mode='v2'",
@@ -115,8 +126,14 @@ func TestPoolEnrollDirtyGatingFastBailAndReconcileFallback(t *testing.T) {
 		"al.id>p.enroll_after",
 	} {
 		if !strings.Contains(candSQL, want) {
-			t.Fatalf("candidate SQL missing index predicate %q: %s", want, candSQL)
+			t.Fatalf("candidate SQL missing predicate %q: %s", want, candSQL)
 		}
+		if !strings.Contains(insertSQL, want) {
+			t.Fatalf("insert SQL missing predicate %q: %s", want, insertSQL)
+		}
+	}
+	if !strings.Contains(insertSQL, "ORDER BY al.id FOR SHARE OF a,p SKIP LOCKED") || !strings.Contains(insertSQL, "ON CONFLICT(alias_id) DO NOTHING") {
+		t.Fatalf("insert SQL missing lock/conflict clauses: %s", insertSQL)
 	}
 
 	// 4. Error restores dirty flag and does not advance lastFullAt, so retry runs immediately.
@@ -674,9 +691,14 @@ func TestPoolAndArchiveWave1PerformanceIndexes(t *testing.T) {
 	want := map[string]string{
 		"idx_aliases_pool_enroll_candidates":          "ON aliases (account_id, id) WHERE enabled = TRUE AND auto_enroll_eligible = TRUE AND credential_mode = 'v2' AND credential_version > 0",
 		"idx_account_pacing_events_account_observed":  "ON account_pacing_events (account_id, observed_at)",
-		"idx_alias_messages_alias_created_msg":        "ON alias_messages (alias_id, created_at DESC, message_id DESC)",
 		"idx_archived_messages_account_created_bytes": "ON archived_messages (account_id, created_at DESC) INCLUDE (content_bytes)",
-		"idx_account_jobs_due_pending":                "ON account_jobs (next_run_at, priority DESC, id) WHERE status IN ('pending', 'running')",
+	}
+	wantObsolete := map[string]bool{
+		"account_runtime_leases_until_idx":     true,
+		"idx_alias_messages_alias_created_msg": true,
+		"account_jobs_ready_idx":               true,
+		"idx_account_jobs_due_pending":         true,
+		"apple_family_snapshots_checked_idx":   true,
 	}
 	seen := make(map[string]int, len(additiveQueryIndexes))
 	found := make(map[string]string, len(want))
@@ -684,6 +706,9 @@ func TestPoolAndArchiveWave1PerformanceIndexes(t *testing.T) {
 		seen[idx.name]++
 		if seen[idx.name] > 1 {
 			t.Fatalf("duplicate additive query index name: %s", idx.name)
+		}
+		if wantObsolete[idx.name] {
+			t.Fatalf("obsolete index %s must not remain in additiveQueryIndexes", idx.name)
 		}
 		if _, ok := want[idx.name]; ok {
 			found[idx.name] = idx.definition
@@ -694,9 +719,23 @@ func TestPoolAndArchiveWave1PerformanceIndexes(t *testing.T) {
 			t.Fatalf("index %s = %q (present=%v), want %q", name, got, ok, def)
 		}
 	}
+	seenObsolete := make(map[string]int, len(obsoleteQueryIndexes))
+	for _, name := range obsoleteQueryIndexes {
+		seenObsolete[name]++
+		if seenObsolete[name] > 1 {
+			t.Fatalf("duplicate obsolete query index name: %s", name)
+		}
+	}
+	for name := range wantObsolete {
+		if seenObsolete[name] != 1 {
+			t.Fatalf("missing obsolete query index %s in obsoleteQueryIndexes", name)
+		}
+	}
 
-	// Verify idempotent CONCURRENTLY creation in migratePostgresQueryIndexes.
+	// Verify idempotent CONCURRENTLY creation followed by obsolete index drops.
 	var created []string
+	var dropped []string
+	var sawDrop bool
 	s := newStubStore(&stubConn{
 		queryFn: func(q string, args []driver.NamedValue) (driver.Rows, error) {
 			if strings.Contains(q, "SELECT indisvalid FROM pg_index") && len(args) == 1 {
@@ -710,7 +749,14 @@ func TestPoolAndArchiveWave1PerformanceIndexes(t *testing.T) {
 		},
 		execFn: func(q string, _ []driver.NamedValue) (driver.Result, error) {
 			if strings.HasPrefix(q, "CREATE INDEX CONCURRENTLY IF NOT EXISTS ") {
+				if sawDrop {
+					t.Fatalf("additive index creation happened after obsolete index drop: %s", q)
+				}
 				created = append(created, q)
+			}
+			if strings.HasPrefix(q, "DROP INDEX CONCURRENTLY IF EXISTS ") {
+				sawDrop = true
+				dropped = append(dropped, strings.TrimPrefix(q, "DROP INDEX CONCURRENTLY IF EXISTS "))
 			}
 			return driver.RowsAffected(0), nil
 		},
@@ -726,5 +772,13 @@ func TestPoolAndArchiveWave1PerformanceIndexes(t *testing.T) {
 	}
 	if len(created) != len(want) {
 		t.Fatalf("created %d wave1 indexes, want %d: %v", len(created), len(want), created)
+	}
+	if len(dropped) != len(obsoleteQueryIndexes) {
+		t.Fatalf("dropped %d obsolete indexes, want %d: %v", len(dropped), len(obsoleteQueryIndexes), dropped)
+	}
+	for _, name := range dropped {
+		if !wantObsolete[name] {
+			t.Fatalf("unexpected dropped obsolete index: %s", name)
+		}
 	}
 }

@@ -228,6 +228,7 @@ func applyNativeAnisetteAndDeviceHeaders(req *http.Request, headers map[string]s
 	req.Header.Set("X-MMe-Client-Info", replaceClientInfoAppSegment(rawClientInfo, clientInfoApp))
 	req.Header.Set("Accept-Encoding", "gzip")
 	if china {
+		req.Header.Set("X-Apple-Requested-Partition", "1")
 		req.Header.Set("X-MMe-Country", "CN")
 		req.Header.Set("X-MMe-Language", "zh-CN")
 		if req.Header.Get("X-Apple-I-Locale") == "" {

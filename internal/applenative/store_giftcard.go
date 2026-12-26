@@ -517,7 +517,13 @@ func (c *StoreClient) SubmitGiftCardRedeem(ctx context.Context, identity StoreId
 		}
 		c.sapBag, c.sapBagGUID = &bag, identity.GUID
 	}
-	signature, signErr := c.SAPSigner(ctx, identity.GUID, *c.sapBag, body)
+	signClient := c
+	if identity.Persona.HardwareProfile.OSVersion != "" {
+		copied := *c
+		copied.Persona = persona
+		signClient = &copied
+	}
+	signature, signErr := signClient.signStoreSAP(ctx, identity.GUID, *c.sapBag, body)
 	if signErr != nil || !validStoreSAPSignature(signature) {
 		return GiftCardRedeemResult{}, ErrStoreRedeemUnavailable
 	}

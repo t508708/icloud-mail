@@ -501,12 +501,17 @@ func TestSidecarDeviceOptions_ForwardsOptionalFields(t *testing.T) {
 	if len(seenBodies) != 3 {
 		t.Fatalf("expected 3 sidecar requests, got %d", len(seenBodies))
 	}
-	for i := 0; i < 2; i++ {
-		if seenBodies[i]["upstream_proxy_url"] != "http://10.0.0.2:8080" ||
-			seenBodies[i]["user_agent"] != "akd/1.0 CFNetwork/1568.300.101 Darwin/24.2.0" ||
-			seenBodies[i]["os_version"] != "15.2" {
-			t.Fatalf("request %d missing forwarded options: %v", i, seenBodies[i])
-		}
+	if seenBodies[0]["upstream_proxy_url"] != "http://10.0.0.2:8080" ||
+		seenBodies[0]["user_agent"] != "akd/1.0 CFNetwork/1568.300.101 Darwin/24.2.0" ||
+		seenBodies[0]["os_version"] != "15.2" {
+		t.Fatalf("headers request missing forwarded options: %v", seenBodies[0])
+	}
+	if seenBodies[1]["upstream_proxy_url"] != "http://10.0.0.2:8080" ||
+		seenBodies[1]["os_version"] != "15.2" {
+		t.Fatalf("sap-sign request missing forwarded non-UA options: %v", seenBodies[1])
+	}
+	if ua, exists := seenBodies[1]["user_agent"]; exists {
+		t.Fatalf("sap-sign request must not inherit akd/1.0 user_agent from deviceOptions: %v", ua)
 	}
 	for _, key := range []string{"upstream_proxy_url", "user_agent", "os_version"} {
 		if _, exists := seenBodies[2][key]; exists {

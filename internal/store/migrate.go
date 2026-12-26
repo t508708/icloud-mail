@@ -772,15 +772,7 @@ var wave1PerformanceQueryIndexes = []queryIndex{
 		"ON account_pacing_events (account_id, observed_at)",
 	},
 	{
-		"idx_alias_messages_alias_created_msg",
-		"ON alias_messages (alias_id, created_at DESC, message_id DESC)",
-	},
-	{
 		"idx_archived_messages_account_created_bytes",
 		"ON archived_messages (account_id, created_at DESC) INCLUDE (content_bytes)",
-	},
-	{
-		"idx_account_jobs_due_pending",
-		"ON account_jobs (next_run_at, priority DESC, id) WHERE status IN ('pending', 'running')",
 	},
 }

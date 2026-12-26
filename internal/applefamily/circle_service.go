@@ -348,8 +348,7 @@ func (s *Service) approveCirclePairing(ctx context.Context, accountID, adminID i
 		if notice.ADSID != "" && notice.ADSID != conn.secrets.ADSID {
 			return ErrAPSEventUnavailable
 		}
-		heartbeat := conn.secrets.GSTokens[applenative.TokenHeartbeat]
-		if heartbeat == "" {
+		if !hasRefreshableHeartbeat(conn.secrets) {
 			return ErrAPSHeartbeat
 		}
 		if len(conn.creds.APSToken) != 32 {
@@ -359,7 +358,7 @@ func (s *Service) approveCirclePairing(ctx context.Context, accountID, adminID i
 		if err != nil {
 			return err
 		}
-		gsaClient := applenative.NewGSAClient(s.familyHTTPTransport(conn.transport), s.cfg.NativeTimeout, s.familyConnectionHeaderSource(conn))
+		gsaClient := s.deviceGSAClient(conn)
 		defer gsaClient.Close()
 		resp := &circleResponder{
 			flowID: uuid.NewString(), phase: "issuing_step1", step1Done: make(chan struct{}),
@@ -414,15 +413,28 @@ func (s *Service) approveCirclePairing(ctx context.Context, accountID, adminID i
 		}
 		defer s.finishApprovalProcessing(worker, handle)
 		started := time.Now()
-		if err := gsaClient.SendCircleStep(ctx, applenative.CircleStepRequest{
-			ADSID:       conn.secrets.ADSID,
-			Token:       heartbeat,
-			Responder:   true,
-			Transaction: notice.CircleTransaction,
-			Step:        1,
-			IDMSData:    notice.IDMSData,
-			PAKE:        step1B64,
-			PushToken:   conn.creds.APSToken,
+		beforeRetry := func() error {
+			return guard(func() error {
+				s.circleMu.Lock()
+				live := s.circleResponders[notice.CircleTransaction] == resp && s.now().Before(resp.expiresAt)
+				s.circleMu.Unlock()
+				if !live {
+					return ErrChallengeExpired
+				}
+				return nil
+			})
+		}
+		if err := s.withHeartbeatTokenUnlocked(ctx, conn, gsaClient, beforeRetry, shouldRefreshCircleHeartbeat, func(token string) error {
+			return gsaClient.SendCircleStep(ctx, applenative.CircleStepRequest{
+				ADSID:       conn.secrets.ADSID,
+				Token:       token,
+				Responder:   true,
+				Transaction: notice.CircleTransaction,
+				Step:        1,
+				IDMSData:    notice.IDMSData,
+				PAKE:        step1B64,
+				PushToken:   conn.creds.APSToken,
+			})
 		}); err != nil {
 			resp.mu.Lock()
 			resp.phase = "failed"
@@ -504,8 +516,7 @@ func (s *Service) sendCircleResponderStep(ctx context.Context, worker *apsWorker
 		if conn.secrets.ADSID != responder.adsid {
 			return ErrAPSEventUnavailable
 		}
-		heartbeat := conn.secrets.GSTokens[applenative.TokenHeartbeat]
-		if heartbeat == "" || len(conn.creds.APSToken) != 32 {
+		if !hasRefreshableHeartbeat(conn.secrets) || len(conn.creds.APSToken) != 32 {
 			return errors.New("missing circle responder credentials")
 		}
 		guard := func() error {
@@ -534,16 +545,26 @@ func (s *Service) sendCircleResponderStep(ctx context.Context, worker *apsWorker
 		if err := guard(); err != nil {
 			return err
 		}
-		client := applenative.NewGSAClient(s.familyHTTPTransport(conn.transport), s.cfg.NativeTimeout, s.familyConnectionHeaderSource(conn))
+		client := s.deviceGSAClient(conn)
 		defer client.Close()
-		if err := client.SendCircleStep(ctx, applenative.CircleStepRequest{
-			ADSID: conn.secrets.ADSID, Token: heartbeat, Responder: true,
-			Transaction: responder.transaction, Step: step, IDMSData: idmsData, PAKE: pake, PushToken: conn.creds.APSToken,
+		if err := s.withHeartbeatTokenUnlocked(ctx, conn, client, guard, shouldRefreshCircleHeartbeat, func(token string) error {
+			return client.SendCircleStep(ctx, applenative.CircleStepRequest{
+				ADSID: conn.secrets.ADSID, Token: token, Responder: true,
+				Transaction: responder.transaction, Step: step, IDMSData: idmsData, PAKE: pake, PushToken: conn.creds.APSToken,
+			})
 		}); err != nil {
 			return err
 		}
 		return guard()
 	})
+}
+
+func shouldRefreshCircleHeartbeat(err error) bool {
+	var stepErr *applenative.CircleStepError
+	if errors.As(err, &stepErr) && stepErr != nil && stepErr.DeliveryUnknown {
+		return false
+	}
+	return errors.Is(err, applenative.ErrNativeSessionExpired) || errors.Is(err, applenative.ErrDeviceIdentityRequired)
 }
 
 func (s *Service) handleCircleAPSNotice(w *apsWorker, notice applenative.APSNotice) {

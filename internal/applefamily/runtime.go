@@ -543,11 +543,19 @@ func (r *runtimeState) run() {
 		r.reseedDirtyAccounts()
 		delay := r.nextJobDelay()
 		if delay == 0 {
-			r.dispatchJobs()
-			delay = r.nextJobDelay()
-			if delay == 0 {
-				delay = time.Second
-			} // A due row may be locked by another transaction.
+			launched, minBudgetDelay := r.dispatchJobs()
+			if launched == 0 && minBudgetDelay > 0 {
+				delay = max(50*time.Millisecond, min(runtimeJobIdle, minBudgetDelay))
+			} else {
+				delay = r.nextJobDelay()
+				if delay == 0 {
+					if minBudgetDelay > 0 {
+						delay = max(50*time.Millisecond, min(runtimeJobIdle, minBudgetDelay))
+					} else {
+						delay = time.Second
+					}
+				} // A due row may be locked by another transaction.
+			}
 		}
 		timer.Reset(delay)
 	}
@@ -778,6 +786,42 @@ func (r *runtimeState) apsEnabled(ctx context.Context, id int64) (bool, error) {
 	return err == nil && aps.Enabled && aps.CertNotAfter.After(r.now()), err
 }
 
+// apsCertRotationRecoverable 判定启用了 sidecar_adi APS 且证书已过期的账号，
+// 使其在证书过期后仍能保留运行时租约并自动调度 RuntimeJobAPSCertificate 完成强制续期。
+// 若设备最新代已为 recovery_required / retired / candidate 或不具备受保护旧设备恢复条件，则返回 false 避免空转。
+func (r *runtimeState) apsCertRotationRecoverable(ctx context.Context, id int64) (bool, error) {
+	if r.service.sidecar == nil && r.service.sidecarPool == nil {
+		return false, nil
+	}
+	aps, err := r.service.repo.GetAppleAPSDevice(ctx, id)
+	if readinessMissing(err) {
+		return false, nil
+	}
+	if err != nil || !aps.Enabled || aps.CertNotAfter.IsZero() || aps.CertNotAfter.After(r.now()) {
+		return false, err
+	}
+	native, err := r.service.repo.GetNativeDevice(ctx, id)
+	if readinessMissing(err) {
+		return false, nil
+	}
+	if err != nil || native.Provider != "sidecar_adi" {
+		return false, err
+	}
+	if genRepo, ok := r.service.repo.(interface {
+		GetLatestDeviceGeneration(context.Context, int64) (store.DeviceGeneration, error)
+	}); ok {
+		latest, genErr := genRepo.GetLatestDeviceGeneration(ctx, id)
+		if errors.Is(genErr, store.ErrNotFound) {
+			return aps.DeviceRegistered && native.Provisioned, nil
+		}
+		if genErr != nil {
+			return false, genErr
+		}
+		return latest.Status == "active" && latest.Provider == "sidecar_adi" && latest.DeviceIDHash == native.DeviceIDHash, nil
+	}
+	return true, nil
+}
+
 func (r *runtimeState) renewableAccount(ctx context.Context, id int64) (bool, error) {
 	account, accErr := r.service.repo.GetAccount(ctx, id)
 	if accErr != nil {
@@ -797,6 +841,10 @@ func (r *runtimeState) renewableAccount(ctx context.Context, id int64) (bool, er
 	aps, err := r.apsEnabled(ctx, id)
 	if err != nil || aps {
 		return aps, err
+	}
+	recoverable, err := r.apsCertRotationRecoverable(ctx, id)
+	if err != nil || recoverable {
+		return recoverable, err
 	}
 	native, err := r.service.repo.GetNativeSession(ctx, id)
 	if readinessMissing(err) {

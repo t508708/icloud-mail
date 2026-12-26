@@ -3,6 +3,7 @@ package applefamily
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -53,8 +54,16 @@ type storeChallenge struct {
 	authAttempts             int
 	invalidCodes             int
 	gsaVerified              bool
+	storeRetryAllowed        bool
 	verifiedMethod           string
 	verifiedPhoneID          int
+}
+
+func (ch *storeChallenge) resetGSAVerification() {
+	ch.gsaVerified = false
+	ch.storeRetryAllowed = false
+	ch.verifiedMethod = ""
+	ch.verifiedPhoneID = 0
 }
 
 type storeExpectedContextKey struct{}
@@ -525,7 +534,7 @@ func (s *Service) VerifyStoreSessionWithMethod(ctx context.Context, accountID, a
 	var session StoreSession
 	err := s.WithCodePermit(ctx, accountID, func(ctx context.Context) error {
 		var err error
-		session, err = s.verifyStoreSessionWithMethod(ctx, accountID, adminID, id, code, method, phoneID)
+		session, err = s.verifyStoreSessionWithMethod(ctx, accountID, adminID, id, code, method, phoneID, false)
 		if err == nil {
 			err = s.consumePublishedChallenge(ctx, accountID, id)
 		}
@@ -534,7 +543,8 @@ func (s *Service) VerifyStoreSessionWithMethod(ctx context.Context, accountID, a
 	return session, err
 }
 
-func (s *Service) verifyStoreSessionWithMethod(ctx context.Context, accountID, adminID int64, id string, code []byte, methodOverride *string, phoneOverride *int) (StoreSession, error) {
+func (s *Service) verifyStoreSessionWithMethod(ctx context.Context, accountID, adminID int64, id string, code []byte, methodOverride *string, phoneOverride *int, preReservedOpt ...bool) (StoreSession, error) {
+	preReserved := len(preReservedOpt) > 0 && preReservedOpt[0]
 	if err := s.enterLifecycle(ctx); err != nil {
 		return StoreSession{}, err
 	}
@@ -555,6 +565,10 @@ func (s *Service) verifyStoreSessionWithMethod(ctx context.Context, accountID, a
 		}
 		ctx = context.WithValue(ctx, storeExpectedContextKey{}, &ch.expectedCiphertext)
 		if ch.lifetime.Err() != nil || !s.now().Before(ch.expires) {
+			s.removeStoreChallenge(accountID, id)
+			return ErrChallengeExpired
+		}
+		if ch.invalidCodes >= maxInvalidCodes {
 			s.removeStoreChallenge(accountID, id)
 			return ErrChallengeExpired
 		}
@@ -587,27 +601,107 @@ func (s *Service) verifyStoreSessionWithMethod(ctx context.Context, accountID, a
 			s.removeStoreChallenge(accountID, id)
 			return ErrChallengeExpired
 		}
-		if err := s.RecordSubmittedCode(op, accountID, string(code)); err != nil {
-			return err
+		needGSAVerify := ch.verification != nil && ((!ch.gsaVerified && ch.verification.client != nil) || (ch.gsaVerified && ch.storeRetryAllowed))
+		needGSARebuild := needGSAVerify && (ch.verification.client == nil || ch.verification.state == nil || ch.verification.state.Continuation == "")
+		if needGSARebuild {
+			if now := s.now(); !ch.verification.requestAfter.IsZero() && now.Before(ch.verification.requestAfter) {
+				return &applenative.RetryError{
+					Kind:  applenative.ErrCodeCooldown,
+					After: ch.verification.requestAfter.Sub(now),
+				}
+			}
+		}
+		if preReserved {
+			if err := s.RecordSubmittedCode(op, accountID, string(code)); err != nil {
+				return err
+			}
+		} else {
+			used, err := s.ReserveSubmittedCode(op, accountID, string(code))
+			if err != nil {
+				return err
+			}
+			if used {
+				return applenative.ErrVerificationCode
+			}
 		}
 		if err := s.checkStoreChallengeSource(op, ch); err != nil {
 			s.removeStoreChallenge(accountID, id)
 			return err
 		}
-		if ch.verification != nil && ch.verification.client != nil && !ch.gsaVerified {
-			if err := ch.verification.client.VerifyCode(op, ch.verification.state, method, phoneID, string(code)); err != nil {
-				if errors.Is(err, applenative.ErrVerificationCode) {
-					ch.invalidCodes++
-					if ch.invalidCodes >= maxInvalidCodes {
+		if needGSAVerify {
+			if needGSARebuild {
+				ch.verification.closeGSA()
+				discovery, err := s.ensureStoreVerificationGSA(op, ch)
+				if err != nil {
+					logGSAAuthFailure(op, "apple_store_verify_gsa_rebuild", accountID, err)
+					if ch.lifetime.Err() != nil || storeVerificationSourceError(err) {
 						s.removeStoreChallenge(accountID, id)
 					}
-				} else if ch.lifetime.Err() != nil || storeVerificationSourceError(err) {
-					s.removeStoreChallenge(accountID, id)
+					return err
 				}
-				return err
+				if ch.lifetime.Err() != nil || !s.now().Before(ch.expires) {
+					s.removeStoreChallenge(accountID, id)
+					return ErrChallengeExpired
+				}
+				if err := s.checkStoreChallengeSource(op, ch); err != nil {
+					s.removeStoreChallenge(accountID, id)
+					return err
+				}
+				ch.resetGSAVerification()
+				hasLiveGSA := ch.verification.client != nil && ch.verification.state != nil && ch.verification.state.Continuation != ""
+				if !hasLiveGSA {
+					if discovery.AutoSent {
+						ch.verification.requestAfter = s.now().Add(codeCooldown)
+					}
+					if ch.verification.noTrustedDevices {
+						ch.verification.method, ch.verification.phoneID = "", 0
+						ch.verification.autoSentPendingPhone = false
+						s.removeStoreChallenge(accountID, id)
+						return ErrVerificationMethod
+					}
+					ch.verification.method, ch.verification.phoneID = applenative.MethodTrustedDevice, 0
+					ch.verification.autoSentPendingPhone = false
+					if err := s.UpdateChallengeVerification(op, id, adminID, ch.storeVerificationMetadata()); err != nil {
+						return err
+					}
+					if method != applenative.MethodTrustedDevice || phoneID != 0 {
+						return ErrVerificationMethod
+					}
+				} else if discovery.AutoSent {
+					s.recordStoreAutoSent(ch, discovery)
+					metadata := ch.storeVerificationMetadata()
+					if err := s.UpdateChallengeVerification(op, id, adminID, metadata); err != nil {
+						return err
+					}
+					return &applenative.RetryError{
+						Kind:  applenative.ErrCodeCooldown,
+						After: codeCooldown,
+					}
+				}
 			}
-			ch.gsaVerified = true
-			ch.verifiedMethod, ch.verifiedPhoneID = method, phoneID
+			// 若重建后 GSA 已信任本次登录（client/state/Continuation 为空），则跳过 GSA VerifyCode，
+			// 保留 invalidCodes 并继续提交新 6 位码至 Store 完成认证。
+			if ch.verification.client != nil && ch.verification.state != nil && ch.verification.state.Continuation != "" {
+				if err := ch.verification.validateMethod(method, phoneID); err != nil {
+					return err
+				}
+				if err := ch.verification.client.VerifyCode(op, ch.verification.state, method, phoneID, string(code)); err != nil {
+					if errors.Is(err, applenative.ErrVerificationCode) {
+						ch.invalidCodes++
+						if ch.invalidCodes >= maxInvalidCodes {
+							s.removeStoreChallenge(accountID, id)
+						}
+					} else if ch.lifetime.Err() != nil || storeVerificationSourceError(err) {
+						s.removeStoreChallenge(accountID, id)
+					}
+					return err
+				}
+				ch.gsaVerified = true
+				ch.storeRetryAllowed = false
+				ch.verifiedMethod, ch.verifiedPhoneID = method, phoneID
+				ch.verification.method, ch.verification.phoneID = method, phoneID
+				ch.verification.autoSentPendingPhone = false
+			}
 		}
 		if err := s.checkStoreChallengeSource(op, ch); err != nil {
 			s.removeStoreChallenge(accountID, id)
@@ -626,7 +720,11 @@ func (s *Service) verifyStoreSessionWithMethod(ctx context.Context, accountID, a
 				ch.invalidCodes++
 				if ch.invalidCodes >= maxInvalidCodes {
 					s.removeStoreChallenge(accountID, id)
+				} else if ch.gsaVerified {
+					ch.storeRetryAllowed = true
 				}
+			} else if errors.Is(err, applenative.ErrStoreRejected) && ch.gsaVerified && ch.invalidCodes < maxInvalidCodes {
+				ch.storeRetryAllowed = true
 			}
 			return err
 		}
@@ -678,8 +776,16 @@ func (s *Service) saveStoreIdentity(ctx context.Context, account domain.Account,
 	if err != nil {
 		return StoreSession{AuthAttempts: identity.Attempts}, err
 	}
+	var frameworkState string
+	if identity.FrameworkState != nil {
+		raw, err := json.Marshal(identity.FrameworkState)
+		if err != nil {
+			return StoreSession{AuthAttempts: identity.Attempts}, err
+		}
+		frameworkState = string(raw)
+	}
 	row := store.AppleStoreSession{AccountID: account.ID, AccountEmail: account.Email, AppleID: accountAppleLoginID(account), GUID: identity.GUID,
-		StoreFront: identity.StoreFront, Currency: identity.Currency, Pod: identity.Pod, Status: "authenticated", Ciphertext: ciphertext}
+		StoreFront: identity.StoreFront, Currency: identity.Currency, Pod: identity.Pod, Status: "authenticated", Ciphertext: ciphertext, FrameworkState: frameworkState}
 	if len(savedRevision) > 0 {
 		row.ExpectedAutoLoginRevision = savedRevision[0]
 	}

@@ -922,8 +922,7 @@ func (s *Service) respondAPSWithChallenge(ctx context.Context, accountID, adminI
 		if notice.ADSID != conn.secrets.ADSID || !apsResponseAccountMatches(worker.account, conn.account, challenge) {
 			return ErrAPSEventUnavailable
 		}
-		heartbeat := conn.secrets.GSTokens[applenative.TokenHeartbeat]
-		if heartbeat == "" {
+		if !hasRefreshableHeartbeat(conn.secrets) {
 			return ErrAPSHeartbeat
 		}
 		if err := s.withFamilySourceLocks(ctx, accountID, 0, func() error {
@@ -958,12 +957,25 @@ func (s *Service) respondAPSWithChallenge(ctx context.Context, accountID, adminI
 			return err
 		}
 		defer s.finishApprovalProcessing(worker, handle)
-		client := applenative.NewGSAClient(s.familyHTTPTransport(conn.transport), s.cfg.NativeTimeout, s.familyConnectionHeaderSource(conn))
+		client := s.deviceGSAClient(conn)
 		defer client.Close()
 		if err := s.approvalWorkerFence(ctx, worker); err != nil {
 			return err
 		}
-		err = client.RespondToSignIn(ctx, notice.ADSID, heartbeat, notice.Transaction, action == "approve")
+		beforeRetry := func() error {
+			return s.withFamilySourceLocks(ctx, accountID, 0, func() error {
+				if err := s.checkFamilyConnection(ctx, conn); err != nil {
+					return err
+				}
+				return s.approvalWorkerFence(ctx, worker)
+			})
+		}
+		shouldRefresh := func(err error) bool {
+			return errors.Is(err, applenative.ErrNativeSessionExpired) || errors.Is(err, applenative.ErrDeviceIdentityRequired)
+		}
+		err = s.withHeartbeatTokenUnlocked(ctx, conn, client, beforeRetry, shouldRefresh, func(token string) error {
+			return client.RespondToSignIn(ctx, notice.ADSID, token, notice.Transaction, action == "approve")
+		})
 		operationErr := err
 		if operationErr == nil {
 			s.apsMu.Lock()
@@ -1059,7 +1071,7 @@ func (s *Service) autoApproveLocalSignInAPSWithSource(w *apsWorker, handle, sour
 		s.recordInternalDeviceAudit(ctx, w.account.ID, 0, "apple_aps_respond", "failed", "source="+source+" reason=native_session_decrypt_failed")
 		return false
 	}
-	hasHeartbeat := secrets.GSTokens[applenative.TokenHeartbeat] != ""
+	hasHeartbeat := hasRefreshableHeartbeat(secrets)
 	if secrets.GSAAppSession != nil {
 		secrets.GSAAppSession.Clear()
 	}

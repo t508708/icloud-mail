@@ -98,7 +98,6 @@ func (s *Store) migrateAppleNative(ctx context.Context, tx *sql.Tx) error {
 			checked_at BIGINT NOT NULL,
 			updated_at BIGINT NOT NULL
 		)`,
-		`CREATE INDEX IF NOT EXISTS apple_family_snapshots_checked_idx ON apple_family_snapshots(checked_at, account_id)`,
 		`CREATE INDEX IF NOT EXISTS apple_native_sessions_status_idx ON apple_native_sessions(status, account_id)`,
 		`CREATE TABLE IF NOT EXISTS apple_family_invitations (
 			id TEXT PRIMARY KEY,
@@ -129,6 +128,7 @@ func (s *Store) migrateAppleNative(ctx context.Context, tx *sql.Tx) error {
 			device_name TEXT NOT NULL DEFAULT '',
 			device_registered BOOLEAN NOT NULL DEFAULT FALSE,
 			last_registered_at BIGINT,
+			rotation_reregister_pending BOOLEAN NOT NULL DEFAULT FALSE,
 			updated_at BIGINT NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS apple_store_sessions (
@@ -345,6 +345,7 @@ func (s *Store) ensureAppleAPSRegistrationColumns(ctx context.Context, tx *sql.T
 		{"device_name", "TEXT NOT NULL DEFAULT ''"},
 		{"device_registered", "BOOLEAN NOT NULL DEFAULT FALSE"},
 		{"last_registered_at", "BIGINT"},
+		{"rotation_reregister_pending", "BOOLEAN NOT NULL DEFAULT FALSE"},
 	}
 	for _, col := range cols {
 		if _, err := s.txExecContext(ctx, tx, "ALTER TABLE apple_aps_devices ADD COLUMN IF NOT EXISTS "+col.name+" "+col.def); err != nil {

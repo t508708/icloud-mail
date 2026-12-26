@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -239,6 +240,30 @@ var startupAnalyzeTables = [...]string{
 	"pool_members",
 	"pool_leases",
 	"pool_webhook_deliveries",
+	"audit_logs",
+	"pool_requests",
+	"pool_consumed_addresses",
+	"account_runtime_leases",
+	"account_jobs",
+	"archived_messages",
+	"alias_messages",
+	"apple_alias_creation_events",
+	"apple_alias_creation_candidates",
+	"pending_alias_api_keys",
+	"alias_receive_revisions",
+	"apple_creation_attempts",
+	"pool_alias_retirement_jobs",
+	"pool_alias_retirement_job_items",
+	"auth_challenges",
+	"apple_native_sessions",
+	"apple_aps_devices",
+	"latest_messages",
+	"account_pacing_events",
+	"account_auto_login_configs",
+	"apple_account_sessions",
+	"apple_web_sessions",
+	"device_generations",
+	"capability_sessions",
 }
 
 func (s *Store) startBackgroundAnalyze() {
@@ -577,12 +602,63 @@ func (s *Store) SetSlowQueryLogger(thresholdMS int, logger *slog.Logger) {
 	s.slowQueryThresholdNS.Store(int64(time.Duration(thresholdMS) * time.Millisecond))
 }
 
+func slowQueryCaller() string {
+	var pcs [16]uintptr
+	n := runtime.Callers(1, pcs[:])
+	if n == 0 {
+		return "unknown"
+	}
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		frame, more := frames.Next()
+		fn := trimSlowQueryCaller(frame.Function)
+		if fn != "" && !isSlowQueryInternalFrame(fn) {
+			return fn
+		}
+		if !more {
+			break
+		}
+	}
+	return "unknown"
+}
+
+func trimSlowQueryCaller(full string) string {
+	if full == "" {
+		return ""
+	}
+	if slash := strings.LastIndexByte(full, '/'); slash >= 0 && slash+1 < len(full) {
+		return full[slash+1:]
+	}
+	return full
+}
+
+func isSlowQueryInternalFrame(fn string) bool {
+	if strings.HasPrefix(fn, "runtime.") {
+		return true
+	}
+	for _, internal := range [...]string{
+		"store.slowQueryCaller",
+		"store.(*Store).recordSlowQuery",
+		"store.(*Store).execContext",
+		"store.(*Store).queryContext",
+		"store.(*Store).queryRowContext",
+		"store.(*Store).txExecContext",
+		"store.(*Store).txQueryContext",
+		"store.(*Store).txQueryRowContext",
+	} {
+		if fn == internal || strings.HasPrefix(fn, internal+".") {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) recordSlowQuery(start time.Time, operation string) {
 	duration := time.Since(start)
 	threshold := time.Duration(s.slowQueryThresholdNS.Load())
 	if threshold > 0 && duration >= threshold {
 		if logger := s.slowQueryLogger.Load(); logger != nil {
-			logger.Warn("database slow query", "event", "slow_query", "operation", operation, "duration_ms", duration.Milliseconds(), "threshold_ms", threshold.Milliseconds(), "dialect", "postgres")
+			logger.Warn("database slow query", "event", "slow_query", "operation", operation, "duration_ms", duration.Milliseconds(), "threshold_ms", threshold.Milliseconds(), "dialect", "postgres", "caller", slowQueryCaller())
 		}
 	}
 }

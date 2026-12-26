@@ -291,7 +291,7 @@ func (s *Service) canAttemptRemoteAPSApprove(ctx context.Context, accountID int6
 	if err != nil {
 		return false
 	}
-	hasHeartbeat := secrets.GSTokens[applenative.TokenHeartbeat] != ""
+	hasHeartbeat := hasRefreshableHeartbeat(secrets)
 	if secrets.GSAAppSession != nil {
 		secrets.GSAAppSession.Clear()
 	}

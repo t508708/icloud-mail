@@ -751,7 +751,13 @@ func (c *StoreClient) buyProduct(ctx context.Context, identity StoreIdentity, va
 			}
 			c.sapBag, c.sapBagGUID = &bag, identity.GUID
 		}
-		signature, signErr := c.SAPSigner(ctx, identity.GUID, *c.sapBag, body)
+		signClient := c
+		if identity.Persona.HardwareProfile.OSVersion != "" {
+			copied := *c
+			copied.Persona = persona
+			signClient = &copied
+		}
+		signature, signErr := signClient.signStoreSAP(ctx, identity.GUID, *c.sapBag, body)
 		if signErr != nil || !validStoreSAPSignature(signature) {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, ctxErr

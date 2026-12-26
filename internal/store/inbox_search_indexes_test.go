@@ -52,11 +52,11 @@ func TestInboxSearchEscapesLiteralTokens(t *testing.T) {
 }
 
 func TestInboxSearchOptionalTrigramIndexes(t *testing.T) {
-	var optional string
+	var executed []string
 	s := newStubStore(&stubConn{
 		queryFn: func(string, []driver.NamedValue) (driver.Rows, error) { return issueRow(true), nil },
 		execFn: func(q string, _ []driver.NamedValue) (driver.Result, error) {
-			optional = q
+			executed = append(executed, q)
 			return driver.RowsAffected(0), nil
 		},
 	}, time.Now())
@@ -69,14 +69,20 @@ func TestInboxSearchOptionalTrigramIndexes(t *testing.T) {
 	if err := s.migratePostgresQueryIndexes(context.Background(), conn); err != nil {
 		t.Fatal(err)
 	}
+	allSQL := strings.Join(executed, "\n")
 	for _, fragment := range []string{
 		"CREATE EXTENSION IF NOT EXISTS pg_trgm;",
 		"ON archived_messages USING gin ((LOWER(subject || chr(10) || from_json || chr(10) || to_json || chr(10) || cc_json || chr(10) || search_text || chr(10) || search_body)) gin_trgm_ops)",
 		"ON aliases USING gin ((LOWER(address || chr(10) || label)) gin_trgm_ops)",
 		"EXCEPTION WHEN insufficient_privilege OR undefined_file OR feature_not_supported OR undefined_object THEN NULL;",
+		"DROP INDEX CONCURRENTLY IF EXISTS account_runtime_leases_until_idx",
+		"DROP INDEX CONCURRENTLY IF EXISTS idx_alias_messages_alias_created_msg",
+		"DROP INDEX CONCURRENTLY IF EXISTS account_jobs_ready_idx",
+		"DROP INDEX CONCURRENTLY IF EXISTS idx_account_jobs_due_pending",
+		"DROP INDEX CONCURRENTLY IF EXISTS apple_family_snapshots_checked_idx",
 	} {
-		if !strings.Contains(optional, fragment) {
-			t.Fatalf("missing optional migration fragment %q: %s", fragment, optional)
+		if !strings.Contains(allSQL, fragment) {
+			t.Fatalf("missing optional migration fragment %q: %s", fragment, allSQL)
 		}
 	}
 }

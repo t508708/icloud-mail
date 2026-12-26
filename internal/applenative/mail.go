@@ -125,10 +125,24 @@ func (c *nativeAccountSettings) snapshot() map[string]string {
 }
 
 func nativeMailHeaders(req *http.Request, session domain.NativeSessionSecrets, headers map[string]string) {
-	for _, key := range []string{"X-Apple-I-MD", "X-Apple-I-MD-M", "X-Apple-I-MD-RINFO", "X-Apple-I-MD-LU", "X-Apple-I-Client-Time", "X-Apple-I-TimeZone", "X-Apple-Locale", "X-MMe-Device-Id", "X-MMe-Client-Info", "X-Apple-I-SRL-NO", "X-Apple-Requested-Partition"} {
+	for _, key := range []string{"X-Apple-I-MD", "X-Apple-I-MD-M", "X-Apple-I-MD-RINFO", "X-Apple-I-MD-LU", "X-Apple-I-Client-Time", "X-Apple-I-TimeZone", "X-Apple-Locale", "X-MMe-Device-Id", "X-MMe-Client-Info", "X-Apple-I-SRL-NO"} {
 		if value := lookupFamilyHeader(headers, key); value != "" {
+			if key == "X-MMe-Client-Info" {
+				value = normalizeGSAClientInfo(value)
+			}
 			req.Header.Set(key, value)
 		}
+	}
+	if req.URL != nil {
+		host := strings.ToLower(req.URL.Hostname())
+		if host == "icloud.com.cn" || strings.HasSuffix(host, ".icloud.com.cn") ||
+			host == "apple.com.cn" || strings.HasSuffix(host, ".apple.com.cn") {
+			req.Header.Set("X-Apple-Requested-Partition", "1")
+		} else {
+			req.Header.Del("X-Apple-Requested-Partition")
+		}
+	} else {
+		req.Header.Del("X-Apple-Requested-Partition")
 	}
 	for _, pair := range [][2]string{{"X-Apple-MD", "X-Apple-I-MD"}, {"X-Apple-MD-M", "X-Apple-I-MD-M"}, {"X-Apple-MD-RINFO", "X-Apple-I-MD-RINFO"}} {
 		value := lookupFamilyHeader(headers, pair[0])

@@ -1,5 +1,6 @@
 """One-shot native Linux worker that mints a Mac APS client cert/key + 32B push token."""
 import base64
+import datetime
 import json
 import os
 import pathlib
@@ -8,13 +9,26 @@ import struct
 import sys
 import uuid
 
-rpc_output = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", buffering=1)
-null_fd = os.open(os.devnull, os.O_RDWR)
-os.dup2(null_fd, sys.stdout.fileno())
-os.dup2(null_fd, sys.stderr.fileno())
+rpc_output = sys.stdout
 
-from cryptography import x509
-from cryptography.hazmat.primitives import serialization
+
+def _redirect_stdio_for_worker() -> None:
+    global rpc_output
+    rpc_output = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", buffering=1)
+    null_fd = os.open(os.devnull, os.O_RDWR)
+    try:
+        os.dup2(null_fd, sys.stdout.fileno())
+        os.dup2(null_fd, sys.stderr.fileno())
+    finally:
+        os.close(null_fd)
+
+
+try:
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+except ImportError:  # pragma: no cover - installed in container image; stubbed in host unit tests
+    x509 = None
+    serialization = None
 
 from bridge import (
     Bridge,
@@ -33,8 +47,33 @@ def write_json(obj):
     rpc_output.flush()
 
 
-def main():
-    req = json.loads(sys.stdin.readline(65537))
+def _cert_not_after_utc(cert) -> datetime.datetime:
+    """Return timezone-aware UTC expiry across both legacy (<42) and modern (>=42) cryptography."""
+    dt = getattr(cert, "not_valid_after_utc", None)
+    if dt is None:
+        dt = cert.not_valid_after
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def _load_crypto_modules():
+    global x509, serialization
+    if x509 is None or serialization is None:
+        from cryptography import x509 as _x509
+        from cryptography.hazmat.primitives import serialization as _serialization
+        x509 = _x509
+        serialization = _serialization
+    return x509, serialization
+
+
+def provision_request(req: dict) -> dict:
+    x509_mod, serialization_mod = _load_crypto_modules()
+    raw_force_renew = req.get("force_renew", False)
+    if not isinstance(raw_force_renew, bool):
+        raise RuntimeError("invalid force_renew")
+    force_renew = raw_force_renew
+
     identifier = base64.b64decode(req["identifier_b64"], validate=True)
     mac_address = base64.b64decode(req["mac_address_b64"], validate=True)
     serial = str(req["serial"]).strip()
@@ -65,6 +104,7 @@ def main():
     generated = None
     initial_hw = plistlib.loads(hw_path.read_bytes()) if hw_path.exists() else None
     has_existing_keypair = bool(initial_hw and initial_hw.get("push", {}).get("keypair"))
+    old_not_after: datetime.datetime | None = None
     if initial_hw is not None:
         try:
             validate_hw_info_plist(
@@ -73,15 +113,29 @@ def main():
                 serial=serial,
                 mac_address=mac_address,
                 hardware_profile=hardware_profile,
-                explicit_profile=explicit_profile and has_existing_keypair,
+                explicit_profile=explicit_profile and (has_existing_keypair or force_renew),
                 identity_version=identity_version,
                 rom_hex=rom_hex,
-                check_serial=has_existing_keypair,
+                check_serial=has_existing_keypair or force_renew,
             )
         except RuntimeError as exc:
             if has_existing_keypair:
                 raise RuntimeError(f"existing activated profile {exc}") from exc
             raise RuntimeError(f"existing profile {exc}") from exc
+
+        if force_renew:
+            old_push = initial_hw.get("push")
+            old_keypair = old_push.get("keypair") if isinstance(old_push, dict) else None
+            old_cert_der = old_keypair.get("cert") if isinstance(old_keypair, dict) else None
+            if not isinstance(old_cert_der, (bytes, bytearray)) or not old_cert_der:
+                raise RuntimeError("existing APS certificate missing for force_renew")
+            try:
+                old_cert = x509_mod.load_der_x509_certificate(bytes(old_cert_der))
+                old_not_after = _cert_not_after_utc(old_cert)
+            except Exception as exc:
+                raise RuntimeError(f"existing APS certificate unreadable for force_renew: {exc}") from exc
+    elif force_renew:
+        raise RuntimeError("existing APS certificate missing for force_renew")
 
     config = None
     identity = None
@@ -112,7 +166,7 @@ def main():
             with b.handle(raw_hw[1:], "SavedHardwareState") as hardware:
                 config = b.handle(b.sync(18, hardware.pack()), "JoinedOSConfig")
                 identity = b.handle(b.sync(17, hardware.pack()), "IDSNGMIdentity")
-                if hw.get("push", {}).get("keypair"):
+                if not force_renew and hw.get("push", {}).get("keypair"):
                     state = b.handle(b.sync(19, hardware.pack()), "APSState")
                     state_arg = b"\x01" + state.pack(owned=True)
                 else:
@@ -140,28 +194,39 @@ def main():
     if len(token) != 32 or not keypair.get("cert") or not keypair.get("private"):
         raise RuntimeError("incomplete APS credentials returned")
 
-    key = serialization.load_der_private_key(keypair["private"], password=None)
-    cert = x509.load_der_x509_certificate(keypair["cert"])
+    key = serialization_mod.load_der_private_key(keypair["private"], password=None)
+    cert = x509_mod.load_der_x509_certificate(keypair["cert"])
     if key.public_key().public_numbers() != cert.public_key().public_numbers():
         raise RuntimeError("minted APS certificate and private key mismatch")
 
-    cert_pem = cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+    if force_renew:
+        new_not_after = _cert_not_after_utc(cert)
+        if old_not_after is None or not (new_not_after > old_not_after):
+            raise RuntimeError("renewed APS certificate did not extend expiry")
+
+    cert_pem = cert.public_bytes(serialization_mod.Encoding.PEM).decode("ascii")
     key_pem = key.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.TraditionalOpenSSL,
-        serialization.NoEncryption(),
+        serialization_mod.Encoding.PEM,
+        serialization_mod.PrivateFormat.TraditionalOpenSSL,
+        serialization_mod.NoEncryption(),
     ).decode("ascii")
 
-    write_json({
+    return {
         "ok": True,
         "device_id": device_id,
         "certificate_pem": cert_pem,
         "private_key_pem": key_pem,
         "push_token_hex": token.hex(),
-    })
+    }
+
+
+def main():
+    req = json.loads(sys.stdin.readline(65537))
+    write_json(provision_request(req))
 
 
 if __name__ == "__main__":
+    _redirect_stdio_for_worker()
     try:
         main()
     except Exception as exc:

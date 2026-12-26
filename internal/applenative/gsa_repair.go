@@ -231,6 +231,16 @@ func extractGSARepairBootJSON(body []byte) []byte {
 	return raw
 }
 
+func isGSARepairManageOrigin(origin string) bool {
+	switch strings.ToLower(strings.TrimSpace(origin)) {
+	case "https://appleid.apple.com", "https://account.apple.com",
+		"https://appleid.apple.com.cn", "https://account.apple.com.cn":
+		return true
+	default:
+		return false
+	}
+}
+
 func resolveGSARepairTarget(baseURL, location string) (fullURL, endpointLabel, manageOrigin string, isAuthStepUp, ok bool) {
 	location = strings.TrimSpace(location)
 	if location == "" || strings.HasPrefix(location, "//") {
@@ -269,14 +279,9 @@ func resolveGSARepairTarget(baseURL, location string) (fullURL, endpointLabel, m
 			return gsaOrigin + pathWithQuery, u.Path, gsaOrigin, false, true
 		}
 		return "", "", "", false, false
-	case "appleid.apple.com", "account.apple.com":
+	case "appleid.apple.com", "account.apple.com", "appleid.apple.com.cn", "account.apple.com.cn":
 		if u.Path == "/widget/account/repair" || strings.HasPrefix(u.Path, "/account/manage/repair") {
-			return "https://" + host + pathWithQuery, u.Path, "https://appleid.apple.com", false, true
-		}
-		return "", "", "", false, false
-	case "appleid.apple.com.cn", "account.apple.com.cn":
-		if u.Path == "/widget/account/repair" || strings.HasPrefix(u.Path, "/account/manage/repair") {
-			return "https://" + host + pathWithQuery, u.Path, "https://appleid.apple.com.cn", false, true
+			return "https://" + host + pathWithQuery, u.Path, "https://" + host, false, true
 		}
 		return "", "", "", false, false
 	default:
@@ -288,10 +293,11 @@ func resolveGSARepairTarget(baseURL, location string) (fullURL, endpointLabel, m
 // 顺序：已确认的管理主机(.com.cn) > 显式分区头/GSA 响应分区 > 国家码(仅分区完全未知时回退)。
 func (c *GSAClient) repairChinaPartition(sess *gsaRepairSession, headerPartition, routeCountry string) bool {
 	if sess != nil {
-		if sess.isCN || strings.HasSuffix(strings.ToLower(strings.TrimSpace(sess.manageOrigin)), ".com.cn") {
+		origin := strings.ToLower(strings.TrimSpace(sess.manageOrigin))
+		if sess.isCN || strings.HasSuffix(origin, ".com.cn") {
 			return true
 		}
-		if strings.EqualFold(strings.TrimSpace(sess.manageOrigin), "https://appleid.apple.com") {
+		if origin == "https://appleid.apple.com" || origin == "https://account.apple.com" {
 			return false
 		}
 	}
@@ -372,10 +378,13 @@ func (c *GSAClient) repairHeaders(ctx context.Context, sess *gsaRepairSession, t
 
 	headers["X-Apple-Privacy-Consent"] = "true"
 	if !isGSAHost {
+		lowerTargetHost := strings.ToLower(targetHost)
 		refererOrigin := "https://appleid.apple.com"
-		if sess != nil && (sess.manageOrigin == "https://appleid.apple.com" || sess.manageOrigin == "https://appleid.apple.com.cn") {
+		if isGSARepairManageOrigin("https://" + lowerTargetHost) {
+			refererOrigin = "https://" + lowerTargetHost
+		} else if sess != nil && isGSARepairManageOrigin(sess.manageOrigin) {
 			refererOrigin = sess.manageOrigin
-		} else if strings.HasSuffix(strings.ToLower(targetHost), ".com.cn") {
+		} else if strings.HasSuffix(lowerTargetHost, ".com.cn") {
 			refererOrigin = "https://appleid.apple.com.cn"
 		}
 		headers["Referer"] = refererOrigin + "/"
@@ -477,7 +486,7 @@ func gsaRepairHTTPFailure(stage, method, endpoint string, status int, headers ht
 }
 
 func repairEndpointsForOrigin(manageOrigin string) (optionsURL, optionsLabel, consentURL, consentLabel, adiConsentURL, adiConsentLabel string) {
-	if manageOrigin == "https://appleid.apple.com" || manageOrigin == "https://appleid.apple.com.cn" {
+	if isGSARepairManageOrigin(manageOrigin) {
 		optionsLabel = "/account/manage/repair/options"
 		optionsURL = manageOrigin + optionsLabel
 		consentLabel = "/account/manage/repair/privacy/consent"
@@ -540,7 +549,8 @@ func (c *GSAClient) completeAccountRepair(ctx context.Context, state *GSALogin, 
 			return newGSAProtocolError("gsa_repair_bootstrap", "", bootPath, http.StatusFound, initialHeaders, "", "disallowed_repair_redirect", ErrAccountRepairRequired)
 		}
 		if ok {
-			bootTarget, bootLabel, sess.manageOrigin = fullURL, label, mOrigin
+			bootTarget, bootLabel = fullURL, label
+			sess.setManageOrigin(mOrigin)
 		}
 	}
 
@@ -572,7 +582,8 @@ func (c *GSAClient) completeAccountRepair(ctx context.Context, state *GSALogin, 
 			} else if ok {
 				sess.captureHeaders(probeHeaders, true)
 				state.captureAuthHeaders(probeHeaders)
-				bootTarget, bootLabel, sess.manageOrigin = fullURL, label, mOrigin
+				bootTarget, bootLabel = fullURL, label
+				sess.setManageOrigin(mOrigin)
 			} else if probeStatus == http.StatusPreconditionFailed && strings.TrimSpace(probeHeaders.Get("Location")) == "" {
 				sess.captureHeaders(probeHeaders, true)
 				state.captureAuthHeaders(probeHeaders)

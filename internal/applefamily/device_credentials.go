@@ -63,70 +63,39 @@ func (s *Service) withDeviceTokenUnlocked(ctx context.Context, conn *familyConne
 	return s.withDeviceTokenPolicy(ctx, conn, client, service, true, request)
 }
 
-func (s *Service) withDeviceTokenPolicy(ctx context.Context, conn *familyConnection, client *applenative.GSAClient, service string, lockOnSave bool, request func(string) error) error {
-	token := conn.secrets.GSTokens[service]
+func canRefreshAppToken(secrets domain.NativeSessionSecrets) bool {
+	return secrets.GSAAppSession != nil &&
+		len(secrets.GSAAppSession.SessionKey) == 32 &&
+		len(secrets.GSAAppSession.Ticket) > 0 &&
+		secrets.GSAAppSession.IdentityToken != ""
+}
+
+func hasRefreshableHeartbeat(secrets domain.NativeSessionSecrets) bool {
+	return strings.TrimSpace(secrets.GSTokens[applenative.TokenHeartbeat]) != "" || canRefreshAppToken(secrets)
+}
+
+func (s *Service) persistDeviceTokenUpdate(ctx context.Context, conn *familyConnection, client *applenative.GSAClient, service, renewed string, lockOnSave bool) error {
+	nextSecrets := conn.secrets
+	nextTokens := maps.Clone(conn.secrets.GSTokens)
+	if nextTokens == nil {
+		nextTokens = make(map[string]string)
+	}
+	nextTokens[service] = renewed
+	nextSecrets.GSTokens = nextTokens
 	if service == applenative.TokenAppleIDAuth {
-		token = deviceIdentityToken(conn)
-	}
-	if token != "" {
-		err := request(token)
-		if !errors.Is(err, applenative.ErrDeviceIdentityRequired) {
-			return err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	var renewed string
-	var err error
-	if session := conn.secrets.GSAAppSession; session != nil && len(session.SessionKey) == 32 && len(session.Ticket) > 0 && session.IdentityToken != "" {
-		renewed, err = client.RefreshAppToken(ctx, conn.secrets.ADSID, *session, service)
-		if err != nil {
-			if errors.Is(err, applenative.ErrNativeSessionExpired) {
-				return deviceIdentityRefreshError(err)
-			}
-			if errors.Is(err, applenative.ErrAppTokenMissing) || errors.Is(err, applenative.ErrInvalidCredentials) {
-				if service == applenative.TokenAppleIDAuth {
-					renewed = conn.secrets.GSTokens[service]
-				}
-				if renewed == "" || renewed == token {
-					return deviceIdentityRefreshError(err)
-				}
-			} else {
-				return err
-			}
-		}
-	} else if service == applenative.TokenAppleIDAuth {
-		// Older sessions may contain a distinct service token but no SRP master.
-		renewed = conn.secrets.GSTokens[service]
-		if renewed == token {
-			renewed = ""
-		}
-	}
-	if renewed == "" {
-		return applenative.ErrDeviceIdentityRequired
-	}
-	if err := request(renewed); err != nil {
-		return err
-	}
-	if conn.secrets.GSTokens == nil {
-		conn.secrets.GSTokens = make(map[string]string)
-	}
-	conn.secrets.GSTokens[service] = renewed
-	if service == applenative.TokenAppleIDAuth {
-		conn.secrets.DeviceIdentityToken = renewed
+		nextSecrets.DeviceIdentityToken = renewed
 	}
 	freshCookies := client.Cookies()
-	conn.secrets.GSACookies = freshCookies
-	conn.secrets.UpdatedAt = s.now()
-	box, err := s.cipher.EncryptNativeSession(conn.account.ID, conn.secrets, accountAppleLoginID(conn.account))
+	nextSecrets.GSACookies = freshCookies
+	nextSecrets.UpdatedAt = s.now()
+	box, err := s.cipher.EncryptNativeSession(conn.account.ID, nextSecrets, accountAppleLoginID(conn.account))
 	if err != nil {
 		return err
 	}
 	row := conn.session
 	row.AccountEmail = conn.account.Email
 	row.SessionCiphertext = box
-	savedSecrets := conn.secrets
+	savedSecrets := nextSecrets
 	persist := func() error {
 		expected := conn.session.SessionCiphertext
 		loginID := accountAppleLoginID(conn.account)
@@ -161,8 +130,8 @@ func (s *Service) withDeviceTokenPolicy(ctx context.Context, conn *familyConnect
 				latestSecrets.DeviceIdentityToken = renewed
 			}
 			for _, mergeKey := range []string{applenative.TokenHeartbeat, applenative.TokenAppleIDAuth} {
-				if latestSecrets.GSTokens[mergeKey] == "" && conn.secrets.GSTokens[mergeKey] != "" {
-					latestSecrets.GSTokens[mergeKey] = conn.secrets.GSTokens[mergeKey]
+				if latestSecrets.GSTokens[mergeKey] == "" && nextSecrets.GSTokens[mergeKey] != "" {
+					latestSecrets.GSTokens[mergeKey] = nextSecrets.GSTokens[mergeKey]
 				}
 			}
 			if len(latestSecrets.GSACookies) == 0 && len(freshCookies) > 0 {
@@ -192,6 +161,116 @@ func (s *Service) withDeviceTokenPolicy(ctx context.Context, conn *familyConnect
 	conn.session = row
 	conn.secrets = savedSecrets
 	return nil
+}
+
+// withHeartbeatTokenUnlocked 专用于 APS 审批与 Circle 响应的 TokenHeartbeat 发送与按需刷新：
+//  1. 已有 TokenHeartbeat 先发一次；成功直返，非可刷新错直返原错；
+//  2. 缺失或命中 shouldRefresh(err) 时先刷新并 CAS 持久化，再执行 beforeRetry 复核围栏/锁条件，
+//     最后才调用 send(renewed) 并原样返回其结果，绝不因后置落库失败掩盖已成功的上游审批。
+func (s *Service) withHeartbeatTokenUnlocked(
+	ctx context.Context,
+	conn *familyConnection,
+	client *applenative.GSAClient,
+	beforeRetry func() error,
+	shouldRefresh func(error) bool,
+	send func(token string) error,
+) error {
+	token := strings.TrimSpace(conn.secrets.GSTokens[applenative.TokenHeartbeat])
+	var firstErr error
+	if token != "" {
+		err := send(token)
+		if err == nil || shouldRefresh == nil || !shouldRefresh(err) {
+			return err
+		}
+		firstErr = err
+	}
+	if err := ctx.Err(); err != nil {
+		if firstErr != nil {
+			return firstErr
+		}
+		return err
+	}
+	if !canRefreshAppToken(conn.secrets) {
+		if firstErr != nil {
+			return firstErr
+		}
+		return ErrAPSHeartbeat
+	}
+	renewed, err := client.RefreshAppToken(ctx, conn.secrets.ADSID, *conn.secrets.GSAAppSession, applenative.TokenHeartbeat)
+	renewed = strings.TrimSpace(renewed)
+	if err != nil || renewed == "" || renewed == token {
+		if firstErr != nil {
+			return firstErr
+		}
+		if err != nil {
+			if errors.Is(err, applenative.ErrNativeSessionExpired) {
+				return err
+			}
+			if errors.Is(err, applenative.ErrAppTokenMissing) || errors.Is(err, applenative.ErrInvalidCredentials) {
+				return ErrAPSHeartbeat
+			}
+			return err
+		}
+		return ErrAPSHeartbeat
+	}
+	if err := s.persistDeviceTokenUpdate(ctx, conn, client, applenative.TokenHeartbeat, renewed, true); err != nil {
+		return err
+	}
+	if beforeRetry != nil {
+		if err := beforeRetry(); err != nil {
+			return err
+		}
+	}
+	return send(renewed)
+}
+
+func (s *Service) withDeviceTokenPolicy(ctx context.Context, conn *familyConnection, client *applenative.GSAClient, service string, lockOnSave bool, request func(string) error) error {
+	token := conn.secrets.GSTokens[service]
+	if service == applenative.TokenAppleIDAuth {
+		token = deviceIdentityToken(conn)
+	}
+	if token != "" {
+		err := request(token)
+		if !errors.Is(err, applenative.ErrDeviceIdentityRequired) {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var renewed string
+	var err error
+	if canRefreshAppToken(conn.secrets) {
+		renewed, err = client.RefreshAppToken(ctx, conn.secrets.ADSID, *conn.secrets.GSAAppSession, service)
+		if err != nil {
+			if errors.Is(err, applenative.ErrNativeSessionExpired) {
+				return deviceIdentityRefreshError(err)
+			}
+			if errors.Is(err, applenative.ErrAppTokenMissing) || errors.Is(err, applenative.ErrInvalidCredentials) {
+				if service == applenative.TokenAppleIDAuth {
+					renewed = conn.secrets.GSTokens[service]
+				}
+				if renewed == "" || renewed == token {
+					return deviceIdentityRefreshError(err)
+				}
+			} else {
+				return err
+			}
+		}
+	} else if service == applenative.TokenAppleIDAuth {
+		// Older sessions may contain a distinct service token but no SRP master.
+		renewed = conn.secrets.GSTokens[service]
+		if renewed == token {
+			renewed = ""
+		}
+	}
+	if renewed == "" {
+		return applenative.ErrDeviceIdentityRequired
+	}
+	if err := request(renewed); err != nil {
+		return err
+	}
+	return s.persistDeviceTokenUpdate(ctx, conn, client, service, renewed, lockOnSave)
 }
 
 func clearDeviceTokenSecrets(s *domain.NativeSessionSecrets) {

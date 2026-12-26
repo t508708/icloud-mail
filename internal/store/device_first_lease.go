@@ -147,6 +147,9 @@ func (s *Store) AcquireAccountLease(ctx context.Context, accountID int64, owner 
 		}
 		if lease.OwnerID != "" || !lease.ClosedAckAt.IsZero() {
 			prefix := fmt.Sprintf("runtime:%d:", accountID)
+			bootstrap := fmt.Sprintf("runtime-restore:%d", accountID)
+			bootstrapPrefix := bootstrap + ":%"
+			nowMs := deviceFirstMillis(now)
 			_, err = s.txExecContext(ctx, tx, `UPDATE account_jobs SET status='cancelled',locked_by='',locked_until=NULL,
 				last_error_code='runtime_handover',updated_at=?
 				WHERE account_id=? AND owner_epoch>0 AND owner_epoch<=? AND status IN ('pending','running')
@@ -157,11 +160,17 @@ func (s *Store) AcquireAccountLease(ctx context.Context, accountID int64, owner 
 				OR (job_type='aps_certificate_rotation' AND dedupe_key=?)
 				OR (job_type='native_session_renewal' AND dedupe_key=?)
 				OR (job_type='commerce_maintenance' AND dedupe_key=?)
-				OR (job_type='plus_snapshot' AND dedupe_key=?))`,
-				deviceFirstMillis(now), accountID, lease.OwnerEpoch,
-				prefix+"aps_heartbeat", prefix+"device_registration", prefix+"session_restore", fmt.Sprintf("runtime-restore:%d", accountID),
-				fmt.Sprintf("runtime-restore:%d:%%", accountID), prefix+"business_snapshot",
-				prefix+"aps_certificate_rotation", prefix+"native_session_renewal", prefix+"commerce_maintenance", prefix+"plus_snapshot")
+				OR (job_type='plus_snapshot' AND dedupe_key=?))
+				AND (status='running'
+				OR dedupe_key=? OR dedupe_key LIKE ?
+				OR job_type IN ('commerce_maintenance','plus_snapshot')
+				OR next_run_at<=?
+				OR (job_type='aps_heartbeat' AND EXISTS (SELECT 1 FROM accounts a WHERE a.id=account_jobs.account_id AND a.enabled=FALSE)))`,
+				nowMs, accountID, lease.OwnerEpoch,
+				prefix+"aps_heartbeat", prefix+"device_registration", prefix+"session_restore", bootstrap,
+				bootstrapPrefix, prefix+"business_snapshot",
+				prefix+"aps_certificate_rotation", prefix+"native_session_renewal", prefix+"commerce_maintenance", prefix+"plus_snapshot",
+				bootstrap, bootstrapPrefix, nowMs)
 			if err != nil {
 				return AccountRuntimeLease{}, err
 			}
@@ -402,11 +411,11 @@ func (s *Store) CleanupStaleAccountLeases(ctx context.Context, owner string) err
 		  AND `+fmt.Sprintf(disabledUnauthenticatedAccount, "auth_challenges"), nowMs); err != nil {
 		return err
 	}
-	_, err := s.execContext(ctx, `UPDATE account_jobs SET status='cancelled', last_error_code='', last_error_message='', updated_at=?
+	_, err := s.execContext(ctx, `UPDATE account_jobs SET status='cancelled', locked_by='', locked_until=NULL, last_error_code='', last_error_message='', updated_at=?
 		WHERE status IN ('pending','running')
 		  AND (
 		    job_type IN ('commerce_maintenance','plus_snapshot')
-		    OR (job_type='business_snapshot' AND EXISTS (SELECT 1 FROM accounts a WHERE a.id=account_jobs.account_id AND a.enabled=FALSE))
+		    OR (job_type<>'aps_heartbeat' AND EXISTS (SELECT 1 FROM accounts a WHERE a.id=account_jobs.account_id AND a.enabled=FALSE))
 		    OR `+fmt.Sprintf(disabledUnauthenticatedAccount, "account_jobs")+`
 		  )`, nowMs)
 	return err

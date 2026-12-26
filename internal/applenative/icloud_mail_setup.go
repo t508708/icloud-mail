@@ -1007,11 +1007,29 @@ func hasValidNativeAccountSettings(doc map[string]any, extracted map[string]stri
 
 func (c *ICloudMailSetupClient) Inspect(ctx context.Context) (NativeICloudSetupStatus, error) {
 	c.confirmedTermsStatus = nil
-	endpoint := c.cache["accountSettingsURL"]
-	if endpoint == "" {
-		endpoint = storageSettingsURL
+	// Guizhou iCloud (setup.icloud.com.cn / p*-setup.icloud.com.cn) returns HTTP 401/404/501
+	// on /setup/get_account_settings; Apple serves CN partition discovery from setup.icloud.com.
+	endpoints := []string{storageSettingsURL}
+	if custom := c.cache["accountSettingsURL"]; custom != "" && custom != storageSettingsURL {
+		endpoints = []string{custom, storageSettingsURL}
 	}
-	body, _, status, finalURL, reqErr := c.doRequest(ctx, http.MethodPost, endpoint, nil, false)
+	var (
+		body     []byte
+		status   int
+		finalURL string
+		reqErr   error
+	)
+	for idx, endpoint := range endpoints {
+		body, _, status, finalURL, reqErr = c.doRequest(ctx, http.MethodPost, endpoint, nil, false)
+		if idx == 0 && len(endpoints) > 1 &&
+			(strings.Contains(strings.ToLower(endpoint), ".icloud.com.cn/") || strings.Contains(strings.ToLower(finalURL), ".icloud.com.cn/")) &&
+			(status == http.StatusUnauthorized || status == http.StatusNotFound || status == http.StatusNotImplemented) {
+			clear(body)
+			delete(c.cache, "accountSettingsURL")
+			continue
+		}
+		break
+	}
 	defer clear(body)
 	if reqErr != nil {
 		if errors.Is(reqErr, ErrNativeSessionExpired) && isNativeSetupBridgeStatus(status) &&

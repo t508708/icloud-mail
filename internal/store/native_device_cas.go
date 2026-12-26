@@ -45,7 +45,7 @@ func (s *Store) CompareAndSwapNativeDeviceAndAPSForAccount(ctx context.Context, 
 		VALUES(?,?,?,?,?,?,?) ON CONFLICT(account_id) DO UPDATE SET
 		enabled=excluded.enabled,cert_subject=excluded.cert_subject,cert_not_after=excluded.cert_not_after,
 		push_token_fingerprint=excluded.push_token_fingerprint,encrypted_payload=excluded.encrypted_payload,
-		connection_state='disconnected',last_connected_at=NULL,last_error_message='',updated_at=excluded.updated_at`,
+		connection_state='disconnected',last_connected_at=NULL,last_error_message='',rotation_reregister_pending=FALSE,updated_at=excluded.updated_at`,
 			aps.AccountID, aps.Enabled, aps.CertSubject, timestamp(aps.CertNotAfter), aps.Fingerprint, aps.Ciphertext, timestamp(s.now()))
 		return err
 	})

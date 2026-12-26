@@ -77,6 +77,11 @@ func apsJitteredHeartbeat(base time.Duration) time.Duration {
 	return minInterval + cryptoRandDuration(span+1)
 }
 
+func apsReadTimeout(heartbeat time.Duration) time.Duration {
+	maxHeartbeat := heartbeat + heartbeat*7/60
+	return maxHeartbeat + max(heartbeat/4, min(heartbeat, 30*time.Second))
+}
+
 // ListenAPS runs one Courier connection and stops when ctx is cancelled.
 func ListenAPS(ctx context.Context, dial APSDial, creds *APSCredentials, token []byte, connected func([]byte) error, notice func(APSNotice)) error {
 	return (apsCourierClient{dial, AppleRootCertPool(), apsDefaultHeartbeat}).listen(ctx, creds, token, connected, notice)
@@ -134,7 +139,7 @@ func (c apsCourierClient) listen(ctx context.Context, creds *APSCredentials, tok
 		return err
 	}
 	// A successful write alone does not prove that Courier can still answer.
-	readTimeout := c.heartbeat + max(c.heartbeat*12/100, min(c.heartbeat, 15*time.Second))
+	readTimeout := apsReadTimeout(c.heartbeat)
 	if err := conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
 		return connErr(ErrAPSConnection)
 	}
@@ -146,6 +151,9 @@ func (c apsCourierClient) listen(ctx context.Context, creds *APSCredentials, tok
 	}
 	if err := send(apsFrame{apsFilter, []apsField{{1, token}, {2, idmsTopic[:]}}}); err != nil {
 		return connErr(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
+		return connErr(ErrAPSConnection)
 	}
 	ping, cancelPing := context.WithCancel(ctx)
 	pingDone := make(chan struct{})

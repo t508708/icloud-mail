@@ -12,6 +12,7 @@ import io
 import json
 import os
 import pathlib
+import plistlib
 import re
 import selectors
 import shutil
@@ -21,6 +22,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import uuid
@@ -1437,6 +1439,8 @@ class ProxyRequiredError(ValueError):
 
 
 def normalize_device_request(body: dict) -> dict:
+    if not isinstance(body, dict):
+        raise ValueError("invalid request body")
     proxy_url, upstream_proxy_url = resolve_proxy_chain(
         body,
         default_proxy=EGRESS_PROXY,
@@ -1444,6 +1448,13 @@ def normalize_device_request(body: dict) -> dict:
     )
     user_agent = _validate_optional_string_field(body, "user_agent", max_len=512)
     os_version = _validate_optional_string_field(body, "os_version", max_len=64)
+    if "force_renew" in body:
+        raw_force_renew = body["force_renew"]
+        if not isinstance(raw_force_renew, bool):
+            raise ValueError("invalid force_renew")
+        force_renew = raw_force_renew
+    else:
+        force_renew = False
     identity_version = body.get("identity_version", 0)
     device_hardware_uuids("00000000-0000-0000-0000-000000000000", identity_version)
     result = dict(
@@ -1453,6 +1464,7 @@ def normalize_device_request(body: dict) -> dict:
         user_agent=user_agent,
         os_version=os_version,
         identity_version=identity_version,
+        force_renew=force_renew,
     )
     if body.get("hardware_profile") is not None or user_agent or os_version:
         merged_hp = merge_hardware_profile_overrides(
@@ -1687,25 +1699,600 @@ class ADIWorkerProcess:
                 self._bridge_lease = None
 
 
-def _recover_interrupted_backups(data_dir: pathlib.Path):
-    """If a previous restore crashed between the two renames, restore the backup dir."""
+def _safe_profile_subpath(base: pathlib.Path, rel_posix: str) -> pathlib.Path | None:
+    rel_path = pathlib.PurePosixPath(rel_posix)
+    if rel_path.is_absolute() or not rel_path.parts or any(part in ("", ".", "..") for part in rel_path.parts):
+        return None
+    if len(rel_path.parts) > SNAPSHOT_MAX_DEPTH or len(rel_posix) > SNAPSHOT_MAX_PATH_LEN:
+        return None
+    target = base.joinpath(*rel_path.parts)
+    try:
+        target.relative_to(base)
+    except ValueError:
+        return None
+    return target
+
+
+def _extract_tx_profile_key(tx_dir: pathlib.Path) -> str | None:
+    name = tx_dir.name
+    if not name.startswith(".tx-"):
+        return None
+    parts = name[len(".tx-"):].split("-", 1)
+    if parts and PROFILE_KEY_RE.match(parts[0]):
+        return parts[0]
+    return None
+
+
+def _restore_file_from_backup(bak_path: pathlib.Path, target: pathlib.Path, tx_dir: pathlib.Path) -> None:
+    """Idempotently restore target from durable WAL backup using temp files strictly inside tx_dir."""
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(target.parent, 0o700)
+    old_bytes = bak_path.read_bytes()
+    tmp_restore: pathlib.Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=str(tx_dir),
+            prefix=".restore.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_restore = pathlib.Path(handle.name)
+            os.chmod(tmp_restore, 0o600)
+            handle.write(old_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_restore, target)
+        tmp_restore = None
+    finally:
+        if tmp_restore is not None:
+            try:
+                tmp_restore.unlink()
+            except OSError:
+                pass
+
+
+def _recover_publish_transaction(data_dir: pathlib.Path, tx_dir: pathlib.Path) -> tuple[bool, str | None]:
+    """Recover an uncommitted multi-file atomic publish transaction from its durable WAL."""
+    fallback_key = _extract_tx_profile_key(tx_dir)
+    manifest_path = tx_dir / "manifest.json"
+    if not manifest_path.exists():
+        # Must durably fsync tx_dir BEFORE removing WAL backups, and fsync data_dir AFTER rmtree.
+        try:
+            fsync_directory(tx_dir)
+            shutil.rmtree(tx_dir)
+            fsync_directory(data_dir)
+        except OSError:
+            return False, fallback_key
+        return True, fallback_key
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False, fallback_key
+    if not isinstance(manifest, dict):
+        return False, fallback_key
+    profile_key = manifest.get("profile_key")
+    entries = manifest.get("entries")
+    created_rel_dirs = manifest.get("created_dirs", [])
+    if not isinstance(profile_key, str) or not PROFILE_KEY_RE.match(profile_key) or not isinstance(entries, list):
+        return False, fallback_key
+    profile_dir = data_dir / profile_key
+    if profile_dir.is_symlink() or (profile_dir.exists() and not profile_dir.is_dir()):
+        return False, profile_key
+
+    base = profile_dir.resolve()
+    synced_dirs: set[pathlib.Path] = set()
+    if base.exists():
+        synced_dirs.add(base)
+    else:
+        synced_dirs.add(data_dir)
+    rollback_ok = True
+    for entry in reversed(entries):
+        if not isinstance(entry, dict):
+            rollback_ok = False
+            continue
+        rel_posix = entry.get("rel")
+        had_old = bool(entry.get("had_old"))
+        bak_name = entry.get("bak")
+        if not isinstance(rel_posix, str):
+            rollback_ok = False
+            continue
+        target = _safe_profile_subpath(base, rel_posix)
+        if target is None:
+            rollback_ok = False
+            continue
+        try:
+            if had_old:
+                if not isinstance(bak_name, str) or "/" in bak_name or "\\" in bak_name or bak_name in ("", ".", ".."):
+                    rollback_ok = False
+                    continue
+                bak_path = tx_dir / bak_name
+                if not bak_path.exists():
+                    rollback_ok = False
+                    continue
+                _restore_file_from_backup(bak_path, target, tx_dir)
+                synced_dirs.add(target.parent)
+            else:
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                if target.parent.exists():
+                    synced_dirs.add(target.parent)
+        except OSError:
+            rollback_ok = False
+
+    if isinstance(created_rel_dirs, list):
+        for rel_dir in reversed(created_rel_dirs):
+            if not isinstance(rel_dir, str):
+                continue
+            dir_path = _safe_profile_subpath(base, rel_dir)
+            if dir_path is not None:
+                if dir_path.exists() and not dir_path.is_symlink():
+                    try:
+                        dir_path.rmdir()
+                    except OSError:
+                        rollback_ok = False
+                if dir_path.parent.exists():
+                    synced_dirs.add(dir_path.parent)
+
+    for d in sorted(synced_dirs, key=lambda p: len(p.parts), reverse=True):
+        if d.exists():
+            try:
+                fsync_directory(d)
+            except OSError:
+                rollback_ok = False
+
+    if not rollback_ok:
+        return False, profile_key
+    try:
+        manifest_path.unlink(missing_ok=True)
+        fsync_directory(tx_dir)
+        shutil.rmtree(tx_dir)
+        fsync_directory(data_dir)
+    except OSError:
+        return False, profile_key
+    return True, profile_key
+
+
+def _recover_profile_backup_dir(data_dir: pathlib.Path, key: str, bdir: pathlib.Path) -> bool:
+    """Recover or clean a single .backup-<key>-* directory with durability fsync before removing recovery evidence."""
+    profile_dir = data_dir / key
+    if profile_dir.is_symlink() or (profile_dir.exists() and not profile_dir.is_dir()):
+        return False
+    try:
+        if not profile_dir.exists():
+            os.rename(bdir, profile_dir)
+            fsync_directory(profile_dir)
+            fsync_directory(data_dir)
+            return True
+        # Replacement rename already put profile_dir in place, but post-rename fsync may have failed:
+        # durably sync both profile_dir and data_dir BEFORE removing backup recovery evidence.
+        fsync_directory(profile_dir)
+        fsync_directory(data_dir)
+        shutil.rmtree(bdir)
+        fsync_directory(data_dir)
+        return True
+    except OSError:
+        return False
+
+
+def _recover_interrupted_backups(data_dir: pathlib.Path) -> set[str]:
+    """If a previous restore or force-renew crashed, recover WAL transactions, clean staging dirs, and restore backups.
+
+    Returns the set of profile keys whose recovery failed and must remain quarantined until cleanly recovered.
+    """
+    quarantined: set[str] = set()
     if not data_dir.exists():
-        return
-    for entry in data_dir.iterdir():
+        return quarantined
+    tx_dirs: list[pathlib.Path] = []
+    for entry in sorted(data_dir.iterdir(), key=lambda p: p.name):
         name = entry.name
-        if name.startswith(".restore-"):
+        if name.startswith(".tx-"):
+            if entry.is_dir() and not entry.is_symlink():
+                tx_dirs.append(entry)
+        elif name.startswith(".restore-") or name.startswith(".renew-"):
             shutil.rmtree(entry, ignore_errors=True)
         elif name.startswith(".backup-"):
             parts = name[len(".backup-"):].split("-", 1)
             if parts and PROFILE_KEY_RE.match(parts[0]):
-                target = data_dir / parts[0]
-                if not target.exists():
+                key = parts[0]
+                if not _recover_profile_backup_dir(data_dir, key, entry):
+                    quarantined.add(key)
+    for tx_dir in tx_dirs:
+        ok, key = _recover_publish_transaction(data_dir, tx_dir)
+        if not ok and key is not None:
+            quarantined.add(key)
+    return quarantined
+
+
+def _copy_profile_tree(src: pathlib.Path, dst: pathlib.Path) -> None:
+    """Copy regular files from src profile directory into staging dst without following symlinks."""
+    if src.is_symlink():
+        raise ValueError("profile root cannot be a symlink")
+    if not src.is_dir():
+        raise RuntimeError("profile path is not a directory")
+    base = src.resolve()
+    dst_base = dst.resolve()
+    file_count = 0
+    total_bytes = 0
+    for root, dirs, filenames in os.walk(base, followlinks=False):
+        dirs.sort()
+        filenames.sort()
+        root_path = pathlib.Path(root)
+        rel_root = root_path.relative_to(base)
+        if len(rel_root.parts) > SNAPSHOT_MAX_DEPTH:
+            raise ValueError("profile directory depth exceeds safety bounds")
+        target_root = dst_base / rel_root
+        if rel_root != pathlib.Path("."):
+            target_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(target_root, 0o700)
+        for d in dirs:
+            dp = root_path / d
+            if dp.is_symlink():
+                raise ValueError("symlink disallowed in profile directory")
+        for fname in filenames:
+            sp = root_path / fname
+            st = os.lstat(sp)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise ValueError("only regular files are allowed in profile directory")
+            rel_file = sp.resolve().relative_to(base)
+            if len(rel_file.parts) > SNAPSHOT_MAX_DEPTH or len(rel_file.as_posix()) > SNAPSHOT_MAX_PATH_LEN:
+                raise ValueError("profile file path exceeds safety bounds")
+            file_count += 1
+            total_bytes += st.st_size
+            if file_count > SNAPSHOT_MAX_FILES or total_bytes > SNAPSHOT_MAX_BYTES:
+                raise ValueError("profile exceeds safety size or file count limit")
+            dp = target_root / fname
+            shutil.copyfile(sp, dp)
+            os.chmod(dp, 0o600)
+
+
+def _validate_provision_response(resp: object, *, strict: bool) -> dict:
+    if not isinstance(resp, dict):
+        raise RuntimeError("APS provisioning worker returned malformed JSON")
+    if resp.get("ok") is not True:
+        raise RuntimeError(str(resp.get("error") or "APS provisioning failed"))
+    device_id = resp.get("device_id")
+    cert_pem = resp.get("certificate_pem")
+    key_pem = resp.get("private_key_pem")
+    token_hex = resp.get("push_token_hex")
+    for field_name, field_val in (
+        ("device_id", device_id),
+        ("certificate_pem", cert_pem),
+        ("private_key_pem", key_pem),
+        ("push_token_hex", token_hex),
+    ):
+        if not isinstance(field_val, str) or not field_val.strip():
+            raise RuntimeError(f"APS provisioning worker missing {field_name}")
+    if strict:
+        if "-----BEGIN CERTIFICATE-----" not in cert_pem or "-----END CERTIFICATE-----" not in cert_pem:
+            raise RuntimeError("APS provisioning worker returned invalid certificate_pem")
+        if (
+            "-----BEGIN " not in key_pem
+            or "PRIVATE KEY-----" not in key_pem
+            or "-----END " not in key_pem
+        ):
+            raise RuntimeError("APS provisioning worker returned invalid private_key_pem")
+        try:
+            token_raw = bytes.fromhex(token_hex)
+        except ValueError as exc:
+            raise RuntimeError("APS provisioning worker returned invalid push_token_hex") from exc
+        if len(token_raw) != 32:
+            raise RuntimeError("APS provisioning worker returned invalid push_token_hex length")
+    return {
+        "device_id": device_id,
+        "certificate_pem": cert_pem,
+        "private_key_pem": key_pem,
+        "push_token_hex": token_hex,
+    }
+
+
+def _collect_and_validate_staged_files(
+    staging_dir: pathlib.Path,
+    *,
+    expected_push_token_hex: str,
+) -> list[tuple[pathlib.PurePosixPath, bytes]]:
+    if staging_dir.is_symlink() or not staging_dir.is_dir():
+        raise RuntimeError("staging directory unavailable")
+    base = staging_dir.resolve()
+    collected: list[tuple[pathlib.PurePosixPath, bytes]] = []
+    total_bytes = 0
+    hw_bytes: bytes | None = None
+    for root, dirs, filenames in os.walk(base, followlinks=False):
+        dirs.sort()
+        filenames.sort()
+        root_path = pathlib.Path(root)
+        for d in dirs:
+            if (root_path / d).is_symlink():
+                raise RuntimeError("symlink disallowed in staging directory")
+        for fname in filenames:
+            fp = root_path / fname
+            st = os.lstat(fp)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise RuntimeError("non-regular file disallowed in staging directory")
+            rel = fp.resolve().relative_to(base)
+            if len(rel.parts) > SNAPSHOT_MAX_DEPTH or len(rel.as_posix()) > SNAPSHOT_MAX_PATH_LEN:
+                raise RuntimeError("staging file path exceeds safety bounds")
+            total_bytes += st.st_size
+            if len(collected) >= SNAPSHOT_MAX_FILES or total_bytes > SNAPSHOT_MAX_BYTES:
+                raise RuntimeError("staging profile exceeds safety bounds")
+            data = fp.read_bytes()
+            rel_posix = pathlib.PurePosixPath(*rel.parts)
+            collected.append((rel_posix, data))
+            if rel_posix.as_posix() == "hw_info.plist":
+                hw_bytes = data
+    if hw_bytes is None:
+        raise RuntimeError("renewed hw_info.plist missing in staging directory")
+    try:
+        parsed_hw = plistlib.loads(hw_bytes)
+    except Exception as exc:
+        raise RuntimeError("renewed hw_info.plist is invalid") from exc
+    if not isinstance(parsed_hw, dict):
+        raise RuntimeError("renewed hw_info.plist is invalid")
+    push = parsed_hw.get("push")
+    if not isinstance(push, dict):
+        raise RuntimeError("renewed hw_info.plist missing push credentials")
+    token = push.get("token")
+    keypair = push.get("keypair")
+    if (
+        not isinstance(token, (bytes, bytearray))
+        or len(token) != 32
+        or not isinstance(keypair, dict)
+        or not isinstance(keypair.get("cert"), (bytes, bytearray))
+        or not keypair.get("cert")
+        or not isinstance(keypair.get("private"), (bytes, bytearray))
+        or not keypair.get("private")
+    ):
+        raise RuntimeError("renewed hw_info.plist has incomplete APS credentials")
+    if bytes(token).hex() != expected_push_token_hex.lower():
+        raise RuntimeError("renewed hw_info.plist push token mismatch")
+    return collected
+
+
+def _fsync_tree(root_dir: pathlib.Path) -> None:
+    """Fsync all regular files and directories under root_dir bottom-up."""
+    dirs_to_sync: list[pathlib.Path] = []
+    for root, _dirs, filenames in os.walk(root_dir, followlinks=False):
+        root_path = pathlib.Path(root)
+        for fname in filenames:
+            fp = root_path / fname
+            fd = os.open(str(fp), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        dirs_to_sync.append(root_path)
+    for d in reversed(dirs_to_sync):
+        fsync_directory(d)
+
+
+def _atomic_publish_staged_files(
+    staged_files: list[tuple[pathlib.PurePosixPath, bytes]],
+    profile_dir: pathlib.Path,
+    *,
+    on_mutated,
+    on_rollback=None,
+    on_quarantine=None,
+) -> None:
+    """Atomically publish changed files from staging into an existing profile_dir with transactional rollback.
+
+    All temporary replacement files, WAL backups, and manifests live strictly inside tx_dir (same filesystem
+    as profile_dir) so profile_dir never contains transient .tmp/.bak files and user dotfiles are untouched.
+    """
+    if profile_dir.is_symlink() or not profile_dir.is_dir():
+        raise RuntimeError("profile target directory is invalid")
+    base = profile_dir.resolve()
+    changes: list[tuple[pathlib.Path, bytes, bytes | None, bool]] = []
+    for rel_posix, data in staged_files:
+        raw_target = base / pathlib.Path(*rel_posix.parts)
+        cur_check = base
+        for part in rel_posix.parts:
+            cur_check = cur_check / part
+            if cur_check.is_symlink():
+                raise RuntimeError("profile file target cannot be a symlink")
+        target = raw_target.resolve()
+        try:
+            target.relative_to(base)
+        except ValueError as exc:
+            raise RuntimeError("staged path escapes profile directory") from exc
+        old_data: bytes | None = None
+        if target.exists():
+            st = os.lstat(target)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise RuntimeError("profile file target is not a regular file")
+            old_data = target.read_bytes()
+            if old_data == data:
+                continue
+        changes.append((target, data, old_data, rel_posix.as_posix() == "hw_info.plist"))
+
+    if not changes:
+        return
+
+    # Publish auxiliary files first and hw_info.plist last.
+    changes.sort(key=lambda item: (item[3], str(item[0])))
+
+    tx_dir = pathlib.Path(tempfile.mkdtemp(prefix=f".tx-{base.name}-", dir=str(base.parent)))
+    os.chmod(tx_dir, 0o700)
+    manifest_path = tx_dir / "manifest.json"
+    manifest_committed = False
+    commit_point_uncertain = False
+    planned_new_dirs: list[pathlib.Path] = []
+    planned_new_dirs_set: set[pathlib.Path] = set()
+    created_dirs: list[pathlib.Path] = []
+    created_rel_dirs: list[str] = []
+    prepared: list[tuple[pathlib.Path, pathlib.Path, pathlib.Path | None]] = []
+    applied: list[tuple[pathlib.Path, pathlib.Path | None]] = []
+    manifest_entries: list[dict] = []
+    synced_dirs: set[pathlib.Path] = {base}
+    try:
+        # Phase 1: materialize and fsync all replacement files, WAL backups, and manifest strictly inside tx_dir.
+        # Live profile_dir is completely untouched during Phase 1.
+        for idx, (target, data, old_data, _is_hw) in enumerate(changes):
+            missing_parents: list[pathlib.Path] = []
+            cur = target.parent
+            while cur != base and not cur.exists():
+                if cur not in planned_new_dirs_set:
+                    missing_parents.append(cur)
+                cur = cur.parent
+            for parent_dir in reversed(missing_parents):
+                planned_new_dirs.append(parent_dir)
+                planned_new_dirs_set.add(parent_dir)
+                created_rel_dirs.append(parent_dir.relative_to(base).as_posix())
+
+            new_path = tx_dir / f"new-{idx}"
+            bak_path: pathlib.Path | None = None
+            bak_name: str | None = None
+            fd_new = os.open(new_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd_new, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except Exception:
+                try:
+                    new_path.unlink()
+                except OSError:
+                    pass
+                raise
+            if old_data is not None:
+                bak_name = f"bak-{idx}"
+                bak_path = tx_dir / bak_name
+                fd_bak = os.open(bak_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with os.fdopen(fd_bak, "wb") as bak_handle:
+                        bak_handle.write(old_data)
+                        bak_handle.flush()
+                        os.fsync(bak_handle.fileno())
+                except Exception:
                     try:
-                        os.rename(entry, target)
+                        bak_path.unlink()
                     except OSError:
                         pass
-                else:
-                    shutil.rmtree(entry, ignore_errors=True)
+                    raise
+            prepared.append((new_path, target, bak_path))
+            manifest_entries.append({
+                "rel": target.relative_to(base).as_posix(),
+                "had_old": old_data is not None,
+                "bak": bak_name,
+            })
+
+        # Persist durable WAL manifest atomically before touching any live target directory or file.
+        manifest_payload = json.dumps(
+            {
+                "profile_key": base.name,
+                "created_dirs": created_rel_dirs,
+                "entries": manifest_entries,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        manifest_tmp: pathlib.Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=str(tx_dir),
+                prefix=".manifest.",
+                suffix=".tmp",
+                delete=False,
+            ) as mhandle:
+                manifest_tmp = pathlib.Path(mhandle.name)
+                os.chmod(manifest_tmp, 0o600)
+                mhandle.write(manifest_payload)
+                mhandle.flush()
+                os.fsync(mhandle.fileno())
+            os.replace(manifest_tmp, manifest_path)
+            manifest_tmp = None
+        finally:
+            if manifest_tmp is not None:
+                try:
+                    manifest_tmp.unlink()
+                except OSError:
+                    pass
+        fsync_directory(tx_dir)
+        fsync_directory(base.parent)
+
+        # Phase 2: create required live subdirectories and atomically replace each live target from tx_dir.
+        for parent_dir in planned_new_dirs:
+            parent_dir.mkdir(mode=0o700)
+            os.chmod(parent_dir, 0o700)
+            created_dirs.append(parent_dir)
+            synced_dirs.add(parent_dir.parent)
+            synced_dirs.add(parent_dir)
+
+        while prepared:
+            new_path, target, bak_path = prepared[0]
+            os.replace(new_path, target)
+            prepared.pop(0)
+            applied.append((target, bak_path))
+            on_mutated()
+            synced_dirs.add(target.parent)
+
+        # Phase 3: fsync all affected live directories.
+        for d in sorted(synced_dirs, key=lambda p: len(p.parts), reverse=True):
+            fsync_directory(d)
+
+        # Phase 4: durable commit point — unlink manifest AND fsync tx_dir BEFORE removing WAL backups.
+        manifest_path.unlink()
+        try:
+            fsync_directory(tx_dir)
+        except OSError as exc:
+            commit_point_uncertain = True
+            if on_quarantine is not None:
+                on_quarantine()
+            raise RuntimeError("failed to fsync publish commit point") from exc
+        manifest_committed = True
+        shutil.rmtree(tx_dir, ignore_errors=True)
+        try:
+            fsync_directory(base.parent)
+        except OSError:
+            pass
+    except Exception:
+        if commit_point_uncertain:
+            # Never remove tx_dir or WAL backups when manifest unlink durability is uncertain.
+            raise
+        for new_path, _target, _bak_path in prepared:
+            try:
+                new_path.unlink()
+            except OSError:
+                pass
+        if (applied or created_dirs) and not manifest_committed:
+            rollback_ok = True
+            for target, bak_path in reversed(applied):
+                try:
+                    if bak_path is not None:
+                        _restore_file_from_backup(bak_path, target, tx_dir)
+                    else:
+                        target.unlink(missing_ok=True)
+                except OSError:
+                    # Keep bak_path and tx_dir durable on disk so recovery can retry safely.
+                    rollback_ok = False
+            for d in reversed(created_dirs):
+                try:
+                    d.rmdir()
+                except OSError:
+                    rollback_ok = False
+            for d in sorted(synced_dirs, key=lambda p: len(p.parts), reverse=True):
+                if d.exists():
+                    try:
+                        fsync_directory(d)
+                    except OSError:
+                        rollback_ok = False
+            if rollback_ok:
+                try:
+                    manifest_path.unlink(missing_ok=True)
+                    fsync_directory(tx_dir)
+                    shutil.rmtree(tx_dir)
+                except OSError:
+                    rollback_ok = False
+            if rollback_ok:
+                try:
+                    fsync_directory(base.parent)
+                except OSError:
+                    pass
+                if on_rollback is not None:
+                    on_rollback()
+            else:
+                if on_quarantine is not None:
+                    on_quarantine()
+        elif not applied and not created_dirs:
+            shutil.rmtree(tx_dir, ignore_errors=True)
+        raise
 
 
 def _pack_profile_dir(profile_dir: pathlib.Path) -> tuple[bytes, str, int]:
@@ -1820,7 +2407,13 @@ def _bounded_gunzip_and_verify_raw_tar(raw_tgz: bytes) -> bytes:
     return raw_tar
 
 
-def _restore_profile_dir(profile_dir: pathlib.Path, raw_tgz: bytes, expected_sha256: str | None = None) -> tuple[str, int]:
+def _restore_profile_dir(
+    profile_dir: pathlib.Path,
+    raw_tgz: bytes,
+    expected_sha256: str | None = None,
+    *,
+    on_quarantine=None,
+) -> tuple[str, int]:
     """Stream-validate tar.gz with raw header/byte/entry/depth/size limits and atomically swap into profile_dir."""
     if profile_dir.is_symlink():
         raise ValueError("profile target cannot be a symlink")
@@ -1909,8 +2502,13 @@ def _restore_profile_dir(profile_dir: pathlib.Path, raw_tgz: bytes, expected_sha
             if had_existing and backup.exists():
                 os.rename(backup, profile_dir)
             raise
-        fsync_directory(profile_dir)
-        fsync_directory(profile_dir.parent)
+        try:
+            fsync_directory(profile_dir)
+            fsync_directory(profile_dir.parent)
+        except Exception:
+            if on_quarantine is not None:
+                on_quarantine()
+            raise
         if backup.exists():
             shutil.rmtree(backup, ignore_errors=True)
         return actual_sha256, file_count
@@ -1931,7 +2529,7 @@ class SidecarManager:
     ):
         self.data_dir = (data_dir or DATA_DIR).resolve()
         self.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _recover_interrupted_backups(self.data_dir)
+        self._quarantined_profiles: set[str] = set(_recover_interrupted_backups(self.data_dir))
         self.max_adi_workers = max_adi_workers or MAX_ADI_WORKERS
         self.max_provision_concurrency = max_provision_concurrency or MAX_PROVISION_CONCURRENCY
         self.idle_ttl_seconds = idle_ttl_seconds or IDLE_TTL_SECONDS
@@ -2046,6 +2644,7 @@ class SidecarManager:
             evictions = self.evictions_total
             timeouts = self.timeouts_total
             provisions = self.provisions_total
+            quarantined_count = len(self._quarantined_profiles)
         total_rss = sum(w.rss_bytes() for w in workers)
         bridge_stats = self._bridge_pool.snapshot_stats()
         nac_health = _nac_health_status()
@@ -2057,6 +2656,7 @@ class SidecarManager:
             "egress_proxy_configured": bool(EGRESS_PROXY),
             "nac_mode": nac_health["nac_mode"],
             "nac_ready": nac_health["nac_ready"],
+            "quarantined_profiles_count": quarantined_count,
             "adi_workers_active": len(workers),
             "adi_workers_busy": busy_workers,
             "adi_workers_reserved": reserved,
@@ -2109,164 +2709,286 @@ class SidecarManager:
         if victim is not None:
             self._close_workers_and_release([victim])
 
-    def provision_aps(self, key: str, body: dict, *, deadline: float | None = None) -> dict:
-        body = normalize_device_request(body)
-        profile_dir = self.data_dir / key
+    def _quarantine_profile(self, key: str) -> None:
+        with self._guard:
+            self._quarantined_profiles.add(key)
 
-        now = time.monotonic()
-        total_deadline = now + QUEUE_TIMEOUT_SECONDS + PROVISION_TIMEOUT_SECONDS
-        if deadline is not None:
-            total_deadline = min(total_deadline, deadline)
-        queue_deadline = min(total_deadline, now + QUEUE_TIMEOUT_SECONDS)
+    def _ensure_profile_clean_locked(self, key: str) -> None:
+        """Caller must hold self._lock_for(key). Replays pending WAL/backup artifacts or blocks access if recovery fails."""
+        tx_prefix = f".tx-{key}-"
+        backup_prefix = f".backup-{key}-"
+        tx_dirs: list[pathlib.Path] = []
+        backup_dirs: list[pathlib.Path] = []
+        if self.data_dir.exists():
+            for entry in sorted(self.data_dir.iterdir(), key=lambda p: p.name):
+                name = entry.name
+                if name.startswith(tx_prefix) and entry.is_dir() and not entry.is_symlink():
+                    tx_dirs.append(entry)
+                elif name.startswith(backup_prefix) and entry.is_dir() and not entry.is_symlink():
+                    backup_dirs.append(entry)
+        with self._guard:
+            was_quarantined = key in self._quarantined_profiles
+        if not was_quarantined and not tx_dirs and not backup_dirs:
+            return
 
-        # Lock ordering invariant: acquire per-profile _lock_for(key) FIRST, then global _provision_sem!
-        with self._lock_for(key, deadline=queue_deadline):
-            sem_wait = queue_deadline - time.monotonic()
-            if sem_wait <= 0 or not self._provision_sem.acquire(timeout=sem_wait):
-                if total_deadline - time.monotonic() <= 0:
-                    with self._guard:
-                        self.timeouts_total += 1
-                    raise WorkerTimeoutError("APS provisioning timed out waiting for slot")
-                raise PoolBusyError("provision worker pool is saturated")
-
-            bridge_lease: SocksBridgeLease | None = None
+        self._stop_worker_for_key(key)
+        all_ok = True
+        for bdir in backup_dirs:
+            if not _recover_profile_backup_dir(self.data_dir, key, bdir):
+                all_ok = False
+        for tx_dir in tx_dirs:
+            ok, _ = _recover_publish_transaction(self.data_dir, tx_dir)
+            if not ok:
+                all_ok = False
+        if all_ok and was_quarantined:
             try:
-                with self._guard:
-                    self._active_provisions += 1
-                self._stop_worker_for_key(key)
+                profile_dir = self.data_dir / key
+                if profile_dir.is_symlink() or (profile_dir.exists() and not profile_dir.is_dir()):
+                    all_ok = False
+                else:
+                    # When profile_dir exists, durably fsync it first; if it was legitimately
+                    # removed/absent (no inode to open), the unconditional fsync_directory(data_dir)
+                    # below durably commits its absence without causing an unrecoverable ENOENT loop.
+                    if profile_dir.exists():
+                        fsync_directory(profile_dir)
+                    fsync_directory(self.data_dir)
+            except OSError:
+                all_ok = False
 
-                raw_proxy = body["proxy_url"]
-                raw_upstream = body.get("upstream_proxy_url", "")
-                if raw_proxy or raw_upstream:
-                    try:
-                        bridge_lease = self._bridge_pool.acquire(
-                            raw_proxy,
-                            upstream_proxy_url=raw_upstream or None,
-                            allow_5223=True,
-                            force_bridge=True,
+        if all_ok:
+            with self._guard:
+                self._quarantined_profiles.discard(key)
+            return
+
+        self._quarantine_profile(key)
+        raise RuntimeError(f"profile {key} is quarantined pending WAL recovery")
+
+    def provision_aps(self, key: str, body: dict, *, deadline: float | None = None) -> dict:
+        requested_force_renew = isinstance(body, dict) and body.get("force_renew") is True
+        profile_mutated = False
+
+        def mark_mutated() -> None:
+            nonlocal profile_mutated
+            profile_mutated = True
+
+        def clear_mutated() -> None:
+            nonlocal profile_mutated
+            profile_mutated = False
+
+        def mark_quarantined() -> None:
+            self._quarantine_profile(key)
+
+        try:
+            body = normalize_device_request(body)
+            force_renew = body["force_renew"]
+            profile_dir = self.data_dir / key
+
+            now = time.monotonic()
+            total_deadline = now + QUEUE_TIMEOUT_SECONDS + PROVISION_TIMEOUT_SECONDS
+            if deadline is not None:
+                total_deadline = min(total_deadline, deadline)
+            queue_deadline = min(total_deadline, now + QUEUE_TIMEOUT_SECONDS)
+
+            # Lock ordering invariant: acquire per-profile _lock_for(key) FIRST, then global _provision_sem!
+            with self._lock_for(key, deadline=queue_deadline):
+                self._ensure_profile_clean_locked(key)
+                sem_wait = queue_deadline - time.monotonic()
+                if sem_wait <= 0 or not self._provision_sem.acquire(timeout=sem_wait):
+                    if total_deadline - time.monotonic() <= 0:
+                        with self._guard:
+                            self.timeouts_total += 1
+                        raise WorkerTimeoutError("APS provisioning timed out waiting for slot")
+                    raise PoolBusyError("provision worker pool is saturated")
+
+                bridge_lease: SocksBridgeLease | None = None
+                staging_dir: pathlib.Path | None = None
+                try:
+                    with self._guard:
+                        self._active_provisions += 1
+                    self._stop_worker_for_key(key)
+
+                    work_profile_dir = profile_dir
+                    had_existing_profile = False
+                    if force_renew:
+                        if profile_dir.is_symlink():
+                            raise ValueError("profile target cannot be a symlink")
+                        profile_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        staging_dir = pathlib.Path(
+                            tempfile.mkdtemp(prefix=f".renew-{key}-", dir=str(profile_dir.parent))
                         )
-                    except StoreBusyError as exc:
-                        raise PoolBusyError(str(exc)) from exc
-                effective_proxy = bridge_lease.proxy_url if bridge_lease is not None else ""
+                        os.chmod(staging_dir, 0o700)
+                        if profile_dir.exists():
+                            had_existing_profile = True
+                            _copy_profile_tree(profile_dir, staging_dir)
+                        work_profile_dir = staging_dir
 
-                fence_provision = bool(
-                    effective_proxy
-                    and (
-                        _is_loopback_proxy_url(effective_proxy)
-                        or body.get("require_proxy")
-                        or (bridge_lease is not None and bridge_lease.bridged)
+                    raw_proxy = body["proxy_url"]
+                    raw_upstream = body.get("upstream_proxy_url", "")
+                    if raw_proxy or raw_upstream:
+                        try:
+                            bridge_lease = self._bridge_pool.acquire(
+                                raw_proxy,
+                                upstream_proxy_url=raw_upstream or None,
+                                allow_5223=True,
+                                force_bridge=True,
+                            )
+                        except StoreBusyError as exc:
+                            raise PoolBusyError(str(exc)) from exc
+                    effective_proxy = bridge_lease.proxy_url if bridge_lease is not None else ""
+
+                    fence_provision = bool(
+                        effective_proxy
+                        and (
+                            _is_loopback_proxy_url(effective_proxy)
+                            or body.get("require_proxy")
+                            or (bridge_lease is not None and bridge_lease.bridged)
+                        )
                     )
-                )
-                tunnel_5223_port = 0
-                tunnel_5223_v6_port = 0
-                tunnel_5223_auth = ""
-                if fence_provision and bridge_lease is not None:
-                    raw_t4 = getattr(bridge_lease, "tunnel_port", 0)
-                    raw_t6 = getattr(bridge_lease, "tunnel_v6_port", 0)
-                    raw_tauth = getattr(bridge_lease, "tunnel_auth", "")
-                    tunnel_5223_port = int(raw_t4) if isinstance(raw_t4, int) and not isinstance(raw_t4, bool) and 1 <= raw_t4 <= 65535 else 0
-                    tunnel_5223_v6_port = int(raw_t6) if isinstance(raw_t6, int) and not isinstance(raw_t6, bool) and 1 <= raw_t6 <= 65535 else 0
-                    tunnel_5223_auth = raw_tauth if isinstance(raw_tauth, str) else ""
-                    if tunnel_5223_port == 0 and _is_loopback_proxy_url(effective_proxy):
-                        parsed_eff = parse_proxy_url(effective_proxy)
-                        if parsed_eff is not None and 1 <= parsed_eff[2] <= 65535:
-                            tunnel_5223_port = parsed_eff[2]
+                    tunnel_5223_port = 0
+                    tunnel_5223_v6_port = 0
+                    tunnel_5223_auth = ""
+                    if fence_provision and bridge_lease is not None:
+                        raw_t4 = getattr(bridge_lease, "tunnel_port", 0)
+                        raw_t6 = getattr(bridge_lease, "tunnel_v6_port", 0)
+                        raw_tauth = getattr(bridge_lease, "tunnel_auth", "")
+                        tunnel_5223_port = int(raw_t4) if isinstance(raw_t4, int) and not isinstance(raw_t4, bool) and 1 <= raw_t4 <= 65535 else 0
+                        tunnel_5223_v6_port = int(raw_t6) if isinstance(raw_t6, int) and not isinstance(raw_t6, bool) and 1 <= raw_t6 <= 65535 else 0
+                        tunnel_5223_auth = raw_tauth if isinstance(raw_tauth, str) else ""
+                        if tunnel_5223_port == 0 and _is_loopback_proxy_url(effective_proxy):
+                            parsed_eff = parse_proxy_url(effective_proxy)
+                            if parsed_eff is not None and 1 <= parsed_eff[2] <= 65535:
+                                tunnel_5223_port = parsed_eff[2]
 
-                payload = {
-                    "identifier_b64": body["identifier_b64"],
-                    "serial": body["serial"],
-                    "mac_address_b64": body["mac_address_b64"],
-                    "profile": str(profile_dir),
-                    "library": LIBRARY_PATH,
-                    "proxy_url": effective_proxy,
-                    "upstream_proxy_url": "",
-                    "identity_version": body["identity_version"],
-                }
-                if body.get("hardware_profile"):
-                    payload["hardware_profile"] = normalize_hardware_profile(body["hardware_profile"])
-                if body.get("user_agent"):
-                    payload["user_agent"] = body["user_agent"]
-                if body.get("os_version"):
-                    payload["os_version"] = body["os_version"]
-                if body.get("rom_hex"):
-                    payload["rom_hex"] = body["rom_hex"]
+                    payload = {
+                        "identifier_b64": body["identifier_b64"],
+                        "serial": body["serial"],
+                        "mac_address_b64": body["mac_address_b64"],
+                        "profile": str(work_profile_dir),
+                        "library": LIBRARY_PATH,
+                        "proxy_url": effective_proxy,
+                        "upstream_proxy_url": "",
+                        "identity_version": body["identity_version"],
+                    }
+                    if force_renew:
+                        payload["force_renew"] = True
+                    if body.get("hardware_profile"):
+                        payload["hardware_profile"] = normalize_hardware_profile(body["hardware_profile"])
+                    if body.get("user_agent"):
+                        payload["user_agent"] = body["user_agent"]
+                    if body.get("os_version"):
+                        payload["os_version"] = body["os_version"]
+                    if body.get("rom_hex"):
+                        payload["rom_hex"] = body["rom_hex"]
 
-                run_timeout = min(PROVISION_TIMEOUT_SECONDS, total_deadline - time.monotonic())
-                if run_timeout <= 0:
+                    run_timeout = min(PROVISION_TIMEOUT_SECONDS, total_deadline - time.monotonic())
+                    if run_timeout <= 0:
+                        with self._guard:
+                            self.timeouts_total += 1
+                        raise WorkerTimeoutError("APS provisioning timed out")
+
+                    proc = _run_bounded_subprocess(
+                        [sys.executable, str(APP_DIR / "worker_provision.py")],
+                        input_text=json.dumps(payload, separators=(",", ":")),
+                        env=build_worker_env(
+                            with_fence=fence_provision,
+                            proxy_url=effective_proxy,
+                            block_non_loopback=fence_provision,
+                            tunnel_5223_port=tunnel_5223_port,
+                            tunnel_5223_v6_port=tunnel_5223_v6_port,
+                            tunnel_5223_auth=tunnel_5223_auth,
+                        ),
+                        timeout=run_timeout,
+                    )
+                    if proc.returncode != 0:
+                        err_tail = " ".join((proc.stderr or "").strip().split())
+                        if not err_tail and (proc.stdout or "").strip():
+                            last_line = (proc.stdout or "").strip().splitlines()[-1]
+                            try:
+                                parsed_err = json.loads(last_line)
+                            except Exception:
+                                parsed_err = None
+                            if isinstance(parsed_err, dict):
+                                raw_err = parsed_err.get("error")
+                                if isinstance(raw_err, str) and raw_err.strip():
+                                    err_tail = " ".join(raw_err.strip().split())
+                                else:
+                                    err_tail = "non-zero exit without structured error"
+                            else:
+                                err_tail = " ".join(last_line.split())
+                        if err_tail:
+                            lower_err = err_tail.lower()
+                            if any(
+                                tok in lower_err
+                                for tok in (
+                                    "private_key",
+                                    "certificate_pem",
+                                    "push_token",
+                                    "-----begin",
+                                    "mmeauthtoken",
+                                    "authorization:",
+                                )
+                            ):
+                                err_tail = "non-zero exit with redacted output"
+                            else:
+                                err_tail = re.sub(r"://[^/@\s]+@", "://<redacted>@", err_tail)[:160]
+                        raise RuntimeError(f"APS provisioning worker exited {proc.returncode}: {err_tail}")
+                    line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
+                    if not line:
+                        raise RuntimeError("APS provisioning worker returned empty output")
+                    try:
+                        resp = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        raise RuntimeError("APS provisioning worker returned malformed JSON") from exc
+                    validated = _validate_provision_response(resp, strict=force_renew)
+
+                    if force_renew:
+                        assert staging_dir is not None
+                        staged_files = _collect_and_validate_staged_files(
+                            staging_dir,
+                            expected_push_token_hex=validated["push_token_hex"],
+                        )
+                        if had_existing_profile:
+                            _atomic_publish_staged_files(
+                                staged_files,
+                                profile_dir,
+                                on_mutated=mark_mutated,
+                                on_rollback=clear_mutated,
+                                on_quarantine=mark_quarantined,
+                            )
+                        else:
+                            _fsync_tree(staging_dir)
+                            os.rename(staging_dir, profile_dir)
+                            staging_dir = None
+                            mark_mutated()
+                            try:
+                                fsync_directory(profile_dir)
+                                fsync_directory(profile_dir.parent)
+                            except Exception:
+                                mark_quarantined()
+                                raise
+
+                    with self._guard:
+                        self.provisions_total += 1
+                    return validated
+                except subprocess.TimeoutExpired as exc:
                     with self._guard:
                         self.timeouts_total += 1
-                    raise WorkerTimeoutError("APS provisioning timed out")
-
-                proc = _run_bounded_subprocess(
-                    [sys.executable, str(APP_DIR / "worker_provision.py")],
-                    input_text=json.dumps(payload, separators=(",", ":")),
-                    env=build_worker_env(
-                        with_fence=fence_provision,
-                        proxy_url=effective_proxy,
-                        block_non_loopback=fence_provision,
-                        tunnel_5223_port=tunnel_5223_port,
-                        tunnel_5223_v6_port=tunnel_5223_v6_port,
-                        tunnel_5223_auth=tunnel_5223_auth,
-                    ),
-                    timeout=run_timeout,
-                )
-                if proc.returncode != 0:
-                    err_tail = " ".join((proc.stderr or "").strip().split())
-                    if not err_tail and (proc.stdout or "").strip():
-                        last_line = (proc.stdout or "").strip().splitlines()[-1]
-                        try:
-                            parsed_err = json.loads(last_line)
-                        except Exception:
-                            parsed_err = None
-                        if isinstance(parsed_err, dict):
-                            raw_err = parsed_err.get("error")
-                            if isinstance(raw_err, str) and raw_err.strip():
-                                err_tail = " ".join(raw_err.strip().split())
-                            else:
-                                err_tail = "non-zero exit without structured error"
-                        else:
-                            err_tail = " ".join(last_line.split())
-                    if err_tail:
-                        lower_err = err_tail.lower()
-                        if any(
-                            tok in lower_err
-                            for tok in (
-                                "private_key",
-                                "certificate_pem",
-                                "push_token",
-                                "-----begin",
-                                "mmeauthtoken",
-                                "authorization:",
-                            )
-                        ):
-                            err_tail = "non-zero exit with redacted output"
-                        else:
-                            err_tail = re.sub(r"://[^/@\s]+@", "://<redacted>@", err_tail)[:160]
-                    raise RuntimeError(f"APS provisioning worker exited {proc.returncode}: {err_tail}")
-                line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
-                if not line:
-                    raise RuntimeError("APS provisioning worker returned empty output")
-                resp = json.loads(line)
-                if not resp.get("ok"):
-                    raise RuntimeError(resp.get("error") or "APS provisioning failed")
-                with self._guard:
-                    self.provisions_total += 1
-                return {
-                    "device_id": resp["device_id"],
-                    "certificate_pem": resp["certificate_pem"],
-                    "private_key_pem": resp["private_key_pem"],
-                    "push_token_hex": resp["push_token_hex"],
-                }
-            except subprocess.TimeoutExpired as exc:
-                with self._guard:
-                    self.timeouts_total += 1
-                raise WorkerTimeoutError("APS provisioning timed out") from exc
-            finally:
-                if bridge_lease is not None:
-                    bridge_lease.release()
-                with self._guard:
-                    self._active_provisions -= 1
-                self._provision_sem.release()
+                    raise WorkerTimeoutError("APS provisioning timed out") from exc
+                finally:
+                    if staging_dir is not None:
+                        shutil.rmtree(staging_dir, ignore_errors=True)
+                    if bridge_lease is not None:
+                        bridge_lease.release()
+                    with self._guard:
+                        self._active_provisions -= 1
+                    self._provision_sem.release()
+        except Exception as exc:
+            if requested_force_renew:
+                try:
+                    setattr(exc, "profile_mutated", profile_mutated)
+                except Exception:
+                    pass
+            raise
 
     def adi_op(self, key: str, op: str, body: dict, *, deadline: float | None = None) -> dict:
         if self._stop.is_set():
@@ -2281,6 +3003,7 @@ class SidecarManager:
         queue_deadline = min(total_deadline, now + QUEUE_TIMEOUT_SECONDS)
 
         with self._lock_for(key, deadline=queue_deadline):
+            self._ensure_profile_clean_locked(key)
             worker = None
             reserved_for_start = False
 
@@ -2439,6 +3162,7 @@ class SidecarManager:
     def export_snapshot(self, key: str, *, deadline: float | None = None) -> dict:
         profile_dir = self.data_dir / key
         with self._lock_for(key, deadline=deadline):
+            self._ensure_profile_clean_locked(key)
             self._stop_worker_for_key(key)
             raw, digest, file_count = _pack_profile_dir(profile_dir)
             return {
@@ -2454,8 +3178,22 @@ class SidecarManager:
         raw_tgz = base64.b64decode(body["archive_tgz_b64"], validate=True)
         expected_sha = str(body.get("sha256") or "").strip()
         with self._lock_for(key, deadline=deadline):
+            self._ensure_profile_clean_locked(key)
             self._stop_worker_for_key(key)
-            digest, file_count = _restore_profile_dir(profile_dir, raw_tgz, expected_sha or None)
+            try:
+                digest, file_count = _restore_profile_dir(
+                    profile_dir,
+                    raw_tgz,
+                    expected_sha or None,
+                    on_quarantine=lambda: self._quarantine_profile(key),
+                )
+            except Exception:
+                if any(
+                    entry.name.startswith(f".backup-{key}-")
+                    for entry in self.data_dir.iterdir()
+                ):
+                    self._quarantine_profile(key)
+                raise
             return {
                 "profile_key": key,
                 "sha256": digest,
@@ -2466,6 +3204,7 @@ class SidecarManager:
     def delete_profile(self, key: str, *, deadline: float | None = None):
         profile_dir = self.data_dir / key
         with self._lock_for(key, deadline=deadline):
+            self._ensure_profile_clean_locked(key)
             self._stop_worker_for_key(key)
             if profile_dir.is_symlink():
                 profile_dir.unlink()
@@ -2727,33 +3466,40 @@ class Handler(BaseHTTPRequestHandler):
         allow_timeout: bool = True,
         fallback_error: str | None = None,
         sanitize_nac: bool = False,
+        extra_fields: dict | None = None,
     ) -> None:
+        def _err_body(message: str) -> dict:
+            payload: dict = {"error": message}
+            if extra_fields:
+                payload.update(extra_fields)
+            return payload
+
         if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
             self.close_connection = True
             return
         if allow_not_found and isinstance(exc, FileNotFoundError):
-            self._send_json(404, {"error": "profile not found"})
+            self._send_json(404, _err_body("profile not found"))
             return
         if allow_key_error and isinstance(exc, KeyError):
             msg = f"{key_error_prefix}{exc}" if key_error_prefix else str(exc)
-            self._send_json(400, {"error": msg})
+            self._send_json(400, _err_body(msg))
             return
         if allow_value_error and isinstance(exc, (StoreRequestRejectedError, ValueError)):
-            self._send_json(400, {"error": str(exc)})
+            self._send_json(400, _err_body(str(exc)))
             return
         if isinstance(exc, (PoolBusyError, StoreBusyError)):
-            self._send_json(503, {"error": str(exc)})
+            self._send_json(503, _err_body(str(exc)))
             return
         if allow_timeout and isinstance(exc, (WorkerTimeoutError, StoreTimeoutError, TimeoutError)):
-            self._send_json(504, {"error": str(exc)})
+            self._send_json(504, _err_body(str(exc)))
             return
         if isinstance(exc, StoreTransportError):
-            self._send_json(502, {"error": str(exc)})
+            self._send_json(502, _err_body(str(exc)))
             return
         if sanitize_nac:
-            self._send_json(502, {"error": _sanitize_nac_stderr(str(exc))})
+            self._send_json(502, _err_body(_sanitize_nac_stderr(str(exc))))
             return
-        self._send_json(502, {"error": fallback_error if fallback_error is not None else str(exc)})
+        self._send_json(502, _err_body(fallback_error if fallback_error is not None else str(exc)))
 
     def do_GET(self):
         req_start = time.monotonic()
@@ -2876,7 +3622,17 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send_json(404, {"error": "not found"})
         except Exception as exc:
-            self._handle_route_error(exc, allow_key_error=True, key_error_prefix="missing field: ")
+            extra_fields = None
+            if action == "provision-aps":
+                mutated = getattr(exc, "profile_mutated", None)
+                if isinstance(mutated, bool):
+                    extra_fields = {"profile_mutated": mutated}
+            self._handle_route_error(
+                exc,
+                allow_key_error=True,
+                key_error_prefix="missing field: ",
+                extra_fields=extra_fields,
+            )
 
     def do_DELETE(self):
         req_start = time.monotonic()

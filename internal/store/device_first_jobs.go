@@ -306,7 +306,10 @@ func (s *Store) ClaimAccountJob(ctx context.Context, lease AccountRuntimeLease, 
 		return AccountJob{}, err
 	}
 	until := now.Add(ttl)
-	if until.After(current.LeaseUntil) {
+	// aps_certificate_rotation needs the full independent claim TTL (e.g. 3m) rather than being
+	// truncated to the 60s account lease; loss of lease still cancels execution via account ctx
+	// and CommitAPSCertificateRotation enforces owner_epoch fencing.
+	if j.JobType != "aps_certificate_rotation" && until.After(current.LeaseUntil) {
 		until = current.LeaseUntil
 	}
 	result, err := s.txExecContext(ctx, tx, `UPDATE account_jobs SET status='running',owner_epoch=?,locked_by=?,locked_until=?,attempts=attempts+1,updated_at=?

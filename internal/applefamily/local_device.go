@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"icloud-api/internal/applenative"
 	"icloud-api/internal/domain"
@@ -306,6 +307,16 @@ type inDeviceOnboardContextKey struct{}
 // or needs an in-place bundle sync for the active generation of the same device.
 // Retired or recovery_required generations are never revived.
 func (s *Service) MigrateLegacyTrustedDevice(ctx context.Context, accountID int64) (bool, error) {
+	return s.migrateLegacyTrustedDevice(ctx, accountID, false)
+}
+
+// migrateExpiredLegacySidecarGeneration 为证书已过期但身份与私钥完整一致的已注册旧 sidecar_adi 设备
+// 建立受保护的 active generation 基线，使后续强制续证与原子提交有据可依。
+func (s *Service) migrateExpiredLegacySidecarGeneration(ctx context.Context, accountID int64) (bool, error) {
+	return s.migrateLegacyTrustedDevice(ctx, accountID, true)
+}
+
+func (s *Service) migrateLegacyTrustedDevice(ctx context.Context, accountID int64, allowExpiredAPS bool) (bool, error) {
 	if activeOnboard, _ := ctx.Value(inDeviceOnboardContextKey{}).(bool); activeOnboard {
 		return false, nil
 	}
@@ -403,7 +414,7 @@ func (s *Service) MigrateLegacyTrustedDevice(ctx context.Context, accountID int6
 			clear(identifier)
 			return err
 		}
-		if !aps.Enabled || !aps.DeviceRegistered || !aps.CertNotAfter.After(s.now()) {
+		if !aps.Enabled || !aps.DeviceRegistered || aps.CertNotAfter.IsZero() || (!allowExpiredAPS && !aps.CertNotAfter.After(s.now())) {
 			clear(identifier)
 			return nil
 		}
@@ -414,7 +425,11 @@ func (s *Service) MigrateLegacyTrustedDevice(ctx context.Context, accountID int6
 		}
 		key := []byte(credentials.PrivateKeyPEM)
 		defer clear(key)
-		if _, err := applenative.ParseAPSCredentials([]byte(credentials.CertificatePEM), key, s.now()); err != nil {
+		parseAt := s.now()
+		if allowExpiredAPS && !aps.CertNotAfter.After(parseAt) {
+			parseAt = aps.CertNotAfter.Add(-time.Second)
+		}
+		if _, err := applenative.ParseAPSCredentials([]byte(credentials.CertificatePEM), key, parseAt); err != nil {
 			clear(identifier)
 			return nil
 		}
@@ -509,7 +524,7 @@ func (s *Service) MigrateLegacyTrustedDevice(ctx context.Context, accountID int6
 		if err != nil {
 			return err
 		}
-		if !currentAPS.Enabled || !currentAPS.DeviceRegistered || !currentAPS.CertNotAfter.After(s.now()) {
+		if !currentAPS.Enabled || !currentAPS.DeviceRegistered || currentAPS.CertNotAfter.IsZero() || (!allowExpiredAPS && !currentAPS.CertNotAfter.After(s.now())) {
 			return nil
 		}
 		if atomicMigrator, ok := s.repo.(interface {
@@ -567,7 +582,7 @@ func (s *Service) MigrateLegacyTrustedDevice(ctx context.Context, accountID int6
 		migrated = true
 		return nil
 	})
-	if err == nil && migrated && (!hasPriorLatest || priorLatest.Status != "active") {
+	if !allowExpiredAPS && err == nil && migrated && (!hasPriorLatest || priorLatest.Status != "active") {
 		s.notifyOnboardAutoLogin(accountID)
 	}
 	return migrated, err

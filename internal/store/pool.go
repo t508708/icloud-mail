@@ -1094,20 +1094,42 @@ func (s *Store) enrollNewPoolCandidates(ctx context.Context) error {
 		return nil
 	}
 
-	const candidates = ` FROM aliases al
+	const candidateCTE = `WITH eligible_accounts AS MATERIALIZED (
+		SELECT p.account_id, p.enroll_after
+		FROM pool_accounts p
+		JOIN accounts a ON a.id=p.account_id
+		LEFT JOIN account_mailbox_settings ms ON ms.account_id=a.id
+		WHERE p.auto_enroll=TRUE
+		  AND a.enabled=TRUE
+		  AND COALESCE(ms.mailbox_type,'icloud')='icloud'
+	), candidate_ids AS (
+		SELECT al.id
+		FROM eligible_accounts ea
+		JOIN aliases al ON al.account_id=ea.account_id AND al.id>ea.enroll_after
+		WHERE al.enabled=TRUE
+		  AND al.auto_enroll_eligible=TRUE
+		  AND al.credential_mode='v2'
+		  AND al.credential_version>0
+		  AND COALESCE(al.last_sync_error,'')<>'APPLE_ALIAS_CONFIRMATION_PENDING'
+		EXCEPT
+		SELECT existing.alias_id
+		FROM pool_members existing
+		WHERE existing.alias_id > COALESCE((SELECT MIN(enroll_after) FROM eligible_accounts), 0)
+	) `
+	const candidateSelect = ` FROM candidate_ids c
+	 JOIN aliases al ON al.id=c.id
 	 JOIN pool_accounts p ON p.account_id=al.account_id
 	 JOIN accounts a ON a.id=al.account_id
 	 LEFT JOIN account_mailbox_settings ms ON ms.account_id=a.id
 	 WHERE p.auto_enroll=TRUE
+	 AND a.enabled=TRUE
 	 AND al.enabled=TRUE AND al.auto_enroll_eligible=TRUE AND al.credential_mode='v2' AND al.credential_version>0
 	 AND al.id>p.enroll_after
-	 AND a.enabled=TRUE
 	 AND COALESCE(ms.mailbox_type,'icloud')='icloud'
 	 AND COALESCE(al.last_sync_error,'')<>'APPLE_ALIAS_CONFIRMATION_PENDING'
-	 AND NOT EXISTS (SELECT 1 FROM pool_members existing WHERE existing.alias_id=al.id)
 	 AND ` + poolUnconsumedAliasSQL + ` AND ` + poolUnsharedAliasSQL
 	var pending bool
-	if err := s.queryRowContext(ctx, `SELECT EXISTS(SELECT 1`+candidates+`)`).Scan(&pending); err != nil {
+	if err := s.queryRowContext(ctx, candidateCTE+`SELECT EXISTS(SELECT 1`+candidateSelect+`)`).Scan(&pending); err != nil {
 		restoreDirty()
 		return err
 	}
@@ -1121,8 +1143,8 @@ func (s *Store) enrollNewPoolCandidates(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
-	_, err = s.txExecContext(ctx, tx, `INSERT INTO pool_members(alias_id,state,updated_at)
-	 SELECT al.id,'available',?`+candidates+`
+	_, err = s.txExecContext(ctx, tx, candidateCTE+`INSERT INTO pool_members(alias_id,state,updated_at)
+	 SELECT al.id,'available',?`+candidateSelect+`
 	 ORDER BY al.id FOR SHARE OF a,p SKIP LOCKED
 	 ON CONFLICT(alias_id) DO NOTHING`, timestamp(s.now()))
 	if err != nil {

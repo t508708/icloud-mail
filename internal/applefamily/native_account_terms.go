@@ -337,8 +337,7 @@ func alignHeadersPlatformUUID(headers map[string]string, platformUUID, expectedP
 			}
 		}
 		headers["X-Mme-Device-Id"] = clean
-		sum := sha256.Sum256([]byte(strings.ToUpper(clean)))
-		lu := hex.EncodeToString(sum[:])
+		lu := applenative.AnisetteMDLUFromUUID(clean)
 		headers["X-Apple-I-MD-LU"] = lu
 		if hasLegacyLU {
 			headers["X-Apple-MD-LU"] = lu
@@ -1721,40 +1720,62 @@ func (s *Service) ensureBootstrapAPSDeviceRegisteredAndConnected(
 		return false
 	}
 	if !apsRow.DeviceRegistered {
-		apsCreds, decErr := s.cipher.DecryptAppleAPS(account.ID, apsRow.Ciphertext)
-		if decErr != nil {
-			return false
-		}
-		apsToken, tokErr := apsTokenFromHex(apsCreds.PushTokenHex)
-		defer clear(apsToken)
-		if tokErr != nil || len(apsToken) != 32 {
-			return false
-		}
-		devSecrets, devDecErr := s.cipher.DecryptNativeDevice(account.ID, devRow.DeviceCiphertext, accountAppleLoginID(account))
-		if devDecErr != nil {
-			return false
-		}
-		devName, nameErr := deviceNameForProfile(apsRow.DeviceName, devSecrets)
-		if nameErr != nil {
-			return false
-		}
-		hbToken := strings.TrimSpace(state.Tokens[applenative.TokenHeartbeat])
-		if hbToken == "" {
-			_ = client.FetchRequiredTokens(ctx, state)
-			hbToken = strings.TrimSpace(state.Tokens[applenative.TokenHeartbeat])
-		}
-		if hbToken == "" || strings.TrimSpace(state.ADSID) == "" {
-			return false
-		}
-		if regErr := client.RegisterDevice(ctx, state.ADSID, hbToken, devName, apsToken); regErr != nil {
-			slog.WarnContext(ctx, "apple_native_bootstrap_aps_register_failed",
-				"account_id", account.ID, "error", regErr.Error())
-			return false
-		}
-		now := s.now()
-		if updErr := s.withAccountLock(ctx, account.ID, func() error {
-			return s.repo.UpdateAppleAPSRegistration(ctx, account.ID, devName, now, accountAppleLoginID(account), proxyRevision(account))
-		}); updErr != nil {
+		hadRotationPending := apsRow.RotationReregisterPending
+		regOK := false
+		_ = s.withDeviceOpPermit(ctx, account.ID, func(ctx context.Context) error {
+			latestAPS, latestErr := s.repo.GetAppleAPSDevice(ctx, account.ID)
+			if latestErr != nil || !latestAPS.Enabled || latestAPS.Ciphertext == "" || !latestAPS.CertNotAfter.After(s.now()) {
+				return nil
+			}
+			if latestAPS.DeviceRegistered {
+				regOK = true
+				return nil
+			}
+			if hadRotationPending && !latestAPS.RotationReregisterPending {
+				// 等待许可期间轮换续注册意图已被并发解绑撤销，严禁重注册已解绑设备。
+				return nil
+			}
+			apsCreds, decErr := s.cipher.DecryptAppleAPS(account.ID, latestAPS.Ciphertext)
+			if decErr != nil {
+				return nil
+			}
+			apsToken, tokErr := apsTokenFromHex(apsCreds.PushTokenHex)
+			defer clear(apsToken)
+			if tokErr != nil || len(apsToken) != 32 {
+				return nil
+			}
+			devSecrets, devDecErr := s.cipher.DecryptNativeDevice(account.ID, devRow.DeviceCiphertext, accountAppleLoginID(account))
+			if devDecErr != nil {
+				return nil
+			}
+			devName, nameErr := deviceNameForProfile(latestAPS.DeviceName, devSecrets)
+			if nameErr != nil {
+				return nil
+			}
+			hbToken := strings.TrimSpace(state.Tokens[applenative.TokenHeartbeat])
+			if hbToken == "" {
+				_ = client.FetchRequiredTokens(ctx, state)
+				hbToken = strings.TrimSpace(state.Tokens[applenative.TokenHeartbeat])
+			}
+			if hbToken == "" || strings.TrimSpace(state.ADSID) == "" {
+				return nil
+			}
+			if regErr := client.RegisterDevice(ctx, state.ADSID, hbToken, devName, apsToken); regErr != nil {
+				slog.WarnContext(ctx, "apple_native_bootstrap_aps_register_failed",
+					"account_id", account.ID, "error", regErr.Error())
+				return nil
+			}
+			now := s.now()
+			requireIntent := hadRotationPending || latestAPS.RotationReregisterPending
+			if updErr := s.withAccountLock(ctx, account.ID, func() error {
+				return s.repo.UpdateAppleAPSRegistration(ctx, account.ID, devName, now, latestAPS.Ciphertext, requireIntent, accountAppleLoginID(account), proxyRevision(account))
+			}); updErr != nil {
+				return nil
+			}
+			regOK = true
+			return nil
+		})
+		if !regOK {
 			return false
 		}
 	}

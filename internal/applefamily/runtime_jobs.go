@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"icloud-api/internal/apple"
@@ -204,6 +205,13 @@ func (r *runtimeState) seedJobs(a *runtimeAccount) error {
 			PayloadJSON: "{}", MaxAttempts: 8, NextRunAt: first,
 		})
 	} else {
+		apsCertRecoverable := false
+		if !aps {
+			apsCertRecoverable, err = r.apsCertRotationRecoverable(a.ctx, lease.AccountID)
+			if err != nil {
+				return err
+			}
+		}
 		if !restored {
 			jobs = append(jobs, store.AccountJob{
 				AccountID: lease.AccountID, JobType: RuntimeJobSessionRestore,
@@ -213,6 +221,13 @@ func (r *runtimeState) seedJobs(a *runtimeAccount) error {
 		}
 		for index, plan := range runtimeJobPlans {
 			next := first.Add(time.Duration(index) * time.Second)
+			if !restored {
+				if plan.kind == RuntimeJobSessionRestore {
+					next = first.Add(plan.interval)
+				} else if plan.kind != RuntimeJobAPSHeartbeat && plan.kind != RuntimeJobNativeRenewal {
+					next = first.Add(30*time.Second + time.Duration(index)*5*time.Second)
+				}
+			}
 			if plan.kind == RuntimeJobBusinessSnapshot && !r.businessSnapshotNeeded(a.ctx, lease.AccountID) {
 				continue
 			}
@@ -222,8 +237,13 @@ func (r *runtimeState) seedJobs(a *runtimeAccount) error {
 				}
 				next = r.now().Add(r.renewalDelay(a.account, sess, plan.interval))
 			}
-			if !aps && (plan.kind == RuntimeJobAPSHeartbeat || plan.kind == RuntimeJobDeviceRegistration || plan.kind == RuntimeJobAPSCertificate) {
-				continue
+			if !aps {
+				if plan.kind == RuntimeJobAPSHeartbeat || plan.kind == RuntimeJobDeviceRegistration {
+					continue
+				}
+				if plan.kind == RuntimeJobAPSCertificate && !apsCertRecoverable {
+					continue
+				}
 			}
 			jobs = append(jobs, store.AccountJob{
 				AccountID: lease.AccountID, JobType: plan.kind,
@@ -271,11 +291,11 @@ func (r *runtimeState) reseedDirtyAccounts() {
 	}
 }
 
-func (r *runtimeState) dispatchJobs() {
+func (r *runtimeState) dispatchJobs() (int, time.Duration) {
 	r.reseedDirtyAccounts()
 	available := cap(r.slots) - len(r.slots)
 	if available == 0 {
-		return
+		return 0, 0
 	}
 	r.mu.Lock()
 	ids := make([]int64, 0, len(r.accounts))
@@ -286,13 +306,13 @@ func (r *runtimeState) dispatchJobs() {
 	}
 	r.mu.Unlock()
 	if len(ids) == 0 {
-		return
+		return 0, 0
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, runtimeStoreTimeout)
 	due, err := r.scheduler.DueAccountJobIDs(ctx, ids)
 	cancel()
 	if err != nil {
-		return
+		return 0, 0
 	}
 	type claimAccount struct {
 		owner *runtimeAccount
@@ -308,6 +328,8 @@ func (r *runtimeState) dispatchJobs() {
 	r.mu.Unlock()
 	sort.Slice(accounts, func(i, j int) bool { return accounts[i].lease.AccountID < accounts[j].lease.AccountID })
 	start := sort.Search(len(accounts), func(i int) bool { return accounts[i].lease.AccountID > r.nextAccount })
+	launched := 0
+	var minBudgetDelay time.Duration
 	for scanned := 0; scanned < min(len(accounts), 32) && available > 0; scanned++ {
 		candidate := accounts[(start+scanned)%len(accounts)]
 		a := candidate.owner
@@ -325,29 +347,69 @@ func (r *runtimeState) dispatchJobs() {
 		case r.slots <- struct{}{}:
 		default:
 			a.op <- struct{}{}
-			return
+			return launched, minBudgetDelay
+		}
+		var commitBudget, cancelBudget func()
+		if a.account.Enabled && r.budgets != nil {
+			delay, ok := r.budgets.tryReserve(r.now(), a.group)
+			if !ok {
+				<-r.slots
+				a.op <- struct{}{}
+				if delay > 0 && (minBudgetDelay == 0 || delay < minBudgetDelay) {
+					minBudgetDelay = delay
+				}
+				continue
+			}
+			group := a.group
+			var budgetOnce sync.Once
+			commitBudget = func() {
+				budgetOnce.Do(func() {
+					r.budgets.commitReserve(r.now(), group)
+				})
+			}
+			cancelBudget = func() {
+				budgetOnce.Do(func() {
+					r.budgets.cancelReserve(group)
+				})
+			}
 		}
 		ctx, cancel := context.WithTimeout(a.ctx, runtimeStoreTimeout)
 		job, err := r.repo.ClaimAccountJob(ctx, candidate.lease, r.ownerID, runtimeJobClaimTTL)
 		cancel()
 		if err != nil || job.AccountID != candidate.lease.AccountID || job.LockOwner != r.ownerID ||
 			!r.currentJobOwner(a, job.AccountID, job.OwnerEpoch) {
+			// 同步 Claim 失败仅归还预算预留，不自唤醒调度循环，避免被 SKIP LOCKED 挡住时绕过 1s 退避忙轮询。
+			if cancelBudget != nil {
+				cancelBudget()
+			}
 			<-r.slots
 			a.op <- struct{}{}
 			continue
 		}
+		var asyncReleaseBudget func()
+		if cancelBudget != nil {
+			asyncReleaseBudget = func() {
+				cancelBudget()
+				r.wakeJobs()
+			}
+		}
 		available--
+		launched++
 		r.jobWG.Add(1)
-		go func(a *runtimeAccount, job store.AccountJob) {
+		go func(a *runtimeAccount, job store.AccountJob, commitBudget, releaseBudget func()) {
 			defer r.jobWG.Done()
 			defer r.wakeJobs()
+			if releaseBudget != nil {
+				defer releaseBudget()
+			}
 			defer func() { <-r.slots }()
 			defer func() { a.op <- struct{}{} }()
 			ctx, cancel := r.jobContext(a, job)
 			defer cancel()
-			r.runJobWithPermit(ctx, a, job)
-		}(a, job)
+			r.runJobWithPermitBudget(ctx, a, job, commitBudget, releaseBudget)
+		}(a, job, commitBudget, asyncReleaseBudget)
 	}
+	return launched, minBudgetDelay
 }
 
 func (r *runtimeState) currentJobOwner(a *runtimeAccount, id, epoch int64) bool {
@@ -388,7 +450,7 @@ func (r *runtimeState) runJob(job store.AccountJob) {
 
 func (r *runtimeState) jobContext(a *runtimeAccount, job store.AccountJob) (context.Context, context.CancelFunc) {
 	timeout := runtimeJobTimeout
-	if job.JobType == RuntimeJobNativeRenewal || job.JobType == RuntimeJobSessionRestore {
+	if job.JobType == RuntimeJobNativeRenewal || job.JobType == RuntimeJobSessionRestore || job.JobType == RuntimeJobAPSCertificate {
 		timeout = 2 * time.Minute
 	}
 	deadline := minRuntimeTime(r.now().Add(timeout), job.LockUntil.Add(-runtimeStoreTimeout))
@@ -397,6 +459,10 @@ func (r *runtimeState) jobContext(a *runtimeAccount, job store.AccountJob) (cont
 
 // The caller holds both the account permit and a worker slot.
 func (r *runtimeState) runJobWithPermit(ctx context.Context, a *runtimeAccount, job store.AccountJob) {
+	r.runJobWithPermitBudget(ctx, a, job, nil, nil)
+}
+
+func (r *runtimeState) runJobWithPermitBudget(ctx context.Context, a *runtimeAccount, job store.AccountJob, commitBudget, releaseBudget func()) {
 	if ctx.Err() != nil || !r.currentJobOwner(a, job.AccountID, job.OwnerEpoch) || job.LockOwner != r.ownerID {
 		return
 	}
@@ -449,11 +515,15 @@ func (r *runtimeState) runJobWithPermit(ctx context.Context, a *runtimeAccount, 
 		}
 	}
 	// APS 的传输心跳由 Go 连接负责，这个任务只修复已经结束的连接。
-	if job.JobType != RuntimeJobAPSHeartbeat {
-		if delay := r.budgets.take(r.now(), a.group); delay > 0 {
-			r.finishJob(a, job, errRuntimeRestorePending, delay+runtimeJitter(time.Second))
-			return
+	if job.JobType == RuntimeJobAPSHeartbeat {
+		if releaseBudget != nil {
+			releaseBudget()
 		}
+	} else if commitBudget != nil {
+		commitBudget()
+	} else if delay := r.budgets.take(r.now(), a.group); delay > 0 {
+		r.finishJob(a, job, errRuntimeRestorePending, delay+runtimeJitter(time.Second))
+		return
 	}
 	err = r.executeJob(ctx, a, job.JobType)
 	delay := runtimeJitter(plan.interval)
@@ -594,6 +664,9 @@ func (r *runtimeState) executeJob(ctx context.Context, a *runtimeAccount, kind s
 	case RuntimeJobAPSHeartbeat:
 		return r.ensureAPS(ctx, a, false)
 	case RuntimeJobDeviceRegistration:
+		if err := r.service.certificateRotationAllowed(ctx, id); err != nil {
+			return err
+		}
 		dev, err := r.service.repo.GetAppleAPSDevice(ctx, id)
 		if err != nil {
 			if readinessMissing(err) {
@@ -601,11 +674,20 @@ func (r *runtimeState) executeJob(ctx context.Context, a *runtimeAccount, kind s
 			}
 			return err
 		}
-		if !dev.Enabled || !dev.DeviceRegistered {
+		if !dev.Enabled || dev.CertNotAfter.IsZero() || !dev.CertNotAfter.After(r.now()) || (!dev.DeviceRegistered && !dev.RotationReregisterPending) {
 			return nil
 		}
-		_, err = r.service.RegisterTrustedDevice(ctx, id, dev.DeviceName)
-		return err
+		if _, err := r.service.registerTrustedDeviceIfIntended(ctx, id, dev.DeviceName); err != nil {
+			if errors.Is(err, store.ErrNativeAccountChanged) {
+				return nil
+			}
+			return err
+		}
+		if dev.RotationReregisterPending {
+			_, err = r.service.ConnectAPS(ctx, id, 0)
+			return err
+		}
+		return nil
 	case RuntimeJobBusinessSnapshot:
 		if reader, ok := r.service.repo.(interface {
 			GetAccountSelfHealState(context.Context, int64) (string, error)

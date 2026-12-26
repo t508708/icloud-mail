@@ -54,6 +54,14 @@ var additiveQueryIndexes = []queryIndex{
 	{"apple_web_sessions_projection_pending_idx", "ON apple_web_sessions(account_id) WHERE projection_source_updated_at != updated_at OR refresh_state = '' OR (next_refresh_at IS NULL AND refresh_state IN ('healthy', 'retry_wait'))"},
 }
 
+var obsoleteQueryIndexes = []string{
+	"account_runtime_leases_until_idx",
+	"idx_alias_messages_alias_created_msg",
+	"account_jobs_ready_idx",
+	"idx_account_jobs_due_pending",
+	"apple_family_snapshots_checked_idx",
+}
+
 // Poll before opening a transaction; waiting SELECTs must not retain snapshots
 // that concurrent index creation needs to finish.
 func (s *Store) withPostgresMigrationSession(ctx context.Context, run func(*sql.Conn) error) (resultErr error) {
@@ -119,6 +127,11 @@ func (s *Store) migratePostgresQueryIndexes(ctx context.Context, conn *sql.Conn)
 		}
 		if _, err := conn.ExecContext(ctx, "CREATE INDEX CONCURRENTLY IF NOT EXISTS "+index.name+" "+index.definition); err != nil {
 			return fmt.Errorf("create query index %s: %w", index.name, err)
+		}
+	}
+	for _, name := range obsoleteQueryIndexes {
+		if _, err := conn.ExecContext(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+name); err != nil {
+			return fmt.Errorf("drop obsolete query index %s: %w", name, err)
 		}
 	}
 	return nil
