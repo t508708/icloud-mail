@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,8 +15,10 @@ import (
 
 	"github.com/google/uuid"
 
+	"icloud-api/internal/apple"
 	"icloud-api/internal/applenative"
 	"icloud-api/internal/domain"
+	"icloud-api/internal/hmesync"
 	"icloud-api/internal/store"
 )
 
@@ -99,13 +102,22 @@ func isNativeRecoveryStopLossError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if matchesAccountRiskStateError(err) || apple.IsRateLimited(err) {
+		return true
+	}
 	for _, sentinel := range []error{
 		applenative.ErrInvalidCredentials,
+		apple.ErrAuthentication,
+		hmesync.ErrCredentialsInvalid,
 		applenative.ErrAccountLocked,
+		apple.ErrAccountLocked,
 		applenative.ErrSignInRestricted,
+		apple.ErrSignInRestricted,
 		applenative.ErrAccountRepairRequired,
 		applenative.ErrRiskBlocked,
 		applenative.ErrRateLimited,
+		apple.ErrRateLimited,
+		hmesync.ErrRateLimited,
 		applenative.ErrVerificationCode,
 		applenative.ErrStoreTwoFactor,
 		ErrLocalCodeUnavailable,
@@ -120,10 +132,20 @@ func isNativeRecoveryStopLossError(err error) bool {
 }
 
 func nativeRecoveryBackoff(err error) (time.Duration, bool) {
-	if errors.Is(err, applenative.ErrAccountLocked) || errors.Is(err, applenative.ErrInvalidCredentials) || errors.Is(err, applenative.ErrRiskBlocked) || errors.Is(err, ErrLocalCodeUnavailable) {
+	if errors.Is(err, applenative.ErrAccountLocked) ||
+		errors.Is(err, apple.ErrAccountLocked) ||
+		errors.Is(err, applenative.ErrInvalidCredentials) ||
+		errors.Is(err, apple.ErrAuthentication) ||
+		errors.Is(err, hmesync.ErrCredentialsInvalid) ||
+		errors.Is(err, applenative.ErrRiskBlocked) ||
+		applenative.AccountRiskEvidence(err) == applenative.ErrRiskBlocked ||
+		errors.Is(err, ErrLocalCodeUnavailable) {
 		return 12 * time.Hour, true
 	}
-	if errors.Is(err, applenative.ErrRateLimited) {
+	if errors.Is(err, applenative.ErrRateLimited) ||
+		errors.Is(err, apple.ErrRateLimited) ||
+		errors.Is(err, hmesync.ErrRateLimited) ||
+		apple.IsRateLimited(err) {
 		delay := 30 * time.Minute
 		var retry *applenative.RetryError
 		if errors.As(err, &retry) && retry.After > delay {
@@ -131,7 +153,9 @@ func nativeRecoveryBackoff(err error) (time.Duration, bool) {
 		}
 		return delay, false
 	}
-	if errors.Is(err, applenative.ErrSignInRestricted) || errors.Is(err, applenative.ErrAccountRepairRequired) {
+	if errors.Is(err, applenative.ErrSignInRestricted) ||
+		errors.Is(err, apple.ErrSignInRestricted) ||
+		errors.Is(err, applenative.ErrAccountRepairRequired) {
 		return 2 * time.Hour, true
 	}
 	return time.Minute, false
@@ -908,7 +932,7 @@ func (s *Service) recoverNativeSession(ctx context.Context, accountID int64, exp
 		if err != nil {
 			return err
 		}
-		delegate, err := s.loginNativeDelegates(ctx, account, state, roundTripper, headers, client)
+		delegate, err := s.loginNativeDelegatesWithRecoveryTermsBridge(ctx, account, config.Region, password, state, roundTripper, headers, client)
 		if err != nil {
 			if code := applenative.DelegateDiagnosticCode(err); hasCheckpointed && code != "" {
 				if saveErr := checkpointRoot(code); saveErr != nil {
@@ -1492,4 +1516,60 @@ func (s *Service) nativeRecoveryCode(ctx context.Context, accountID int64, gener
 		case <-timer.C:
 		}
 	}
+}
+
+func (s *Service) loginNativeDelegatesWithRecoveryTermsBridge(
+	ctx context.Context,
+	account domain.Account,
+	configuredRegion string,
+	password []byte,
+	state *applenative.GSALogin,
+	roundTripper http.RoundTripper,
+	headers map[string]string,
+	client *applenative.GSAClient,
+) (applenative.DelegateTokens, error) {
+	regionCtx := context.WithValue(ctx, nativeRegionContextKey{}, configuredRegion)
+	delegate, err := s.loginNativeDelegates(regionCtx, account, state, roundTripper, headers, client)
+	if err == nil || !shouldRetryNativeDelegateTermsViaWeb(err) {
+		return delegate, err
+	}
+	repairBridge := s.accountRepairBridge()
+	if repairBridge == nil {
+		return delegate, err
+	}
+	if paceErr := s.WaitSensitiveOpPaceForAccount(ctx, account); paceErr != nil {
+		return applenative.DelegateTokens{}, paceErr
+	}
+	termsRegion := resolveNativeDelegateTermsRegion(err, s.resolveAccountNativeRegion(regionCtx, account.ID))
+	accepted, termsErr := repairBridge.BridgeAcceptTermsPre2FA(ctx, account.ID, string(password), termsRegion, "")
+	if termsErr == nil && accepted {
+		if paceErr := s.WaitSensitiveOpPaceForAccount(ctx, account); paceErr != nil {
+			return applenative.DelegateTokens{}, paceErr
+		}
+		freshHeaders, hErr := client.Headers(ctx)
+		if hErr == nil {
+			retryDelegate, retryErr := s.loginNativeDelegates(regionCtx, account, state, roundTripper, freshHeaders, client)
+			if retryErr == nil {
+				return retryDelegate, nil
+			}
+			if isFatalTermsBridgeError(retryErr) {
+				return applenative.DelegateTokens{}, retryErr
+			}
+			return applenative.DelegateTokens{}, applenative.PreferDelegateError(err, retryErr)
+		}
+		if isFatalTermsBridgeError(hErr) {
+			return applenative.DelegateTokens{}, hErr
+		}
+		return applenative.DelegateTokens{}, err
+	}
+	if isFatalTermsBridgeError(termsErr) {
+		return applenative.DelegateTokens{}, termsErr
+	}
+	if termsErr != nil {
+		slog.WarnContext(ctx, "apple_native_pre2fa_terms_bridge_failed",
+			"account_id", account.ID,
+			"stage", "recovery_delegate_rejected",
+			"error_category", post2FAFailureSummary(termsErr))
+	}
+	return applenative.DelegateTokens{}, err
 }

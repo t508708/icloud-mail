@@ -302,6 +302,58 @@ const EXACT_DOCTOR_CODE_PAIRS = Object.freeze({
   NATIVE_SESSION_EXPIRED: ["Apple 原生会话已过期", "Apple device session expired"],
   NATIVE_REVOKED: ["Apple 原生设备凭据已被吊销", "Apple device credentials revoked"],
   NATIVE_DELEGATE_REJECTED: ["Apple 原生子服务委派令牌被拒绝", "Apple service delegate token rejected"],
+  DELEGATE_MOBILEME_STATUS_1: [
+    "Apple 拒绝签发 iCloud 令牌（mobileme status=1，多为未真机激活 iCloud、国区/外区选错或条款待手动确认）",
+    "Apple rejected iCloud token (mobileme status=1: unactivated iCloud, wrong partition, or pending terms)",
+  ],
+  DELEGATE_MOBILEME_REFUSED: [
+    "Apple 拒绝了 MobileMe / iCloud 委派登录（请确认已激活 iCloud 且分区正确）",
+    "Apple refused MobileMe / iCloud delegate sign-in (check activation and partition)",
+  ],
+  DELEGATE_HTTP_409_NOT_ACTIVATED: [
+    "该账号尚未在苹果真机激活 iCloud 服务（NOT_ACTIVATED）",
+    "Apple account has not activated iCloud on a real Apple device (NOT_ACTIVATED)",
+  ],
+  DELEGATE_ERR_NOT_ACTIVATED: [
+    "该账号尚未激活 iCloud 托管服务（NOT_ACTIVATED）",
+    "Apple account iCloud service is not activated (NOT_ACTIVATED)",
+  ],
+  DELEGATE_HTTP_409_NOT_ICLOUD_ACCOUNT: [
+    "该 Apple ID 不是已激活的 iCloud 账号（NOT_ICLOUD_ACCOUNT）",
+    "This Apple ID is not an activated iCloud account (NOT_ICLOUD_ACCOUNT)",
+  ],
+  DELEGATE_ERR_NOT_ICLOUD_ACCOUNT: [
+    "该 Apple ID 不是已激活的 iCloud 账号（NOT_ICLOUD_ACCOUNT）",
+    "This Apple ID is not an activated iCloud account (NOT_ICLOUD_ACCOUNT)",
+  ],
+  DELEGATE_HTTP_409_STATUS_3001: [
+    "该账号 iCloud 尚未激活或条款未通过（status=3001）",
+    "iCloud account not activated or pending terms (status=3001)",
+  ],
+  DELEGATE_STATUS_3001: [
+    "该账号 iCloud 尚未激活或条款未通过（status=3001）",
+    "iCloud account not activated or pending terms (status=3001)",
+  ],
+  DELEGATE_HTTP_409_ICLOUD_UNSUPPORTED_DEVICE: [
+    "Apple 拒绝当前设备硬件资格或激活配额已满（ICLOUD_UNSUPPORTED_DEVICE）",
+    "Apple rejected device eligibility or free iCloud activation quota (ICLOUD_UNSUPPORTED_DEVICE)",
+  ],
+  DELEGATE_ERR_ICLOUD_UNSUPPORTED_DEVICE: [
+    "Apple 拒绝当前设备硬件资格或激活配额已满（ICLOUD_UNSUPPORTED_DEVICE）",
+    "Apple rejected device eligibility or free iCloud activation quota (ICLOUD_UNSUPPORTED_DEVICE)",
+  ],
+  DELEGATE_HTTP_400_REASON_3005: [
+    "Apple 返回设备硬件身份校验未通过（3005 / invalid_mac_identity）",
+    "Apple rejected Mac hardware attestation (3005 / invalid_mac_identity)",
+  ],
+  DELEGATE_STATUS_3005: [
+    "Apple 返回设备硬件身份校验未通过（3005 / invalid_mac_identity）",
+    "Apple rejected Mac hardware attestation (3005 / invalid_mac_identity)",
+  ],
+  DELEGATE_ERR_NAC_REFRESH_FAILED: [
+    "条款确认后重新签发 NAC 硬件证明失败",
+    "Failed to re-sign NAC hardware attestation after terms acceptance",
+  ],
   NATIVE_ACCOUNT_UNAVAILABLE: ["账号未就绪，无法发起原生操作", "Account not ready for device actions"],
   NATIVE_MAIL_LOGIN_REQUIRED: ["原生邮件通道需重新登录", "Native mail channel needs sign-in"],
   INVALID_CREDENTIALS: ["账号密码或认证令牌未通过核验", "Invalid password or sign-in token"],

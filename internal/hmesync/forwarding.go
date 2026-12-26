@@ -45,6 +45,30 @@ type ReachableEmailClient interface {
 	VerifyAccountReachableEmail(context.Context, apple.AccountSession, apple.ReachableEmailPending, string) (apple.AccountSession, error)
 }
 
+// withRuntimeAccountProxy runs a stateless account-scoped upstream call bound to
+// runtime eviction cancellation and the account's egress proxy without taking
+// the per-account mutable web-session operation lock.
+func (s *Service) withRuntimeAccountProxy(ctx context.Context, id int64, fn func(context.Context, context.Context, domain.Account) error) error {
+	if id < 1 {
+		return errors.New("account ID must be positive")
+	}
+	ctx, finish, err := s.beginRuntimeFlow(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer finish()
+	account, err := s.repo.GetAccount(ctx, id)
+	if err != nil {
+		return err
+	}
+	account.Proxy = cloneAccountProxy(account.Proxy)
+	appleCtx, err := s.accountProxyForAccount(ctx, account)
+	if err != nil {
+		return err
+	}
+	return fn(ctx, appleCtx, account)
+}
+
 // withForwardingOperation serializes remote operations without holding the
 // repository lock across network calls. Publication compares the original login.
 func (s *Service) withForwardingOperation(ctx context.Context, id int64, fn func(context.Context, context.Context, domain.Account) error) error {

@@ -545,7 +545,10 @@ func (s *Service) BridgeAcceptTermsPre2FA(ctx context.Context, accountID int64, 
 		return false, ErrSavedCredentialsRequired
 	}
 	var accepted bool
-	err = s.withForwardingOperation(ctx, accountID, func(_ context.Context, appleCtx context.Context, acc domain.Account) error {
+	// Pre-2FA terms acceptance does not read or mutate saved web sessions; avoid
+	// taking acquireOperation so native recovery called under an HME operation
+	// cannot self-reenter or AB-BA deadlock with WithCodePermit.
+	err = s.withRuntimeAccountProxy(ctx, accountID, func(_ context.Context, appleCtx context.Context, acc domain.Account) error {
 		ok, callErr := preClient.AcceptPendingICloudTermsPre2FA(
 			appleCtx,
 			acc.LoginID(),

@@ -23,7 +23,25 @@ import (
 func shouldRetryNativeDelegateTermsViaWeb(err error) bool {
 	if !errors.Is(err, applenative.ErrDelegateRejected) ||
 		isUnsupportedDeviceDelegateError(err) ||
-		applenative.IsNACRefreshFailedDelegateError(err) {
+		applenative.IsNACRefreshFailedDelegateError(err) ||
+		applenative.DelegatePartitionMismatchHint(err) {
+		return false
+	}
+	code := applenative.DelegateDiagnosticCode(err)
+	for _, suffix := range []string{
+		"_NOT_ICLOUD_ACCOUNT",
+		"_NOT_ACTIVATED",
+		"_ACCOUNT_LOCKED",
+		"_ACCOUNT_DISABLED",
+		"_DEVICE_ACCOUNT_LIMIT",
+		"_UNSUPPORTED_DEVICE",
+	} {
+		if strings.HasSuffix(code, suffix) {
+			return false
+		}
+	}
+	switch applenative.DelegateUpstreamReason(err) {
+	case "not_icloud_account", "not_activated", "mail_not_activated", "account_locked", "server_blocking_signin", "wrong_partition", "device_account_limit", "unsupported_device":
 		return false
 	}
 	_, nacReason, _ := applenative.DelegateNACDiagnostics(err)
@@ -34,6 +52,29 @@ func shouldRetryNativeDelegateTermsViaWeb(err error) bool {
 		return applenative.IsUnprovenInvalidMacIdentityDelegateError(err)
 	}
 	return true
+}
+
+func resolveNativeDelegateTermsRegion(err error, fallbackRegion string) string {
+	if origin := applenative.DelegateAttemptedOrigin(err); origin != "" {
+		if strings.HasSuffix(origin, ".icloud.com.cn") {
+			return "cn"
+		}
+		return "global"
+	}
+	return fallbackRegion
+}
+
+func isFatalTermsBridgeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return stopDelegateActivation(err) ||
+		matchesAccountRiskStateError(err) ||
+		errors.Is(err, applenative.ErrInvalidCredentials) ||
+		errors.Is(err, apple.ErrAuthentication) ||
+		errors.Is(err, hmesync.ErrCredentialsInvalid) ||
+		errors.Is(err, hmesync.ErrRateLimited) ||
+		apple.IsRateLimited(err)
 }
 
 func sameNativeRootCheckpoint(a, b domain.NativeSessionSecrets) bool {
@@ -578,7 +619,8 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 			if paceErr := s.WaitSensitiveOpPaceForAccount(ctx, ch.account); paceErr != nil {
 				return NativeAuthResult{}, paceErr
 			}
-			if accepted, termsErr := repairBridge.BridgeAcceptTermsPre2FA(ctx, account.ID, string(plainPassword), riskRegion, ""); termsErr == nil && accepted {
+			termsRegion := resolveNativeDelegateTermsRegion(err, riskRegion)
+			if accepted, termsErr := repairBridge.BridgeAcceptTermsPre2FA(ctx, account.ID, string(plainPassword), termsRegion, ""); termsErr == nil && accepted {
 				if freshHeaders, hErr := ch.client.Headers(ctx); hErr == nil {
 					var retryErr error
 					delegate, retryErr = s.loginNativeDelegates(ctx, account, state, ch.transport, freshHeaders, ch.client)
@@ -600,7 +642,7 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 				} else if stopDelegateActivation(hErr) {
 					err = hErr
 				}
-			} else if stopDelegateActivation(termsErr) {
+			} else if isFatalTermsBridgeError(termsErr) {
 				err = termsErr
 			} else if termsErr != nil {
 				slog.WarnContext(ctx, "apple_native_pre2fa_terms_bridge_failed",

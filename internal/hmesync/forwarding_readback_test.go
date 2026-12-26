@@ -449,3 +449,53 @@ func TestUpdateAccountForwardToNativeAuthRejectAllowsFallbackOnce(t *testing.T) 
 		t.Fatalf("unexpected fallback snapshot: %+v", repo.snapshot)
 	}
 }
+
+type fakePre2FATermsClient struct {
+	*fakeForwardingWebClient
+	acceptFn func(context.Context, string, string, apple.Region, string) (bool, error)
+}
+
+func (c *fakePre2FATermsClient) AcceptPendingICloudTermsPre2FA(ctx context.Context, loginID, password string, region apple.Region, locale string) (bool, error) {
+	return c.acceptFn(ctx, loginID, password, region, locale)
+}
+
+func TestBridgeAcceptTermsPre2FADoesNotDeadlockUnderOperationLock(t *testing.T) {
+	repo := &fakeForwardingRepo{
+		account: domain.Account{
+			ID:           9,
+			Email:        "hme9@icloud.com",
+			AppleLoginID: "hme9@icloud.com",
+			Enabled:      true,
+			MailboxType:  domain.MailboxTypeICloud,
+		},
+	}
+	called := 0
+	client := &fakePre2FATermsClient{
+		fakeForwardingWebClient: &fakeForwardingWebClient{},
+		acceptFn: func(_ context.Context, loginID, password string, region apple.Region, _ string) (bool, error) {
+			called++
+			if loginID != "hme9@icloud.com" || password != "pw-secret" || region != apple.RegionChina {
+				t.Errorf("unexpected args: loginID=%q region=%q", loginID, region)
+			}
+			return true, nil
+		},
+	}
+	svc, err := New(repo, plainSessionCipher{}, client, stubLocker{})
+	if err != nil {
+		t.Fatalf("new hmesync service: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// Simulate an outer HME operation already holding acquireOperation(9).
+	release, err := svc.acquireOperation(ctx, 9)
+	if err != nil {
+		t.Fatalf("acquireOperation: %v", err)
+	}
+	defer release()
+
+	accepted, err := svc.BridgeAcceptTermsPre2FA(ctx, 9, "pw-secret", "cn", "")
+	if err != nil || !accepted || called != 1 {
+		t.Fatalf("BridgeAcceptTermsPre2FA deadlocked or failed under outer operation lock: accepted=%v called=%d err=%v", accepted, called, err)
+	}
+}

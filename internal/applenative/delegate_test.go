@@ -456,3 +456,252 @@ func TestPreferDelegateErrorPreservesUnprovenNACReason(t *testing.T) {
 		t.Fatalf("expected existing NACReason to be kept, got %+v", de)
 	}
 }
+
+func TestDelegateMobileMeStatus1CrossPartitionAndUpstreamExtraction(t *testing.T) {
+	okPlist := `<plist version="1.0"><dict><key>dsid</key><string>12345</string><key>delegates</key><dict><key>com.apple.mobileme</key><dict><key>status</key><integer>0</integer><key>service-data</key><dict><key>tokens</key><dict><key>mmeAuthToken</key><string>tok-cn-ok</string></dict></dict></dict></dict></dict></plist>`
+	bareStatus1Plist := `<plist version="1.0"><dict><key>status</key><integer>0</integer><key>delegates</key><dict><key>com.apple.mobileme</key><dict><key>status</key><integer>1</integer></dict></dict></dict></plist>`
+
+	t.Run("bare_mobileme_status_1_retries_other_partition_and_recovers", func(t *testing.T) {
+		var hosts []string
+		tr := nacDelegateTransport(func(r *http.Request) (*http.Response, error) {
+			hosts = append(hosts, r.URL.Host)
+			if r.URL.Host == "setup.icloud.com" {
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(bareStatus1Plist)), Request: r}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(okPlist)), Request: r}, nil
+		})
+		tokens, err := LoginDelegatesWithRegion(context.Background(), tr, 0, "global", nil, "cn@example.com", "1", "pet")
+		if err != nil || tokens.MMEAuthToken != "tok-cn-ok" {
+			t.Fatalf("expected cross-partition recovery for bare status=1, tokens=%+v err=%v", tokens, err)
+		}
+		if len(hosts) != 2 || hosts[0] != "setup.icloud.com" || hosts[1] != "setup.icloud.com.cn" {
+			t.Fatalf("expected global->cn hosts, got %v", hosts)
+		}
+	})
+
+	t.Run("mobileme_status_1_wrong_partition_hint_recovers_on_cn", func(t *testing.T) {
+		var hosts []string
+		wrongPartPlist := `<plist version="1.0"><dict><key>status</key><integer>0</integer><key>delegates</key><dict><key>com.apple.mobileme</key><dict><key>status</key><integer>1</integer><key>status-message</key><string>Account belongs to icloud.com.cn (云上贵州)</string></dict></dict></dict></plist>`
+		tr := nacDelegateTransport(func(r *http.Request) (*http.Response, error) {
+			hosts = append(hosts, r.URL.Host)
+			if r.URL.Host == "setup.icloud.com" {
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(wrongPartPlist)), Request: r}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(okPlist)), Request: r}, nil
+		})
+		tokens, err := LoginDelegatesWithRegion(context.Background(), tr, 0, "global", nil, "cn@example.com", "1", "pet")
+		if err != nil || tokens.MMEAuthToken != "tok-cn-ok" {
+			t.Fatalf("expected wrong_partition cross-partition recovery, tokens=%+v err=%v", tokens, err)
+		}
+		if len(hosts) != 2 || hosts[0] != "setup.icloud.com" || hosts[1] != "setup.icloud.com.cn" {
+			t.Fatalf("unexpected hosts: %v", hosts)
+		}
+	})
+
+	t.Run("mobileme_status_1_not_icloud_account_stops_on_first_hop_and_keeps_redacted_message", func(t *testing.T) {
+		calls := 0
+		notICloudPlist := `<plist version="1.0"><dict><key>status</key><integer>0</integer><key>delegates</key><dict><key>com.apple.mobileme</key><dict><key>status</key><integer>1</integer><key>title</key><string>Cannot Sign In</string><key>status-message</key><string>user@example.com is not an iCloud account; token=secret123</string></dict></dict></dict></plist>`
+		tr := nacDelegateTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(notICloudPlist)), Request: r}, nil
+		})
+		_, err := LoginDelegatesWithRegion(context.Background(), tr, 0, "global", nil, "user@example.com", "1", "pet")
+		if calls != 1 {
+			t.Fatalf("expected 1 call for terminal not_icloud_account, got %d (err=%v)", calls, err)
+		}
+		if DelegateDiagnosticCode(err) != "DELEGATE_MOBILEME_STATUS_1" {
+			t.Fatalf("code=%q want DELEGATE_MOBILEME_STATUS_1", DelegateDiagnosticCode(err))
+		}
+		if DelegateUpstreamReason(err) != "not_icloud_account" || !IsAccountUnactivatedDelegateError(err) {
+			t.Fatalf("expected not_icloud_account unactivated classification, reason=%q err=%v", DelegateUpstreamReason(err), err)
+		}
+		if gotOrigin := DelegateAttemptedOrigin(err); gotOrigin != "setup.icloud.com" {
+			t.Fatalf("origin=%q want setup.icloud.com", gotOrigin)
+		}
+		msg := DelegateUpstreamMessage(err)
+		if !strings.Contains(msg, "Cannot Sign In:") || !strings.Contains(msg, "[redacted-email]") || !strings.Contains(msg, "token=[redacted]") {
+			t.Fatalf("unexpected sanitized message: %q", msg)
+		}
+		if strings.Contains(msg, "user@example.com") || strings.Contains(msg, "secret123") {
+			t.Fatalf("sensitive info leaked in UpstreamMessage: %q", msg)
+		}
+	})
+
+	t.Run("cn_terms_message_mentioning_gcbd_is_not_misclassified_as_wrong_partition", func(t *testing.T) {
+		calls := 0
+		cnTermsPlist := `<plist version="1.0"><dict><key>status</key><integer>0</integer><key>delegates</key><dict><key>com.apple.mobileme</key><dict><key>status</key><integer>1</integer><key>status-message</key><string>Please accept updated icloud.com.cn terms and conditions (云上贵州)</string></dict></dict></dict></plist>`
+		tr := nacDelegateTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(cnTermsPlist)), Request: r}, nil
+		})
+		_, err := LoginDelegatesWithRegion(context.Background(), tr, 0, "cn", nil, "cn@example.com", "1", "pet")
+		if calls != 1 {
+			t.Fatalf("expected 1 call for cn terms_required, got %d", calls)
+		}
+		if DelegateUpstreamReason(err) != "terms_required" || DelegatePartitionMismatchHint(err) {
+			t.Fatalf("misclassified cn terms message: reason=%q partitionHint=%v", DelegateUpstreamReason(err), DelegatePartitionMismatchHint(err))
+		}
+	})
+
+	t.Run("both_partitions_fail_prefers_more_specific_reason_and_message", func(t *testing.T) {
+		cnDetailPlist := `<plist version="1.0"><dict><key>status</key><integer>0</integer><key>delegates</key><dict><key>com.apple.mobileme</key><dict><key>status</key><integer>1</integer><key>status-message</key><string>Account is not activated on an iOS device</string></dict></dict></dict></plist>`
+		tr := nacDelegateTransport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "setup.icloud.com" {
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(bareStatus1Plist)), Request: r}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(cnDetailPlist)), Request: r}, nil
+		})
+		_, err := LoginDelegatesWithRegion(context.Background(), tr, 0, "global", nil, "cn@example.com", "1", "pet")
+		if DelegateUpstreamReason(err) != "not_activated" || DelegateAttemptedOrigin(err) != "setup.icloud.com.cn" {
+			t.Fatalf("expected specific second-hop error to win, reason=%q origin=%q msg=%q", DelegateUpstreamReason(err), DelegateAttemptedOrigin(err), DelegateUpstreamMessage(err))
+		}
+	})
+
+	t.Run("sanitize_redacts_html_jwt_kv_high_entropy_and_truncates_utf8", func(t *testing.T) {
+		fakeJWT := strings.Join([]string{"eyJhbGciOiJub25lIn0", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "sig1234567890"}, ".")
+		highEnt := "AbCdEfGh1234567890IjKlMnOpQrStUvWx"
+		raw := "<b>Error</b> for alice@example.com\npassword=mySecret123 " + fakeJWT + " " + highEnt + " DELEGATE_MOBILEME_STATUS_1 " + strings.Repeat("云上贵州报错测试", 25)
+		got := sanitizeAppleErrorSnippet(raw)
+		for _, leaked := range []string{"<b>", "alice@example.com", "mySecret123", fakeJWT, highEnt, "\n"} {
+			if strings.Contains(got, leaked) {
+				t.Fatalf("sanitized snippet leaked %q: %q", leaked, got)
+			}
+		}
+		if !strings.Contains(got, "DELEGATE_MOBILEME_STATUS_1") || !strings.HasSuffix(got, "...") || len(got) > 180 {
+			t.Fatalf("unexpected sanitized truncation/preservation: len=%d got=%q", len(got), got)
+		}
+	})
+
+	t.Run("sanitize_redacts_quoted_underscore_bearer_and_json_never_falls_back_to_raw", func(t *testing.T) {
+		raw := `password="mySecret" token='abc123' auth_token=xyz999 dsid="123456" Authorization: Bearer shortTok nested={"token":"nestedSecret","dsid":"987654"} 'pwd':'singleSecret' <img src=x`
+		got := sanitizeAppleErrorSnippet(raw)
+		for _, leaked := range []string{"mySecret", "abc123", "xyz999", "123456", "shortTok", "nestedSecret", "987654", "singleSecret", "<", ">"} {
+			if strings.Contains(got, leaked) {
+				t.Fatalf("quoted/bearer/html leaked %q: %q", leaked, got)
+			}
+		}
+		escapedRaw := `{"password":"abc\"short-secret","note":"ok"} {'pwd':'a\'short-single','ok':1}`
+		escapedGot := sanitizeAppleErrorSnippet(escapedRaw)
+		for _, leaked := range []string{"abc", "short-secret", "short-single"} {
+			if strings.Contains(escapedGot, leaked) {
+				t.Fatalf("escaped-quote secret leaked %q: %q", leaked, escapedGot)
+			}
+		}
+		if !strings.Contains(escapedGot, `"note":"ok"`) || !strings.Contains(escapedGot, `'ok':1`) {
+			t.Fatalf("escaped quote redaction should preserve trailing non-sensitive fields: %q", escapedGot)
+		}
+		rawJSON := []byte(`{"token":"short-secret","dsid":"123456789"}`)
+		if gotJSON := extractDelegateBodyMessage(rawJSON); gotJSON != "" {
+			t.Fatalf("raw JSON without allowlisted message keys must return empty, got %q", gotJSON)
+		}
+		if gotArr := extractDelegateBodyMessage([]byte(`["secret"]`)); gotArr != "" {
+			t.Fatalf("JSON array must return empty, got %q", gotArr)
+		}
+	})
+
+	t.Run("cn_china_mainland_and_terminal_3005_with_partition_text_respect_guards", func(t *testing.T) {
+		cnMainland := &DelegateError{
+			Code:            "DELEGATE_MOBILEME_STATUS_1",
+			UpstreamMessage: "iCloud service in China mainland is temporarily unavailable",
+			AttemptedOrigin: "setup.icloud.com.cn",
+		}
+		if DelegatePartitionMismatchHint(cnMainland) {
+			t.Fatalf("CN origin mentioning China mainland must not be classified as wrong_partition")
+		}
+		globalMainland := &DelegateError{
+			Code:            "DELEGATE_MOBILEME_STATUS_1",
+			UpstreamMessage: "Account migrated to China mainland",
+			AttemptedOrigin: "setup.icloud.com",
+		}
+		if !DelegatePartitionMismatchHint(globalMainland) {
+			t.Fatalf("non-CN origin mentioning China mainland should be classified as wrong_partition")
+		}
+		// Terminal 3005 mentioning partition text must still stop on first hop and never burn a 2nd NAC.
+		calls, refreshes := 0, 0
+		_, err := LoginDelegatesV2(context.Background(), DelegateV2Input{
+			Email: "u@example.com", AltDSID: "1", PET: "pet", Region: "global",
+			PreferredOrigin: "https://setup.icloud.com.cn",
+			NACValidation:   []byte{1, 2, 3}, NACSource: "oabs_export",
+			RefreshNACAttestation: func(context.Context) (*SidecarNACAttestation, error) {
+				refreshes++
+				return &SidecarNACAttestation{Validation: []byte{4, 5, 6}, HardwareSource: "oabs_export"}, nil
+			},
+			Transport: nacDelegateTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				body := `<plist version="1.0"><dict><key>status</key><integer>3005</integer><key>description</key><string>wrong partition</string></dict></plist>`
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			}),
+		})
+		if err == nil || calls != 1 || refreshes != 0 || DelegatePartitionMismatchHint(err) {
+			t.Fatalf("terminal 3005 with partition text bypassed guard: calls=%d refreshes=%d hint=%v err=%v", calls, refreshes, DelegatePartitionMismatchHint(err), err)
+		}
+	})
+
+	t.Run("prefer_delegate_error_keeps_specific_nac_over_403_and_lets_real_reason_beat_wrong_partition", func(t *testing.T) {
+		missing := false
+		unproven3005 := &DelegateError{
+			Code:           "DELEGATE_HTTP_400_REASON_3005",
+			UpstreamReason: "invalid_mac_identity",
+			HasNAC:         &missing,
+			NACReason:      "nac_hardware_enc_unavailable",
+		}
+		http403WithText := &DelegateError{
+			Code:            "DELEGATE_HTTP_403",
+			UpstreamReason:  "terms_required",
+			UpstreamMessage: "Terms required",
+		}
+		if got := PreferDelegateError(unproven3005, http403WithText); got != unproven3005 {
+			t.Fatalf("http403 overwrote unproven 3005 NAC diagnostics: %+v", got)
+		}
+
+		wrongPart := &DelegateError{
+			Code:            "DELEGATE_MOBILEME_STATUS_1",
+			UpstreamReason:  "wrong_partition",
+			AttemptedOrigin: "setup.icloud.com",
+		}
+		cnTerms := &DelegateError{
+			Code:            "DELEGATE_MOBILEME_STATUS_1",
+			UpstreamReason:  "terms_required",
+			UpstreamMessage: "Accept updated terms",
+			AttemptedOrigin: "setup.icloud.com.cn",
+		}
+		if got := PreferDelegateError(wrongPart, cnTerms); got != cnTerms {
+			t.Fatalf("wrong_partition masked real second-hop reason: %+v", got)
+		}
+		http403Locked := &DelegateError{
+			Code:            "DELEGATE_HTTP_403",
+			UpstreamReason:  "account_locked",
+			UpstreamMessage: "Apple ID is locked",
+			AttemptedOrigin: "setup.icloud.com.cn",
+		}
+		if got := PreferDelegateError(wrongPart, http403Locked); got != http403Locked {
+			t.Fatalf("wrong_partition (prio 3) masked lower-priority real business rejection (prio 2): %+v", got)
+		}
+		http403LockedCodeOnly := &DelegateError{
+			Code:            "DELEGATE_HTTP_403_ACCOUNT_LOCKED",
+			AttemptedOrigin: "setup.icloud.com.cn",
+		}
+		if got := PreferDelegateError(wrongPart, http403LockedCodeOnly); got != http403LockedCodeOnly {
+			t.Fatalf("wrong_partition masked code-only terminal business rejection: %+v", got)
+		}
+	})
+
+	t.Run("mobileme_nested_error_id_is_terminal_without_status_message", func(t *testing.T) {
+		nestedUnsupportedPlist := `<plist version="1.0"><dict><key>status</key><integer>0</integer><key>delegates</key><dict><key>com.apple.mobileme</key><dict><key>status</key><integer>1</integer><key>ErrorID</key><string>UNSUPPORTED_DEVICE</string></dict></dict></dict></plist>`
+		calls := 0
+		tr := nacDelegateTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(nestedUnsupportedPlist)), Request: r}, nil
+		})
+		_, err := LoginDelegatesWithRegion(context.Background(), tr, 0, "global", nil, "u@example.com", "1", "pet")
+		if err == nil || calls != 1 {
+			t.Fatalf("nested UNSUPPORTED_DEVICE must stop on first hop without cross-partition retry: calls=%d err=%v", calls, err)
+		}
+		if DelegateDiagnosticCode(err) != "DELEGATE_MOBILEME_ERR_UNSUPPORTED_DEVICE" {
+			t.Fatalf("code=%q want DELEGATE_MOBILEME_ERR_UNSUPPORTED_DEVICE", DelegateDiagnosticCode(err))
+		}
+		if DelegateUpstreamReason(err) != "unsupported_device" {
+			t.Fatalf("reason=%q want unsupported_device", DelegateUpstreamReason(err))
+		}
+	})
+}

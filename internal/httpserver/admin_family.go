@@ -34,6 +34,35 @@ func nacMissingGuidanceMessage(nacReason string) string {
 	}
 }
 
+func formatDelegateOriginLabel(origin string) string {
+	host := strings.ToLower(strings.TrimSpace(origin))
+	switch {
+	case host == "":
+		return ""
+	case strings.HasSuffix(host, ".icloud.com.cn") || host == "icloud.com.cn":
+		return host + "（中国大陆/云上贵州）"
+	default:
+		return host + "（外区/全球）"
+	}
+}
+
+func appendAppleDelegateResponseFocus(msg, appleMsg, detail, origin string) string {
+	var parts []string
+	if clean := strings.TrimSpace(appleMsg); clean != "" {
+		parts = append(parts, "原文="+clean)
+	}
+	if label := formatDelegateOriginLabel(origin); label != "" && !strings.Contains(msg, origin) {
+		parts = append(parts, "命中分区="+label)
+	}
+	if cleanDetail := strings.TrimSpace(detail); cleanDetail != "" && appleMsg == "" {
+		parts = append(parts, cleanDetail)
+	}
+	if len(parts) == 0 {
+		return msg
+	}
+	return msg + "｜Apple 响应重点：" + strings.Join(parts, "；")
+}
+
 func nativeDelegateRejectionMessage(err error) (string, gin.H) {
 	code := applenative.DelegateDiagnosticCode(err)
 	msg := "iCloud 原生令牌交换未通过"
@@ -43,12 +72,21 @@ func nativeDelegateRejectionMessage(err error) (string, gin.H) {
 	}
 	msg += "（诊断码：" + code + "）"
 	details["diagnostic_code"] = code
-	if detail := applenative.DelegateDiagnosticDetail(err); detail != "" {
+	detail := applenative.DelegateDiagnosticDetail(err)
+	if detail != "" {
 		details["diagnostic_detail"] = detail
 	}
 	upstreamReason := applenative.DelegateUpstreamReason(err)
 	if upstreamReason != "" {
 		details["upstream_reason"] = upstreamReason
+	}
+	appleMsg := applenative.DelegateUpstreamMessage(err)
+	if appleMsg != "" {
+		details["apple_message"] = appleMsg
+	}
+	attemptedOrigin := applenative.DelegateAttemptedOrigin(err)
+	if attemptedOrigin != "" {
+		details["attempted_origin"] = attemptedOrigin
 	}
 	hasNAC, nacReason, nacSource := applenative.DelegateNACDiagnostics(err)
 	if hasNAC != nil {
@@ -59,6 +97,11 @@ func nativeDelegateRejectionMessage(err error) (string, gin.H) {
 	}
 	if nacSource != "" {
 		details["nac_source"] = nacSource
+	}
+	originLabel := formatDelegateOriginLabel(attemptedOrigin)
+	originHint := ""
+	if originLabel != "" {
+		originHint = "，当前请求命中 " + originLabel
 	}
 	switch {
 	case applenative.IsNACRefreshFailedDelegateError(err):
@@ -84,15 +127,36 @@ func nativeDelegateRejectionMessage(err error) (string, gin.H) {
 			}
 			msg += "，本次已携带 NAC 证明（nac_source=" + source + "），但上游仍拒绝设备身份；请检查所用真机 OABS 硬件导出码的完整性或有效性"
 		}
-	case strings.Contains(code, "ICLOUD_UNSUPPORTED_DEVICE"):
+	case strings.Contains(code, "ICLOUD_UNSUPPORTED_DEVICE") || strings.HasSuffix(code, "_UNSUPPORTED_DEVICE") || upstreamReason == "unsupported_device" || upstreamReason == "device_account_limit":
 		if upstreamReason == "device_account_limit" {
 			msg = "Apple 明确返回 device_account_limit，该设备免费 iCloud 激活配额已满（诊断码：" + code + "）；请使用仍有激活配额的真机设备"
 		} else {
 			msg = "Apple 返回设备不受支持（诊断码：" + code + "），可能与硬件资格、设备激活配额或未提供有效真机 OABS 有关"
 		}
+	case upstreamReason == "account_locked" || strings.HasSuffix(code, "_ACCOUNT_LOCKED") || strings.HasSuffix(code, "_ACCOUNT_DISABLED"):
+		msg = "Apple 提示该账号已被锁定或停用（诊断码：" + code + "）；请先前往 iforgot.apple.com 解锁恢复后再重试"
+	case upstreamReason == "server_blocking_signin":
+		msg = "Apple 服务端暂时拦截了本次登录（诊断码：" + code + "）；通常与当前代理出口 IP 或账号临时风控有关，请更换干净代理节点或稍后重试"
+	case upstreamReason == "terms_required" || strings.Contains(code, "TERMS"):
+		msg = "Apple 仍要求确认最新 iCloud / 媒体服务条款（诊断码：" + code + "）" + originHint + "；系统已自动尝试原生双条款与网页条款同意但未通过，请先在浏览器登录 icloud.com 或 icloud.com.cn 完成条款弹窗确认，再重试原生登录"
+	case upstreamReason == "not_icloud_account" || strings.HasSuffix(code, "_NOT_ICLOUD_ACCOUNT"):
+		msg = "该 Apple ID 尚未激活 iCloud 托管服务（非 iCloud 账号，诊断码：" + code + "）" + originHint + "；仅注册 Apple ID 或从未在苹果真机开启过 iCloud 时 Apple 会拒绝签发原生令牌，请先在真实苹果设备登录激活 iCloud（或为侧车配置带可用激活配额的真机 OABS）后再重试"
+	case upstreamReason == "mail_not_activated":
+		msg = "该账号尚未开通 @icloud.com 主邮箱（诊断码：" + code + "）" + originHint + "；请先完成 iCloud 邮箱首次创建后再重试"
+	case applenative.IsAccountUnactivatedDelegateError(err):
+		msg = "该账号 iCloud 服务尚未激活或初始化未完成（诊断码：" + code + "）" + originHint + "；系统已尝试自动同意条款但 Apple 仍拒绝签发令牌，请确认该账号已在苹果真机激活过 iCloud，并核对国区/外区设置后重试"
+	case applenative.DelegatePartitionMismatchHint(err):
+		msg = "Apple 返回分区不匹配（诊断码：" + code + "）" + originHint + "；请核对账号实际归属地区，在页面显式切换「中国大陆（国区）」或「全球（外区）」后重试"
+	case code == "DELEGATE_MOBILEME_STATUS_1" || code == "DELEGATE_MOBILEME_REFUSED":
+		codeLabel := "诊断码：" + code
+		if code == "DELEGATE_MOBILEME_STATUS_1" {
+			codeLabel = "mobileme status=1，诊断码：" + code
+		}
+		msg = "Apple 拒绝签发 iCloud 业务令牌（" + codeLabel + "）" + originHint + "；系统已尝试自动同意条款，常见原因：① 账号尚未在苹果真机激活过 iCloud（未开通 5G 免费空间，需先真机激活或配置真机 OABS）；② 账号分区选错（国区云上贵州账号需显式选中国大陆，外区账号需选全球）；③ 账号在网页端存在需人工处理的条款或安全提示（可先登录 icloud.com / icloud.com.cn 核查）"
 	case hasNAC != nil && !*hasNAC && applenative.IsOABSConfigNACReason(nacReason):
 		msg += "；" + nacMissingGuidanceMessage(nacReason)
 	}
+	msg = appendAppleDelegateResponseFocus(msg, appleMsg, detail, attemptedOrigin)
 	return msg, details
 }
 

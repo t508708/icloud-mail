@@ -134,3 +134,145 @@ func TestAnisetteNotConfiguredMessages(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeDelegateRejectionActivationPartitionAndUpstreamFocus(t *testing.T) {
+	cases := []struct {
+		name           string
+		err            *applenative.DelegateError
+		wantSubstrings []string
+		wantOrigin     string
+		wantAppleMsg   string
+	}{
+		{
+			name: "wrong_partition_global_to_cn",
+			err: &applenative.DelegateError{
+				Code:            "DELEGATE_MOBILEME_STATUS_1",
+				UpstreamReason:  "wrong_partition",
+				UpstreamMessage: "Account belongs to icloud.com.cn",
+				AttemptedOrigin: "setup.icloud.com",
+			},
+			wantSubstrings: []string{"分区不匹配", "setup.icloud.com（外区/全球）", "中国大陆（国区）", "Apple 响应重点：原文=Account belongs to icloud.com.cn"},
+			wantOrigin:     "setup.icloud.com",
+			wantAppleMsg:   "Account belongs to icloud.com.cn",
+		},
+		{
+			name: "not_icloud_account",
+			err: &applenative.DelegateError{
+				Code:            "DELEGATE_HTTP_409_NOT_ICLOUD_ACCOUNT",
+				UpstreamReason:  "not_icloud_account",
+				UpstreamMessage: "Not an iCloud account",
+				AttemptedOrigin: "setup.icloud.com.cn",
+			},
+			wantSubstrings: []string{"尚未激活 iCloud 托管服务", "非 iCloud 账号", "setup.icloud.com.cn（中国大陆/云上贵州）", "Apple 响应重点：原文=Not an iCloud account"},
+			wantOrigin:     "setup.icloud.com.cn",
+			wantAppleMsg:   "Not an iCloud account",
+		},
+		{
+			name: "not_activated_status_3001",
+			err: &applenative.DelegateError{
+				Code:            "DELEGATE_HTTP_409_STATUS_3001",
+				UpstreamMessage: "Account setup incomplete",
+				AttemptedOrigin: "setup.icloud.com",
+			},
+			wantSubstrings: []string{"iCloud 服务尚未激活或初始化未完成", "DELEGATE_HTTP_409_STATUS_3001", "setup.icloud.com（外区/全球）", "Apple 响应重点：原文=Account setup incomplete"},
+			wantOrigin:     "setup.icloud.com",
+			wantAppleMsg:   "Account setup incomplete",
+		},
+		{
+			name: "mail_not_activated",
+			err: &applenative.DelegateError{
+				Code:            "DELEGATE_MOBILEME_STATUS_1",
+				UpstreamReason:  "mail_not_activated",
+				UpstreamMessage: "Create an iCloud email address first",
+				AttemptedOrigin: "setup.icloud.com",
+			},
+			wantSubstrings: []string{"尚未开通 @icloud.com 主邮箱", "Apple 响应重点：原文=Create an iCloud email address first"},
+			wantOrigin:     "setup.icloud.com",
+			wantAppleMsg:   "Create an iCloud email address first",
+		},
+		{
+			name: "terms_required",
+			err: &applenative.DelegateError{
+				Code:            "DELEGATE_MOBILEME_STATUS_1",
+				UpstreamReason:  "terms_required",
+				UpstreamMessage: "Terms and Conditions must be accepted",
+				AttemptedOrigin: "setup.icloud.com.cn",
+			},
+			wantSubstrings: []string{"最新 iCloud / 媒体服务条款", "原生双条款与网页条款同意", "setup.icloud.com.cn（中国大陆/云上贵州）", "Apple 响应重点：原文=Terms and Conditions must be accepted"},
+			wantOrigin:     "setup.icloud.com.cn",
+			wantAppleMsg:   "Terms and Conditions must be accepted",
+		},
+		{
+			name: "account_locked",
+			err: &applenative.DelegateError{
+				Code:            "DELEGATE_MOBILEME_STATUS_1",
+				UpstreamReason:  "account_locked",
+				UpstreamMessage: "Apple ID is locked",
+				AttemptedOrigin: "setup.icloud.com",
+			},
+			wantSubstrings: []string{"已被锁定或停用", "iforgot.apple.com", "Apple 响应重点：原文=Apple ID is locked"},
+			wantOrigin:     "setup.icloud.com",
+			wantAppleMsg:   "Apple ID is locked",
+		},
+		{
+			name: "server_blocking_signin",
+			err: &applenative.DelegateError{
+				Code:            "DELEGATE_MOBILEME_STATUS_1",
+				UpstreamReason:  "server_blocking_signin",
+				UpstreamMessage: "Server problem is blocking sign in",
+				AttemptedOrigin: "setup.icloud.com",
+			},
+			wantSubstrings: []string{"暂时拦截了本次登录", "代理出口 IP", "Apple 响应重点：原文=Server problem is blocking sign in"},
+			wantOrigin:     "setup.icloud.com",
+			wantAppleMsg:   "Server problem is blocking sign in",
+		},
+		{
+			name: "bare_mobileme_status_1_with_detail_only",
+			err: &applenative.DelegateError{
+				Code:            "DELEGATE_MOBILEME_STATUS_1",
+				Detail:          "status=0; mme_status=1",
+				AttemptedOrigin: "setup.icloud.com",
+			},
+			wantSubstrings: []string{"mobileme status=1", "DELEGATE_MOBILEME_STATUS_1", "尚未在苹果真机激活过 iCloud", "账号分区选错", "setup.icloud.com（外区/全球）", "Apple 响应重点：status=0; mme_status=1"},
+			wantOrigin:     "setup.icloud.com",
+		},
+		{
+			name: "mobileme_refused_without_status_1_label",
+			err: &applenative.DelegateError{
+				Code:            "DELEGATE_MOBILEME_REFUSED",
+				AttemptedOrigin: "setup.icloud.com.cn",
+			},
+			wantSubstrings: []string{"Apple 拒绝签发 iCloud 业务令牌（诊断码：DELEGATE_MOBILEME_REFUSED）", "setup.icloud.com.cn（中国大陆/云上贵州）"},
+			wantOrigin:     "setup.icloud.com.cn",
+		},
+		{
+			name: "status_3001_with_explicit_terms_required_prefers_terms_guidance",
+			err: &applenative.DelegateError{
+				Code:            "DELEGATE_HTTP_409_STATUS_3001",
+				UpstreamReason:  "terms_required",
+				UpstreamMessage: "Terms and Conditions must be accepted",
+				AttemptedOrigin: "setup.icloud.com.cn",
+			},
+			wantSubstrings: []string{"最新 iCloud / 媒体服务条款", "DELEGATE_HTTP_409_STATUS_3001", "Apple 响应重点：原文=Terms and Conditions must be accepted"},
+			wantOrigin:     "setup.icloud.com.cn",
+			wantAppleMsg:   "Terms and Conditions must be accepted",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg, details := nativeDelegateRejectionMessage(fmt.Errorf("wrapped: %w", tc.err))
+			for _, want := range tc.wantSubstrings {
+				if !strings.Contains(msg, want) {
+					t.Errorf("message %q missing %q", msg, want)
+				}
+			}
+			if tc.wantOrigin != "" && details["attempted_origin"] != tc.wantOrigin {
+				t.Errorf("details[attempted_origin]=%v want %q", details["attempted_origin"], tc.wantOrigin)
+			}
+			if tc.wantAppleMsg != "" && details["apple_message"] != tc.wantAppleMsg {
+				t.Errorf("details[apple_message]=%v want %q", details["apple_message"], tc.wantAppleMsg)
+			}
+		})
+	}
+}
