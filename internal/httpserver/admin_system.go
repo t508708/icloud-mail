@@ -25,7 +25,7 @@ import (
 
 const systemChallengeExpiryInterval = 5 * time.Second
 
-const systemMaintenanceInterval = 30 * time.Second
+const systemMaintenanceInterval = 60 * time.Second
 
 type systemMaintenanceState struct {
 	running   atomic.Bool

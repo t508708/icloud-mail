@@ -816,7 +816,7 @@ func (s *Server) adminDeletePoolClient(c *gin.Context) {
 
 const (
 	poolMaintenanceMinInterval    = 5 * time.Second
-	poolMaintenanceIdleInterval   = 60 * time.Second
+	poolMaintenanceIdleInterval   = 5 * time.Minute
 	poolIntermediateSweepInterval = 10 * time.Minute
 )
 

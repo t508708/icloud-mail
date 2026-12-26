@@ -83,27 +83,27 @@ func TestPoolEnrollDirtyGatingFastBailAndReconcileFallback(t *testing.T) {
 			poolAccountChecks.Load(), poolMemberScans.Load())
 	}
 
-	// 2. Repeated calls within 60s with no dirty mutations perform 0 DB scans at all.
+	// 2. Repeated calls within 10m with no dirty mutations perform 0 DB scans at all.
 	for i := 0; i < 5; i++ {
-		advanceNow(5 * time.Second)
+		advanceNow(time.Minute)
 		if _, err := s.RefreshPoolWithStats(context.Background()); err != nil {
 			t.Fatalf("idle RefreshPoolWithStats #%d failed: %v", i, err)
 		}
 	}
 	if poolAccountChecks.Load() != 1 || poolMemberScans.Load() != 0 {
-		t.Fatalf("expected zero additional scans during 25s idle window, got checks=%d scans=%d",
+		t.Fatalf("expected zero additional scans during 5m idle window, got checks=%d scans=%d",
 			poolAccountChecks.Load(), poolMemberScans.Load())
 	}
 
-	// 3. After >= 60s fallback interval without dirty flag, reconciliation runs automatically.
+	// 3. After >= 10m fallback interval without dirty flag, reconciliation runs automatically.
 	hasAutoEnroll.Store(true)
 	hasPending.Store(true)
-	advanceNow(40 * time.Second) // total 65s since last full check
+	advanceNow(6 * time.Minute) // total 11m since last full check
 	if _, err := s.RefreshPoolWithStats(context.Background()); err != nil {
-		t.Fatalf("60s fallback RefreshPoolWithStats failed: %v", err)
+		t.Fatalf("10m fallback RefreshPoolWithStats failed: %v", err)
 	}
 	if poolAccountChecks.Load() != 2 || poolMemberScans.Load() != 1 || poolMemberInserts.Load() != 1 {
-		t.Fatalf("expected 60s fallback enroll, got checks=%d scans=%d inserts=%d",
+		t.Fatalf("expected 10m fallback enroll, got checks=%d scans=%d inserts=%d",
 			poolAccountChecks.Load(), poolMemberScans.Load(), poolMemberInserts.Load())
 	}
 	candSQL, _ := lastCandidateSQL.Load().(string)

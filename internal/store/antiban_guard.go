@@ -175,6 +175,7 @@ func (s *Store) UnfreezeAccountAndResume(ctx context.Context, accountID int64) e
 		deviceFirstMillis(now), deviceFirstMillis(now), accountID, deviceFirstMillis(now)); err != nil {
 		return err
 	}
+	rescheduled := false
 	parkedAt := AccountRiskResumeAt(state)
 	if parkedAt.After(now) {
 		var planJSON string
@@ -203,10 +204,17 @@ func (s *Store) UnfreezeAccountAndResume(ctx context.Context, accountID int64) e
 					raw, timestamp(now), timestamp(now), accountID, timestamp(parkedAt)); err != nil {
 					return err
 				}
+				rescheduled = true
 			}
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if rescheduled {
+		s.NotifyAliasCreationSchedules()
+	}
+	return nil
 }
 
 func (s *Store) ClearAccountRiskState(ctx context.Context, accountID int64) error {

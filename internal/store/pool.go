@@ -1062,7 +1062,7 @@ func (s *Store) RefreshPool(ctx context.Context) error {
 	return err
 }
 
-const poolEnrollReconcileInterval = 60 * time.Second
+const poolEnrollReconcileInterval = 10 * time.Minute
 
 func (s *Store) enrollNewPoolCandidates(ctx context.Context) error {
 	nowNano := s.now().UTC().UnixNano()

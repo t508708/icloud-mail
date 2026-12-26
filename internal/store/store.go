@@ -110,6 +110,10 @@ type Store struct {
 	poolEnrollLastFullAt       atomic.Int64
 	poolWakeMu                 sync.Mutex
 	poolWake                   chan struct{}
+	aliasScheduleWakeMu        sync.Mutex
+	aliasScheduleWake          chan struct{}
+	webhookDeliveryWakeMu      sync.Mutex
+	webhookDeliveryWake        chan struct{}
 	archiveCleanupMu           sync.Mutex
 	archiveCleanupWake         chan struct{}
 	archiveCleanupClose        chan struct{}
@@ -319,6 +323,72 @@ func (s *Store) NotifyPoolMaintenance() {
 	}
 	ch := s.poolWake
 	s.poolWakeMu.Unlock()
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// AliasCreationScheduleWake returns a buffered-1 channel signaled when an
+// automatic alias creation schedule is enabled, rescheduled, or unblocked.
+func (s *Store) AliasCreationScheduleWake() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	s.aliasScheduleWakeMu.Lock()
+	if s.aliasScheduleWake == nil {
+		s.aliasScheduleWake = make(chan struct{}, 1)
+	}
+	ch := s.aliasScheduleWake
+	s.aliasScheduleWakeMu.Unlock()
+	return ch
+}
+
+// NotifyAliasCreationSchedules delivers a non-blocking coalesced wakeup signal
+// to the automatic alias creation scheduler.
+func (s *Store) NotifyAliasCreationSchedules() {
+	if s == nil {
+		return
+	}
+	s.aliasScheduleWakeMu.Lock()
+	if s.aliasScheduleWake == nil {
+		s.aliasScheduleWake = make(chan struct{}, 1)
+	}
+	ch := s.aliasScheduleWake
+	s.aliasScheduleWakeMu.Unlock()
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// WebhookDeliveryWake returns a buffered-1 channel signaled when a webhook
+// delivery is enqueued, replayed, released, or scheduled for retry.
+func (s *Store) WebhookDeliveryWake() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	s.webhookDeliveryWakeMu.Lock()
+	if s.webhookDeliveryWake == nil {
+		s.webhookDeliveryWake = make(chan struct{}, 1)
+	}
+	ch := s.webhookDeliveryWake
+	s.webhookDeliveryWakeMu.Unlock()
+	return ch
+}
+
+// NotifyWebhookDeliveries delivers a non-blocking coalesced wakeup signal to
+// the webhook outbox dispatcher.
+func (s *Store) NotifyWebhookDeliveries() {
+	if s == nil {
+		return
+	}
+	s.webhookDeliveryWakeMu.Lock()
+	if s.webhookDeliveryWake == nil {
+		s.webhookDeliveryWake = make(chan struct{}, 1)
+	}
+	ch := s.webhookDeliveryWake
+	s.webhookDeliveryWakeMu.Unlock()
 	select {
 	case ch <- struct{}{}:
 	default:
@@ -672,36 +742,50 @@ func (t mailboxWriteTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, d
 	}
 }
 
+const (
+	runtimeHeartbeatInterval   = 15 * time.Second
+	runtimeHeartbeatPruneEvery = 40 // ~10m between 24h stale-instance purges
+)
+
 func (s *Store) startRuntimeHeartbeat(ctx context.Context) error {
 	started := s.now().UTC()
-	heartbeat := func(ctx context.Context) error {
+	heartbeat := func(ctx context.Context, pruneExpired bool) error {
 		// Re-register after a long outage. A SELECT command tag keeps this
 		// periodic write from invalidating the shared mailbox cache.
 		var alive bool
-		return s.db.QueryRowContext(ctx, `WITH expired AS (
-			DELETE FROM runtime_instances WHERE instance_id <> $1 AND heartbeat_at < now() - interval '24 hours'
-		), refreshed AS (
+		if pruneExpired {
+			return s.db.QueryRowContext(ctx, `WITH expired AS (
+				DELETE FROM runtime_instances WHERE instance_id <> $1 AND heartbeat_at < now() - interval '24 hours'
+			), refreshed AS (
+				INSERT INTO runtime_instances(instance_id, started_at, heartbeat_at) VALUES ($1, $2, now())
+				ON CONFLICT(instance_id) DO UPDATE SET heartbeat_at = excluded.heartbeat_at
+				WHERE runtime_instances.stopped_at IS NULL RETURNING true
+			) SELECT * FROM refreshed`, s.runtimeInstanceID, started).Scan(&alive)
+		}
+		return s.db.QueryRowContext(ctx, `WITH refreshed AS (
 			INSERT INTO runtime_instances(instance_id, started_at, heartbeat_at) VALUES ($1, $2, now())
 			ON CONFLICT(instance_id) DO UPDATE SET heartbeat_at = excluded.heartbeat_at
 			WHERE runtime_instances.stopped_at IS NULL RETURNING true
 		) SELECT * FROM refreshed`, s.runtimeInstanceID, started).Scan(&alive)
 	}
-	if err := heartbeat(ctx); err != nil {
+	if err := heartbeat(ctx, true); err != nil {
 		return err
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(5 * time.Second)
+		ticker := time.NewTicker(runtimeHeartbeatInterval)
 		defer ticker.Stop()
+		ticks := 0
 		for {
 			select {
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
+				ticks++
 				pulseCtx, stop := context.WithTimeout(runCtx, 3*time.Second)
-				_ = heartbeat(pulseCtx)
+				_ = heartbeat(pulseCtx, ticks%runtimeHeartbeatPruneEvery == 0)
 				stop()
 			}
 		}

@@ -12,11 +12,12 @@ import (
 var activeArchivePublications sync.Map // *sql.Tx -> *archivePublicationTx
 
 type archivePublicationTx struct {
-	Tx             *sql.Tx
-	store          *Store
-	aliases        map[int64]struct{}
-	lockedAccounts map[int64]struct{}
-	addedBytes     int64
+	Tx               *sql.Tx
+	store            *Store
+	aliases          map[int64]struct{}
+	lockedAccounts   map[int64]struct{}
+	addedBytes       int64
+	webhooksEnqueued bool
 }
 
 func recordArchiveAccountLock(tx *sql.Tx, accountID int64) {
@@ -52,6 +53,9 @@ func (p *archivePublicationTx) Commit() error {
 	}
 	for id := range p.aliases {
 		p.store.invalidateAliasCache(id)
+	}
+	if p.webhooksEnqueued {
+		p.store.NotifyWebhookDeliveries()
 	}
 	return nil
 }

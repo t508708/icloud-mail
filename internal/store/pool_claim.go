@@ -209,6 +209,7 @@ func (s *Store) claimPool(ctx context.Context, clientID string, input PoolClaim,
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	s.NotifyPoolMaintenance()
 	if len(batch.ids) > 0 {
 		s.invalidateAllMailboxCache()
 	}

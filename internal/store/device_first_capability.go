@@ -64,8 +64,6 @@ func (s *Store) ListAllCapabilitySessions(ctx context.Context) (map[int64]map[st
 	return result, rows.Err()
 }
 
-const capabilityReconcileInterval = time.Minute
-
 func (s *Store) ListStaleCapabilityAccountIDs(ctx context.Context, now time.Time) ([]StaleCapabilityCandidate, error) {
 	if now.IsZero() {
 		now = s.now()
@@ -75,10 +73,8 @@ func (s *Store) ListStaleCapabilityAccountIDs(ctx context.Context, now time.Time
 		COALESCE(m.updated_at,0), COALESCE(m.last_validated_at,0), COALESCE(m.next_refresh_at,0),
 		COALESCE(n.updated_at,0), COALESCE(d.updated_at,0), COALESCE(st.updated_at,0),
 		COALESCE(p.updated_at,0), COALESCE(p.cert_not_after,0), COALESCE(f.updated_at,0),
-		COALESCE((SELECT MAX(cs.updated_at) FROM capability_sessions cs WHERE cs.account_id=a.id), 0),
-		COALESCE((SELECT MIN(cs.updated_at) FROM capability_sessions cs WHERE cs.account_id=a.id AND
-			(cs.status IN ('ready','refreshing','backoff') OR cs.capability IN ('account_web','icloud_web') AND cs.status IN ('action_required','standby'))), 0),
-		(SELECT COUNT(1) FROM capability_sessions cs WHERE cs.account_id=a.id)
+		COALESCE(cs.max_updated_at, 0),
+		COALESCE(cs.cap_count, 0)
 		FROM accounts a
 		LEFT JOIN account_mailbox_settings ams ON ams.account_id=a.id
 		LEFT JOIN apple_web_sessions w ON w.account_id=a.id
@@ -88,6 +84,11 @@ func (s *Store) ListStaleCapabilityAccountIDs(ctx context.Context, now time.Time
 		LEFT JOIN apple_store_sessions st ON st.account_id=a.id
 		LEFT JOIN apple_aps_devices p ON p.account_id=a.id
 		LEFT JOIN apple_family_snapshots f ON f.account_id=a.id
+		LEFT JOIN (
+			SELECT account_id, MAX(updated_at) AS max_updated_at, COUNT(1) AS cap_count
+			FROM capability_sessions
+			GROUP BY account_id
+		) cs ON cs.account_id=a.id
 		WHERE a.enabled=TRUE
 		ORDER BY a.id`)
 	if err != nil {
@@ -99,7 +100,7 @@ func (s *Store) ListStaleCapabilityAccountIDs(ctx context.Context, now time.Time
 		var id, acctUpdated, webUpdated, webValidated, webNextRefresh int64
 		var accSessUpdated, accSessValidated, accSessNextRefresh int64
 		var nativeUpdated, devUpdated, storeUpdated, apsUpdated, apsCertNotAfter, familyUpdated int64
-		var maxCapUpdatedMs, minActiveCapUpdatedMs, capCount int64
+		var maxCapUpdatedMs, capCount int64
 		var mailboxType string
 		if err := rows.Scan(
 			&id, &mailboxType, &acctUpdated,
@@ -107,7 +108,7 @@ func (s *Store) ListStaleCapabilityAccountIDs(ctx context.Context, now time.Time
 			&accSessUpdated, &accSessValidated, &accSessNextRefresh,
 			&nativeUpdated, &devUpdated, &storeUpdated,
 			&apsUpdated, &apsCertNotAfter, &familyUpdated,
-			&maxCapUpdatedMs, &minActiveCapUpdatedMs, &capCount,
+			&maxCapUpdatedMs, &capCount,
 		); err != nil {
 			return nil, err
 		}
@@ -130,8 +131,7 @@ func (s *Store) ListStaleCapabilityAccountIDs(ctx context.Context, now time.Time
 				latestSourceNs = max(latestSourceNs, deadlineNs)
 			}
 		}
-		periodicDue := minActiveCapUpdatedMs > 0 && !now.Before(deviceFirstTime(minActiveCapUpdatedMs).Add(capabilityReconcileInterval))
-		if capCount < 8 || maxCapUpdatedMs <= 0 || deadlineCrossed || periodicDue ||
+		if capCount < 8 || maxCapUpdatedMs <= 0 || deadlineCrossed ||
 			timeFromTimestamp(latestSourceNs).Truncate(time.Millisecond).After(deviceFirstTime(maxCapUpdatedMs)) {
 			out = append(out, StaleCapabilityCandidate{AccountID: id, LatestSourceNs: latestSourceNs})
 		}

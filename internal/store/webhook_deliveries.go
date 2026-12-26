@@ -304,7 +304,11 @@ func (s *Store) ReplayWebhookDelivery(ctx context.Context, id int64) error {
 	if _, err = s.txExecContext(ctx, tx, `UPDATE webhook_deliveries SET status='pending',http_status=0,error_summary='',delivered_at=0,claim_token='' WHERE id=?`, id); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.NotifyWebhookDeliveries()
+	return nil
 }
 
 func (s *Store) EnqueueSandboxWebhook(ctx context.Context, clientID string) (PoolWebhookDelivery, error) {

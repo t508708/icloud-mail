@@ -562,6 +562,9 @@ func (s *Store) updateAccountWithReceiver(ctx context.Context, account domain.Ac
 		return domain.Account{}, fmt.Errorf("commit account update: %w", err)
 	}
 	s.markPoolEnrollDirty()
+	if account.Enabled && !currentEnabled {
+		s.NotifyAliasCreationSchedules()
+	}
 	s.invalidateAccountCache(account.ID)
 	quarantine.discard()
 	if challengesExpired > 0 {

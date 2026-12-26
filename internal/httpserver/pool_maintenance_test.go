@@ -20,9 +20,9 @@ func TestPoolMaintenanceWaitCalculation(t *testing.T) {
 		want        time.Duration
 	}{
 		{
-			name:      "no_active_lease_uses_idle_60s",
+			name:      "no_active_lease_uses_idle_5m",
 			hasExpiry: false,
-			want:      60 * time.Second,
+			want:      5 * time.Minute,
 		},
 		{
 			name:       "lease_expiring_soon_clamped_to_min_5s",
@@ -43,10 +43,10 @@ func TestPoolMaintenanceWaitCalculation(t *testing.T) {
 			want:       18 * time.Second,
 		},
 		{
-			name:       "lease_far_in_future_clamped_to_max_60s",
+			name:       "lease_far_in_future_clamped_to_max_5m",
 			nextExpiry: now.Add(30 * time.Minute),
 			hasExpiry:  true,
-			want:       60 * time.Second,
+			want:       5 * time.Minute,
 		},
 		{
 			name:        "skipped_leases_retry_at_min_5s",

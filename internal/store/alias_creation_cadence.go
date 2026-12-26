@@ -88,5 +88,9 @@ func (s *Store) UpgradeAliasCreationCadence(ctx context.Context, version string,
 			return fmt.Errorf("upgrade cadence: %w", err)
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.NotifyAliasCreationSchedules()
+	return nil
 }

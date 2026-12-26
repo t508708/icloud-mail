@@ -30,12 +30,14 @@ var (
 )
 
 const (
-	defaultPollInterval = 2 * time.Second
-	defaultBatchSize    = 8
-	defaultConcurrency  = 4
-	defaultMaxAttempts  = 4
-	requestTimeout      = 10 * time.Second
-	maxResponseBytes    = 4096
+	defaultPollInterval     = 2 * time.Second
+	defaultIdlePollInterval = 5 * time.Minute
+	minDynamicWakeDelay     = 100 * time.Millisecond
+	defaultBatchSize        = 8
+	defaultConcurrency      = 4
+	defaultMaxAttempts      = 4
+	requestTimeout          = 10 * time.Second
+	maxResponseBytes        = 4096
 )
 
 var additionalBlockedPrefixes = []netip.Prefix{
@@ -197,6 +199,8 @@ type Dispatcher struct {
 	client              *http.Client
 	allowInsecureTest   bool
 	pollInterval        time.Duration
+	customPollInterval  bool
+	idlePollInterval    time.Duration
 	wakeCh              chan struct{}
 	stopOnce            sync.Once
 	lifecycleMu         sync.Mutex
@@ -209,6 +213,7 @@ type Dispatcher struct {
 }
 
 func NewDispatcher(repo OutboxRepository, cfg Config) *Dispatcher {
+	customPoll := cfg.PollInterval > 0
 	poll := cfg.PollInterval
 	if poll <= 0 {
 		poll = defaultPollInterval
@@ -275,6 +280,8 @@ func NewDispatcher(repo OutboxRepository, cfg Config) *Dispatcher {
 		decryptSecret:       cfg.DecryptSecret,
 		allowInsecureTest:   cfg.AllowInsecureTest,
 		pollInterval:        poll,
+		customPollInterval:  customPoll,
+		idlePollInterval:    defaultIdlePollInterval,
 		wakeCh:              make(chan struct{}, 1),
 		sendSlots:           make(chan struct{}, defaultConcurrency),
 		stopContext:         stopContext,
@@ -338,10 +345,74 @@ func releaseActiveCounter(counts map[string]int, key string) {
 	counts[key]--
 }
 
+func (d *Dispatcher) nextPollWait(ctx context.Context, claimErr error, claimedCount, active int) time.Duration {
+	if claimErr != nil || d.customPollInterval {
+		return d.pollInterval
+	}
+	nextReader, ok := d.repo.(interface {
+		NextDueWebhookDeliveryAt(context.Context) (time.Time, bool, error)
+	})
+	if !ok {
+		return d.pollInterval
+	}
+	idleWait := d.idlePollInterval
+	if idleWait <= 0 {
+		idleWait = defaultIdlePollInterval
+	}
+	nextAt, hasNext, err := nextReader.NextDueWebhookDeliveryAt(ctx)
+	if err != nil {
+		return d.pollInterval
+	}
+	if !hasNext {
+		if active > 0 {
+			return d.pollInterval
+		}
+		return idleWait
+	}
+	now := time.Now()
+	if claimedCount == 0 && !nextAt.After(now) {
+		// Due row was skipped (e.g. locked by another worker); fall back to pollInterval
+		// instead of spinning at minDynamicWakeDelay.
+		return d.pollInterval
+	}
+	wait := nextAt.Sub(now)
+	if wait < minDynamicWakeDelay {
+		return minDynamicWakeDelay
+	}
+	if wait > idleWait {
+		return idleWait
+	}
+	return wait
+}
+
 func (d *Dispatcher) run(ctx context.Context) {
 	defer d.wg.Done()
-	ticker := time.NewTicker(d.pollInterval)
-	defer ticker.Stop()
+	var repoWake <-chan struct{}
+	if notifier, ok := d.repo.(interface {
+		WebhookDeliveryWake() <-chan struct{}
+	}); ok {
+		repoWake = notifier.WebhookDeliveryWake()
+	}
+	timer := time.NewTimer(d.pollInterval)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+	resetTimer := func(wait time.Duration) {
+		if wait <= 0 {
+			wait = minDynamicWakeDelay
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(wait)
+	}
 	finished := make(chan store.PoolWebhookDelivery, defaultConcurrency)
 	hosts, clients := make(map[string]int), make(map[string]int)
 	var queue []store.PoolWebhookPayloadSource
@@ -359,10 +430,15 @@ func (d *Dispatcher) run(ctx context.Context) {
 			return
 		}
 		// Keep the local queue bounded by one batch, including running sends.
+		var claimErr error
+		claimedCount := 0
 		if room := defaultBatchSize - active - len(queue); room > 0 {
 			batch, err := d.repo.ClaimDueWebhookDeliveries(ctx, room)
 			if err == nil {
+				claimedCount = len(batch)
 				queue = append(queue, batch...)
+			} else {
+				claimErr = err
 			}
 		}
 		for active < defaultConcurrency && len(queue) > 0 && ctx.Err() == nil {
@@ -377,6 +453,22 @@ func (d *Dispatcher) run(ctx context.Context) {
 				finished <- src.Delivery
 			}()
 		}
+		if ctx.Err() != nil {
+			return
+		}
+		if len(queue) > 0 {
+			// Local buffer is full and all worker slots are occupied; wait for a slot.
+			select {
+			case <-ctx.Done():
+				return
+			case del := <-finished:
+				active--
+				releaseActiveCounter(hosts, webhookHost(del.WebhookURL))
+				releaseActiveCounter(clients, del.ClientID)
+			}
+			continue
+		}
+		resetTimer(d.nextPollWait(ctx, claimErr, claimedCount, active))
 		select {
 		case <-ctx.Done():
 			return
@@ -385,7 +477,8 @@ func (d *Dispatcher) run(ctx context.Context) {
 			releaseActiveCounter(hosts, webhookHost(del.WebhookURL))
 			releaseActiveCounter(clients, del.ClientID)
 		case <-d.wakeCh:
-		case <-ticker.C:
+		case <-repoWake:
+		case <-timer.C:
 		}
 	}
 }

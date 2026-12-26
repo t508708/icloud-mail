@@ -101,6 +101,7 @@ func (s *Store) enqueueWebhookPing(ctx context.Context, clientID string, sandbox
 	if err := tx.Commit(); err != nil {
 		return PoolWebhookDelivery{}, err
 	}
+	s.NotifyWebhookDeliveries()
 	return PoolWebhookDelivery{
 		ID:            id,
 		EventID:       eventID,
@@ -212,6 +213,24 @@ func (s *Store) VerifyWebhookStillAuthorized(ctx context.Context, del PoolWebhoo
 	}
 	defer func() { _ = tx.Rollback() }()
 	return s.clientStillAuthorizedForDeliveryTx(ctx, tx, del.ClientID, del.EventType, del.AliasID, del.PolicyVersion, timestamp(s.now().UTC()))
+}
+
+// NextDueWebhookDeliveryAt returns the earliest retry/lease timestamp among
+// pending or in-flight webhook deliveries for existing clients using pool_webhook_due_idx.
+func (s *Store) NextDueWebhookDeliveryAt(ctx context.Context) (time.Time, bool, error) {
+	var next sql.NullInt64
+	if err := s.queryRowContext(ctx, `
+		SELECT MIN(d.next_retry_at)
+		FROM pool_webhook_deliveries d
+		JOIN pool_clients c ON c.id = d.client_id
+		WHERE d.status IN ('pending', 'sending')`,
+	).Scan(&next); err != nil {
+		return time.Time{}, false, err
+	}
+	if !next.Valid || next.Int64 <= 0 {
+		return time.Time{}, false, nil
+	}
+	return timeFromTimestamp(next.Int64), true, nil
 }
 
 // ClaimDueWebhookDeliveries claims a bounded batch of pending webhook events and resolves
@@ -428,12 +447,18 @@ func (s *Store) ClaimDueWebhookDeliveries(ctx context.Context, batchSize int) ([
 
 // ReleaseWebhookDeliveryClaim returns an unsent event without spending an attempt.
 func (s *Store) ReleaseWebhookDeliveryClaim(ctx context.Context, id int64, claimToken string) error {
-	_, err := s.execContext(ctx, `
+	res, err := s.execContext(ctx, `
 		UPDATE pool_webhook_deliveries
 		SET status = 'pending', claim_token = '', next_retry_at = ?,
 		    attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END
 		WHERE id = ? AND status = 'sending' AND claim_token = ?`, timestamp(s.now().UTC()), id, claimToken)
-	return err
+	if err != nil {
+		return err
+	}
+	if affected, _ := res.RowsAffected(); affected > 0 {
+		s.NotifyWebhookDeliveries()
+	}
+	return nil
 }
 
 func (s *Store) CancelWebhookDelivery(ctx context.Context, id int64, claimToken, reason string) error {
@@ -567,5 +592,11 @@ func (s *Store) CompleteWebhookDelivery(ctx context.Context, id int64, claimToke
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if !terminalFail {
+		s.NotifyWebhookDeliveries()
+	}
+	return nil
 }

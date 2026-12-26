@@ -40,6 +40,7 @@ const (
 	ScheduleCadenceVersion = "23-per-hour-steady-v6"
 
 	defaultPollInterval                  = time.Second
+	defaultIdlePollInterval              = 5 * time.Minute
 	defaultOverdueGrace                  = 2 * time.Minute
 	defaultPrecheckBackoffBase           = 10 * time.Second
 	defaultPrecheckBackoffMax            = 10 * time.Minute
@@ -152,8 +153,10 @@ type Manager struct {
 	random              RandomSource
 	wait                WaitFunc
 	pollInterval        time.Duration
+	idlePollInterval    time.Duration
 	overdueGrace        time.Duration
 	concurrency         int
+	wakeCh              chan struct{}
 	randomMu            sync.Mutex
 	inFlightMu          sync.Mutex
 	inFlight            map[int64]struct{}
@@ -208,12 +211,13 @@ func New(repo Repository, creator Creator, logger *slog.Logger, options ...Optio
 		logger:              logger,
 		clock:               func() time.Time { return time.Now().UTC() },
 		random:              defaultRandom{},
-		wait:                waitForInterval,
 		pollInterval:        defaultPollInterval,
+		idlePollInterval:    defaultIdlePollInterval,
 		overdueGrace:        defaultOverdueGrace,
 		precheckBackoffBase: defaultPrecheckBackoffBase,
 		precheckBackoffMax:  defaultPrecheckBackoffMax,
 		concurrency:         3,
+		wakeCh:              make(chan struct{}, 1),
 		inFlight:            make(map[int64]struct{}),
 		precheckBackoff:     make(map[int64]precheckBackoffEntry),
 	}
@@ -229,6 +233,19 @@ func New(repo Repository, creator Creator, logger *slog.Logger, options ...Optio
 	return manager, nil
 }
 
+// Wake requests an immediate schedule check without waiting for the current
+// idle sleep timer to expire.
+func (m *Manager) Wake() {
+	if m == nil {
+		return
+	}
+	m.ensureAsyncState()
+	select {
+	case m.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
 // Run polls until ctx is canceled or the injected wait function returns false.
 // Due schedules are dispatched asynchronously per account so one slow RPC never
 // stalls the polling cadence for other accounts; Run waits for active workers
@@ -237,13 +254,97 @@ func (m *Manager) Run(ctx context.Context) {
 	if m == nil || ctx == nil {
 		return
 	}
+	m.ensureAsyncState()
+	var repoWake <-chan struct{}
+	if notifier, ok := m.repo.(interface {
+		AliasCreationScheduleWake() <-chan struct{}
+	}); ok {
+		repoWake = notifier.AliasCreationScheduleWake()
+	}
 	defer m.workerWG.Wait()
 	for ctx.Err() == nil {
-		m.dispatchDue(ctx)
-		if ctx.Err() != nil || !m.wait(ctx, m.pollInterval) {
+		stats := m.dispatchDue(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		delay := m.nextPollWait(ctx, stats)
+		if m.wait != nil {
+			if !m.wait(ctx, delay) {
+				return
+			}
+			continue
+		}
+		if !waitForIntervalOrWake(ctx, delay, m.wakeCh, repoWake) {
 			return
 		}
 	}
+}
+
+type dispatchDueStats struct {
+	dueCutoff       time.Time
+	dueCount        int
+	launched        int
+	skippedBackoff  int
+	skippedBusy     int
+	minBackoffUntil time.Time
+	listFailed      bool
+}
+
+func (m *Manager) nextPollWait(ctx context.Context, stats dispatchDueStats) time.Duration {
+	minWait := m.pollInterval
+	if minWait <= 0 {
+		minWait = defaultPollInterval
+	}
+	idleWait := m.idlePollInterval
+	if idleWait < minWait {
+		idleWait = defaultIdlePollInterval
+		if idleWait < minWait {
+			idleWait = minWait
+		}
+	}
+	nextReader, ok := m.repo.(interface {
+		NextAliasCreationScheduleAt(context.Context, time.Time) (time.Time, bool, error)
+	})
+	if !ok {
+		return minWait
+	}
+	if stats.listFailed {
+		return minWait
+	}
+	now := m.now()
+	wait := idleWait
+	after := time.Time{}
+	if stats.dueCount > 0 {
+		after = stats.dueCutoff
+		if stats.launched > 0 || stats.skippedBusy > 0 {
+			// Active workers signal m.Wake() when they finish; cap wait defensively.
+			wait = min(30*time.Second, wait)
+		}
+		if stats.skippedBackoff > 0 && !stats.minBackoffUntil.IsZero() {
+			if backoffWait := stats.minBackoffUntil.Sub(now); backoffWait < wait {
+				wait = backoffWait
+			}
+		}
+		if stats.launched == 0 && stats.skippedBusy == 0 && stats.skippedBackoff == 0 {
+			wait = min(30*time.Second, wait)
+		}
+	}
+	nextAt, hasNext, err := nextReader.NextAliasCreationScheduleAt(ctx, after)
+	if err != nil {
+		return minWait
+	}
+	if hasNext {
+		if futureWait := nextAt.Sub(now); futureWait < wait {
+			wait = futureWait
+		}
+	}
+	if wait < minWait {
+		return minWait
+	}
+	if wait > idleWait {
+		return idleWait
+	}
+	return wait
 }
 
 // UpgradeCadence runs before the polling loop. A durable marker ensures that
@@ -355,6 +456,7 @@ func (m *Manager) SetEnabled(ctx context.Context, accountID int64, enabled bool)
 		if err := m.repo.EnableAliasCreation(ctx, accountID, planned, now); err != nil {
 			return domain.AliasCreationSchedule{}, fmt.Errorf("enable alias creation: %w", err)
 		}
+		m.Wake()
 	} else if err := m.repo.DisableAliasCreation(ctx, accountID, now); err != nil {
 		return domain.AliasCreationSchedule{}, fmt.Errorf("disable alias creation: %w", err)
 	}
@@ -362,9 +464,9 @@ func (m *Manager) SetEnabled(ctx context.Context, accountID int64, enabled bool)
 	return m.GetSchedule(ctx, accountID)
 }
 
-func (m *Manager) inPrecheckBackoff(accountID int64, now time.Time) bool {
+func (m *Manager) precheckBackoffUntil(accountID int64, now time.Time) (time.Time, bool) {
 	if accountID < 1 {
-		return false
+		return time.Time{}, false
 	}
 	maxDelay := m.precheckBackoffMax
 	if maxDelay <= 0 {
@@ -374,15 +476,20 @@ func (m *Manager) inPrecheckBackoff(accountID int64, now time.Time) bool {
 	defer m.backoffMu.Unlock()
 	entry, ok := m.precheckBackoff[accountID]
 	if !ok {
-		return false
+		return time.Time{}, false
 	}
 	if now.Before(entry.until) {
-		return true
+		return entry.until, true
 	}
 	if now.Sub(entry.until) > maxDelay*2 {
 		delete(m.precheckBackoff, accountID)
 	}
-	return false
+	return time.Time{}, false
+}
+
+func (m *Manager) inPrecheckBackoff(accountID int64, now time.Time) bool {
+	_, active := m.precheckBackoffUntil(accountID, now)
+	return active
 }
 
 func (m *Manager) recordPrecheckBackoff(accountID int64, now time.Time) time.Duration {
@@ -437,43 +544,56 @@ func (m *Manager) ensureAsyncState() {
 	if m.workerSem == nil {
 		m.workerSem = make(chan struct{}, max(1, m.concurrency))
 	}
+	if m.wakeCh == nil {
+		m.wakeCh = make(chan struct{}, 1)
+	}
 	m.inFlightMu.Unlock()
 }
 
-func (m *Manager) dispatchDue(ctx context.Context) {
+func (m *Manager) dispatchDue(ctx context.Context) dispatchDueStats {
 	m.ensureAsyncState()
 	now := m.now()
+	stats := dispatchDueStats{dueCutoff: now}
 	schedules, err := m.repo.ListDueAliasCreationSchedules(ctx, now)
 	if err != nil {
+		stats.listFailed = true
 		if ctx.Err() == nil {
 			m.logAutomaticScheduleError(ctx, 0, "list_due_schedules", domain.AliasCreationPhasePreparing, now, err)
 		}
-		return
+		return stats
 	}
 	seen := make(map[int64]struct{}, len(schedules))
 	for _, schedule := range schedules {
 		if ctx.Err() != nil {
-			return
+			return stats
 		}
 		if _, ok := seen[schedule.AccountID]; ok {
 			continue
 		}
 		seen[schedule.AccountID] = struct{}{}
-		if m.inPrecheckBackoff(schedule.AccountID, now) {
+		stats.dueCount++
+		if until, active := m.precheckBackoffUntil(schedule.AccountID, now); active {
+			stats.skippedBackoff++
+			if stats.minBackoffUntil.IsZero() || until.Before(stats.minBackoffUntil) {
+				stats.minBackoffUntil = until
+			}
 			continue
 		}
 		m.inFlightMu.Lock()
 		if _, busy := m.inFlight[schedule.AccountID]; busy {
 			m.inFlightMu.Unlock()
+			stats.skippedBusy++
 			continue
 		}
 		select {
 		case m.workerSem <- struct{}{}:
 			m.inFlight[schedule.AccountID] = struct{}{}
 			m.workerWG.Add(1)
+			stats.launched++
 		default:
 			m.inFlightMu.Unlock()
-			return
+			stats.skippedBusy++
+			return stats
 		}
 		m.inFlightMu.Unlock()
 		go func(s domain.AliasCreationSchedule) {
@@ -483,10 +603,12 @@ func (m *Manager) dispatchDue(ctx context.Context) {
 				m.inFlightMu.Unlock()
 				<-m.workerSem
 				m.workerWG.Done()
+				m.Wake()
 			}()
 			m.processDue(ctx, s)
 		}(schedule)
 	}
+	return stats
 }
 
 func disableAliasCreationAfterError(err error) bool {
@@ -794,11 +916,19 @@ type defaultRandom struct{}
 func (defaultRandom) IntN(n int) int { return randv2.IntN(n) }
 
 func waitForInterval(ctx context.Context, interval time.Duration) bool {
+	return waitForIntervalOrWake(ctx, interval, nil, nil)
+}
+
+func waitForIntervalOrWake(ctx context.Context, interval time.Duration, wakeCh, repoWake <-chan struct{}) bool {
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
 		return false
+	case <-wakeCh:
+		return true
+	case <-repoWake:
+		return true
 	case <-timer.C:
 		return true
 	}

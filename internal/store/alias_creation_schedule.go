@@ -80,6 +80,38 @@ func (s *Store) ListAliasCreationSchedulesByAccountIDs(ctx context.Context, acco
 	return result, rows.Err()
 }
 
+// NextAliasCreationScheduleAt returns the earliest scheduled run time among
+// enabled alias creation schedules for enabled accounts. When after is
+// non-zero, only schedules strictly after that timestamp are considered so
+// already-due accounts (e.g., busy or in backoff) do not mask upcoming accounts.
+func (s *Store) NextAliasCreationScheduleAt(ctx context.Context, after time.Time) (time.Time, bool, error) {
+	var next sql.NullInt64
+	var err error
+	if after.IsZero() {
+		err = s.queryRowContext(ctx, `
+			SELECT MIN(s.next_run_at)
+			FROM alias_creation_schedules s
+			JOIN accounts a ON a.id = s.account_id
+			WHERE s.enabled = TRUE AND s.next_run_at IS NOT NULL AND a.enabled = TRUE`,
+		).Scan(&next)
+	} else {
+		err = s.queryRowContext(ctx, `
+			SELECT MIN(s.next_run_at)
+			FROM alias_creation_schedules s
+			JOIN accounts a ON a.id = s.account_id
+			WHERE s.enabled = TRUE AND s.next_run_at IS NOT NULL AND s.next_run_at > ? AND a.enabled = TRUE`,
+			timestamp(after.UTC()),
+		).Scan(&next)
+	}
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("read next alias creation schedule: %w", err)
+	}
+	if !next.Valid || next.Int64 <= 0 {
+		return time.Time{}, false, nil
+	}
+	return timeFromTimestamp(next.Int64), true, nil
+}
+
 func (s *Store) ListDueAliasCreationSchedules(ctx context.Context, dueAt time.Time) ([]domain.AliasCreationSchedule, error) {
 	dueAt = dueAt.UTC()
 	rows, err := s.queryContext(ctx, `
@@ -197,6 +229,7 @@ func (s *Store) EnableAliasCreation(ctx context.Context, accountID int64, planne
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit alias creation enable: %w", err)
 	}
+	s.NotifyAliasCreationSchedules()
 	return nil
 }
 
@@ -285,6 +318,9 @@ func (s *Store) casAliasCreationPlan(ctx context.Context, accountID int64, expec
 	count, err := result.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("read alias creation schedule CAS result: %w", err)
+	}
+	if count == 1 {
+		s.NotifyAliasCreationSchedules()
 	}
 	return count == 1, nil
 }

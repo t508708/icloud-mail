@@ -131,7 +131,7 @@ func buildAccountCapabilityFocusDTO(capability string, session store.CapabilityS
 	return dto
 }
 
-const capReconcileWatermarkTTL = time.Minute
+const capReconcileWatermarkTTL = 15 * time.Minute
 
 type capReconcileWatermark struct {
 	latestSourceNs int64
@@ -153,7 +153,7 @@ func (s *Server) reconcileStaleCapabilities(ctx context.Context) {
 	if now.Before(s.capReconcileNext) {
 		return
 	}
-	s.capReconcileNext = now.Add(30 * time.Second)
+	s.capReconcileNext = now.Add(60 * time.Second)
 	candidates, err := s.store.ListStaleCapabilityAccountIDs(ctx, now)
 	if err != nil || len(candidates) == 0 {
 		return
