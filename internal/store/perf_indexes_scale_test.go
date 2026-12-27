@@ -79,7 +79,7 @@ func TestPerfIndexesScaleRegistryAndNoCreateDropCycle(t *testing.T) {
 		obsoleteSet[name] = true
 	}
 
-	// Verify all 17 new 10x-50x scale indexes are registered with expected definitions.
+	// Verify all 18 new 10x-50x scale indexes are registered with expected definitions.
 	wantNew := map[string][]string{
 		"aliases_account_enabled_confirmed_idx":       {"ON aliases(account_id, enabled)", "COALESCE(last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'"},
 		"apple_alias_creation_events_created_at_idx":  {"ON apple_alias_creation_events(created_at DESC)"},
@@ -88,6 +88,7 @@ func TestPerfIndexesScaleRegistryAndNoCreateDropCycle(t *testing.T) {
 		"archived_messages_available_bytes_idx":       {"ON archived_messages(internal_date, id)", "INCLUDE (content_bytes)", "WHERE content_state = 'available'"},
 		"alias_messages_created_at_idx":               {"ON alias_messages(created_at, alias_id, message_id)"},
 		"account_jobs_terminal_updated_idx":           {"ON account_jobs(updated_at, id)", "WHERE status IN ('completed', 'failed', 'cancelled')"},
+		"account_jobs_recent_obs_idx":                 {"ON account_jobs(updated_at, account_id)", "WHERE status IN ('running', 'completed')"},
 		"account_jobs_active_account_due_idx":         {"ON account_jobs(account_id, next_run_at)", "WHERE status IN ('pending', 'running')"},
 		"webhook_deliveries_pending_created_idx":      {"ON webhook_deliveries(created_at, id)", "WHERE status = 'pending'"},
 		"pool_leases_created_at_id_desc_idx":          {"ON pool_leases(created_at DESC, id)"},
@@ -126,12 +127,14 @@ func TestPerfIndexesScaleRegistryAndNoCreateDropCycle(t *testing.T) {
 		"aliases_account_id_idx",
 		"alias_messages_alias_uid_idx",
 		"alias_messages_alias_otp",
-		"pool_members_state_alias_idx",
 		"pool_webhook_deliveries_done_created_idx",
 		"account_jobs_status_updated_at_idx",
 		"account_jobs_due_active_idx",
 		"audit_logs_resource_action_result_created_idx",
 		"archived_messages_created_at_idx",
+	}
+	if obsoleteSet["pool_members_state_alias_idx"] {
+		t.Fatal("pool_members_state_alias_idx serves paused/leased/used pool member filters and must not be dropped")
 	}
 	for _, name := range wantRetired {
 		if !obsoleteSet[name] {
@@ -153,7 +156,7 @@ func TestPerfIndexesScaleRegistryAndNoCreateDropCycle(t *testing.T) {
 	checkSchemaNoObsolete("postgresSchemaConvergence", postgresSchemaConvergence)
 	checkSchemaNoObsolete("deviceFirstSchema", deviceFirstSchema)
 
-	// Verify migrateEnterpriseExtensions does not recreate pool_members_state_alias_idx.
+	// Verify migrateEnterpriseExtensions retains pool_members_state_alias_idx and does not recreate obsolete indexes.
 	var enterpriseDDL []string
 	s := newStubStore(&stubConn{
 		execFn: func(q string, _ []driver.NamedValue) (driver.Result, error) {
@@ -171,6 +174,16 @@ func TestPerfIndexesScaleRegistryAndNoCreateDropCycle(t *testing.T) {
 	}
 	_ = tx.Rollback()
 	checkSchemaNoObsolete("migrateEnterpriseExtensions", enterpriseDDL)
+	hasPoolMembersStateIdx := false
+	for _, stmt := range enterpriseDDL {
+		if strings.Contains(stmt, "pool_members_state_alias_idx") && strings.Contains(stmt, "ON pool_members(state, alias_id)") {
+			hasPoolMembersStateIdx = true
+			break
+		}
+	}
+	if !hasPoolMembersStateIdx {
+		t.Fatal("migrateEnterpriseExtensions must preserve pool_members_state_alias_idx ON pool_members(state, alias_id)")
+	}
 }
 
 func TestQueryIndexHotTableFillfactorWhitelistAndIdempotency(t *testing.T) {

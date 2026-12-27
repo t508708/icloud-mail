@@ -27,6 +27,7 @@ var performanceQueryIndexes = []queryIndex{
 	{"archived_messages_available_bytes_idx", "ON archived_messages(internal_date, id) INCLUDE (content_bytes) WHERE content_state = 'available'"},
 	{"alias_messages_created_at_idx", "ON alias_messages(created_at, alias_id, message_id)"},
 	{"account_jobs_terminal_updated_idx", "ON account_jobs(updated_at, id) WHERE status IN ('completed', 'failed', 'cancelled')"},
+	{"account_jobs_recent_obs_idx", "ON account_jobs(updated_at, account_id) WHERE status IN ('running', 'completed')"},
 	{"account_jobs_active_account_due_idx", "ON account_jobs(account_id, next_run_at) WHERE status IN ('pending', 'running')"},
 	{"webhook_deliveries_pending_created_idx", "ON webhook_deliveries(created_at, id) WHERE status = 'pending'"},
 	{"pool_leases_created_at_id_desc_idx", "ON pool_leases(created_at DESC, id)"},

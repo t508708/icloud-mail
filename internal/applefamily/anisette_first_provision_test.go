@@ -690,6 +690,170 @@ func TestRiskGraphFirstProvisionNoFalsePositiveButAlertsOnRetryOrError(t *testin
 	}
 }
 
+func TestRemoteAnisetteFirstProvisionSaveSuccessThenHeaders502StopsFailover(t *testing.T) {
+	var primaryProvisionHits, primaryHeadersHits, backupHits atomic.Int32
+	adiB64 := base64.StdEncoding.EncodeToString([]byte("primary-persisted-adi"))
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v3/client_info":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"client_info":"<MacBookPro16,2> <Mac OS X;14.6.1;23G93> <com.apple.akd/1.0>","user_agent":"akd/1.0 CFNetwork/1498.700.2 Darwin/23.6.0"}`))
+		case "/v3/provisioning_session":
+			primaryProvisionHits.Add(1)
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close(websocket.StatusNormalClosure, "")
+			ctx := r.Context()
+			if err := conn.Write(ctx, websocket.MessageText, []byte(`{"result":"GiveIdentifier"}`)); err != nil {
+				return
+			}
+			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+			_ = conn.Write(ctx, websocket.MessageText, []byte(`{"result":"ProvisioningSuccess","adi_pb":"`+adiB64+`"}`))
+		case "/v3/get_headers":
+			if primaryHeadersHits.Add(1) == 1 {
+				http.Error(w, "upstream 502", http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"result":"Headers","X-Apple-I-MD":"md-recovered","X-Apple-I-MD-M":"mdm-recovered","X-Apple-I-MD-RINFO":"17106176"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer primarySrv.Close()
+
+	backupSrv := newMockWorkingAnisetteServer(t, "backup-should-not-overwrite", &backupHits)
+	defer backupSrv.Close()
+
+	cur := time.Date(2026, 12, 27, 13, 0, 0, 0, time.UTC)
+	hdrs := NewRemoteAnisetteHeaders([]string{primarySrv.URL, backupSrv.URL}, 3*time.Second)
+	hdrs.now = func() time.Time { return cur }
+	hdrs.SetReprovisionPolicy(2, 24*time.Hour)
+	defer hdrs.Close()
+
+	var events []AnisetteReprovisionEvent
+	hdrs.SetReprovisionObserver(anisetteReprovisionObserverFunc(func(_ context.Context, ev AnisetteReprovisionEvent) {
+		events = append(events, ev)
+	}))
+
+	var saveCalls int
+	var savedIdentity domain.NativeDeviceSecrets
+	appleRT := newMockAppleProvisionTransport()
+	identity := newBlankNativeIdentity(t, "")
+	ctx := WithAnisetteAccountID(context.Background(), 79)
+
+	// 首次 Provision 成功落库，随后同节点 get_headers 502：
+	// 必须立即停止切服、保留新身份、透传错误且记录 Err!=nil 审计事件。
+	updated, gotHdrs, err := hdrs.ensure(ctx, identity, appleRT, func(next domain.NativeDeviceSecrets) error {
+		saveCalls++
+		savedIdentity = next
+		return nil
+	})
+	if err == nil {
+		t.Fatal("expected error when get_headers returns 502 after save")
+	}
+	if gotHdrs != nil {
+		t.Fatalf("expected nil headers on 502, got %v", gotHdrs)
+	}
+	if saveCalls != 1 {
+		t.Fatalf("save must be called exactly once, got %d", saveCalls)
+	}
+	if backupHits.Load() != 0 {
+		t.Fatalf("must not failover to backup server after identity saved, backupHits=%d", backupHits.Load())
+	}
+	if primaryProvisionHits.Load() != 1 {
+		t.Fatalf("expected 1 primary provision call, got %d", primaryProvisionHits.Load())
+	}
+	if updated.AdiPBB64 != adiB64 || updated.AnisetteServer != primarySrv.URL || savedIdentity.AdiPBB64 != adiB64 {
+		t.Fatalf("saved primary identity must be preserved, got updated=%+v saved=%+v", updated, savedIdentity)
+	}
+	if len(events) != 1 || !events[0].Allowed || events[0].Err == nil || events[0].Endpoint != primarySrv.URL {
+		t.Fatalf("expected 1 failed first_provision audit event on primary, got %+v", events)
+	}
+
+	// 后续复用已保存的身份重试，应直接请求 Headers 成功，不再重新 Provision。
+	cur = cur.Add(5 * time.Second)
+	updated2, gotHdrs2, err := hdrs.ensure(ctx, updated, appleRT, func(domain.NativeDeviceSecrets) error {
+		saveCalls++
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("retry with persisted identity failed: %v", err)
+	}
+	if gotHdrs2["X-Apple-I-MD"] != "md-recovered" || updated2.AdiPBB64 != adiB64 {
+		t.Fatalf("unexpected retry result: hdrs=%v id=%+v", gotHdrs2, updated2)
+	}
+	if saveCalls != 1 || primaryProvisionHits.Load() != 1 || backupHits.Load() != 0 {
+		t.Fatalf("retry must reuse saved identity without reprovision: saveCalls=%d primaryProv=%d backupHits=%d", saveCalls, primaryProvisionHits.Load(), backupHits.Load())
+	}
+}
+
+func TestRemoteAnisetteSaveFailStatesPeriodicPrune(t *testing.T) {
+	cur := time.Date(2026, 12, 27, 14, 0, 0, 0, time.UTC)
+	hdrs := NewRemoteAnisetteHeaders([]string{"http://127.0.0.1:6969"}, 3*time.Second)
+	hdrs.now = func() time.Time { return cur }
+	defer hdrs.Close()
+
+	// 记录若干将被删除账号的保存失败状态
+	hdrs.recordSaveFail("acct:9001", cur)
+	hdrs.recordSaveFail("acct:9002", cur)
+	hdrs.recordSaveFail("acct:9003", cur)
+
+	// 推进超过 24h 窗口后再访问其他账号，应自动清理全部过期孤儿条目
+	cur = cur.Add(defaultAnisetteReprovisionWindow + time.Minute)
+	if err := hdrs.checkSaveFailBackoff("acct:9999", cur); err != nil {
+		t.Fatalf("checkSaveFailBackoff for unrelated account failed: %v", err)
+	}
+
+	hdrs.mu.Lock()
+	remaining := len(hdrs.saveFailStates)
+	hdrs.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected expired saveFailStates entries to be pruned, got %d remaining", remaining)
+	}
+
+	// 超过阈值（>64 条活跃未过期记录）连续访问时，须受最短清理间隔保护，避免 O(N^2) 锁内反复全表扫描。
+	for i := 0; i < anisetteSaveFailPruneThreshold+10; i++ {
+		hdrs.recordSaveFail("acct:burst-"+string(rune('a'+i%26))+"-"+time.Duration(i).String(), cur)
+	}
+	hdrs.mu.Lock()
+	firstPruneAt := hdrs.lastSaveFailPrune
+	hdrs.mu.Unlock()
+	if firstPruneAt.IsZero() {
+		t.Fatal("expected lastSaveFailPrune to be set")
+	}
+
+	// 在最短清理间隔（1m）内连续记录与检查，不应再次触发全表扫描（lastSaveFailPrune 保持不变）
+	cur = cur.Add(10 * time.Second)
+	for i := 0; i < 10; i++ {
+		_ = hdrs.checkSaveFailBackoff("acct:other", cur)
+		hdrs.recordSaveFail("acct:burst-extra-"+time.Duration(i).String(), cur)
+	}
+	hdrs.mu.Lock()
+	secondPruneAt := hdrs.lastSaveFailPrune
+	hdrs.mu.Unlock()
+	if !secondPruneAt.Equal(firstPruneAt) {
+		t.Fatalf("expected prune throttled within fast interval, first=%v second=%v", firstPruneAt, secondPruneAt)
+	}
+
+	// 超过 24h（同时 > 1m 最短间隔）后，再次访问应一次性回收全部过期条目
+	cur = cur.Add(defaultAnisetteReprovisionWindow + time.Minute)
+	if err := hdrs.checkSaveFailBackoff("acct:after-burst", cur); err != nil {
+		t.Fatalf("checkSaveFailBackoff after burst expiry failed: %v", err)
+	}
+	hdrs.mu.Lock()
+	finalRemaining := len(hdrs.saveFailStates)
+	finalPruneAt := hdrs.lastSaveFailPrune
+	hdrs.mu.Unlock()
+	if finalRemaining != 0 || !finalPruneAt.Equal(cur) {
+		t.Fatalf("expected burst entries pruned after expiry, remaining=%d lastPrune=%v want=%v", finalRemaining, finalPruneAt, cur)
+	}
+}
+
 func mustDecodeB64(t *testing.T, s string) []byte {
 	t.Helper()
 	raw, err := base64.StdEncoding.DecodeString(s)

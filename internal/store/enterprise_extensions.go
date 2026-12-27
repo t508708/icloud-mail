@@ -105,6 +105,7 @@ func (s *Store) migrateEnterpriseExtensions(ctx context.Context, tx *sql.Tx) err
 	}
 
 	for _, idx := range []string{
+		`CREATE INDEX IF NOT EXISTS pool_members_state_alias_idx ON pool_members(state, alias_id)`,
 		`CREATE INDEX IF NOT EXISTS pool_leases_client_state_created_idx ON pool_leases(client_id, state, created_at DESC, id)`,
 		`CREATE INDEX IF NOT EXISTS archived_messages_content_path_idx ON archived_messages(content_path)`,
 		`CREATE INDEX IF NOT EXISTS alias_messages_alias_created_idx ON alias_messages(alias_id, created_at DESC, message_id DESC)`,

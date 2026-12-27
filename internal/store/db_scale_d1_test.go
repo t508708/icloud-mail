@@ -204,3 +204,38 @@ func TestDBScaleD1AccountAndDashboardQueriesAvoidReadAmplification(t *testing.T)
 		t.Fatalf("ListPoolClaimableAccounts must use anti-join CTE: %v", queries)
 	}
 }
+
+func TestMailboxBindingQueriesIncludeArrAndAcntJoins(t *testing.T) {
+	var queries []string
+	s := newStubStore(&stubConn{queryFn: func(q string, args []driver.NamedValue) (driver.Rows, error) {
+		queries = append(queries, q)
+		return &stubRows{}, nil
+	}}, time.Unix(1_800_000_000, 0))
+	defer s.db.Close()
+
+	_, _ = s.GetMailboxBindingByAPIKeyHash(context.Background(), []byte("hash-1"))
+	_, _ = s.GetMailboxBindingByAddress(context.Background(), "alias@icloud.com")
+	_, _ = s.GetMailboxBindingByAliasID(context.Background(), 42)
+
+	if len(queries) != 3 {
+		t.Fatalf("expected 3 binding queries, got %d", len(queries))
+	}
+	names := []string{"GetMailboxBindingByAPIKeyHash", "GetMailboxBindingByAddress", "GetMailboxBindingByAliasID"}
+	for i, q := range queries {
+		for _, mustHave := range []string{
+			"COALESCE(arr.revision, 0)",
+			"COALESCE(acnt.alias_count, 0)",
+			"COALESCE(acnt.disabled_alias_count, 0)",
+			"LEFT JOIN alias_receive_revisions arr ON arr.alias_id = al.id",
+			"LEFT JOIN LATERAL (",
+			") acnt ON TRUE",
+		} {
+			if !strings.Contains(q, mustHave) {
+				t.Fatalf("%s SQL missing %q:\n%s", names[i], mustHave, q)
+			}
+		}
+		if strings.Contains(q, "ac.") {
+			t.Fatalf("%s SQL contains unbound ac. alias:\n%s", names[i], q)
+		}
+	}
+}

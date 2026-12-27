@@ -62,7 +62,6 @@ var obsoleteQueryIndexes = []string{
 	"aliases_account_id_idx",
 	"alias_messages_alias_uid_idx",
 	"alias_messages_alias_otp",
-	"pool_members_state_alias_idx",
 	"pool_webhook_deliveries_done_created_idx",
 	"account_jobs_status_updated_at_idx",
 	"account_jobs_due_active_idx",

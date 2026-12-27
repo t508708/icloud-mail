@@ -63,7 +63,9 @@ func (s *Store) mailboxByAPIKeyHash(ctx context.Context, apiKeyHash []byte, incl
 }
 
 const mailboxJoin = ` FROM aliases al JOIN accounts a ON a.id = al.account_id`
-const mailboxDetailsJoin = mailboxJoin + accountExtraJoins + ` LEFT JOIN mail_groups mg ON mg.id = al.group_id`
+const mailboxDetailsJoin = mailboxJoin + accountExtraJoins + accountAliasCountJoin +
+	` LEFT JOIN mail_groups mg ON mg.id = al.group_id` +
+	` LEFT JOIN alias_receive_revisions arr ON arr.alias_id = al.id`
 
 var (
 	mailboxIdentityQuery = `SELECT ` +
