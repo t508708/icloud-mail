@@ -155,17 +155,34 @@ func (s *Store) prunePoolRequestHistory(ctx context.Context, shortCutoff, usedCu
 			_ = tx.Rollback()
 			return nil
 		}
+		unlockLocal, busyScope := s.LockLocalPublishScopesForMutation([]string{"*"})
+		if busyScope != "" {
+			_ = tx.Rollback()
+			return nil
+		}
+		if foreignBusy, foreignErr := s.checkForeignFastPathLeaseTx(ctx, tx); foreignErr != nil {
+			_ = tx.Rollback()
+			unlockLocal()
+			return foreignErr
+		} else if foreignBusy {
+			_ = tx.Rollback()
+			unlockLocal()
+			return nil
+		}
 		result, err = s.txExecContext(ctx, tx, postgresArchivePoolRequestsCTE, predicateArgs...)
 		if err == nil {
 			deleted, err = result.RowsAffected()
 		}
 		if err != nil {
 			_ = tx.Rollback()
+			unlockLocal()
 			return err
 		}
 		if err := tx.Commit(); err != nil {
+			unlockLocal()
 			return err
 		}
+		unlockLocal()
 		if deleted < poolRequestArchiveBatchSize {
 			return nil
 		}

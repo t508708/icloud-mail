@@ -969,6 +969,9 @@ func (s *Service) VerifyNativeCode(ctx context.Context, accountID, adminID int64
 				return lookupErr
 			}
 		}
+		if onboard != nil {
+			ctx = context.WithValue(ctx, inDeviceOnboardContextKey{}, true)
+		}
 		syncRequested := s.isChallengeSyncDeviceRegistration(accountID, id)
 		if len(syncDeviceOverride) > 0 && syncDeviceOverride[0] {
 			syncRequested = true
@@ -1015,6 +1018,9 @@ func (s *Service) verifyNativeCode(ctx context.Context, accountID, adminID int64
 		defer s.releaseNativeChallenge(ch)
 		ctx, cancelChallenge := ch.operationContext(opCtx)
 		defer cancelChallenge()
+		if ch.onboarding {
+			ctx = context.WithValue(ctx, inDeviceOnboardContextKey{}, true)
+		}
 		if ch.authCompleted != nil {
 			session, err := s.repo.GetNativeSession(ctx, accountID)
 			if err != nil || session.Status != "authenticated" || session.SessionCiphertext != ch.authCiphertext {

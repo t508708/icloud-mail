@@ -38,7 +38,7 @@ func (s *Server) legacyStore() legacyMailStore {
 
 // demandMailboxSyncBudget caps foreground on-demand IMAP refresh latency so
 // upstream stalls degrade cleanly instead of holding HTTP requests open.
-var demandMailboxSyncBudget = 8 * time.Second
+var demandMailboxSyncBudget = 20 * time.Second
 
 func withDemandSyncBudget(parent context.Context) (context.Context, context.CancelFunc) {
 	if demandMailboxSyncBudget <= 0 {

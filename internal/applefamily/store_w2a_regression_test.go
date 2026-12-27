@@ -430,14 +430,55 @@ func TestStoreAutoLocalCode_Upstream204PropagatesErrorWhileCodeFailureFallsBack(
 		if !errors.As(err, &upstream) || upstream.Stage != "auth_code" || upstream.HTTPStatus != http.StatusNoContent {
 			t.Fatalf("expected structured StoreUpstreamError(auth_code, 204), got %+v", upstream)
 		}
-		if stage2Posts.Load() != 1 {
-			t.Fatalf("stage-2 2FA code must be sent once, got %d", stage2Posts.Load())
+		if stage2Posts.Load() != 5 {
+			t.Fatalf("stage-2 bare edge 204 must retry up to budget 5, got %d", stage2Posts.Load())
 		}
 		svc.challengeMu.Lock()
 		orphan := svc.storeChallenges[acc.ID]
 		svc.challengeMu.Unlock()
 		if orphan != nil {
 			t.Fatalf("expected orphan challenge cleaned up after upstream rejection")
+		}
+	})
+
+	t.Run("stage2_origin_http_204_never_replays_2fa_code", func(t *testing.T) {
+		svc, _, acc, _ := setupW2AStoreService(t, sidecarOK)
+		var stage2Posts atomic.Int32
+
+		origStoreFn := newStoreClientFn
+		newStoreClientFn = func(*Service, context.Context, domain.Account) (*applenative.StoreClient, error) {
+			return makeW2AStoreClient(w2aRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				raw, _ := io.ReadAll(r.Body)
+				var doc map[string]any
+				_, _ = plist.Unmarshal(raw, &doc)
+				if doc["password"] == "secret-pass" {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Apple-Originating-System": {"MZFinance"}},
+						Body:       io.NopCloser(bytes.NewReader(twoFactorPlist)),
+						Request:    r,
+					}, nil
+				}
+				stage2Posts.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusNoContent,
+					Header:     http.Header{"Apple-Originating-System": {"MZFinance"}},
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    r,
+				}, nil
+			})), nil
+		}
+		t.Cleanup(func() { newStoreClientFn = origStoreFn })
+
+		_, ch, err := svc.StartStoreSessionWithOptions(context.Background(), acc.ID, 1, []byte("secret-pass"), StoreLoginOptions{UseLocalDeviceCode: true})
+		if ch != nil {
+			t.Fatalf("expected nil challenge on stage-2 origin 204, got %+v", ch)
+		}
+		if !errors.Is(err, applenative.ErrStoreRejected) {
+			t.Fatalf("expected ErrStoreRejected, got %v", err)
+		}
+		if stage2Posts.Load() != 1 {
+			t.Fatalf("stage-2 origin-headed 204 must never replay 2FA code, got %d", stage2Posts.Load())
 		}
 	})
 

@@ -19,6 +19,103 @@ import (
 	"icloud-api/internal/store"
 )
 
+type aliasLightCachedStore interface {
+	GetAliasLightCached(ctx context.Context, id int64) (domain.Alias, error)
+}
+
+type accountLightCachedStore interface {
+	GetAccountLightCached(ctx context.Context, id int64) (domain.Account, error)
+}
+
+type singleRuntimeInstanceStore interface {
+	IsSingleRuntimeInstance() bool
+	TryAcquireLocalPublishLease(scopes []string, deadline time.Time) (release func(), acquired bool, draining bool)
+	BeginLocalPublishDrain(scopes []string) func()
+	WaitLocalPublishDrain(ctx context.Context, scopes []string) error
+}
+
+var (
+	_ aliasLightCachedStore      = (*store.Store)(nil)
+	_ accountLightCachedStore    = (*store.Store)(nil)
+	_ singleRuntimeInstanceStore = (*store.Store)(nil)
+)
+
+func (s *Server) getAliasLightCached(ctx context.Context, id int64) (domain.Alias, error) {
+	if s == nil || s.store == nil {
+		return domain.Alias{}, store.ErrNotFound
+	}
+	if cached, ok := any(s.store).(aliasLightCachedStore); ok {
+		return cached.GetAliasLightCached(ctx, id)
+	}
+	return s.store.GetAlias(ctx, id)
+}
+
+func (s *Server) getAccountLightCached(ctx context.Context, id int64) (domain.Account, error) {
+	if s == nil || s.store == nil {
+		return domain.Account{}, store.ErrNotFound
+	}
+	if cached, ok := any(s.store).(accountLightCachedStore); ok {
+		return cached.GetAccountLightCached(ctx, id)
+	}
+	return s.store.GetAccount(ctx, id)
+}
+
+func (s *Server) isSingleRuntimeInstance() bool {
+	if s == nil || s.store == nil {
+		return false
+	}
+	return s.store.IsSingleRuntimeInstance()
+}
+
+func isReadOnlyPublicPublicationRoute(c *gin.Context, admin bool) bool {
+	if admin || c == nil || c.Request == nil || c.Request.Method != http.MethodGet {
+		return false
+	}
+	switch c.FullPath() {
+	case "/api/v1/otp",
+		"/api/v1/mail/latest",
+		"/api/v1/mail/recent",
+		"/api/v1/mail/recent/",
+		"/api/v1/inbox",
+		"/inbox/view",
+		"/api/v1/pool/leases/:leaseID/code",
+		"/api/v1/pool/quota",
+		"/api/v1/pool/capabilities",
+		"/api/v1/pool/intents/:intent_id",
+		"/api/v1/pool/intents/:intentID":
+		return true
+	}
+	return false
+}
+
+func (s *Server) tryAcquireLocalPublishLease(scopes []string, deadline time.Time) (release func(), acquired bool, draining bool) {
+	if s == nil || s.store == nil {
+		return nil, false, false
+	}
+	s.publicationDrainMu.RLock()
+	if s.publicationsDrainingLocked(scopes) {
+		s.publicationDrainMu.RUnlock()
+		return nil, false, true
+	}
+	release, acquired, draining = s.store.TryAcquireLocalPublishLease(scopes, deadline)
+	s.publicationDrainMu.RUnlock()
+	return release, acquired, draining
+}
+
+func (s *Server) waitLocalPublishDrain(ctx context.Context, scopes []string) error {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	return s.store.WaitLocalPublishDrain(ctx, scopes)
+}
+
+func (s *Server) waitPublicationDrain(ctx context.Context, scope string) error {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	return s.store.WaitPublicationDrain(ctx, scope)
+}
+
 const publishWriteTimeout = 5 * time.Second
 const publicationProjectKey = "publication_project"
 const publicationCommittedKey = "publication_committed"
@@ -113,7 +210,15 @@ func (s *Server) rememberPublicationProject(c *gin.Context, clientID string, ali
 func (s *Server) publishCredentialResponse(c *gin.Context, admin bool) {
 	original := c.Writer
 	buffer := &credentialResponseBuffer{ResponseWriter: original, status: http.StatusOK}
-	generation, generationErr := s.store.PublicationGeneration(c.Request.Context())
+	var (
+		generation    int64
+		generationErr error
+	)
+	if admin {
+		generation, generationErr = s.store.PublicationGeneration(c.Request.Context())
+	} else {
+		generation, generationErr = s.store.PublicationGenerationCached(c.Request.Context())
+	}
 	if generationErr != nil {
 		if admin {
 			s.writeAdminAPIInternalError(c, generationErr)
@@ -236,48 +341,76 @@ func (s *Server) acquireCredentialPublication(c *gin.Context, admin bool) (*publ
 	}
 	unlockGuard := sync.OnceFunc(s.credentialRotationMu.RUnlock)
 	defer unlockGuard()
-	lease, err := s.store.AcquirePublishLease(c.Request.Context(), scopes, deadline)
-	if err != nil {
-		timedOut := errors.Is(err, context.DeadlineExceeded) || publishCtx.Err() != nil
-		unlockGuard()
-		if timedOut {
+
+	var releaseInFlight func()
+	if isReadOnlyPublicPublicationRoute(c, admin) && s.store != nil {
+		if releaseLocal, acquired, draining := s.tryAcquireLocalPublishLease(scopes, deadline); acquired {
+			releaseInFlight = releaseLocal
+		} else if draining {
+			unlockGuard()
 			cancelPublish()
-			if admin {
-				s.rejectCredentialPublication(c, true)
-			} else {
-				s.writeAPIError(c, http.StatusServiceUnavailable, "PUBLICATION_UNAVAILABLE", "响应许可等待超时")
-			}
-		} else if errors.Is(err, store.ErrPublicationDraining) {
+			c.Request = publishRequest
 			s.rejectCredentialPublication(c, admin)
-		} else if admin {
-			s.writeAdminAPIInternalError(c, err)
-		} else {
-			s.writeAPIError(c, 503, "DATABASE_UNAVAILABLE", "数据库暂不可用")
+			return nil, false
 		}
-		cancelPublish()
-		c.Request = publishRequest
-		return nil, false
+	}
+	if releaseInFlight == nil {
+		lease, err := s.store.AcquirePublishLease(c.Request.Context(), scopes, deadline)
+		if err != nil {
+			timedOut := errors.Is(err, context.DeadlineExceeded) || publishCtx.Err() != nil
+			unlockGuard()
+			if timedOut {
+				cancelPublish()
+				if admin {
+					s.rejectCredentialPublication(c, true)
+				} else {
+					s.writeAPIError(c, http.StatusServiceUnavailable, "PUBLICATION_UNAVAILABLE", "响应许可等待超时")
+				}
+			} else if errors.Is(err, store.ErrPublicationDraining) {
+				s.rejectCredentialPublication(c, admin)
+			} else if admin {
+				s.writeAdminAPIInternalError(c, err)
+			} else {
+				s.writeAPIError(c, 503, "DATABASE_UNAVAILABLE", "数据库暂不可用")
+			}
+			cancelPublish()
+			c.Request = publishRequest
+			return nil, false
+		}
+		releaseInFlight = sync.OnceFunc(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_ = s.store.ReleasePublishLease(ctx, lease)
+		})
 	}
 	permit := &publicationPermit{deadline: deadline, controller: controller}
-	// The lease remains visible to every drain until after the response finishes.
-	// Releasing the process guard first prevents slow transports and cleanup from
-	// blocking unrelated local credential operations.
-	permit.release = func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		_ = s.store.ReleasePublishLease(ctx, lease)
+	// The lease (or local in-flight count on a single runtime instance) remains
+	// visible to every drain until after the response finishes. Releasing the
+	// process guard first prevents slow transports and cleanup from blocking
+	// unrelated local credential operations.
+	permit.release = sync.OnceFunc(func() {
+		releaseInFlight()
 		if deadlineErr == nil && permit.writeFinished {
 			_ = controller.SetWriteDeadline(time.Time{})
 		}
 		cancelPublish()
 		c.Request = publishRequest
-	}
+	})
 	c.Set(publicationPermitKey, permit)
-	currentGeneration, currentErr := s.store.PublicationGeneration(c.Request.Context())
+	var (
+		currentGeneration int64
+		currentErr        error
+	)
+	if admin {
+		currentGeneration, currentErr = s.store.PublicationGeneration(c.Request.Context())
+	} else {
+		currentGeneration, currentErr = s.store.PublicationGenerationCached(c.Request.Context())
+	}
 	generation, _ := c.Get(publicationGenerationKey)
 	committed, _ := c.Get(publicationCommittedKey)
 	if currentErr != nil || (committed != true && generation != nil && currentGeneration != generation.(int64)) || !s.publicationAuthorized(c, admin) || !time.Now().Before(deadline) {
 		unlockGuard()
+		releaseInFlight()
 		s.rejectCredentialPublication(c, admin)
 		return nil, false
 	}
@@ -378,7 +511,7 @@ func (s *Server) publicationAuthorized(c *gin.Context, admin bool) bool {
 	}
 	if v, ok := c.Get(publicationAliasesKey); ok {
 		for _, previous := range v.(map[int64]domain.Alias) {
-			current, err := s.store.GetAlias(ctx, previous.ID)
+			current, err := s.getAliasLightCached(ctx, previous.ID)
 			if err != nil || (!admin && (!current.Enabled || current.AccountDisabled)) || current.Enabled != previous.Enabled || current.AccountDisabled != previous.AccountDisabled || current.AccountID != previous.AccountID || current.CredentialVersion != previous.CredentialVersion || !secure.HashEqual(current.APIKeyHash, previous.APIKeyHash) {
 				return false
 			}
@@ -414,7 +547,7 @@ func (s *Server) publicationAuthorized(c *gin.Context, admin bool) bool {
 			if err != nil || lease.State != "used" && (lease.State != "leased" || !s.now().Before(lease.ExpiresAt)) {
 				return false
 			}
-			alias, err := s.store.GetAlias(ctx, lease.AliasID)
+			alias, err := s.getAliasLightCached(ctx, lease.AliasID)
 			if err != nil || !alias.Enabled || alias.AccountDisabled {
 				return false
 			}
@@ -474,7 +607,9 @@ func (s *Server) drainCredentialPublicationScopes(c *gin.Context, admin bool, ra
 		defer done()
 		for i := len(acquired) - 1; i >= 0; i-- {
 			item := acquired[i]
-			_ = s.store.EndPublicationDrain(clean, item.token)
+			if s.store != nil && item.token != "" {
+				_ = s.store.EndPublicationDrain(clean, item.token)
+			}
 			s.publicationDrainMu.Lock()
 			s.publicationDrains[item.scope]--
 			if s.publicationDrains[item.scope] <= 0 {
@@ -488,11 +623,15 @@ func (s *Server) drainCredentialPublicationScopes(c *gin.Context, admin bool, ra
 
 	deadline := time.Now().Add(95 * time.Second)
 	for _, scope := range scopes {
-		token, err := s.store.BeginPublicationDrain(ctx, scope, deadline)
-		if err != nil {
-			release()
-			writeDrainErr(err)
-			return nil, false
+		var token string
+		if s.store != nil {
+			var err error
+			token, err = s.store.BeginPublicationDrain(ctx, scope, deadline)
+			if err != nil {
+				release()
+				writeDrainErr(err)
+				return nil, false
+			}
 		}
 		s.publicationDrainMu.Lock()
 		if s.publicationDrains == nil {
@@ -502,11 +641,18 @@ func (s *Server) drainCredentialPublicationScopes(c *gin.Context, admin bool, ra
 		s.publicationDrainMu.Unlock()
 		acquired = append(acquired, acquiredDrain{scope: scope, token: token})
 	}
-	for _, item := range acquired {
-		if err := s.store.WaitPublicationDrain(ctx, item.scope); err != nil {
-			release()
-			writeDrainErr(err)
-			return nil, false
+	if err := s.waitLocalPublishDrain(ctx, scopes); err != nil {
+		release()
+		writeDrainErr(err)
+		return nil, false
+	}
+	if s.store != nil {
+		for _, item := range acquired {
+			if err := s.store.WaitPublicationDrain(ctx, item.scope); err != nil {
+				release()
+				writeDrainErr(err)
+				return nil, false
+			}
 		}
 	}
 	c.Request = c.Request.WithContext(ctx)
@@ -516,6 +662,10 @@ func (s *Server) drainCredentialPublicationScopes(c *gin.Context, admin bool, ra
 func (s *Server) publicationsDraining(scopes []string) bool {
 	s.publicationDrainMu.RLock()
 	defer s.publicationDrainMu.RUnlock()
+	return s.publicationsDrainingLocked(scopes)
+}
+
+func (s *Server) publicationsDrainingLocked(scopes []string) bool {
 	if len(s.publicationDrains) == 0 {
 		return false
 	}

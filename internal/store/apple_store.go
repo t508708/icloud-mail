@@ -197,6 +197,36 @@ func (s *Store) SaveAppleStoreFrameworkState(ctx context.Context, accountID int6
 	}, accountEmail)
 }
 
+func (s *Store) SaveAppleStoreFrameworkStateIfMatch(ctx context.Context, accountID int64, appleID, accountEmail, expectedGUID, expectedCiphertext, stateJSON string, revision int64) error {
+	appleID = strings.ToLower(strings.TrimSpace(appleID))
+	expectedGUID = strings.TrimSpace(expectedGUID)
+	expectedCiphertext = strings.TrimSpace(expectedCiphertext)
+	if accountID <= 0 || appleID == "" || expectedGUID == "" || expectedCiphertext == "" {
+		return errors.New("invalid Apple Store framework state CAS target")
+	}
+	var fwEnc sql.NullString
+	if stateJSON != "" {
+		enc, err := s.encryptStoreFrameworkState(accountID, appleID, stateJSON)
+		if err != nil {
+			return err
+		}
+		fwEnc = sql.NullString{String: enc, Valid: true}
+	}
+	return s.nativeWriteTx(ctx, accountID, appleID, &revision, func(tx *sql.Tx) error {
+		if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, fwEnc.String); err != nil {
+			return err
+		}
+		res, err := s.txExecContext(ctx, tx, `UPDATE apple_store_sessions
+			SET store_framework_state_enc=?
+			WHERE account_id=? AND apple_id=? AND status='authenticated' AND guid=? AND encrypted_payload=?`,
+			fwEnc, accountID, appleID, expectedGUID, expectedCiphertext)
+		if err != nil {
+			return err
+		}
+		return requireAffected(res, "apple store framework state")
+	}, accountEmail)
+}
+
 func (s *Store) ExpireAppleStoreSession(ctx context.Context, session AppleStoreSession) error {
 	_, err := s.execContext(ctx, `UPDATE apple_store_sessions SET status='expired',encrypted_payload='',
 		last_error_code='STORE_SESSION_EXPIRED',updated_at=? WHERE account_id=? AND encrypted_payload=?`,

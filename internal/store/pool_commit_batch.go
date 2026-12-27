@@ -73,8 +73,17 @@ func (s *Store) CommitPoolLeases(ctx context.Context, clientID string, ids []str
 	for i, id := range ids {
 		leases[i] = byID[id]
 	}
+	invalidateScopes := func() {
+		for _, v := range leases {
+			if v.ID != "" || v.AliasID > 0 {
+				s.InvalidatePoolLeaseScope(v.ID, v.AliasID)
+			}
+		}
+	}
+	invalidateScopes()
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	invalidateScopes()
 	return leases, nil
 }

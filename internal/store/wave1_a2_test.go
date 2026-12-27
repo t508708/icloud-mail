@@ -479,7 +479,7 @@ func TestIMAPSyncEmptyFinalSkipsOKAliasesAndHasMoreKeepsPending(t *testing.T) {
 		}
 	})
 
-	t.Run("repeated_failure_skips_alias_rewrite_when_unchanged", func(t *testing.T) {
+	t.Run("repeated_failure_never_rewrites_aliases", func(t *testing.T) {
 		for _, needsErrUpdate := range []bool{false, true} {
 			var aliasUpdates []string
 			var acctErrStatus string
@@ -488,8 +488,6 @@ func TestIMAPSyncEmptyFinalSkipsOKAliasesAndHasMoreKeepsPending(t *testing.T) {
 					switch {
 					case strings.Contains(q, "SELECT updated_at FROM accounts WHERE id ="):
 						return &stubRows{cols: []string{"updated_at"}, data: [][]driver.Value{{timestamp(expectedVersion)}}}, nil
-					case strings.Contains(q, "SELECT EXISTS(") && strings.Contains(q, "FROM aliases"):
-						return &stubRows{cols: []string{"exists"}, data: [][]driver.Value{{needsErrUpdate}}}, nil
 					case strings.Contains(q, "FROM account_self_heal h"):
 						return &stubRows{
 							cols: []string{"account_id", "state", "c", "p", "np", "lp", "ec", "u", "pt", "ps", "em"},
@@ -514,11 +512,8 @@ func TestIMAPSyncEmptyFinalSkipsOKAliasesAndHasMoreKeepsPending(t *testing.T) {
 				t.Fatalf("RecordMailboxSyncFailure(needs=%v): %v", needsErrUpdate, err)
 			}
 			s.Close()
-			if needsErrUpdate && len(aliasUpdates) != 1 {
-				t.Fatalf("expected 1 conditional alias error update, got %d", len(aliasUpdates))
-			}
-			if !needsErrUpdate && len(aliasUpdates) != 0 {
-				t.Fatalf("expected 0 alias rewrites for unchanged failure, got %d", len(aliasUpdates))
+			if len(aliasUpdates) != 0 {
+				t.Fatalf("RecordMailboxSyncFailure must not rewrite aliases, got %d", len(aliasUpdates))
 			}
 			if acctErrStatus != domain.SyncStatusError {
 				t.Fatalf("account status = %q, want %q", acctErrStatus, domain.SyncStatusError)

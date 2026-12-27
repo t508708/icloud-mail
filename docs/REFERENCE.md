@@ -293,7 +293,7 @@ location / {
 
 ## 归档与留存
 
-- 默认 `ICLOUD_API_MAIL_ON_DEMAND_ONLY=true`、`ICLOUD_API_IMAP_IDLE_ENABLED=true`，已鉴权取件唤醒主号共享收件工作器。IDLE 接收新信通知，增量同步提交后，各 alias 从本地取件；10 分钟无访问休眠。每主号 1 条通知连接及最多 1 条串行读取连接，上游并发仍由 `SYNC_CONCURRENCY` 控制；HTTP 最多 128 个在途、每主号 64 个、每秒 100 次；同 root 共享容量 2、每 2 秒恢复 1 次的速率预算，429 不延期，普通读取与单个长等待可共存。
+- 默认 `ICLOUD_API_MAIL_ON_DEMAND_ONLY=true`、`ICLOUD_API_IMAP_IDLE_ENABLED=true`，已鉴权取件唤醒主号共享收件工作器。IDLE 接收新信通知，增量同步提交后，各 alias 从本地取件；10 分钟无访问休眠。每主号 1 条通知连接及最多 1 条串行读取连接，上游并发默认自适应（`SYNC_CONCURRENCY=0` 自动按 CPU 与数据库连接池推导，支持显式配置 `1–512`）并叠加出口平滑退避护栏；HTTP 取件采用 AIMD 弹性并发与长轮询挂起释放槽位机制，普通读取与长等待互不挤占。
 - 首次、UIDVALIDITY 变化、游标闲置超过 15 分钟时，只补查末尾最多 128 条头部，正文限最近 15 分钟；正常活跃期间从持久化主号 UID 游标增量处理。收到请求且观察已超过 5 秒时共享补查，不依赖 Apple 每次都及时发送 IDLE 通知；无人请求不触发周期补查，错误退避重试。public IMAPS 仅读本地归档。详见 [收信与资源设计](MAIL-RECEPTION.md)。
 - 有界恢复完成后按游标继续检查新 UID；近期正文归档不依赖上游已读/未读标记。
 - 增量取件单批最多处理 128 个 UID；每批原子保存邮件和游标，活跃工作器对未完成批次继续处理。客户端取消等待不取消共享同步。
@@ -328,7 +328,7 @@ location / {
 | `ICLOUD_API_READ_HEADER_TIMEOUT` | `5s` | HTTP 请求头读取时限 |
 | `ICLOUD_API_READ_TIMEOUT` | `20s` | HTTP 请求读取时限 |
 | `ICLOUD_API_WRITE_TIMEOUT` | `2 * SYNC_TIMEOUT + 10s`（默认 `150s`） | HTTP 响应写入时限，允许 `1s..2h` |
-| `ICLOUD_API_IDLE_TIMEOUT` | `60s` | HTTP 空闲连接时限 |
+| `ICLOUD_API_IDLE_TIMEOUT` | `90s` | HTTP 空闲连接时限 |
 | `ICLOUD_API_METRICS_BEARER_TOKEN` | 空（默认关闭） | `GET /metrics` 的独立只读抓取令牌 |
 | `ICLOUD_DB_SLOW_QUERY_MS` | `500` | 结构化慢 SQL 警告阈值；0 关闭 |
 | `ICLOUD_API_DB_MAX_OPEN_CONNS` | `64` | 单进程 PostgreSQL 最大打开连接数，范围 `4–256`（非法值自动回退默认） |
@@ -337,7 +337,7 @@ location / {
 | `ICLOUD_API_REJECT_UNKEYED_TOKENS` | `false` | 设为 `true` 后拒绝历史无 key ID 的旧派生令牌（`icm_`/`icp_`/`ica_`）验签回退；需先开启 `ICLOUD_API_ENABLE_V2_CRYPTO_WRITES=true` 并完成旧客户端迁移，用于退役 `primary` 主密钥前的安全收口 |
 | `ICLOUD_API_ALLOW_RAW_API_KEY_IN_QUERY` | `false` | 是否允许应急在查询参数中传递明文 API Key（兼容期至 `2027-01-05`）；生产保持 `false` 避免密钥落入代理和访问日志 |
 | `ICLOUD_API_STRICT_SECRET_PERMS` | `false` | 设为 `true` 时启动若发现非 `0600` 敏感密钥文件将阻断启动（默认尝试收紧，只读挂载卷仅输出 `WARN`） |
-| `ICLOUD_API_SYNC_CONCURRENCY` | `3` | 同步并发数，范围 1–16 |
+| `ICLOUD_API_SYNC_CONCURRENCY` | `0`（自适应） | 同步并发数，范围 `0–512`；`0` 表示按 CPU 与数据库连接池自动推导（`8–64`） |
 | `ICLOUD_API_SESSION_TTL` | `8h` | 管理端会话有效期 |
 | `ICLOUD_API_COOKIE_SECURE` | `false` | HTTPS 生产部署应设为 `true` |
 | `ICLOUD_API_TRUSTED_PROXIES` | `127.0.0.1,::1`（Compose 默认） | 受信反向代理 IP/CIDR，默认仅信任回环；经 Nginx/Docker 桥接反代部署时必须显式填写具体网关 IP 或精确 CIDR（避免放开全私网段） |

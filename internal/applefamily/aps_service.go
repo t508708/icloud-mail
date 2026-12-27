@@ -894,6 +894,50 @@ func apsResponseAccountMatches(worker, current domain.Account, challenge *challe
 		challenge.AccountRevision == current.MailboxConfigVersion
 }
 
+func (s *Service) checkAPSRespondConnection(ctx context.Context, conn *familyConnection) error {
+	if !conn.rootCheckpoint {
+		return s.checkFamilyConnection(ctx, conn)
+	}
+	if err := s.checkFamilyAccount(ctx, conn.account); err != nil {
+		return err
+	}
+	current, err := s.repo.GetAccount(ctx, conn.account.ID)
+	if err != nil {
+		return err
+	}
+	if current.MailboxConfigVersion != conn.account.MailboxConfigVersion {
+		return store.ErrNativeAccountChanged
+	}
+	if conn.deviceCiphertext != "" {
+		curDevice, err := s.repo.GetNativeDevice(ctx, conn.account.ID)
+		if err != nil {
+			if readinessMissing(err) {
+				return store.ErrNativeAccountChanged
+			}
+			return err
+		}
+		if curDevice.DeviceCiphertext != conn.deviceCiphertext {
+			return store.ErrNativeAccountChanged
+		}
+	}
+	currentSession, err := s.repo.GetNativeSession(ctx, conn.account.ID)
+	if err != nil {
+		if readinessMissing(err) {
+			return store.ErrNativeAccountChanged
+		}
+		return err
+	}
+	sameCheckpoint := currentSession.Status == "delegate_failed" &&
+		currentSession.LastErrorCode == "ROOT_CHECKPOINT_PENDING" &&
+		currentSession.SessionCiphertext == conn.session.SessionCiphertext
+	upgradedAuthenticated := currentSession.Status == "authenticated" &&
+		strings.EqualFold(currentSession.AppleID, conn.session.AppleID)
+	if !sameCheckpoint && !upgradedAuthenticated {
+		return store.ErrNativeAccountChanged
+	}
+	return nil
+}
+
 func (s *Service) respondAPSWithChallenge(ctx context.Context, accountID, adminID int64, handle, action string, holdingDeciding bool, challenge *challengeSummary) error {
 	if _, err := uuid.Parse(handle); err != nil || (action != "approve" && action != "deny") {
 		return ErrAPSAction
@@ -914,7 +958,7 @@ func (s *Service) respondAPSWithChallenge(ctx context.Context, accountID, adminI
 		defer cancel()
 		stop := context.AfterFunc(worker.ctx, cancel)
 		defer stop()
-		conn, err := s.openFamily(ctx, accountID)
+		conn, err := s.openFamilyWithOptions(ctx, accountID, true)
 		if err != nil {
 			return err
 		}
@@ -922,11 +966,15 @@ func (s *Service) respondAPSWithChallenge(ctx context.Context, accountID, adminI
 		if notice.ADSID != conn.secrets.ADSID || !apsResponseAccountMatches(worker.account, conn.account, challenge) {
 			return ErrAPSEventUnavailable
 		}
-		if !hasRefreshableHeartbeat(conn.secrets) {
+		if conn.rootCheckpoint {
+			if strings.TrimSpace(conn.secrets.GSTokens[applenative.TokenHeartbeat]) == "" {
+				return ErrAPSHeartbeat
+			}
+		} else if !hasRefreshableHeartbeat(conn.secrets) {
 			return ErrAPSHeartbeat
 		}
 		if err := s.withFamilySourceLocks(ctx, accountID, 0, func() error {
-			if err := s.checkFamilyConnection(ctx, conn); err != nil {
+			if err := s.checkAPSRespondConnection(ctx, conn); err != nil {
 				return err
 			}
 			if err := s.approvalWorkerFence(ctx, worker); err != nil {
@@ -962,20 +1010,29 @@ func (s *Service) respondAPSWithChallenge(ctx context.Context, accountID, adminI
 		if err := s.approvalWorkerFence(ctx, worker); err != nil {
 			return err
 		}
-		beforeRetry := func() error {
-			return s.withFamilySourceLocks(ctx, accountID, 0, func() error {
-				if err := s.checkFamilyConnection(ctx, conn); err != nil {
-					return err
-				}
-				return s.approvalWorkerFence(ctx, worker)
+		if conn.rootCheckpoint {
+			hb := strings.TrimSpace(conn.secrets.GSTokens[applenative.TokenHeartbeat])
+			if hb == "" {
+				err = ErrAPSHeartbeat
+			} else {
+				err = client.RespondToSignIn(ctx, notice.ADSID, hb, notice.Transaction, action == "approve")
+			}
+		} else {
+			beforeRetry := func() error {
+				return s.withFamilySourceLocks(ctx, accountID, 0, func() error {
+					if err := s.checkAPSRespondConnection(ctx, conn); err != nil {
+						return err
+					}
+					return s.approvalWorkerFence(ctx, worker)
+				})
+			}
+			shouldRefresh := func(err error) bool {
+				return errors.Is(err, applenative.ErrNativeSessionExpired) || errors.Is(err, applenative.ErrDeviceIdentityRequired)
+			}
+			err = s.withHeartbeatTokenUnlocked(ctx, conn, client, beforeRetry, shouldRefresh, func(token string) error {
+				return client.RespondToSignIn(ctx, notice.ADSID, token, notice.Transaction, action == "approve")
 			})
 		}
-		shouldRefresh := func(err error) bool {
-			return errors.Is(err, applenative.ErrNativeSessionExpired) || errors.Is(err, applenative.ErrDeviceIdentityRequired)
-		}
-		err = s.withHeartbeatTokenUnlocked(ctx, conn, client, beforeRetry, shouldRefresh, func(token string) error {
-			return client.RespondToSignIn(ctx, notice.ADSID, token, notice.Transaction, action == "approve")
-		})
 		operationErr := err
 		if operationErr == nil {
 			s.apsMu.Lock()
@@ -991,7 +1048,7 @@ func (s *Service) respondAPSWithChallenge(ctx context.Context, accountID, adminI
 			ctx = finish
 		}
 		if err := s.withFamilySourceLocks(ctx, accountID, 0, func() error {
-			if err := s.checkFamilyConnection(ctx, conn); err != nil {
+			if err := s.checkAPSRespondConnection(ctx, conn); err != nil {
 				return err
 			}
 			if err := s.approvalWorkerFence(ctx, worker); err != nil {
@@ -1059,19 +1116,39 @@ func (s *Service) autoApproveLocalSignInAPSWithSource(w *apsWorker, handle, sour
 	}
 	ctx, cancel := context.WithTimeout(w.ctx, 20*time.Second)
 	defer cancel()
+	loginID := accountAppleLoginID(w.account)
 	nativeRow, err := s.repo.GetNativeSession(ctx, w.account.ID)
-	if err != nil || nativeRow.Status != "authenticated" || s.cipher == nil {
+	isAuthenticated := err == nil && nativeRow.Status == "authenticated"
+	isRootCheckpoint := err == nil &&
+		nativeRow.Status == "delegate_failed" &&
+		nativeRow.LastErrorCode == "ROOT_CHECKPOINT_PENDING" &&
+		strings.EqualFold(nativeRow.AppleID, loginID) &&
+		nativeRow.SessionCiphertext != ""
+	if err != nil || (!isAuthenticated && !isRootCheckpoint) || s.cipher == nil {
 		slog.Warn("APS_AUTO_APPROVE_FAILED", "account_id", w.account.ID, "handle", handle, "source", source, "reason", "native_session_unavailable", "error", err)
 		s.recordInternalDeviceAudit(ctx, w.account.ID, 0, "apple_aps_respond", "failed", "source="+source+" reason=native_session_unavailable")
 		return false
 	}
-	secrets, err := s.cipher.DecryptNativeSession(w.account.ID, nativeRow.SessionCiphertext, accountAppleLoginID(w.account))
+	var secrets domain.NativeSessionSecrets
+	if isRootCheckpoint {
+		secrets, err = s.cipher.DecryptNativeCheckpoint(w.account.ID, nativeRow.SessionCiphertext, loginID)
+		if err == nil && !strings.EqualFold(secrets.AppleID, loginID) {
+			err = ErrAuthRequired
+		}
+	} else {
+		secrets, err = s.cipher.DecryptNativeSession(w.account.ID, nativeRow.SessionCiphertext, loginID)
+	}
 	if err != nil {
 		slog.Warn("APS_AUTO_APPROVE_FAILED", "account_id", w.account.ID, "handle", handle, "source", source, "reason", "native_session_decrypt_failed", "error", err)
 		s.recordInternalDeviceAudit(ctx, w.account.ID, 0, "apple_aps_respond", "failed", "source="+source+" reason=native_session_decrypt_failed")
 		return false
 	}
-	hasHeartbeat := hasRefreshableHeartbeat(secrets)
+	var hasHeartbeat bool
+	if isRootCheckpoint {
+		hasHeartbeat = strings.TrimSpace(secrets.GSTokens[applenative.TokenHeartbeat]) != ""
+	} else {
+		hasHeartbeat = hasRefreshableHeartbeat(secrets)
+	}
 	if secrets.GSAAppSession != nil {
 		secrets.GSAAppSession.Clear()
 	}

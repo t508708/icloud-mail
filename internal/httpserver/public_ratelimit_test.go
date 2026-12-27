@@ -1,6 +1,7 @@
 package httpserver
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -83,8 +84,8 @@ func TestPublicRateLimitPoolSurfaces(t *testing.T) {
 		rateRequest(t, r, "GET", "pool/quota", "pool_valid", 204)
 		rateRequest(t, r, "POST", "pool/sandbox/simulate", "pool_valid", 204)
 	}
-	if len(s.publicRates.items) != 3 || len(s.poolClientRates) != 2 {
-		t.Fatalf("expected three IP and two project buckets, got %d and %d", len(s.publicRates.items), len(s.poolClientRates))
+	if got := publicRateBucketCount(&s.publicRates); got != 3 || len(s.poolClientRates) != 0 {
+		t.Fatalf("expected three IP and no project buckets, got %d and %d", got, len(s.poolClientRates))
 	}
 }
 
@@ -175,7 +176,7 @@ func TestPoolClientRateCapacity(t *testing.T) {
 		}
 	}
 	*now = now.Add(59 * time.Second)
-	newClient := store.PoolClient{ID: "new"}
+	newClient := store.PoolClient{ID: "new", RequestRate: 1}
 	if ok, retry := s.allowPoolClientRequest(newClient, false); ok || retry != time.Second {
 		t.Fatal(ok, retry)
 	}
@@ -203,8 +204,180 @@ func TestPoolClientRateConcurrentBurst(t *testing.T) {
 			}()
 		}
 		wg.Wait()
-		if int(admitted.Load()) != tc.burst {
+		want := tc.burst
+		if tc.rate == 0 {
+			want += 10
+		}
+		if int(admitted.Load()) != want {
 			t.Fatalf("rate %d admitted %d", tc.rate, admitted.Load())
 		}
+	}
+}
+
+func TestPublicShardZeroAllocAndDistribution(t *testing.T) {
+	var seen [64]bool
+	for i := range 2048 {
+		s := publicShard("key-prefix:" + strconv.Itoa(i))
+		if s >= 64 {
+			t.Fatalf("shard out of range: %d", s)
+		}
+		seen[s] = true
+	}
+	for i, ok := range seen {
+		if !ok {
+			t.Fatalf("shard %d was never hit across 2048 keys", i)
+		}
+	}
+	key := "198.247.0.153:icm_token_fingerprint_0123456789abcdef"
+	allocs := testing.AllocsPerRun(200, func() {
+		_ = publicShard(key)
+	})
+	if allocs != 0 {
+		t.Fatalf("publicShard allocated %.2f times per call, want 0", allocs)
+	}
+}
+
+func TestWindowLimiterShardedConcurrentAndBoundedEviction(t *testing.T) {
+	l := newWindowLimiter(2, time.Minute)
+	l.maxItems = 64 * 4 // 4 items per shard
+
+	base := time.Unix(2000, 0)
+	// Fill shard 0 beyond its per-shard cap (4) and ensure bounded eviction & exact item count.
+	shard0Keys := make([]string, 0, 12)
+	for i := 0; len(shard0Keys) < 12; i++ {
+		k := "s0-" + strconv.Itoa(i)
+		if publicShard(k) == 0 {
+			shard0Keys = append(shard0Keys, k)
+		}
+	}
+	for idx, k := range shard0Keys {
+		if wait := l.allowAt(k, base.Add(time.Duration(idx)*time.Millisecond)); wait != 0 {
+			t.Fatalf("unexpected reject for new key %s: %v", k, wait)
+		}
+	}
+	l.shards[0].mu.Lock()
+	gotShard0 := len(l.shards[0].items)
+	l.shards[0].mu.Unlock()
+	if gotShard0 != 4 {
+		t.Fatalf("shard 0 exceeded per-shard cap: got %d want 4", gotShard0)
+	}
+	if len(l.items) != 4 {
+		t.Fatalf("len(l.items)=%d drifted from shard count 4", len(l.items))
+	}
+
+	// Concurrent stress across all 64 shards with mixed hits, evictions and sweeps.
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range 200 {
+				k := "g" + strconv.Itoa(id) + "-k" + strconv.Itoa(j)
+				l.allowAt(k, base.Add(time.Duration(j)*time.Millisecond))
+				_ = l.blockedAt(k, base.Add(time.Duration(j)*time.Millisecond))
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	totalInShards := 0
+	for i := range l.shards {
+		l.shards[i].mu.Lock()
+		n := len(l.shards[i].items)
+		l.shards[i].mu.Unlock()
+		if n > 4 {
+			t.Fatalf("shard %d exceeded cap 4: got %d", i, n)
+		}
+		totalInShards += n
+	}
+	if len(l.items) != totalInShards {
+		t.Fatalf("item count mismatch after concurrent traffic: len(items)=%d sum(shards)=%d", len(l.items), totalInShards)
+	}
+
+	// After window expires, sweeping every shard clears everything cleanly.
+	afterWindow := base.Add(2 * time.Minute)
+	for i := range l.shards {
+		l.shards[i].mu.Lock()
+		l.sweepExpiredLocked(&l.shards[i], afterWindow)
+		l.shards[i].mu.Unlock()
+	}
+	if len(l.items) != 0 {
+		t.Fatalf("expected 0 items after sweep, got %d", len(l.items))
+	}
+}
+
+func TestRequestContextSamplesHighFreqSuccessPost(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var logBuf bytes.Buffer
+	s := &Server{
+		logger: slog.New(slog.NewTextHandler(&logBuf, nil)),
+		cfg:    config.Config{AdminPath: "/admin"},
+	}
+	r := gin.New()
+	r.Use(s.requestContext())
+
+	sampledRoutes := []string{
+		"/api/v1/pool/claim",
+		"/api/v1/pool/intents",
+		"/api/v1/pool/leases/commit",
+		"/api/v1/pool/leases/:leaseID/release",
+		"/oauth2/v2.0/token",
+	}
+	for _, route := range sampledRoutes {
+		r.POST(route, func(c *gin.Context) {
+			if c.Query("fail") == "1" {
+				c.Status(http.StatusBadRequest)
+				return
+			}
+			c.Status(http.StatusOK)
+		})
+	}
+	r.POST("/api/v1/pool/unsampled", func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	concretePaths := []string{
+		"/api/v1/pool/claim",
+		"/api/v1/pool/intents",
+		"/api/v1/pool/leases/commit",
+		"/api/v1/pool/leases/lease-1/release",
+		"/oauth2/v2.0/token",
+	}
+	// 10 fast 200 POSTs per sampled route -> only 1 log line per route (5 total).
+	for _, p := range concretePaths {
+		for range 10 {
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, p, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s status=%d", p, rec.Code)
+			}
+		}
+	}
+	lines := strings.Count(logBuf.String(), "\n")
+	if lines != len(concretePaths) {
+		t.Fatalf("expected %d sampled log lines for 50 fast 200 POSTs, got %d:\n%s", len(concretePaths), lines, logBuf.String())
+	}
+
+	// 4xx error POST on a sampled route MUST NOT be sampled (every error is logged).
+	logBuf.Reset()
+	for range 4 {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/pool/claim?fail=1", nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d", rec.Code)
+		}
+	}
+	if errLines := strings.Count(logBuf.String(), "\n"); errLines != 4 {
+		t.Fatalf("expected all 4 error POSTs logged, got %d", errLines)
+	}
+
+	// Non-allowlisted POST route MUST NOT be sampled.
+	logBuf.Reset()
+	for range 4 {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/pool/unsampled", nil))
+	}
+	if unsampledLines := strings.Count(logBuf.String(), "\n"); unsampledLines != 4 {
+		t.Fatalf("expected all 4 unsampled POSTs logged, got %d", unsampledLines)
 	}
 }

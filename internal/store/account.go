@@ -184,6 +184,7 @@ func (s *Store) UpdateAccount(ctx context.Context, account domain.Account) (doma
 }
 
 func (s *Store) updateAccountWithReceiver(ctx context.Context, account domain.Account, receiver *MailReceiver) (domain.Account, error) {
+	ctx = WithScopedMailboxInvalidation(ctx)
 	unlockArchive := s.lockMailArchiveAccount(account.ID)
 	defer unlockArchive()
 
@@ -548,13 +549,18 @@ func (s *Store) updateAccountWithReceiver(ctx context.Context, account domain.Ac
 		return domain.Account{}, err
 	}
 	quarantine := mailArchiveQuarantine{}
+	var sourceAliases []int64
 	if mailboxSourceChanged {
+		sourceAliases, err = s.accountDeletionIDs(ctx, tx, `SELECT id FROM aliases WHERE account_id = ? ORDER BY id`, account.ID)
+		if err != nil {
+			return domain.Account{}, fmt.Errorf("read aliases for mailbox reset: %w", err)
+		}
 		quarantine, err = s.quarantineMailArchiveAccount(account.ID)
 		if err != nil {
 			return domain.Account{}, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitMailboxScopes(tx, sourceAliases, account.ID, nil); err != nil {
 		_ = tx.Rollback()
 		if restoreErr := quarantine.restore(); restoreErr != nil {
 			return domain.Account{}, fmt.Errorf("commit account update: %w", errors.Join(err, restoreErr))
@@ -565,7 +571,6 @@ func (s *Store) updateAccountWithReceiver(ctx context.Context, account domain.Ac
 	if account.Enabled && !currentEnabled {
 		s.NotifyAliasCreationSchedules()
 	}
-	s.invalidateAccountCache(account.ID)
 	quarantine.discard()
 	if challengesExpired > 0 {
 		s.PublishOperationalEvent("auth_challenge", "info", account.ID, s.now())
@@ -730,6 +735,7 @@ func (s *Store) accountDeletionIDs(ctx context.Context, tx *sql.Tx, query string
 }
 
 func (s *Store) DeleteAccount(ctx context.Context, id int64) (err error) {
+	ctx = WithScopedMailboxInvalidation(ctx)
 	unlockArchive := s.lockMailArchiveAccount(id)
 	defer unlockArchive()
 	quarantine, err := s.quarantineMailArchiveAccount(id)
@@ -802,11 +808,10 @@ func (s *Store) DeleteAccount(ctx context.Context, id int64) (err error) {
 	if err := requireAffected(result, "account"); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitMailboxScopes(tx, aliases, id, nil); err != nil {
 		return err
 	}
 	committed = true
-	s.invalidateAccountCache(id)
 	quarantine.discard()
 	return nil
 }
@@ -818,6 +823,7 @@ func (s *Store) SetAccountSyncStatus(
 	syncError string,
 	syncedAt *time.Time,
 ) error {
+	ctx = WithScopedMailboxInvalidation(ctx)
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{})
 	if err != nil {
 		return fmt.Errorf("begin account sync status update: %w", err)
@@ -844,10 +850,11 @@ func (s *Store) SetAccountSyncStatus(
 	if err := requireAffected(result, "account"); err != nil {
 		return err
 	}
+	s.InvalidateAccountScope(id)
+	defer s.InvalidateAccountScope(id)
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit account sync status update: %w", err)
 	}
-	s.invalidateAccountCache(id)
 	return nil
 }
 
@@ -864,6 +871,7 @@ func (s *Store) UpdateAccountSyncStatus(
 // UpdateAccountRoleIfChanged updates accounts.account_role only when it differs
 // from the normalized target role, advancing updated_at and invalidating caches.
 func (s *Store) UpdateAccountRoleIfChanged(ctx context.Context, id int64, role string) (bool, error) {
+	ctx = WithScopedMailboxInvalidation(ctx)
 	if id < 1 {
 		return false, ErrNotFound
 	}
@@ -905,9 +913,8 @@ func (s *Store) UpdateAccountRoleIfChanged(ctx context.Context, id int64, role s
 	if err := requireAffected(result, "account"); err != nil {
 		return false, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitMailboxScopes(tx, nil, id, nil); err != nil {
 		return false, fmt.Errorf("commit account role update: %w", err)
 	}
-	s.invalidateAccountCache(id)
 	return true, nil
 }

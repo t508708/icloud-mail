@@ -16,6 +16,8 @@
       <dl class="detail-grid" style="margin-bottom: 10px">
         <div><dt>{{ t("accountsSec.icloudPlus.regionLabel") }}</dt><dd>{{ resolveFriendlyStoreRegion(overview) || overview.storeSession?.storeFront || "-" }}</dd></div>
         <div><dt>{{ tt("结算币种", "Currency") }}</dt><dd>{{ overview.storefrontCurrency || overview.storeSession?.currency || overview.plans?.currency || "-" }}</dd></div>
+        <div><dt>{{ tt("Apple 账户余额", "Apple Account balance") }}</dt><dd class="store-balance">{{ balancePresentation.detailLabel }}</dd></div>
+        <div><dt>{{ tt("余额更新时间", "Balance updated at") }}</dt><dd class="store-balance">{{ balancePresentation.observedAt ? formatTime(balancePresentation.observedAt, { seconds: true }) : "-" }}</dd></div>
       </dl>
       <div v-if="overview.storeSession.status === 'authenticated'" style="margin-bottom: 10px">
         <el-button size="small" plain :loading="logoutLoading" :disabled="blocked" @click="confirmLogoutStore()">{{ tt("清除本地商店会话", "Clear Local Store Session") }}</el-button>
@@ -82,7 +84,7 @@ import { useI18n } from "../../i18n/index.js";
 import { confirmationCancelled } from "../../utils/feedback.js";
 import { normalizeNativeAuthError } from "../../utils/twoFactorCopy.js";
 import { formatTime } from "../../utils/format.js";
-import { attemptActionLabel, attemptStateLabel, attemptTagType, resolveFriendlyStoreRegion } from "./icloudPlusHelpers.js";
+import { attemptActionLabel, attemptStateLabel, attemptTagType, isZeroStoreBalance, resolveFriendlyStoreRegion, resolveStoreBalancePresentation } from "./icloudPlusHelpers.js";
 import ICloudPlusDialogs from "./ICloudPlusDialogs.vue";
 import RequestAlert from "../RequestAlert.vue";
 
@@ -99,6 +101,19 @@ const props = defineProps({
 });
 const emit = defineEmits(["changed", "error"]);
 const { t, tt } = useI18n();
+const balancePresentation = computed(() => resolveStoreBalancePresentation(props.overview));
+function showStoreSuccess(res, message) {
+  const balance = (res?.balanceDisplay || res?.storeSession?.balanceDisplay || "").trim();
+  if (!balance) {
+    ElMessage.success(message);
+    return;
+  }
+  if (isZeroStoreBalance(balance)) {
+    ElMessage.success(tt("{message} · 余额 {balance}（无余额）", "{message} · Balance {balance} (Zero balance)", { message, balance }));
+    return;
+  }
+  ElMessage.success(tt("{message} · 余额 {balance}", "{message} · Balance {balance}", { message, balance }));
+}
 function attemptTitle(item) {
   if (item.action !== "subscribe") return attemptActionLabel(item.action);
   const tier = props.tiers.find(t => t.id === item.offerName);
@@ -160,7 +175,7 @@ async function quickStoreLogin() {
       storeDialogVisible.value = true;
       return;
     }
-    ElMessage.success(tt("商店会话已连接", "Store session connected"));
+    showStoreSuccess(res, tt("商店会话已连接", "Store session connected"));
     emit("changed", true);
   } catch (err) {
     if (!alive) return;
@@ -196,7 +211,7 @@ async function submitStoreLogin() {
       return;
     }
     storeDialogVisible.value = false;
-    ElMessage.success(tt("商店会话已连接", "Store session connected"));
+    showStoreSuccess(res, tt("商店会话已连接", "Store session connected"));
     emit("changed", true);
   } catch (err) {
     if (alive) storeDialogError.value = normalizeNativeAuthError(err, { action: "login", method: storeVerifyMethod.value, localCodeEligible: storeLocalCodeEligible.value, hasPhones: storeTrustedPhones.value.length > 0 });
@@ -249,10 +264,10 @@ async function submitStoreVerify() {
   }
   storeDialogLoading.value = true; storeDialogError.value = null; storeVerifyCode.value = "";
   try {
-    await verifyAccountStoreSession(props.accountId, { challenge_id: storeChallengeId.value, code, method: storeVerifyMethod.value, ...(storeVerifyMethod.value === "sms" && storeSelectedPhoneId.value ? { phone_id: storeSelectedPhoneId.value } : {}) }, props.csrfToken);
+    const res = await verifyAccountStoreSession(props.accountId, { challenge_id: storeChallengeId.value, code, method: storeVerifyMethod.value, ...(storeVerifyMethod.value === "sms" && storeSelectedPhoneId.value ? { phone_id: storeSelectedPhoneId.value } : {}) }, props.csrfToken);
     if (!alive) return;
     storeDialogVisible.value = false;
-    ElMessage.success(tt("验证通过", "Verified"));
+    showStoreSuccess(res, tt("验证通过", "Verified"));
     emit("changed", true);
   } catch (err) {
     if (alive) storeDialogError.value = normalizeNativeAuthError(err, { action: "verify", method: storeVerifyMethod.value, localCodeEligible: storeLocalCodeEligible.value, hasPhones: storeTrustedPhones.value.length > 0 });
@@ -336,6 +351,7 @@ async function submitGiftCardPrepare() {
     giftPrepared.value = res;
     giftConfirmChecked.value = false;
     giftStep.value = "confirm";
+    if (res?.balanceDisplay?.trim()) emit("changed", false);
   } catch (err) {
     if (alive) giftError.value = err;
   } finally {
@@ -394,6 +410,7 @@ defineExpose({
 });
 </script>
 <style scoped>
+.store-balance { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .icloud-plus-panel__card, .icloud-plus-panel__section { border-radius: 16px; padding: 16px; display: grid; gap: 10px; }
 .icloud-plus-panel__section--warn { border-color: var(--el-color-warning-light-5); background: var(--el-color-warning-light-9); }
 .icloud-plus-panel__attempts { display: grid; gap: 6px; }

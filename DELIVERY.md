@@ -1,6 +1,6 @@
 # 安装与交付
 
-官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.12**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
+官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.13**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
 ## 1. 标准镜像安装（GHCR / 私有镜像仓库）
 
@@ -82,8 +82,8 @@ docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-unzip icloud-mail-v0.3.0-rc.12-linux-amd64.zip
-cd icloud-mail-v0.3.0-rc.12
+unzip icloud-mail-v0.3.0-rc.13-linux-amd64.zip
+cd icloud-mail-v0.3.0-rc.13
 cp -n .env.example .env
 chmod 600 .env
 docker load -i images/linux-amd64.tar.gz
@@ -91,6 +91,16 @@ docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull n
 ```
 
 ## 发布记录
+
+### v0.3.0-rc.13（2026-12-27 · 预发布候选版）
+
+- **一键连接商店 `STORE_UPSTREAM_REJECTED` 协议根治与全态商店余额展示**：
+  - 根治 Apple Commerce Shield 对 `/WebObjects/MZFinance.woa/wa/authenticate` 缺少末尾 `/` 的边缘拦截问题（覆盖默认入口、Bag 解析、状态恢复、礼品卡 Bag 与 30x 重定向全链路强制补 `/`）；彻底移除失效 `/auth/v1/native/fast/` 204 兼容路径；新增基于严格源站信号判定的纯边缘拦截重试（共享发送预算上限 4 次，2FA 阶段严禁重放 403/404/500/503，搭配只读 `readOnlyCookieJar` 杜绝毒化 Cookie Jar 与循环重定向保护）。
+  - 全链路支持 App Store 登录与礼品卡预检/兑换后的**全态余额采集、加密落库与控制台清晰呈现**：无论有正余额或 0 余额（按多币种规范生成如 `$0.00` / `¥0.00` / `¥0`），均写入加密 `StoreFrameworkState` 并通过 `SaveAppleStoreFrameworkStateIfMatch` 数据库原子 CAS + 账号锁保护并发重登不覆写；单飞刷新后同步 `refreshLatestStoreSession` 并在 AppleID 失配/登出时彻底清零；前端 4 态（有余额 / 0 余额显式标注「无余额」/ 老会话「待同步」/ 断连清零）覆盖顶部标签、账单摘要、套餐卡片、商店详情弹窗与登录成功提示，并完成 390px/1024px 响应式零溢出验收。
+- **弹性无封顶高并发与 Apple 生态和谐架构（外紧内松、零封号风险与零读/写风暴）**：
+  - 落地 Little's Law / AIMD 自适应并发与邮箱池智能打散选号（`pool_account_picker.go` + 复合部分索引消除假空池与大并发选号扫表），补齐 `active_receiver` 零空转三态（待机 / IDLE 实时推送 / 按需收信）、事件驱动按需预热与无惊群自适应限流；引入按代理出口平滑的 IMAP 冷连节拍器（`egress_pacer.go`）与连接池 LRU 复用，无论外部并发多高均只靠长连接 IDLE 推送与极低频稳态交互对接 Apple。
+- **高并发真实任务全栈缺陷根治与稳定性加固**：
+  - 根治真实取件高峰暴露的 IMAP 读超时自愈、IDLE 断线退避自愈、HTTP 冷连预算与预热接线、新增主号 Onboard 与 APS 审批链路缺陷、以及关服 `Close()` 期间 `enterLifecycleContext` 生命周期锁防自锁死锁；同步更新 [docs/openapi.yaml](docs/openapi.yaml) 与内置 `/docs/` 文档。
 
 ### v0.3.0-rc.12（2026-12-27 · 预发布候选版）
 

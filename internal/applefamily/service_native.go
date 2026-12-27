@@ -387,6 +387,56 @@ func (t egressObservedTransport) NewSingleUseTransport() http.RoundTripper {
 	return observeEgressTransport(t.base, true)
 }
 
+// NewIsolatedHTTP1Transport returns a fresh, non-pooled HTTP/1.1 RoundTripper
+// that preserves proxy routing, Safari uTLS, and egress observation while
+// isolating Store sessions from the shared account transport pool.
+func (t egressObservedTransport) NewIsolatedHTTP1Transport() http.RoundTripper {
+	if t.base == nil {
+		return nil
+	}
+	if iso, ok := t.base.(interface{ NewIsolatedHTTP1Transport() http.RoundTripper }); ok {
+		if fresh := iso.NewIsolatedHTTP1Transport(); fresh != nil {
+			return egressObservedTransport{base: fresh, pooled: false, http1Only: true}
+		}
+	}
+	if h1, ok := t.base.(interface{ NewHTTP1Transport() http.RoundTripper }); ok {
+		if fresh := h1.NewHTTP1Transport(); fresh != nil {
+			return egressObservedTransport{base: fresh, pooled: false, http1Only: true}
+		}
+	}
+	if p, ok := unwrapPooledTransport(t.base); ok && p.transport != nil {
+		isolated := applenative.NewStoreHTTPTransport(p.transport)
+		var rt http.RoundTripper = isolated
+		if isolated.DialTLSContext == nil {
+			rt = netproxy.WrapAppleTransportHTTP1Only(isolated, isolated.DialContext)
+		}
+		return egressObservedTransport{base: rt, pooled: false, http1Only: true}
+	}
+	if tr, ok := t.base.(*http.Transport); ok && tr != nil {
+		isolated := applenative.NewStoreHTTPTransport(tr)
+		var rt http.RoundTripper = isolated
+		if isolated.DialTLSContext == nil {
+			rt = netproxy.WrapAppleTransportHTTP1Only(isolated, isolated.DialContext)
+		}
+		return egressObservedTransport{base: rt, pooled: false, http1Only: true}
+	}
+	return nil
+}
+
+// NewFreshEdgeRetryTransport returns a brand-new, unpooled transport instance
+// to break out of connection-sticky upstream edge-shield tarpits.
+func (t egressObservedTransport) NewFreshEdgeRetryTransport() http.RoundTripper {
+	if t.base == nil {
+		return nil
+	}
+	if factory, ok := t.base.(interface{ NewFreshEdgeRetryTransport() http.RoundTripper }); ok {
+		if fresh := factory.NewFreshEdgeRetryTransport(); fresh != nil {
+			return egressObservedTransport{base: fresh, pooled: false, http1Only: t.http1Only}
+		}
+	}
+	return t.NewIsolatedHTTP1Transport()
+}
+
 func observeEgressTransport(base http.RoundTripper, unpooled ...bool) http.RoundTripper {
 	if len(unpooled) > 0 && unpooled[0] {
 		if p, ok := unwrapPooledTransport(base); ok {
@@ -466,6 +516,16 @@ func (s *Service) newObservedStoreClient(ctx context.Context, account domain.Acc
 	useSidecar := s.cfg.StoreHTTPTransport == "sidecar"
 	if useSidecar && !canSign {
 		return nil, applenative.ErrSidecarNotConfigured
+	}
+	if !useSidecar {
+		// Isolate each StoreClient into its own non-pooled HTTP/1.1 uTLS pool so
+		// Apple Daiquiri connection-sticky edge-shield sockets can be evicted on
+		// retry without poisoning or tearing down the shared account pool.
+		if iso, ok := base.(interface{ NewIsolatedHTTP1Transport() http.RoundTripper }); ok {
+			if isolated := iso.NewIsolatedHTTP1Transport(); isolated != nil {
+				base = isolated
+			}
+		}
 	}
 	var signer *applenative.DeviceSidecarClient
 	proxyURL := ""

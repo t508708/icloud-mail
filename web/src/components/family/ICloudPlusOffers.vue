@@ -1,9 +1,15 @@
 <template>
   <div class="plus-offers">
     <div class="plus-balance">
-      <template v-if="balance">
+      <template v-if="storeAuthenticated">
         <strong>{{ tt("Apple 账户余额", "Apple Account balance") }}</strong>
-        <span aria-live="polite">{{ balance }}</span>
+        <span class="plus-balance__value" :class="`is-${balancePresentation.state}`" aria-live="polite">
+          {{ balancePresentation.display || balancePresentation.detailLabel }}
+          <el-tag v-if="balancePresentation.isZero" type="info" effect="plain" size="small" disable-transitions>{{ tt("无余额", "Zero balance") }}</el-tag>
+        </span>
+        <time v-if="balancePresentation.observedAt && formatSyncTime(balancePresentation.observedAt)" class="field-help" :datetime="balancePresentation.observedAt">
+          {{ tt("余额更新于 ", "Balance updated ") }}{{ formatSyncTime(balancePresentation.observedAt) }}
+        </time>
       </template>
       <a href="https://apps.apple.com/redeem" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">
         {{ tt("前往 Apple 兑换礼品卡", "Redeem a gift card at Apple") }} ↗
@@ -75,13 +81,16 @@
 import { computed, ref, shallowRef, watch } from "vue";
 import { useI18n } from "../../i18n/index.js";
 import RequestAlert from "../RequestAlert.vue";
-import { formatPlanPrice } from "./icloudPlusHelpers.js";
+import { formatPlanPrice, resolveStoreBalancePresentation } from "./icloudPlusHelpers.js";
 
 const props = defineProps({
   accountId: { type: [String, Number], required: true },
   accountEmail: String,
   offers: { type: Array, required: true },
   balance: String,
+  storeAuthenticated: Boolean,
+  balanceKnown: Boolean,
+  balanceObservedAt: String,
   history: Array,
   notice: String,
   blocked: Boolean,
@@ -93,6 +102,12 @@ const props = defineProps({
 });
 defineEmits(["refresh"]);
 const { t, tt } = useI18n();
+const balancePresentation = computed(() => resolveStoreBalancePresentation({
+  storeSession: { status: props.storeAuthenticated ? "authenticated" : "not_configured" },
+  balanceDisplay: props.balance,
+  balanceKnown: props.balanceKnown,
+  balanceObservedAt: props.balanceObservedAt || null,
+}));
 const visible = ref(false);
 const selection = shallowRef(null);
 const recurring = ref(false);
@@ -175,7 +190,10 @@ function cardStatus(state) {
 
 <style scoped>
 .plus-offers, .plus-confirm { display: grid; gap: 12px; overflow-wrap: anywhere; }
-.plus-balance { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; font-size: 13px; }
+.plus-balance { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; font-size: 13px; font-variant-numeric: tabular-nums; }
+.plus-balance__value { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.plus-balance__value.is-positive { color: var(--el-color-success); font-weight: 650; }
+.plus-balance__value.is-pending { color: var(--text-secondary); }
 .plus-balance a, .plus-confirm a { color: var(--primary); }
 .plus-tiers { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr)); }
 .plus-tier { display: grid; gap: 8px; padding: 14px; border-radius: 14px; font-size: 13px; }

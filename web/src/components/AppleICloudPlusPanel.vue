@@ -39,6 +39,7 @@
         </el-tag>
         <el-tag v-if="!isMemberRole && friendlyStoreRegion" type="info" effect="plain" disable-transitions>{{ friendlyStoreRegion }}</el-tag>
         <el-tag v-if="!isMemberRole" :type="storeTagType" effect="plain" disable-transitions>{{ tt("商店：", "Store: ") }}{{ storeStatusLabel }}</el-tag>
+        <el-tag v-if="!isMemberRole && storeAuthenticated" :type="balancePresentation.tagType" effect="plain" disable-transitions class="icloud-plus-panel__balance-tag">{{ balancePresentation.compactLabel }}</el-tag>
       </div>
       <div class="icloud-plus-panel__actions">
         <el-button v-if="!isMemberRole && !storeAuthenticated" type="primary" size="small" :aria-label="tt('一键连接商店', 'Connect Store')" :loading="dialogs?.quickStoreLoading" :disabled="actionBlocked || !accountEnabled" @click="dialogs.quickStoreLogin()">{{ tt("一键连接商店", "Connect Store") }}</el-button>
@@ -119,6 +120,7 @@
             <div><dt>{{ t("accountsSec.icloudPlus.billingStatusLabel") }}</dt><dd><el-tag :type="billingStatusInfo.type" size="small" effect="plain" disable-transitions>{{ billingStatusInfo.label }}</el-tag></dd></div>
             <div><dt>{{ hasExplicitRenewalDate ? tt("续订 / 到期日", "Renewal / Expiry Date") : tt("账单日 / 续费周期", "Billing & Renewal") }}</dt><dd>{{ nextBillingDisplay }}</dd></div>
             <div><dt>{{ overview.subscription?.paidPrice ? tt("周期费用", "Billing Price") : t("accountsSec.icloudPlus.regionLabel") }}</dt><dd>{{ overview.subscription?.paidPrice || friendlyStoreRegion || "-" }}</dd></div>
+            <div><dt>{{ tt("Apple 账户余额", "Apple Account balance") }}</dt><dd class="icloud-plus-panel__balance">{{ balancePresentation.detailLabel }}</dd></div>
           </dl>
         </section>
       </div>
@@ -193,6 +195,8 @@
         <ICloudPlusOffers
           :account-id="accountId" :account-email="accountEmail"
           :offers="offers" :balance="overview.balanceDisplay" :notice="purchaseNotice"
+          :store-authenticated="storeAuthenticated" :balance-known="Boolean(overview.balanceKnown)"
+          :balance-observed-at="overview.balanceObservedAt || ''"
           :history="overview.giftCardHistory" :refreshing="loading" :observed-at="overview.observedAt || ''"
           :blocked="purchaseBlocked || !canStartPurchase" :loading="subscribeLoading"
           :can-refresh="accountEnabled && !actionBlocked" :submit="submitSubscribe"
@@ -298,7 +302,7 @@ import ICloudPlusStoreDialogs from "./family/ICloudPlusStoreDialogs.vue";
 import ICloudPlusOffers from "./family/ICloudPlusOffers.vue";
 import {
   BYTES_50GB, formatBytes,
-  resolveBillingStatusDisplay, resolveFriendlyStoreRegion,
+  resolveBillingStatusDisplay, resolveFriendlyStoreRegion, resolveStoreBalancePresentation,
 } from "./family/icloudPlusHelpers.js";
 import RequestAlert from "./RequestAlert.vue";
 const props = defineProps({
@@ -344,6 +348,7 @@ const familyObserveDescription = computed(() => {
   return t("accountsSec.detail.familyObserveDesc", { time: timeText });
 });
 const storeAuthenticated = computed(() => overview.value?.storeSession?.status === "authenticated");
+const balancePresentation = computed(() => resolveStoreBalancePresentation(overview.value));
 const storeStatusLabel = computed(() => {
   const status = overview.value?.storeSession?.status || "not_configured";
   return ({ authenticated: tt("已就绪", "Connected"), expired: tt("待自动续期", "Expired"), error: tt("需验证", "Verify Needed"), not_configured: tt("未连接", "Offline") }[status] || status);
@@ -606,7 +611,6 @@ async function loadOverview(refresh = false, manual = false, notifyChanged = fal
   const currentSeq = ++seq;
   live.value = false; quoteRevision.value++; loading.value = true; panelError.value = null;
   try {
-    // Preserve balance_display alongside the fields mapped by the shared normalizer.
     const suffix = refresh ? "?refresh=true" : "";
     const data = await apiRequest(`/accounts/${encodeURIComponent(props.accountId)}/icloud-plus/overview${suffix}`,
       { method: "GET", timeoutMs: 90_000, ...(refresh ? { bypassCache: true } : {}) });
@@ -614,7 +618,6 @@ async function loadOverview(refresh = false, manual = false, notifyChanged = fal
     const raw = data?.data || data || {};
     const prevOv = overview.value;
     const res = normalizeICloudPlusOverview(raw);
-    res.balanceDisplay = typeof raw.balance_display === "string" ? raw.balance_display : "";
     res.plans.items = (res.plans.items || []).map(p => ({ ...p, _rev: quoteRevision.value }));
     live.value = !res.cached;
     if (refresh && live.value && res.subscription.checked && (res.subscription.present || res.storage.paidBytes)) paidConflict.value = null;
@@ -813,6 +816,10 @@ onBeforeUnmount(() => { alive = false; });
 .icloud-plus-panel__notice-body { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
 .icloud-plus-panel__strip, .icloud-plus-panel__section-head, .icloud-plus-panel__card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
 .icloud-plus-panel__tags, .icloud-plus-panel__actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.icloud-plus-panel__tags { min-width: 0; max-width: 100%; }
+.icloud-plus-panel__balance-tag { max-width: 100%; height: auto; white-space: normal; line-height: 1.35; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.icloud-plus-panel__balance-tag :deep(.el-tag__content) { min-width: 0; white-space: normal; }
+.icloud-plus-panel__balance { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .icloud-plus-panel__non-additive-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px; border-radius: 16px; font-size: 12.5px; color: var(--text-secondary); }
 .icloud-plus-panel__grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .icloud-plus-panel__card, .icloud-plus-panel__section { border-radius: 16px; padding: 16px; display: grid; gap: 10px; }
@@ -838,5 +845,8 @@ onBeforeUnmount(() => { alive = false; });
 .icloud-plus-panel__cap-cta { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 @media (max-width: 820px) {
   .icloud-plus-panel__grid, .icloud-plus-panel__plans, .icloud-plus-panel__cap-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 560px) {
+  .icloud-plus-panel__kv { grid-template-columns: minmax(0, 1fr); }
 }
 </style>

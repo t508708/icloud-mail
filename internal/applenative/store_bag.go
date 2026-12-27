@@ -99,5 +99,5 @@ func loadStoreSAPBagWithPersona(ctx context.Context, httpClient *http.Client, gu
 	if !setupOK || !certOK || !versionOK || !authString || !validStoreAuthURL(authEndpoint) {
 		return fail(status, header, ErrStoreRejected)
 	}
-	return StoreSAPBag{AuthEndpoint: authEndpoint, SetupURL: setup, CertificateURL: cert, Version: 200}, nil
+	return StoreSAPBag{AuthEndpoint: normalizeStoreAuthEndpoint(authEndpoint), SetupURL: setup, CertificateURL: cert, Version: 200}, nil
 }

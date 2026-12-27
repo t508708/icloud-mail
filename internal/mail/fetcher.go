@@ -69,6 +69,7 @@ type Fetcher struct {
 	junkCache          junkMailboxCache
 	guardMu            sync.RWMutex
 	egressGuard        func(ctx context.Context, accountID int64) error
+	egressPacer        *EgressPacer
 
 	now func() time.Time
 }
@@ -94,6 +95,48 @@ func (f *Fetcher) currentEgressGuard() func(ctx context.Context, accountID int64
 	return fn
 }
 
+func (f *Fetcher) currentEgressPacer() *EgressPacer {
+	if f == nil {
+		return nil
+	}
+	f.guardMu.RLock()
+	p := f.egressPacer
+	f.guardMu.RUnlock()
+	if p != nil {
+		return p
+	}
+	f.guardMu.Lock()
+	if f.egressPacer == nil {
+		f.egressPacer = NewEgressPacer(DefaultEgressPacerConfig())
+	}
+	p = f.egressPacer
+	f.guardMu.Unlock()
+	return p
+}
+
+// EgressPacer returns the shared cold-dial egress pacer for this Fetcher.
+func (f *Fetcher) EgressPacer() *EgressPacer {
+	return f.currentEgressPacer()
+}
+
+// SetEgressBreakerStateFunc registers a circuit-breaker state callback on the
+// Fetcher's shared egress pacer.
+func (f *Fetcher) SetEgressBreakerStateFunc(fn EgressBreakerStateFunc) {
+	if f == nil {
+		return
+	}
+	f.currentEgressPacer().SetBreakerStateFunc(fn)
+}
+
+// SetEgressPacerConfig updates the Fetcher's egress pacer configuration while
+// preserving any registered circuit-breaker state callback.
+func (f *Fetcher) SetEgressPacerConfig(cfg EgressPacerConfig) {
+	if f == nil {
+		return
+	}
+	f.currentEgressPacer().UpdateConfig(cfg)
+}
+
 // NewFetcher returns a fetcher with production defaults. Configuration may
 // override the exported limits before the first synchronization.
 func NewFetcher() *Fetcher {
@@ -105,6 +148,7 @@ func NewFetcher() *Fetcher {
 		MaxHeaderBytes:           defaultMaxHeaderBytes,
 		MaxMessageBytes:          defaultMaxMessageBytes,
 		MaxBodyBytes:             defaultMaxBodyBytes,
+		egressPacer:              NewEgressPacer(DefaultEgressPacerConfig()),
 		now:                      time.Now,
 	}
 }
@@ -164,6 +208,7 @@ type fetchSettings struct {
 	pool                      *connectionPool
 	junkCache                 *junkMailboxCache
 	egressGuard               func(ctx context.Context, accountID int64) error
+	egressPacer               *EgressPacer
 	connection                *activeConnection
 	tlsSessionCache           *netproxy.AppleUTLSSessionCache
 	nativeObservers           *nativeIMAPObservers
@@ -297,6 +342,7 @@ func (f *Fetcher) settings() fetchSettings {
 	settings.pool = &f.connections
 	settings.junkCache = &f.junkCache
 	settings.egressGuard = f.currentEgressGuard()
+	settings.egressPacer = f.currentEgressPacer()
 	if f.IMAPTimeout > 0 {
 		settings.timeout = f.IMAPTimeout
 	}

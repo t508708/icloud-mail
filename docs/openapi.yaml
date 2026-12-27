@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
-  title: 隐私邮箱外部取件与管理 API v2 (iCloud Mail v0.3.0-rc.12)
-  version: 0.3.0-rc.12
+  title: 隐私邮箱外部取件与管理 API v2 (iCloud Mail v0.3.0-rc.13)
+  version: 0.3.0-rc.13
   description: |
-    对应发行版：v0.3.0-rc.12（API v2 协议完全向后兼容）。
+    对应发行版：v0.3.0-rc.13（API v2 协议完全向后兼容）。
     本文档主要描述外部取件接口与管理端核心编排接口（含 Device-First 原生设备、家庭共享、iCloud+ 礼品卡兑换及系统版本更新中心）。服务提供两种
     取件能力：标准只读 IMAPS，以及使用 API Key 或派生取码 URL 读取验证码历史。
 
@@ -7873,6 +7873,9 @@ components:
             last_error_code: {type: string}
             last_error_message: {type: string}
             auth_attempts: {type: integer, minimum: 0}
+            balance_display: {type: string, description: "最近观测到的 App Store 账号余额展示文案（含 0 余额如 $0.00 / ¥0.00）；未认证或尚未观测时为空"}
+            balance_known: {type: boolean, description: "是否已可靠观测到商店余额（true 含正余额与 0 余额，false 表示老会话待同步或未连接）"}
+            balance_observed_at: {type: [string, 'null'], format: date-time, description: "最近一次观测到商店余额的 UTC 时间"}
         subscription: {$ref: "#/components/schemas/AdminICloudPlusSubscription"}
         gift_card_history:
           type: array
@@ -7916,6 +7919,9 @@ components:
           items: {type: string, enum: [subscribe_50gb, subscribe_200gb, subscribe_2tb, downgrade_free, resume_50gb]}
         storefront_region: {type: string}
         storefront_currency: {type: string}
+        balance_display: {type: string, description: "顶层投影的 App Store 账号余额展示文案（含正余额与 0 余额）；断连或未观测时为空"}
+        balance_known: {type: boolean, description: "是否已可靠观测到商店余额"}
+        balance_observed_at: {type: [string, 'null'], format: date-time, description: "最近一次观测到商店余额的 UTC 时间"}
         cached: {type: boolean}
         observed_at: {type: string, format: date-time}
 

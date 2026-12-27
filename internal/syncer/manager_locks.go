@@ -168,29 +168,144 @@ func (m *Manager) accountLockRelease(accountID int64, lock *accountLock, kind ac
 	}
 }
 
+type dynamicSemaphore struct {
+	mu     sync.Mutex
+	limit  int
+	inUse  int
+	notify chan struct{}
+}
+
+func newDynamicSemaphore(limit int) *dynamicSemaphore {
+	if limit < 1 {
+		limit = 1
+	}
+	return &dynamicSemaphore{
+		limit:  limit,
+		notify: make(chan struct{}),
+	}
+}
+
+func (s *dynamicSemaphore) releaseFunc() func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			if s.inUse > 0 {
+				s.inUse--
+			}
+			if s.inUse < s.limit && s.notify != nil {
+				close(s.notify)
+				s.notify = make(chan struct{})
+			}
+			s.mu.Unlock()
+		})
+	}
+}
+
+func (s *dynamicSemaphore) Acquire(ctx, stopCtx context.Context) (func(), error) {
+	if s == nil {
+		return func() {}, nil
+	}
+	var ctxDone, stopDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	if stopCtx != nil {
+		stopDone = stopCtx.Done()
+	}
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, contextTerminationError(ctx)
+		}
+		if stopCtx != nil && stopCtx.Err() != nil {
+			return nil, contextTerminationError(stopCtx)
+		}
+		s.mu.Lock()
+		if s.limit < 1 {
+			s.limit = 1
+		}
+		if s.inUse < s.limit {
+			s.inUse++
+			s.mu.Unlock()
+			return s.releaseFunc(), nil
+		}
+		if s.notify == nil {
+			s.notify = make(chan struct{})
+		}
+		wait := s.notify
+		s.mu.Unlock()
+
+		select {
+		case <-wait:
+		case <-ctxDone:
+			return nil, contextTerminationError(ctx)
+		case <-stopDone:
+			if ctx != nil && ctx.Err() != nil {
+				return nil, contextTerminationError(ctx)
+			}
+			return nil, contextTerminationError(stopCtx)
+		}
+	}
+}
+
+func (s *dynamicSemaphore) TryAcquire() (func(), bool) {
+	if s == nil {
+		return func() {}, true
+	}
+	s.mu.Lock()
+	if s.limit < 1 {
+		s.limit = 1
+	}
+	if s.inUse >= s.limit {
+		s.mu.Unlock()
+		return nil, false
+	}
+	s.inUse++
+	s.mu.Unlock()
+	return s.releaseFunc(), true
+}
+
+func (s *dynamicSemaphore) SetLimit(limit int) {
+	if s == nil {
+		return
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	s.mu.Lock()
+	old := s.limit
+	s.limit = limit
+	if limit > old && s.inUse < s.limit && s.notify != nil {
+		close(s.notify)
+		s.notify = make(chan struct{})
+	}
+	s.mu.Unlock()
+}
+
+func (s *dynamicSemaphore) Limit() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.limit
+}
+
+func (s *dynamicSemaphore) InUse() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inUse
+}
+
 func (m *Manager) acquireSyncSlot(ctx context.Context) (func(), error) {
 	return m.acquireSyncSlotUntil(ctx, nil)
 }
 
 func (m *Manager) acquireSyncSlotUntil(ctx, stopCtx context.Context) (func(), error) {
-	var stopDone <-chan struct{}
-	if stopCtx != nil {
-		stopDone = stopCtx.Done()
-	}
-	select {
-	case m.syncSlots <- struct{}{}:
-		var once sync.Once
-		return func() {
-			once.Do(func() { <-m.syncSlots })
-		}, nil
-	case <-ctx.Done():
-		return nil, contextTerminationError(ctx)
-	case <-stopDone:
-		if ctx.Err() != nil {
-			return nil, contextTerminationError(ctx)
-		}
-		return nil, contextTerminationError(stopCtx)
-	}
+	return m.syncSlots.Acquire(ctx, stopCtx)
 }
 
 func contextTerminationError(ctx context.Context) error {

@@ -37,8 +37,8 @@ func TestClearUnsupportedDeviceRiskStatesOnly(t *testing.T) {
 }
 
 func TestSchemaRevisionAppendsAccountRiskStates(t *testing.T) {
-	if got := ExpectedUnifiedSchemaRevision(); got != 40 {
-		t.Fatalf("expected 40 schema revisions, got %d", got)
+	if got := ExpectedUnifiedSchemaRevision(); got != 42 {
+		t.Fatalf("expected 42 schema revisions, got %d", got)
 	}
 	if orderedSchemaRevisions[34].Slug != "system_settings" {
 		t.Fatalf("expected revision 35 to stay system_settings, got %q", orderedSchemaRevisions[34].Slug)
@@ -57,6 +57,12 @@ func TestSchemaRevisionAppendsAccountRiskStates(t *testing.T) {
 	}
 	if orderedSchemaRevisions[39].Slug != "system_default_proxy_config" {
 		t.Fatalf("expected revision 40 to be system_default_proxy_config, got %q", orderedSchemaRevisions[39].Slug)
+	}
+	if orderedSchemaRevisions[40].Slug != "pool_members_account_id" {
+		t.Fatalf("expected revision 41 to be pool_members_account_id, got %q", orderedSchemaRevisions[40].Slug)
+	}
+	if orderedSchemaRevisions[41].Slug != "pool_members_sync_triggers_schema_safe" {
+		t.Fatalf("expected revision 42 to refresh schema-safe pool member triggers, got %q", orderedSchemaRevisions[41].Slug)
 	}
 }
 

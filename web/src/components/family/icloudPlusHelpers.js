@@ -2,6 +2,44 @@ import { t, tt } from "../../i18n/index.js";
 
 export const BYTES_50GB = 50 * 1024 ** 3;
 
+export function isZeroStoreBalance(display) {
+  const text = String(display ?? "").trim();
+  if (!text || text.includes("-") || text.includes("\u2212")) return false;
+  const digits = text.replace(/\D/g, "");
+  return /^0+$/.test(digits);
+}
+
+export function resolveStoreBalancePresentation(overview) {
+  const session = overview?.storeSession;
+  if (session?.status !== "authenticated") {
+    return {
+      state: "unauthenticated", tagType: "info", display: "", compactLabel: "",
+      detailLabel: tt("连接商店后可见", "Connect Store to view"), isZero: false, observedAt: null,
+    };
+  }
+  const display = String(overview.balanceDisplay ?? session.balanceDisplay ?? "").trim();
+  const observedAt = overview.balanceObservedAt === undefined
+    ? session.balanceObservedAt ?? null
+    : overview.balanceObservedAt;
+  if (!(overview.balanceKnown ?? session.balanceKnown) || !display) {
+    return {
+      state: "pending", tagType: "warning", display: "", isZero: false, observedAt,
+      compactLabel: tt("余额：待同步", "Balance: Pending sync"),
+      detailLabel: tt("待同步（重新连接商店获取）", "Pending sync (re-connect Store)"),
+    };
+  }
+  const isZero = isZeroStoreBalance(display);
+  return {
+    state: isZero ? "zero" : "positive",
+    tagType: isZero ? "info" : "success",
+    display, isZero, observedAt,
+    compactLabel: isZero
+      ? tt("余额：{v}（无余额）", "Balance: {v} (Zero)", { v: display })
+      : tt("余额：{v}", "Balance: {v}", { v: display }),
+    detailLabel: isZero ? tt("{v}（无余额）", "{v} (Zero balance)", { v: display }) : display,
+  };
+}
+
 const STOREFRONT_MAP = {
   143441: { zh: "美国", en: "United States", currency: "USD" },
   143465: { zh: "中国大陆", en: "China Mainland", currency: "CNY" },

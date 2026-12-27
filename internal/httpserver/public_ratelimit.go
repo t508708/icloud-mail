@@ -3,8 +3,10 @@ package httpserver
 import (
 	"bytes"
 	"container/list"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"math"
 	"mime"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"icloud-api/internal/store"
 )
 
 const publicRateMaxBuckets = 16384
@@ -30,28 +33,69 @@ type publicRateBucket struct {
 }
 
 type publicRateLimiter struct {
+	shards   [64]publicRateShard
+	failures [64]publicFailureShard
+	negative [64]negativeTokenShard
+}
+
+func publicRateBucketCount(l *publicRateLimiter) int {
+	if l == nil {
+		return 0
+	}
+	total := 0
+	for i := range l.shards {
+		l.shards[i].mu.Lock()
+		total += len(l.shards[i].items)
+		l.shards[i].mu.Unlock()
+	}
+	return total
+}
+
+type publicRateShard struct {
 	mu    sync.Mutex
 	items map[string]*list.Element
 	lru   list.List
-
-	failMu   sync.Mutex
-	failures map[string]publicFailureWindow
+}
+type publicFailureShard struct {
+	mu    sync.Mutex
+	items map[string]publicFailureWindow
+}
+type negativeTokenShard struct {
+	mu    sync.Mutex
+	items map[string]time.Time
 }
 
 // publicFailureWindow counts credential failures from one client IP. Failures
 // are the only requests that must never fall back to a silent archive read.
 type publicFailureWindow struct {
-	count   int
-	resetAt time.Time
+	count    int
+	inFlight int
+	resetAt  time.Time
 }
 
 const (
-	publicFailureMaxKeys = 8192
-	publicFailureWindowD = time.Minute
+	publicFailureMaxKeys          = 8192
+	publicFailureWindowD          = time.Minute
+	publicCleanIPFailureTolerance = 5
+	coldAuthSemWaitTimeout        = time.Second
+	publicAuthEnforceCtxKey       = "public_auth_enforce"
+	publicAuthFailureKeyCtxKey    = "public_auth_failure_key"
+	publicAuthFailureLimitCtxKey  = "public_auth_failure_limit"
+	publicAuthTokenCtxKey         = "public_auth_token"
+	publicAuthFailureCountedKey   = "public_auth_failure_counted"
 	// A hard per-IP budget bounds database authentication work even when the
 	// soft limiter downgrades pickup reads to silent archive responses.
-	publicHardIPMultiplier = 5
 )
+
+func publicShard(key string) int {
+	h := uint64(14695981039346656037)
+	for i := 0; i < len(key); i++ {
+		h ^= uint64(key[i])
+		h *= 1099511628211
+	}
+	h ^= h >> 33
+	return int(h & 63)
+}
 
 // publicAuthFailureLimit is the number of failed credential attempts one IP may
 // make per minute before every public surface answers 429.
@@ -59,46 +103,130 @@ func publicAuthFailureLimit(ipPerMin int) int {
 	return min(120, max(60, ipPerMin/2))
 }
 
+func (s *publicFailureShard) ensureWindowLocked(now time.Time, key string) publicFailureWindow {
+	if s.items == nil {
+		s.items = make(map[string]publicFailureWindow)
+	}
+	window, ok := s.items[key]
+	if ok && now.Before(window.resetAt) {
+		return window
+	}
+	if !ok && len(s.items) >= publicFailureMaxKeys/64 {
+		for k, w := range s.items {
+			if !now.Before(w.resetAt) && w.inFlight <= 0 {
+				delete(s.items, k)
+			}
+		}
+		if len(s.items) >= publicFailureMaxKeys/64 {
+			// Keep the busiest offenders; drop the least active entry.
+			var weakest string
+			weakestCount := int(^uint(0) >> 1)
+			for k, w := range s.items {
+				if score := w.count + w.inFlight; score < weakestCount {
+					weakest, weakestCount = k, score
+				}
+			}
+			delete(s.items, weakest)
+		}
+	}
+	return publicFailureWindow{resetAt: now.Add(publicFailureWindowD)}
+}
+
 func (l *publicRateLimiter) failureRetry(now time.Time, key string, limit int) time.Duration {
-	l.failMu.Lock()
-	defer l.failMu.Unlock()
-	window, ok := l.failures[key]
-	if !ok || !now.Before(window.resetAt) || window.count < limit {
+	s := &l.failures[publicShard(key)]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	window, ok := s.items[key]
+	if !ok || !now.Before(window.resetAt) || window.count+window.inFlight < limit {
 		return 0
 	}
 	return max(window.resetAt.Sub(now), time.Millisecond)
 }
 
-func (l *publicRateLimiter) recordFailure(now time.Time, key string) {
-	l.failMu.Lock()
-	defer l.failMu.Unlock()
-	if l.failures == nil {
-		l.failures = make(map[string]publicFailureWindow)
-	}
-	window, ok := l.failures[key]
+func (l *publicRateLimiter) failureCount(now time.Time, key string) int {
+	s := &l.failures[publicShard(key)]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	window, ok := s.items[key]
 	if !ok || !now.Before(window.resetAt) {
-		if !ok && len(l.failures) >= publicFailureMaxKeys {
-			for k, w := range l.failures {
-				if !now.Before(w.resetAt) {
-					delete(l.failures, k)
-				}
-			}
-			if len(l.failures) >= publicFailureMaxKeys {
-				// Keep the busiest offenders; drop the least active entry.
-				var weakest string
-				weakestCount := int(^uint(0) >> 1)
-				for k, w := range l.failures {
-					if w.count < weakestCount {
-						weakest, weakestCount = k, w.count
-					}
-				}
-				delete(l.failures, weakest)
-			}
-		}
-		window = publicFailureWindow{resetAt: now.Add(publicFailureWindowD)}
+		return 0
+	}
+	return window.count
+}
+
+func (l *publicRateLimiter) recordFailure(now time.Time, key string) {
+	s := &l.failures[publicShard(key)]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	window := s.ensureWindowLocked(now, key)
+	window.count++
+	s.items[key] = window
+}
+
+// tryRecordFailure atomically records one authentication failure if the IP is
+// still strictly below limit (accounting for in-flight cold checks). Once at
+// or above limit, it returns the remaining retry window without incrementing.
+func (l *publicRateLimiter) tryRecordFailure(now time.Time, key string, limit int) time.Duration {
+	s := &l.failures[publicShard(key)]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	window := s.ensureWindowLocked(now, key)
+	if limit > 0 && window.count+window.inFlight >= limit {
+		return max(window.resetAt.Sub(now), time.Millisecond)
 	}
 	window.count++
-	l.failures[key] = window
+	s.items[key] = window
+	return 0
+}
+
+// reserveFailureBudget reserves one pessimistic in-flight failure slot under
+// the per-IP auth failure ceiling. Concurrent cold-auth misses therefore can
+// never collectively exceed limit (120/min) failures.
+func (l *publicRateLimiter) reserveFailureBudget(now time.Time, key string, limit int) (func(nowFn func() time.Time, failed bool) bool, time.Duration) {
+	s := &l.failures[publicShard(key)]
+	s.mu.Lock()
+	window := s.ensureWindowLocked(now, key)
+	if limit > 0 && window.count+window.inFlight >= limit {
+		retry := max(window.resetAt.Sub(now), time.Millisecond)
+		s.mu.Unlock()
+		return nil, retry
+	}
+	window.inFlight++
+	reservedReset := window.resetAt
+	s.items[key] = window
+	s.mu.Unlock()
+
+	var once sync.Once
+	return func(nowFn func() time.Time, failed bool) bool {
+		counted := false
+		once.Do(func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			w, ok := s.items[key]
+			if ok && w.resetAt.Equal(reservedReset) {
+				if w.inFlight > 0 {
+					w.inFlight--
+				}
+				if failed {
+					w.count++
+					counted = true
+				}
+				s.items[key] = w
+				return
+			}
+			if failed {
+				ts := now
+				if nowFn != nil {
+					ts = nowFn()
+				}
+				nw := s.ensureWindowLocked(ts, key)
+				nw.count++
+				s.items[key] = nw
+				counted = true
+			}
+		})
+		return counted
+	}, 0
 }
 
 type publicRateDecision struct {
@@ -108,31 +236,236 @@ type publicRateDecision struct {
 	suppressed int
 }
 
+var errColdAuthLimited = errors.New("cold authentication rate limited")
+
+type coldAuthIPContextKey struct{}
+
+type coldAuthLimitedError struct {
+	retry  time.Duration
+	reason string
+}
+
+func (e *coldAuthLimitedError) Error() string { return errColdAuthLimited.Error() }
+
+func (s *Server) coldAuthGateFunc(c *gin.Context) store.ColdAuthGate {
+	return func(context.Context) (func(bool), error) { return s.coldAuthGate(c) }
+}
+
+func (s *Server) coldAuthGate(c *gin.Context) (func(bool), error) {
+	if s == nil || s.coldAuthLimiter == nil {
+		return nil, nil
+	}
+	release, err := s.coldAuthGateForIP(c.Request.Context(), c.ClientIP())
+	if err != nil || release == nil {
+		return release, err
+	}
+	enforce := c.GetBool(publicAuthEnforceCtxKey)
+	token := c.GetString(publicAuthTokenCtxKey)
+	return func(authFailed bool) {
+		release(authFailed)
+		if authFailed && enforce {
+			c.Set(publicAuthFailureCountedKey, true)
+			if token != "" {
+				s.publicRates.recordNegativeToken(s.currentTime(), token)
+			}
+		}
+	}, nil
+}
+
+func (s *Server) effectiveAuthFailureLimit() int {
+	if s != nil && s.cfg.PublicRateLimitIPPerMin > 0 {
+		return publicAuthFailureLimit(s.cfg.PublicRateLimitIPPerMin)
+	}
+	return 120
+}
+
+func (s *Server) coldAuthGateForIP(ctx context.Context, ip string) (func(bool), error) {
+	if s == nil || s.coldAuthLimiter == nil {
+		return nil, nil
+	}
+	now := s.currentTime()
+	if v, ok := ctx.Value(coldAuthIPContextKey{}).(time.Time); ok {
+		now = v
+	}
+	failKey := publicRateFingerprint("authfail:" + ip)
+	enforceFailLimit := s.cfg.PublicRateLimitMode == "" || s.cfg.PublicRateLimitMode == "enforce"
+	failLimit := s.effectiveAuthFailureLimit()
+	if enforceFailLimit {
+		if retry := s.publicRates.failureRetry(now, failKey, failLimit); retry > 0 {
+			return nil, &coldAuthLimitedError{retry: retry, reason: "public_auth_failure"}
+		}
+	}
+	dirty := s.publicRates.failureCount(now, failKey) >= publicCleanIPFailureTolerance
+	if dirty {
+		if retry := s.coldAuthLimiter.allowAt("cold:"+ip, now); retry > 0 {
+			return nil, &coldAuthLimitedError{retry: retry}
+		}
+	} else if s.coldAuthCleanLimiter != nil {
+		if retry := s.coldAuthCleanLimiter.allowAt("cold:"+ip, now); retry > 0 {
+			return nil, &coldAuthLimitedError{retry: retry}
+		}
+	} else if retry := s.coldAuthLimiter.allowAt("cold:"+ip, now); retry > 0 {
+		return nil, &coldAuthLimitedError{retry: retry}
+	}
+	var semRelease func()
+	if s.coldAuthSem != nil {
+		waitCtx, cancel := context.WithTimeout(ctx, coldAuthSemWaitTimeout)
+		defer cancel()
+		select {
+		case s.coldAuthSem <- struct{}{}:
+			semRelease = sync.OnceFunc(func() { <-s.coldAuthSem })
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, &coldAuthLimitedError{retry: time.Second}
+		}
+	}
+	checkNow := s.currentTime()
+	if v, ok := ctx.Value(coldAuthIPContextKey{}).(time.Time); ok {
+		checkNow = v
+	}
+	var budgetRelease func(func() time.Time, bool) bool
+	if enforceFailLimit {
+		var retry time.Duration
+		budgetRelease, retry = s.publicRates.reserveFailureBudget(checkNow, failKey, failLimit)
+		if retry > 0 {
+			if semRelease != nil {
+				semRelease()
+			}
+			return nil, &coldAuthLimitedError{retry: retry, reason: "public_auth_failure"}
+		}
+	}
+	// If this IP became dirty while queued for coldAuthSem, also apply the
+	// stricter dirty cold-miss limiter so mixed valid cold misses stay bounded.
+	if !dirty && s.publicRates.failureCount(checkNow, failKey) >= publicCleanIPFailureTolerance {
+		if retry := s.coldAuthLimiter.allowAt("cold:"+ip, checkNow); retry > 0 {
+			if budgetRelease != nil {
+				budgetRelease(s.currentTime, false)
+			}
+			if semRelease != nil {
+				semRelease()
+			}
+			return nil, &coldAuthLimitedError{retry: retry}
+		}
+	}
+	return func(authFailed bool) {
+		if budgetRelease != nil {
+			budgetRelease(s.currentTime, authFailed)
+		}
+		if semRelease != nil {
+			semRelease()
+		}
+	}, nil
+}
+
+func (s *Server) writeColdAuthError(c *gin.Context, err error) bool {
+	var limited *coldAuthLimitedError
+	if !errors.As(err, &limited) {
+		return false
+	}
+	retry := max(limited.retry, time.Second)
+	reason := limited.reason
+	if reason == "" {
+		reason = "cold_auth"
+	}
+	c.Header("Retry-After", strconv.FormatInt(retrySeconds(retry), 10))
+	c.Header("X-RateLimit-Reason", reason)
+	c.Header("Cache-Control", "no-store")
+	if c.Writer.Status() < 400 {
+		msg := "鉴权请求较多，请稍后重试"
+		if reason == "public_auth_failure" {
+			msg = "请求过于频繁"
+		}
+		s.writeAPIError(c, http.StatusTooManyRequests, "RATE_LIMITED", msg)
+	}
+	c.Abort()
+	return true
+}
+
+// enforcePublicAuthFailureLimit atomically charges an unauthenticated 401
+// failure before writing the response. If the per-IP auth failure ceiling has
+// already been reached concurrently, it writes 429 public_auth_failure and
+// returns true so callers abort instead of emitting an excess 401.
+func (s *Server) enforcePublicAuthFailureLimit(c *gin.Context) bool {
+	if s == nil || c == nil || !c.GetBool(publicAuthEnforceCtxKey) || c.GetBool(publicAuthFailureCountedKey) {
+		return false
+	}
+	if _, authenticated := c.Get(bindingKey); authenticated {
+		return false
+	}
+	if _, authenticated := c.Get("pool_client"); authenticated {
+		return false
+	}
+	failureKey := c.GetString(publicAuthFailureKeyCtxKey)
+	if failureKey == "" {
+		return false
+	}
+	failLimit := c.GetInt(publicAuthFailureLimitCtxKey)
+	if failLimit <= 0 {
+		failLimit = s.effectiveAuthFailureLimit()
+	}
+	now := s.currentTime()
+	if retry := s.publicRates.tryRecordFailure(now, failureKey, failLimit); retry > 0 {
+		seconds := retrySeconds(retry)
+		c.Header("Retry-After", strconv.FormatInt(seconds, 10))
+		millis := max(int64(1), int64(math.Ceil(float64(retry)/float64(time.Millisecond))))
+		c.Header("X-Retry-After-Ms", strconv.FormatInt(millis, 10))
+		c.Header("X-RateLimit-Reason", "public_auth_failure")
+		c.Header("Cache-Control", "no-store")
+		writeErrorEnvelope(c, http.StatusTooManyRequests, "RATE_LIMITED", "请求过于频繁", nil)
+		c.Abort()
+		return true
+	}
+	c.Set(publicAuthFailureCountedKey, true)
+	if token := c.GetString(publicAuthTokenCtxKey); token != "" {
+		s.publicRates.recordNegativeToken(now, token)
+	}
+	return false
+}
+
 func publicRateFingerprint(value string) string {
 	sum := sha256.Sum256([]byte(value))
 	return hex.EncodeToString(sum[:16])
 }
 
-// Both budgets are inspected under one lock and charged only together.
+// Lock both shards in index order and charge both budgets or neither.
 func (l *publicRateLimiter) take(now time.Time, ipKey, credentialKey string, ipRate, ipBurst, keyRate, keyBurst int) publicRateDecision {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.items == nil {
-		l.items = make(map[string]*list.Element)
+	i1, i2 := publicShard(ipKey), publicShard(credentialKey)
+	if credentialKey == "" {
+		i2 = i1
 	}
+	if i1 > i2 {
+		i1, i2 = i2, i1
+	}
+	a, b := &l.shards[i1], &l.shards[i2]
+	a.mu.Lock()
+	if b != a {
+		b.mu.Lock()
+	}
+	defer func() {
+		if b != a {
+			b.mu.Unlock()
+		}
+		a.mu.Unlock()
+	}()
 	bucket := func(key string, rate, burst int) *publicRateBucket {
-		if e := l.items[key]; e != nil {
+		sh := &l.shards[publicShard(key)]
+		if sh.items == nil {
+			sh.items = make(map[string]*list.Element)
+		}
+		if e := sh.items[key]; e != nil {
 			b := e.Value.(*publicRateBucket)
-			l.lru.MoveToFront(e)
+			sh.lru.MoveToFront(e)
 			return b
 		}
-		if len(l.items) >= publicRateMaxBuckets {
-			old := l.lru.Back()
-			delete(l.items, old.Value.(*publicRateBucket).key)
-			l.lru.Remove(old)
+		if len(sh.items) >= publicRateMaxBuckets/64 {
+			old := sh.lru.Back()
+			delete(sh.items, old.Value.(*publicRateBucket).key)
+			sh.lru.Remove(old)
 		}
 		b := &publicRateBucket{key: key, tokens: float64(burst), at: now}
-		l.items[key] = l.lru.PushFront(b)
+		sh.items[key] = sh.lru.PushFront(b)
 		return b
 	}
 	ip := bucket(ipKey, ipRate, ipBurst)
@@ -173,6 +506,44 @@ func (l *publicRateLimiter) take(now time.Time, ipKey, credentialKey string, ipR
 	return d
 }
 
+func (l *publicRateLimiter) isNegativeToken(now time.Time, token string) bool {
+	key := publicRateFingerprint(token)
+	s := &l.negative[publicShard(key)]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	until, ok := s.items[key]
+	if ok && !now.Before(until) {
+		delete(s.items, key)
+		return false
+	}
+	return ok
+}
+
+func (l *publicRateLimiter) recordNegativeToken(now time.Time, token string) {
+	key := publicRateFingerprint(token)
+	s := &l.negative[publicShard(key)]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.items == nil {
+		s.items = make(map[string]time.Time)
+	}
+	const capacity = publicRateMaxBuckets / 64
+	if _, exists := s.items[key]; !exists && len(s.items) >= capacity {
+		var oldest string
+		for k, until := range s.items {
+			if !now.Before(until) {
+				delete(s.items, k)
+			} else if oldest == "" || until.Before(s.items[oldest]) {
+				oldest = k
+			}
+		}
+		if len(s.items) >= capacity {
+			delete(s.items, oldest)
+		}
+	}
+	s.items[key] = now.Add(2 * time.Second)
+}
+
 func uniquePublicQueryToken(r *http.Request) string {
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
@@ -194,6 +565,12 @@ func publicRateCredential(r *http.Request, surface string) string {
 		}
 	case "otp", "latest_mail", "pool", "pool_quota", "pool_sandbox", "metrics":
 		if len(r.Header.Values("Authorization")) > 0 {
+			if surface == "otp" && r.URL.RawQuery != "" {
+				values, err := url.ParseQuery(r.URL.RawQuery)
+				if err != nil || values.Has("token") {
+					return ""
+				}
+			}
 			if token, ok := strictBearerToken(r); ok {
 				return token
 			}
@@ -293,43 +670,75 @@ func (s *Server) publicRateLimit(surface string) gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		now := time.Now()
-		if s.now != nil {
-			now = s.now()
-		}
+		now := s.currentTime()
 		enforce := s.cfg.PublicRateLimitMode == "enforce"
 		client := c.ClientIP()
 		failureKey := publicRateFingerprint("authfail:" + client)
+		failLimit := publicAuthFailureLimit(s.cfg.PublicRateLimitIPPerMin)
+		if enforce {
+			c.Set(publicAuthEnforceCtxKey, true)
+			c.Set(publicAuthFailureKeyCtxKey, failureKey)
+			c.Set(publicAuthFailureLimitCtxKey, failLimit)
+		}
 		var d publicRateDecision
 		if enforce {
 			// A client that keeps presenting bad credentials is refused before
 			// any database authentication, including on surfaces that normally
 			// answer rate-limited reads from the local archive.
-			if retry := s.publicRates.failureRetry(now, failureKey, publicAuthFailureLimit(s.cfg.PublicRateLimitIPPerMin)); retry > 0 {
+			if retry := s.publicRates.failureRetry(now, failureKey, failLimit); retry > 0 {
 				logDecision := s.publicRates.take(now, publicRateFingerprint("authfail-log:"+client), "", 6, 1, 6, 1)
 				d = publicRateDecision{dimension: "auth_failure", retry: retry, warn: logDecision.dimension == ""}
 			}
 		}
 		credentialKey := ""
+		var token string
 		if d.dimension == "" {
 			ipRate, ipBurst := s.cfg.PublicRateLimitIPPerMin, s.cfg.PublicRateLimitIPBurst
 			ipScope := surface
-			if token := publicRateCredential(c.Request, surface); token != "" && plausibleRateCredential(surface, token) {
-				switch surface {
-				case "pool", "pool_quota", "pool_sandbox":
-					// Keep the larger IP budget separate from malformed requests.
-					// poolAuth charges the authenticated project, not the raw key.
-					ipScope += ":project"
-					ipRate, ipBurst = max(ipRate*10, 1200), max(ipBurst*10, 200)
-				default:
-					credentialKey = publicRateFingerprint("cred:" + surface + ":" + token)
+			if raw := publicRateCredential(c.Request, surface); plausibleRateCredential(surface, raw) {
+				// OAuth's client_id alone is not a credential; a wrong secret must not block its owner.
+				if enforce && surface != "oauth_token" {
+					token = raw
+					c.Set(publicAuthTokenCtxKey, token)
+					if s.publicRates.isNegativeToken(now, token) {
+						if retry := s.publicRates.tryRecordFailure(now, failureKey, failLimit); retry > 0 {
+							logDecision := s.publicRates.take(now, publicRateFingerprint("authfail-log:"+client), "", 6, 1, 6, 1)
+							d = publicRateDecision{dimension: "auth_failure", retry: retry, warn: logDecision.dimension == ""}
+						} else {
+							c.Set(publicAuthFailureCountedKey, true)
+							s.writeAPIError(c, http.StatusUnauthorized, "INVALID_API_KEY", "API Key 无效")
+							c.Abort()
+							return
+						}
+					}
+				}
+				if d.dimension == "" {
+					cleanIP := s.publicRates.failureCount(now, failureKey) < publicCleanIPFailureTolerance && ipBurst >= 120
+					switch surface {
+					case "pool", "pool_quota", "pool_sandbox":
+						// Keep the larger IP budget separate from malformed requests.
+						// poolAuth charges the authenticated project, not the raw key.
+						ipScope += ":project"
+						if cleanIP {
+							ipRate, ipBurst = max(ipRate*500, 300000), max(ipBurst*100, 12000)
+						} else {
+							ipRate, ipBurst = max(ipRate*10, 1200), max(ipBurst*10, 200)
+						}
+					default:
+						credentialKey = publicRateFingerprint("cred:" + surface + ":" + raw)
+						if cleanIP {
+							ipRate, ipBurst = max(ipRate*200, 120000), max(ipBurst*50, 6000)
+						}
+					}
 				}
 			}
-			d = s.publicRates.take(now, publicRateFingerprint("ip:"+ipScope+":"+client), credentialKey,
-				ipRate, ipBurst, s.cfg.PublicRateLimitKeyPerMin, s.cfg.PublicRateLimitKeyBurst)
+			if d.dimension == "" {
+				d = s.publicRates.take(now, publicRateFingerprint("ip:"+ipScope+":"+client), credentialKey,
+					ipRate, ipBurst, s.cfg.PublicRateLimitKeyPerMin, s.cfg.PublicRateLimitKeyBurst)
+			}
 		}
 		if d.dimension == "" {
-			s.publicNext(c, now, enforce, failureKey)
+			s.publicNext(c, enforce, failureKey, token)
 			return
 		}
 		if !enforce {
@@ -339,29 +748,23 @@ func (s *Server) publicRateLimit(surface string) gin.HandlerFunc {
 			if d.warn {
 				s.logger.Warn("public request rate exceeded", "surface", surface, "dimension", d.dimension, "retry_after_seconds", seconds, "request_id", requestID(c), "suppressed", d.suppressed)
 			}
-			s.publicNext(c, now, enforce, failureKey)
+			s.publicNext(c, enforce, failureKey, token)
 			return
 		}
 		if d.dimension != "auth_failure" && publicSilentReadRequest(c) {
-			// Soft-limited pickup reads are served from the archive, but they
-			// still pass through authentication, so they draw on a larger hard
-			// per-IP budget. Past that the client gets an explicit 429.
-			hard := s.publicRates.take(now, publicRateFingerprint("iphard:"+surface+":"+client), "",
-				s.cfg.PublicRateLimitIPPerMin*publicHardIPMultiplier, s.cfg.PublicRateLimitIPBurst*publicHardIPMultiplier,
-				s.cfg.PublicRateLimitIPPerMin*publicHardIPMultiplier, s.cfg.PublicRateLimitIPBurst*publicHardIPMultiplier)
-			if hard.dimension == "" {
-				c.Set("public_silent_rate_limited", true)
-				if d.warn {
-					reason := "public_ip_rate"
-					if d.dimension == "api_key" {
-						reason = "public_key_rate"
-					}
-					s.logSilentPublicRate(c, "enforce_silent", reason, credentialKey, d.retry)
+			// Read-only pickup surfaces stay available from local archives when
+			// their soft budget is exhausted. Authentication failures remain a
+			// separate strict 429 path above.
+			c.Set("public_silent_rate_limited", true)
+			if d.warn {
+				reason := "public_ip_rate"
+				if d.dimension == "api_key" {
+					reason = "public_key_rate"
 				}
-				s.publicNext(c, now, enforce, failureKey)
-				return
+				s.logSilentPublicRate(c, "enforce_silent", reason, credentialKey, d.retry)
 			}
-			d = publicRateDecision{dimension: "ip_hard", retry: hard.retry, warn: hard.warn, suppressed: hard.suppressed}
+			s.publicNext(c, enforce, failureKey, token)
+			return
 		}
 		seconds := retrySeconds(d.retry)
 		c.Header("Retry-After", strconv.FormatInt(seconds, 10))
@@ -411,7 +814,7 @@ func retrySeconds(retry time.Duration) int64 {
 
 // publicNext runs the rest of the chain and then charges a failure to the
 // client when it presented credentials that did not authenticate.
-func (s *Server) publicNext(c *gin.Context, now time.Time, enforce bool, failureKey string) {
+func (s *Server) publicNext(c *gin.Context, enforce bool, failureKey, token string) {
 	c.Next()
 	if !enforce || c.Writer.Status() != http.StatusUnauthorized {
 		return
@@ -422,7 +825,13 @@ func (s *Server) publicNext(c *gin.Context, now time.Time, enforce bool, failure
 	if _, authenticated := c.Get("pool_client"); authenticated {
 		return
 	}
-	s.publicRates.recordFailure(now, failureKey)
+	now := s.currentTime()
+	if token != "" {
+		s.publicRates.recordNegativeToken(now, token)
+	}
+	if !c.GetBool(publicAuthFailureCountedKey) {
+		s.publicRates.recordFailure(now, failureKey)
+	}
 }
 
 func maxTime(a, b time.Time) time.Time {
@@ -459,11 +868,18 @@ func (s *Server) logSilentPublicRate(c *gin.Context, mode, reason, keyHash strin
 }
 
 func (s *Server) markSilentPickupRateLimit(c *gin.Context, reason string, retry time.Duration) bool {
-	if s.cfg.PublicRateLimitMode != "enforce" || !publicSilentReadRequest(c) ||
-		(reason != "mailbox_rate" && reason != "mailbox_cooldown" && reason != "global_rate") {
+	if reason == "mailbox_rate" {
+		if !s.sharedMailboxReceiver {
+			return false
+		}
+	} else if s.cfg.PublicRateLimitMode != "enforce" || !publicSilentReadRequest(c) ||
+		(reason != "mailbox_cooldown" && reason != "global_rate") {
 		return false
 	}
 	c.Set("public_silent_rate_limited", true)
+	if s.logger == nil {
+		return true
+	}
 	// Reuse the bounded limiter only for sampled logging, never for admission.
 	now := s.now()
 	keyHash := publicRateFingerprint(publicRateCredential(c.Request, "otp"))

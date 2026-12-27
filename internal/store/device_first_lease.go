@@ -222,7 +222,7 @@ func (s *Store) RenewAccountLeasesBatch(ctx context.Context, owner string, batch
 		return nil, err
 	}
 	now := s.now()
-	rows, err := s.queryContext(ctx, `UPDATE account_runtime_leases l SET lease_until=$1, updated_at=$2
+	rows, err := s.queryContext(WithScopedMailboxInvalidation(ctx), `UPDATE account_runtime_leases l SET lease_until=$1, updated_at=$2
 		FROM jsonb_to_recordset($3::jsonb) AS b(id bigint,epoch bigint,updated bigint,enabled boolean,
 		 login_revision bigint,login_enabled boolean,proxy_revision bigint,mailbox_revision bigint,transport_revision bigint,
 		 receive_mode text,email text,apple_login_id text)

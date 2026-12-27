@@ -53,6 +53,11 @@ func (f *Fetcher) watchMailboxResolved(ctx context.Context, account domain.Accou
 	if err != nil {
 		return err
 	}
+	// Ensure cold IDLE dials share the Fetcher's egress pacer with a redacted
+	// egress key derived from the resolved proxy/direct route inside acquireArchiveLease.
+	if settings.egressPacer == nil && f != nil {
+		settings.egressPacer = f.currentEgressPacer()
+	}
 	settings.forIdleWatch = true
 	lease, err := acquireArchiveLease(ctx, account.ID, address, host, username, password, settings)
 	if err != nil {
@@ -326,7 +331,7 @@ const (
 )
 
 var (
-	activeIdleRenewInterval = 4 * time.Minute
+	activeIdleRenewInterval = 2 * time.Minute
 	idleGuardCheckInterval  = 10 * time.Second
 	idlePreemptResumeDelay  = time.Second
 )

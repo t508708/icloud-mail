@@ -821,10 +821,33 @@ func TestReplayProtectionFakeSuccessAndPrivacyConsentBoundary(t *testing.T) {
 			t.Fatalf("password dial retry must cap at 2 even when MaxRetryAttempts=32, got %d", got)
 		}
 
-		// 3) Password wrong or HTTP 503 after send stops immediately at 1 call.
-		var pw503Calls atomic.Int32
-		cPw503 := NewStoreClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			pw503Calls.Add(1)
+		// 3) Origin HTTP 503 after send stops immediately at 1 call; pure edge 503 caps at storeAuthMaxSends.
+		var pwOrigin503Calls atomic.Int32
+		cPwOrigin503 := NewStoreClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			pwOrigin503Calls.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Header: http.Header{
+					"Content-Type":             {"text/plain"},
+					"Apple-Originating-System": {"MZFinance"},
+				},
+				Body:    io.NopCloser(strings.NewReader("origin unavailable")),
+				Request: r,
+			}, nil
+		}), 5*time.Second)
+		cPwOrigin503.MaxRetryAttempts = 32
+		cPwOrigin503.retryBackoff = func(int) time.Duration { return 0 }
+		cPwOrigin503.edgeShieldBackoff = func(int) time.Duration { return 0 }
+		if _, err := cPwOrigin503.Authenticate(context.Background(), "u@example.com", guid, []byte("pw"), nil); err == nil {
+			t.Fatal("expected error on origin HTTP 503")
+		}
+		if got := pwOrigin503Calls.Load(); got != 1 {
+			t.Fatalf("origin HTTP 503 after send must not replay password: got %d calls", got)
+		}
+
+		var pwEdge503Calls atomic.Int32
+		cPwEdge503 := NewStoreClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			pwEdge503Calls.Add(1)
 			return &http.Response{
 				StatusCode: http.StatusServiceUnavailable,
 				Header:     http.Header{"Content-Type": {"text/plain"}},
@@ -832,13 +855,14 @@ func TestReplayProtectionFakeSuccessAndPrivacyConsentBoundary(t *testing.T) {
 				Request:    r,
 			}, nil
 		}), 5*time.Second)
-		cPw503.MaxRetryAttempts = 32
-		cPw503.retryBackoff = func(int) time.Duration { return 0 }
-		if _, err := cPw503.Authenticate(context.Background(), "u@example.com", guid, []byte("pw"), nil); err == nil {
-			t.Fatal("expected error on HTTP 503")
+		cPwEdge503.MaxRetryAttempts = 32
+		cPwEdge503.retryBackoff = func(int) time.Duration { return 0 }
+		cPwEdge503.edgeShieldBackoff = func(int) time.Duration { return 0 }
+		if _, err := cPwEdge503.Authenticate(context.Background(), "u@example.com", guid, []byte("pw"), nil); err == nil {
+			t.Fatal("expected error on pure edge HTTP 503")
 		}
-		if got := pw503Calls.Load(); got != 1 {
-			t.Fatalf("HTTP 503 after send must not replay password: got %d calls", got)
+		if got := pwEdge503Calls.Load(); got != storeAuthMaxSends {
+			t.Fatalf("pure edge HTTP 503 must be capped at %d sends even when MaxRetryAttempts=32: got %d calls", storeAuthMaxSends, got)
 		}
 	})
 

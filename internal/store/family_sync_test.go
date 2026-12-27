@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -154,6 +155,49 @@ func TestSaveAppleStoreFrameworkStateDoesNotTouchUpdatedAt(t *testing.T) {
 	}
 	if strings.Contains(updateQuery, "updated_at") {
 		t.Fatalf("SaveAppleStoreFrameworkState must not modify updated_at: %s", updateQuery)
+	}
+}
+
+func TestSaveAppleStoreFrameworkStateIfMatchEnforcesCASAndDoesNotTouchUpdatedAt(t *testing.T) {
+	now := time.Date(2026, 12, 27, 19, 30, 0, 0, time.UTC)
+	var updateQuery string
+	var affected int64 = 1
+	conn := &stubConn{
+		queryFn: func(query string, _ []driver.NamedValue) (driver.Rows, error) {
+			switch {
+			case strings.Contains(query, "SELECT updated_at FROM accounts"):
+				return &stubRows{cols: []string{"updated_at"}, data: [][]driver.Value{{now.UnixNano()}}}, nil
+			case strings.Contains(query, "SELECT a.email,a.apple_login_id"):
+				return &stubRows{
+					cols: []string{"email", "apple_login_id", "mailbox_type", "revision"},
+					data: [][]driver.Value{{"user@icloud.com", "user@icloud.com", "icloud", int64(1)}},
+				}, nil
+			default:
+				return &stubRows{}, nil
+			}
+		},
+		execFn: func(query string, _ []driver.NamedValue) (driver.Result, error) {
+			if strings.Contains(query, "UPDATE apple_store_sessions") {
+				updateQuery = query
+			}
+			return driver.RowsAffected(affected), nil
+		},
+	}
+	s := newStubStore(conn, now)
+	if err := s.SaveAppleStoreFrameworkStateIfMatch(context.Background(), 7, "user@icloud.com", "user@icloud.com", "001122334455", "enc-payload-1", "", 1); err != nil {
+		t.Fatalf("SaveAppleStoreFrameworkStateIfMatch failed: %v", err)
+	}
+	for _, needle := range []string{"status='authenticated'", "guid=", "encrypted_payload="} {
+		if !strings.Contains(updateQuery, needle) {
+			t.Fatalf("SaveAppleStoreFrameworkStateIfMatch missing CAS predicate %q in query: %s", needle, updateQuery)
+		}
+	}
+	if strings.Contains(updateQuery, "updated_at") {
+		t.Fatalf("SaveAppleStoreFrameworkStateIfMatch must not modify updated_at: %s", updateQuery)
+	}
+	affected = 0
+	if err := s.SaveAppleStoreFrameworkStateIfMatch(context.Background(), 7, "user@icloud.com", "user@icloud.com", "001122334455", "stale-payload", "", 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on CAS miss, got %v", err)
 	}
 }
 

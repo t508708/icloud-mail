@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -132,6 +133,7 @@ func (s *Service) LoadPlusOverview(ctx context.Context, id, adminID int64, refre
 	if err != nil {
 		return result, err
 	}
+	s.refreshLatestStoreSession(ctx, id, &result)
 	// Run optional family snapshot sync strictly outside s.lifecycle and s.plusRefresh
 	// to avoid re-entering writer-preferring lifecycleRWMutex on the same goroutine.
 	// Skip for background maintenance/non-interactive refreshes to avoid doubling
@@ -337,10 +339,10 @@ func (s *Service) cachedPlusOverview(ctx context.Context, id, adminID int64) (Pl
 	if err != nil && !readinessMissing(err) {
 		return result, err
 	}
-	if commerce.AppleID == accountAppleLoginID(account) {
+	if strings.EqualFold(commerce.AppleID, accountAppleLoginID(account)) {
 		result.StoreSession = storeSessionDTO(commerce)
 	}
-	result.NativeAuthenticated = native.Status == "authenticated" && native.AppleID == accountAppleLoginID(account)
+	result.NativeAuthenticated = native.Status == "authenticated" && strings.EqualFold(native.AppleID, accountAppleLoginID(account))
 	result.RecentAttempts, err = s.repo.ListApplePurchases(ctx, id, adminID, accountAppleLoginID(account))
 	if err != nil {
 		return result, err
@@ -350,7 +352,7 @@ func (s *Service) cachedPlusOverview(ctx context.Context, id, adminID int64) (Pl
 		if err != nil && !readinessMissing(err) {
 			return result, err
 		}
-		if err == nil && row.AppleID == accountAppleLoginID(account) && row.ProxyRevision == proxyRevision(account) && row.NativeVersion == plusVersion(native.SessionCiphertext, native.Status) && row.StoreVersion == plusVersion(commerce.Ciphertext, commerce.Status) && len(row.JSON) < 4096 {
+		if err == nil && strings.EqualFold(row.AppleID, accountAppleLoginID(account)) && row.ProxyRevision == proxyRevision(account) && row.NativeVersion == plusVersion(native.SessionCiphertext, native.Status) && row.StoreVersion == plusVersion(commerce.Ciphertext, commerce.Status) && len(row.JSON) < 4096 {
 			var compact compactPlusSnapshot
 			if json.Unmarshal([]byte(row.JSON), &compact) == nil {
 				result.Storage, result.Plans, result.Subscription = compact.Storage, compact.Plans, compact.Subscription
@@ -372,6 +374,72 @@ func (s *Service) cachedPlusOverview(ctx context.Context, id, adminID int64) (Pl
 
 func (s *Service) fillPlusMarket(result *PlusOverview) {
 	result.StorefrontRegion, result.StorefrontCurrency = applenative.StorefrontMarket(result.StoreSession.StoreFront)
+	if result.StoreSession.Status == "authenticated" && result.StoreSession.BalanceKnown && result.StoreSession.BalanceDisplay != "" {
+		result.BalanceDisplay = result.StoreSession.BalanceDisplay
+		result.BalanceKnown = true
+		if result.StoreSession.BalanceObservedAt != nil {
+			observedAt := result.StoreSession.BalanceObservedAt.UTC()
+			result.BalanceObservedAt = &observedAt
+		} else {
+			result.BalanceObservedAt = nil
+		}
+		return
+	}
+	clearPlusBalance(result)
+}
+
+func clearPlusBalance(result *PlusOverview) {
+	if result == nil {
+		return
+	}
+	result.StoreSession.BalanceDisplay = ""
+	result.StoreSession.BalanceKnown = false
+	result.StoreSession.BalanceObservedAt = nil
+	result.BalanceDisplay = ""
+	result.BalanceKnown = false
+	result.BalanceObservedAt = nil
+}
+
+func (s *Service) refreshLatestStoreSession(ctx context.Context, accountID int64, result *PlusOverview) {
+	if s == nil || s.repo == nil || result == nil {
+		return
+	}
+	account, err := s.repo.GetAccount(ctx, accountID)
+	if err != nil {
+		slog.WarnContext(ctx, "refresh latest Apple Store session skipped: get account failed", "account_id", accountID, "error", err)
+		return
+	}
+	latest, err := s.repo.GetAppleStoreSession(ctx, accountID)
+	if errors.Is(err, store.ErrNotFound) {
+		result.StoreSession = storeSessionDTO(store.AppleStoreSession{})
+		result.sourceStore = store.AppleStoreSession{}
+		s.fillPlusMarket(result)
+		result.updateAvailableActions()
+		return
+	}
+	if err != nil {
+		slog.WarnContext(ctx, "refresh latest Apple Store session skipped: read store session failed", "account_id", accountID, "error", err)
+		return
+	}
+	if !strings.EqualFold(latest.AppleID, accountAppleLoginID(account)) {
+		result.StoreSession = storeSessionDTO(store.AppleStoreSession{})
+		result.sourceStore = store.AppleStoreSession{}
+		s.fillPlusMarket(result)
+		result.updateAvailableActions()
+		return
+	}
+	prevExpiredCode := ""
+	if result.StoreSession.Status == "expired" {
+		prevExpiredCode = result.StoreSession.LastErrorCode
+	}
+	dto := storeSessionDTO(latest)
+	if dto.Status == "expired" && dto.LastErrorCode == "" && prevExpiredCode != "" {
+		dto.LastErrorCode = prevExpiredCode
+	}
+	result.StoreSession = dto
+	result.sourceStore = latest
+	s.fillPlusMarket(result)
+	result.updateAvailableActions()
 }
 
 func (result *PlusOverview) updateAvailableActions() {

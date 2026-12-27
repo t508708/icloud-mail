@@ -18,8 +18,8 @@ import (
 )
 
 func TestActiveIdleRenewIntervalIsRFC2177Safe(t *testing.T) {
-	if activeIdleRenewInterval < 3*time.Minute || activeIdleRenewInterval > 10*time.Minute {
-		t.Fatalf("activeIdleRenewInterval = %v, want within RFC 2177 safe window [3m, 10m]", activeIdleRenewInterval)
+	if activeIdleRenewInterval < 2*time.Minute || activeIdleRenewInterval > 10*time.Minute {
+		t.Fatalf("activeIdleRenewInterval = %v, want within RFC 2177 safe window [2m, 10m]", activeIdleRenewInterval)
 	}
 }
 

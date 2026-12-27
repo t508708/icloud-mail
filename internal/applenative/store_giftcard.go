@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"golang.org/x/net/html"
@@ -25,9 +26,10 @@ var (
 	ErrStoreRedeemUnconfirmed          = errors.New("APPLE_GIFT_CARD_RESULT_UNCONFIRMED")
 	ErrStoreRedeemUnavailable          = errors.New("APPLE_GIFT_CARD_FAILED")
 
-	giftCardCodePattern      = regexp.MustCompile(`^X[A-Z0-9]{15}$`)
-	giftCardBalanceJSONRegex = regexp.MustCompile(`"(?:creditDisplay|balanceDisplay|formattedBalance|creditBalance|totalCreditDisplay)"\s*:\s*"([^"\\]{1,64})"`)
-	giftCardEmailJSONRegex   = regexp.MustCompile(`"(?i:appleId|accountEmail|email)"\s*:\s*"([^"]*)"`)
+	giftCardCodePattern              = regexp.MustCompile(`^X[A-Z0-9]{15}$`)
+	giftCardPrimaryBalanceJSONRegex  = regexp.MustCompile(`"(?:balanceDisplay|formattedBalance|creditBalance|totalCreditDisplay)"\s*:\s*"([^"\\]{1,64})"`)
+	giftCardFallbackBalanceJSONRegex = regexp.MustCompile(`"creditDisplay"\s*:\s*"([^"\\]{1,64})"`)
+	giftCardEmailJSONRegex           = regexp.MustCompile(`"(?i:appleId|accountEmail|email)"\s*:\s*"([^"]*)"`)
 )
 
 // GiftCardPrepareResult captures the validated redeem form target and account balance snapshot.
@@ -186,7 +188,7 @@ func (c *StoreClient) loadGiftCardRedeemLandingURL(ctx context.Context, identity
 			authEndpoint = storeLoginURL
 		}
 		c.sapBag = &StoreSAPBag{
-			AuthEndpoint:   authEndpoint,
+			AuthEndpoint:   normalizeStoreAuthEndpoint(authEndpoint),
 			SetupURL:       setup,
 			CertificateURL: cert,
 			Version:        200,
@@ -282,6 +284,9 @@ func (c *StoreClient) PrepareGiftCardRedeem(ctx context.Context, identity StoreI
 		if _, ok := validGiftCardBagURL(result.LandingURL); ok {
 			c.redeemLandingPage = result.LandingURL
 		}
+		if result.BalanceDisplay != "" {
+			c.SetBalanceSnapshot(result.BalanceDisplay, true, time.Now().UTC())
+		}
 		return result, nil
 	}
 }
@@ -293,7 +298,8 @@ func parseGiftCardLandingHTML(raw []byte, pageURL *url.URL, expectedEmail, curre
 	}
 	var redeemForms []*html.Node
 	var detectedEmail string
-	var detectedBalance string
+	var primaryBalances []string
+	var fallbackBalances []string
 	expectedEmail = strings.TrimSpace(expectedEmail)
 	mismatch := !isLikelyEmail(expectedEmail)
 	checkEmail := func(raw string) {
@@ -331,25 +337,30 @@ func parseGiftCardLandingHTML(raw []byte, pageURL *url.URL, expectedEmail, curre
 					}
 				}
 			}
-			if detectedBalance == "" {
-				for _, attrName := range []string{"data-balance", "data-credit-display", "data-account-balance"} {
-					if v := cleanGiftCardDisplay(htmlAttr(n, attrName)); v != "" {
-						detectedBalance = v
-						break
-					}
+			for _, attrName := range []string{"data-balance", "data-account-balance"} {
+				if v := cleanStoreBalanceDisplay(htmlAttr(n, attrName)); v != "" {
+					primaryBalances = append(primaryBalances, v)
 				}
 			}
-			if detectedBalance == "" && (id == "creditBalance" || id == "accountBalance" || id == "balance" || id == "storeBalance" ||
-				strings.Contains(className, "credit-balance") || strings.Contains(className, "account-balance") || strings.Contains(className, "store-balance")) {
-				if v := cleanGiftCardDisplay(nodeText(n)); v != "" {
-					detectedBalance = v
+			if v := cleanStoreBalanceDisplay(htmlAttr(n, "data-credit-display")); v != "" {
+				fallbackBalances = append(fallbackBalances, v)
+			}
+			if id == "creditBalance" || id == "accountBalance" || id == "balance" || id == "storeBalance" ||
+				strings.Contains(className, "credit-balance") || strings.Contains(className, "account-balance") || strings.Contains(className, "store-balance") {
+				if v := cleanStoreBalanceDisplay(nodeText(n)); v != "" {
+					primaryBalances = append(primaryBalances, v)
 				}
 			}
 			if n.Data == "script" {
 				text := nodeText(n)
-				if detectedBalance == "" {
-					if m := giftCardBalanceJSONRegex.FindStringSubmatch(text); len(m) == 2 {
-						detectedBalance = cleanGiftCardDisplay(m[1])
+				for _, m := range giftCardPrimaryBalanceJSONRegex.FindAllStringSubmatch(text, -1) {
+					if v := cleanStoreBalanceDisplay(m[1]); v != "" {
+						primaryBalances = append(primaryBalances, v)
+					}
+				}
+				for _, m := range giftCardFallbackBalanceJSONRegex.FindAllStringSubmatch(text, -1) {
+					if v := cleanStoreBalanceDisplay(m[1]); v != "" {
+						fallbackBalances = append(fallbackBalances, v)
 					}
 				}
 				for _, match := range giftCardEmailJSONRegex.FindAllStringSubmatch(text, -1) {
@@ -398,8 +409,13 @@ func parseGiftCardLandingHTML(raw []byte, pageURL *url.URL, expectedEmail, curre
 	if mismatch || detectedEmail == "" {
 		return GiftCardPrepareResult{}, ErrGiftCardAccountMismatch
 	}
-	if _, ok := giftCardMoney(detectedBalance, currency); !ok {
-		detectedBalance = ""
+	var detectedBalance string
+	if primary, found, conflict := resolveGiftCardBalanceCandidates(primaryBalances, currency); found {
+		if !conflict {
+			detectedBalance = primary
+		}
+	} else if fallback, fbFound, fbConflict := resolveGiftCardBalanceCandidates(fallbackBalances, currency); fbFound && !fbConflict {
+		detectedBalance = fallback
 	}
 	return GiftCardPrepareResult{
 		SubmitURL:      resolved.String(),
@@ -407,6 +423,28 @@ func parseGiftCardLandingHTML(raw []byte, pageURL *url.URL, expectedEmail, curre
 		BalanceDisplay: detectedBalance,
 		Currency:       currency,
 	}, nil
+}
+
+func resolveGiftCardBalanceCandidates(candidates []string, currency string) (display string, found bool, conflict bool) {
+	var amount int64
+	for _, raw := range candidates {
+		cleaned := cleanStoreBalanceDisplay(raw)
+		if cleaned == "" {
+			continue
+		}
+		n, ok := giftCardMoney(cleaned, currency)
+		if !ok {
+			continue
+		}
+		if !found {
+			display, amount, found = cleaned, n, true
+			continue
+		}
+		if n != amount {
+			return "", true, true
+		}
+	}
+	return display, found, false
 }
 
 func htmlAttr(n *html.Node, name string) string {
@@ -624,6 +662,9 @@ func (c *StoreClient) SubmitGiftCardRedeem(ctx context.Context, identity StoreId
 				}
 			}
 		}
+		if result.Outcome == "completed" && result.BalanceDisplay != "" {
+			c.SetBalanceSnapshot(result.BalanceDisplay, true, time.Now().UTC())
+		}
 	}
 	return result, err
 }
@@ -677,6 +718,9 @@ func classifyGiftCardRedeemDocument(doc map[string]any, defaultCurrency string) 
 				currency = code
 			}
 		}
+	}
+	if currency == "" {
+		return GiftCardRedeemResult{Outcome: "unknown"}, ErrStoreRedeemUnconfirmed
 	}
 	creditDisplay, credit, creditOK := giftCardMoneyField(blocks, currency, "creditDisplay", "credit", "amountDisplay", "amount", "redeemedAmount")
 	balanceDisplay, _, balanceOK := giftCardMoneyField(blocks, currency, "balanceDisplay", "totalCreditDisplay", "balance", "totalCredit", "creditBalance", "formattedBalance")
@@ -818,39 +862,40 @@ func giftCardMoneyField(blocks []map[string]any, currency string, keys ...string
 }
 
 var giftCardExactCurrencySymbol = map[string]string{
-	"US$": "USD",
-	"HK$": "HKD",
-	"NT$": "TWD",
-	"R$":  "BRL",
-	"CA$": "CAD",
-	"C$":  "CAD",
-	"A$":  "AUD",
-	"AU$": "AUD",
-	"NZ$": "NZD",
-	"S$":  "SGD",
-	"MX$": "MXN",
-	"€":   "EUR",
-	"£":   "GBP",
-	"₩":   "KRW",
-	"₹":   "INR",
-	"₺":   "TRY",
-	"₱":   "PHP",
-	"RM":  "MYR",
-	"฿":   "THB",
-	"₪":   "ILS",
-	"zł":  "PLN",
-	"Kč":  "CZK",
-	"Ft":  "HUF",
-	"lei": "RON",
-	"R":   "ZAR",
-	"₽":   "RUB",
-	"Rp":  "IDR",
-	"₫":   "VND",
-	"S/":  "PEN",
-	"₡":   "CRC",
-	"₴":   "UAH",
-	"₸":   "KZT",
-	"₦":   "NGN",
+	"US$":  "USD",
+	"HK$":  "HKD",
+	"NT$":  "TWD",
+	"MOP$": "MOP",
+	"R$":   "BRL",
+	"CA$":  "CAD",
+	"C$":   "CAD",
+	"A$":   "AUD",
+	"AU$":  "AUD",
+	"NZ$":  "NZD",
+	"S$":   "SGD",
+	"MX$":  "MXN",
+	"€":    "EUR",
+	"£":    "GBP",
+	"₩":    "KRW",
+	"₹":    "INR",
+	"₺":    "TRY",
+	"₱":    "PHP",
+	"RM":   "MYR",
+	"฿":    "THB",
+	"₪":    "ILS",
+	"zł":   "PLN",
+	"Kč":   "CZK",
+	"Ft":   "HUF",
+	"lei":  "RON",
+	"R":    "ZAR",
+	"₽":    "RUB",
+	"Rp":   "IDR",
+	"₫":    "VND",
+	"S/":   "PEN",
+	"₡":    "CRC",
+	"₴":    "UAH",
+	"₸":    "KZT",
+	"₦":    "NGN",
 }
 
 func normalizeGiftCardSpaces(text string) string {
@@ -877,6 +922,8 @@ func giftCardUnitMatchesCurrency(unit, currency string) bool {
 		}
 	case "¥", "￥":
 		return currency == "CNY" || currency == "JPY"
+	case "円":
+		return currency == "JPY"
 	case "kr", "kr.":
 		return currency == "SEK" || currency == "NOK" || currency == "DKK" || currency == "ISK"
 	default:
@@ -1072,11 +1119,16 @@ func parseGiftCardAmount(numPart string, maxFracDigits int) (int64, bool) {
 	}
 }
 
+func isValidGiftCardCurrency(currency string) bool {
+	return currency != "" && (knownStoreCurrency(currency) == currency || currency == "MOP")
+}
+
 // Compare decimal values exactly in thousandths (x1000) according to ISO-4217
 // minor-unit precision, supporting unambiguous thousand grouping when grouping
 // and decimal separators differ, without guessing ambiguous forms.
 func giftCardMoney(text, currency string) (int64, bool) {
-	if currency == "" || knownStoreCurrency(currency) != currency {
+	currency = strings.ToUpper(strings.TrimSpace(currency))
+	if currency != "" && !isValidGiftCardCurrency(currency) {
 		return 0, false
 	}
 	normalized := normalizeGiftCardSpaces(text)
@@ -1102,6 +1154,35 @@ func giftCardMoney(text, currency string) (int64, bool) {
 		return 0, false
 	}
 	unit := prefix + suffix
+	if currency == "" {
+		if unit == "" {
+			return 0, false
+		}
+		if inferred, ok := giftCardExactCurrencySymbol[unit]; ok {
+			return parseGiftCardAmount(numPart, giftCardCurrencyMinorDigits(inferred))
+		}
+		switch unit {
+		case "$":
+			return parseGiftCardAmount(numPart, 2)
+		case "¥", "￥":
+			if n, ok := parseGiftCardAmount(numPart, 2); ok {
+				return n, true
+			}
+			return parseGiftCardAmount(numPart, 0)
+		case "円":
+			return parseGiftCardAmount(numPart, 0)
+		case "kr", "kr.":
+			if n, ok := parseGiftCardAmount(numPart, 2); ok {
+				return n, true
+			}
+			return parseGiftCardAmount(numPart, 0)
+		default:
+			if isValidGiftCardCurrency(unit) {
+				return parseGiftCardAmount(numPart, giftCardCurrencyMinorDigits(unit))
+			}
+			return 0, false
+		}
+	}
 	if !giftCardUnitMatchesCurrency(unit, currency) {
 		return 0, false
 	}

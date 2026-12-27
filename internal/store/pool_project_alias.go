@@ -129,6 +129,12 @@ func (s *Store) UnlinkPoolProjectAlias(ctx context.Context, clientID string, ali
 	if clientID == "" || aliasID <= 0 {
 		return ErrPoolInput
 	}
+	var unlockLocalPublish func()
+	defer func() {
+		if unlockLocalPublish != nil {
+			unlockLocalPublish()
+		}
+	}()
 	tx, err := s.poolTx(ctx)
 	if err != nil {
 		return err
@@ -166,9 +172,15 @@ func (s *Store) UnlinkPoolProjectAlias(ctx context.Context, clientID string, ali
 			continue
 		}
 		if !rotated {
-			if err := s.lockPublishScopesTx(ctx, tx, []string{"alias:" + strconv.FormatInt(alias.ID, 10), "client:" + clientID}, true); err != nil {
+			scopes := []string{"alias:" + strconv.FormatInt(alias.ID, 10), "client:" + clientID}
+			if err := s.lockPublishScopesTx(ctx, tx, scopes, true); err != nil {
 				return err
 			}
+			unlockLocal, busyScope := s.LockLocalPublishScopesForMutation(scopes)
+			if busyScope != "" {
+				return &PoolAliasPublishBusyError{AliasID: alias.ID}
+			}
+			unlockLocalPublish = unlockLocal
 			if activePub, pubErr := s.hasActiveAliasPublicationLeaseTx(ctx, tx, alias.ID, clientID); pubErr != nil {
 				return pubErr
 			} else if activePub {

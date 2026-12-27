@@ -8,7 +8,113 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"icloud-api/internal/domain"
 )
+
+func TestConsumeLatestMessageRejectsAccountError(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	claimed := false
+	s := newPoolClaimStubStoreWithExec(now, func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		switch {
+		case strings.Contains(q, "SELECT account_id FROM aliases"):
+			return issueRow(int64(7)), nil
+		case strings.Contains(q, "SELECT updated_at FROM accounts"):
+			return issueRow(timestamp(now)), nil
+		case strings.Contains(q, "SELECT lm.source_receiver_id"):
+			return issueRow(int64(0), int64(0), int64(0), int64(0)), nil
+		case strings.Contains(q, "SELECT EXISTS(SELECT 1 FROM receiver_consumed_messages"):
+			return issueRow(false), nil
+		default:
+			t.Errorf("unexpected query: %s", q)
+			return &stubRows{}, nil
+		}
+	}, func(q string, args []driver.NamedValue) (driver.Result, error) {
+		q = strings.Join(strings.Fields(q), " ")
+		if !strings.HasPrefix(q, "INSERT INTO receiver_consumed_messages") ||
+			!strings.Contains(q, "AND al.last_sync_status <> $7 AND account.last_sync_status <> $8 AND (") ||
+			len(args) < 9 || args[6].Value != domain.SyncStatusError || args[7].Value != domain.SyncStatusError || args[8].Value != domain.SyncStatusOK {
+			t.Errorf("missing sync status guards or unexpected write: %s, args=%v", q, args)
+		}
+		claimed = true
+		return driver.RowsAffected(0), nil
+	})
+	defer s.db.Close()
+	ok, err := s.ConsumeLatestMessage(context.Background(), 11, []byte("key"), now, now, 1, 2, now)
+	if err != nil || ok || !claimed {
+		t.Fatalf("claim attempted=%v consumed=%v err=%v", claimed, ok, err)
+	}
+}
+
+func TestPoolLeaseAccountShareLock(t *testing.T) {
+	ctx := context.Background()
+	for _, nowait := range []bool{false, true} {
+		want := "FOR SHARE OF a"
+		if nowait {
+			want += " NOWAIT"
+		}
+		accountLocked := false
+		s := newPoolClaimStubStoreWithExec(time.Now(), func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+			if !accountLocked || !strings.HasSuffix(strings.TrimSpace(q), "FOR UPDATE OF l") {
+				t.Errorf("expected lease update lock after account share lock: %s", q)
+			}
+			return issueRow("lease", int64(11), "a@example.com", "client", "project", "req", "leased", int64(1), int64(2), int64(1)), nil
+		}, func(q string, _ []driver.NamedValue) (driver.Result, error) {
+			if !strings.HasSuffix(strings.TrimSpace(q), want) || strings.Contains(q, "FOR UPDATE OF a") {
+				t.Errorf("expected %s, got %s", want, q)
+			}
+			accountLocked = true
+			return driver.RowsAffected(1), nil
+		})
+		defer s.db.Close()
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease, err := s.lockPoolLeaseTx(ctx, tx, "lease", "client", nowait)
+		_ = tx.Rollback()
+		if err != nil || lease.ID != "lease" {
+			t.Fatalf("nowait=%v: lease=%q err=%v", nowait, lease.ID, err)
+		}
+	}
+}
+
+func TestPoolDashboardStatsMailboxFilter(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	var members string
+	s := newPoolClaimStubStore(now, func(q string, args []driver.NamedValue) (driver.Rows, error) {
+		switch {
+		case strings.Contains(q, "FROM pool_members"):
+			members = strings.Join(strings.Fields(q), " ")
+			if len(args) != 1 || args[0].Value != timestamp(now) {
+				t.Errorf("unexpected lease cutoff: %v", args)
+			}
+			return issueRow(int64(20), int64(3), int64(2), int64(1), int64(4)), nil
+		case strings.Contains(q, "FROM pool_clients"):
+			return issueRow(int64(1), int64(1)), nil
+		default:
+			return issueRow(int64(0)), nil
+		}
+	})
+	defer s.db.Close()
+	stats, err := s.PoolDashboardStats(context.Background())
+	if err != nil || stats.PoolTotalAliases != 20 || stats.ExcludedOrUnpooled != 10 {
+		t.Fatalf("stats=%+v err=%v", stats, err)
+	}
+	if !strings.HasSuffix(members, "WHERE (ms.mailbox_type IS NULL OR ms.mailbox_type = 'icloud')") ||
+		strings.Contains(members, "FROM pool_members GROUP BY state") || strings.Contains(members, "COALESCE(ms.mailbox_type") {
+		t.Fatalf("expected a shared iCloud filter for all pool states: %s", members)
+	}
+	for _, fragment := range []string{
+		"(SELECT COUNT(*) FROM aliases al WHERE COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING')",
+		"SELECT DISTINCT lower(trim(address)) AS address FROM pool_leases WHERE state IN ('used','retiring','retired') )",
+		"m.state = 'available'", "m.state = 'leased'", "m.state = 'used'", "m.state = 'paused'",
+	} {
+		if !strings.Contains(members, fragment) {
+			t.Errorf("pool stats missing %q", fragment)
+		}
+	}
+}
 
 func TestCleanStaleArchiveTempFiles(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)

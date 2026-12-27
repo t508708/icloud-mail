@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"icloud-api/internal/applenative"
@@ -19,15 +20,18 @@ import (
 
 type StoreSession struct {
 	NativeAuthResult
-	Status           string     `json:"status"`
-	StoreFront       string     `json:"store_front"`
-	Currency         string     `json:"currency"`
-	Pod              string     `json:"pod"`
-	GUIDMasked       string     `json:"guid_masked"`
-	UpdatedAt        *time.Time `json:"updated_at"`
-	LastErrorCode    string     `json:"last_error_code"`
-	LastErrorMessage string     `json:"last_error_message"`
-	AuthAttempts     int        `json:"auth_attempts"`
+	Status            string     `json:"status"`
+	StoreFront        string     `json:"store_front"`
+	Currency          string     `json:"currency"`
+	Pod               string     `json:"pod"`
+	GUIDMasked        string     `json:"guid_masked"`
+	UpdatedAt         *time.Time `json:"updated_at"`
+	LastErrorCode     string     `json:"last_error_code"`
+	LastErrorMessage  string     `json:"last_error_message"`
+	AuthAttempts      int        `json:"auth_attempts"`
+	BalanceDisplay    string     `json:"balance_display,omitempty"`
+	BalanceKnown      bool       `json:"balance_known"`
+	BalanceObservedAt *time.Time `json:"balance_observed_at,omitempty"`
 }
 
 type StoreChallenge struct {
@@ -524,8 +528,11 @@ func (s *Service) startStoreSession(ctx context.Context, accountID, adminID int6
 		if err != nil {
 			return err
 		}
-		session, err = s.saveStoreIdentity(ctx, account, identity, savedRevision)
-		return err
+		return s.withAccountLock(ctx, accountID, func() error {
+			var saveErr error
+			session, saveErr = s.saveStoreIdentity(ctx, account, identity, savedRevision)
+			return saveErr
+		})
 	}()
 	return session, pending, err
 }
@@ -545,15 +552,16 @@ func (s *Service) VerifyStoreSessionWithMethod(ctx context.Context, accountID, a
 
 func (s *Service) verifyStoreSessionWithMethod(ctx context.Context, accountID, adminID int64, id string, code []byte, methodOverride *string, phoneOverride *int, preReservedOpt ...bool) (StoreSession, error) {
 	preReserved := len(preReservedOpt) > 0 && preReservedOpt[0]
-	if err := s.enterLifecycle(ctx); err != nil {
+	ctx, releaseLifecycle, err := s.enterLifecycleContext(ctx)
+	if err != nil {
 		return StoreSession{}, err
 	}
-	defer s.lifecycle.RUnlock()
+	defer releaseLifecycle()
 	var result StoreSession
 	if !applenative.StoreCodeValid(code) {
 		return result, applenative.ErrVerificationCode
 	}
-	err := func() error {
+	err = func() error {
 		ch, err := s.borrowStoreChallenge(accountID, adminID, id)
 		if err != nil {
 			return err
@@ -768,6 +776,20 @@ func storeSessionDTO(row store.AppleStoreSession) StoreSession {
 	if len(row.GUID) == 12 {
 		dto.GUIDMasked = row.GUID[:2] + "********" + row.GUID[10:]
 	}
+	if row.Status == "authenticated" && strings.TrimSpace(row.FrameworkState) != "" {
+		var fw applenative.StoreFrameworkState
+		if json.Unmarshal([]byte(row.FrameworkState), &fw) == nil {
+			display := strings.Trim(fw.BalanceDisplay, " ")
+			if fw.BalanceKnown && display != "" && len(display) <= 64 && !strings.ContainsFunc(display, unicode.IsControl) {
+				dto.BalanceDisplay = display
+				dto.BalanceKnown = true
+				if !fw.BalanceObservedAt.IsZero() {
+					observedAt := fw.BalanceObservedAt.UTC()
+					dto.BalanceObservedAt = &observedAt
+				}
+			}
+		}
+	}
 	return dto
 }
 
@@ -777,8 +799,23 @@ func (s *Service) saveStoreIdentity(ctx context.Context, account domain.Account,
 		return StoreSession{AuthAttempts: identity.Attempts}, err
 	}
 	var frameworkState string
-	if identity.FrameworkState != nil {
-		raw, err := json.Marshal(identity.FrameworkState)
+	fw := identity.FrameworkState
+	if fw == nil && identity.BalanceKnown && strings.TrimSpace(identity.BalanceDisplay) != "" {
+		fw = &applenative.StoreFrameworkState{
+			GUID:              identity.GUID,
+			BalanceDisplay:    strings.TrimSpace(identity.BalanceDisplay),
+			BalanceKnown:      true,
+			BalanceObservedAt: identity.BalanceObservedAt.UTC(),
+		}
+	} else if fw != nil && !fw.BalanceKnown && identity.BalanceKnown && strings.TrimSpace(identity.BalanceDisplay) != "" {
+		fwCopy := *fw
+		fwCopy.BalanceDisplay = strings.TrimSpace(identity.BalanceDisplay)
+		fwCopy.BalanceKnown = true
+		fwCopy.BalanceObservedAt = identity.BalanceObservedAt.UTC()
+		fw = &fwCopy
+	}
+	if fw != nil {
+		raw, err := json.Marshal(fw)
 		if err != nil {
 			return StoreSession{AuthAttempts: identity.Attempts}, err
 		}

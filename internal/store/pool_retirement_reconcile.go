@@ -240,7 +240,16 @@ func (s *Store) PreparePoolAliasRetirementResume(ctx context.Context, clientID, 
 	if _, err := s.txExecContext(ctx, tx, `UPDATE pool_alias_retirement_job_items SET state='retiring',result_code='',result_message='',updated_at=? WHERE operation_id=? AND ordinal=?`, now, operationID, ordinal); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if item.LeaseID != "" || item.AliasID > 0 {
+		s.InvalidatePoolLeaseScope(item.LeaseID, item.AliasID)
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if item.LeaseID != "" || item.AliasID > 0 {
+		s.InvalidatePoolLeaseScope(item.LeaseID, item.AliasID)
+	}
+	return nil
 }
 
 // FinalizeReconciledPoolAliasRetirement publishes freshly confirmed Apple
@@ -320,6 +329,9 @@ func (s *Store) FinalizeReconciledPoolAliasRetirement(ctx context.Context, clien
 	}
 	if _, err := s.txExecContext(ctx, tx, `UPDATE pool_alias_retirement_job_items SET state='retired',result_code='',result_message='',updated_at=? WHERE operation_id=? AND ordinal=?`, now, operationID, ordinal); err != nil {
 		return err
+	}
+	if item.LeaseID != "" || item.AliasID > 0 {
+		s.InvalidatePoolLeaseScope(item.LeaseID, item.AliasID)
 	}
 	if err := tx.Commit(); err != nil {
 		return err

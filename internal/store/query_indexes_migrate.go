@@ -50,6 +50,7 @@ var additiveQueryIndexes = []queryIndex{
 	{"apple_web_sessions_refresh_due_idx", "ON apple_web_sessions(next_refresh_at, account_id) WHERE next_refresh_at IS NOT NULL AND projection_source_updated_at = updated_at"},
 	{"apple_account_sessions_projection_pending_idx", "ON apple_account_sessions(account_id) WHERE projection_source_updated_at != updated_at OR refresh_state = '' OR (next_refresh_at IS NULL AND refresh_state IN ('healthy', 'retry_wait'))"},
 	{"apple_web_sessions_projection_pending_idx", "ON apple_web_sessions(account_id) WHERE projection_source_updated_at != updated_at OR refresh_state = '' OR (next_refresh_at IS NULL AND refresh_state IN ('healthy', 'retry_wait'))"},
+	{"pool_members_available_acct_alias_idx", "ON pool_members(account_id, alias_id) WHERE state = 'available'"},
 }
 
 var obsoleteQueryIndexes = []string{

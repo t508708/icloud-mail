@@ -71,9 +71,8 @@ func (m *Manager) SyncAliasOnDemand(ctx context.Context, aliasID int64) error {
 	}
 	// Reserve capacity before starting a goroutine, including time spent waiting
 	// for the account or the global fetch slot.
-	select {
-	case m.demandSlots <- struct{}{}:
-	default:
+	releaseDemand, ok := m.demandSlots.TryAcquire()
+	if !ok {
 		m.demandMu.Unlock()
 		return ErrSyncDeferred
 	}
@@ -107,7 +106,7 @@ func (m *Manager) SyncAliasOnDemand(ctx context.Context, aliasID int64) error {
 			if errors.Is(err, ErrSyncPending) {
 				flight.err = nil
 			}
-			<-m.demandSlots
+			releaseDemand()
 			close(flight.done)
 			m.demandMu.Unlock()
 		}()
@@ -417,7 +416,7 @@ func (m *Manager) syncAliasDemand(ctx context.Context, aliasID int64) (retErr er
 			if m.useNativeMailFallback(fetchCtx, account, err) {
 				return &fallbackToNativeGatewayError{account: account, aliases: knownAliases}
 			}
-			if domain.IsIMAPAuthenticationFailure(err.Error()) || store.SelfHealErrorCode(err.Error()) != "" {
+			if !isEgressPacedError(err) && (domain.IsIMAPAuthenticationFailure(err.Error()) || store.SelfHealErrorCode(err.Error()) != "") {
 				failures := newFailureRecorder(m, ctx, account.ID, account.UpdatedAt)
 				failures.account = &account
 				defer failures.close()

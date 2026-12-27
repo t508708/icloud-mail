@@ -210,7 +210,7 @@ func (m *Manager) syncAllRoundDetailedWithContexts(
 	var wg sync.WaitGroup
 	var drainSlots chan struct{}
 	if continuations == nil && hasForwardDrain {
-		drainSlots = make(chan struct{}, min(max(cap(m.syncSlots), 2), 8))
+		drainSlots = make(chan struct{}, min(max(m.syncSlots.Limit(), 2), 8))
 	}
 	queueBackgroundDrain := func(accountID int64) {
 		if drainSlots == nil {

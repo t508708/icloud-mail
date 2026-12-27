@@ -328,6 +328,36 @@ func (b *EgressBreaker) IsOpenFor(identity EgressIdentity, manual bool) bool {
 	return b.IsOpen(identity)
 }
 
+// RouteState performs a side-effect-free read-only lookup of a shared egress
+// route fingerprint ("direct" or "egress:<sha256>"), returning "open",
+// "half_open", or "closed" along with any remaining cooldown hint.
+func (b *EgressBreaker) RouteState(egressKey string) (state string, retryAfter time.Duration) {
+	if b == nil {
+		return "closed", 0
+	}
+	key := strings.TrimSpace(egressKey)
+	if key == "" {
+		key = "direct"
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	c := b.circuits[key]
+	if c == nil {
+		return "closed", 0
+	}
+	now := b.now()
+	if !c.until.IsZero() && now.Before(c.until) {
+		return "open", c.until.Sub(now)
+	}
+	if c.blocksSharedRate(now) {
+		return "open", c.sharedRateUntil.Sub(now)
+	}
+	if !c.until.IsZero() || c.probe {
+		return "half_open", 0
+	}
+	return "closed", 0
+}
+
 // OpenError performs a side-effect-free read-only check and returns structured
 // reason, scope, and remaining cooldown if the circuit is currently open.
 func (b *EgressBreaker) OpenError(identity EgressIdentity) *EgressOpenError {

@@ -20,23 +20,30 @@ func (s *Store) ResolvePoolIntent(ctx context.Context, clientID, id string) (Poo
 	if err != nil || !transition {
 		return v, err
 	}
-	tx, err := s.poolTx(ctx)
+	var actRes poolLeaseActResult
+	defer func() {
+		if actRes.unlockLocalPublish != nil {
+			actRes.unlockLocalPublish()
+		}
+	}()
+	scopedCtx := WithScopedMailboxInvalidation(ctx)
+	tx, err := s.poolTx(scopedCtx)
 	if err != nil {
 		return PoolIntent{}, err
 	}
 	defer tx.Rollback()
-	lease, err := s.lockPoolLeaseTx(ctx, tx, v.LeaseID, clientID, false)
+	lease, err := s.lockPoolLeaseTx(scopedCtx, tx, v.LeaseID, clientID, false)
 	missing := errors.Is(err, ErrNotFound)
 	if err != nil && !missing {
 		return v, err
 	}
-	v, err = scanPoolIntent(s.txQueryRowContext(ctx, tx, poolIntentSelect+` WHERE id=? AND client_id=? FOR UPDATE`, id, clientID))
+	v, err = scanPoolIntent(s.txQueryRowContext(scopedCtx, tx, poolIntentSelect+` WHERE id=? AND client_id=? FOR UPDATE`, id, clientID))
 	if err != nil {
 		return v, err
 	}
 	var enabled bool
 	var expires int64
-	if err := s.txQueryRowContext(ctx, tx, `SELECT enabled,expires_at FROM pool_clients WHERE id=? FOR SHARE`, clientID).Scan(&enabled, &expires); err != nil {
+	if err := s.txQueryRowContext(scopedCtx, tx, `SELECT enabled,expires_at FROM pool_clients WHERE id=? FOR SHARE`, clientID).Scan(&enabled, &expires); err != nil {
 		return v, err
 	}
 	now := s.now().UTC()
@@ -55,7 +62,7 @@ func (s *Store) ResolvePoolIntent(ctx context.Context, clientID, id string) (Poo
 			v.Status = "expired"
 		}
 	} else if lease.AliasID == 0 {
-		if _, err := s.actPoolLeaseTx(ctx, tx, lease.ID, clientID, "release", 0); err != nil {
+		if actRes, err = s.actPoolLeaseTx(scopedCtx, tx, lease.ID, clientID, "release", 0); err != nil {
 			return v, err
 		}
 		v.Status = "cancelled"
@@ -64,23 +71,23 @@ func (s *Store) ResolvePoolIntent(ctx context.Context, clientID, id string) (Poo
 		if !now.Before(lease.ExpiresAt) {
 			action = "expire"
 		}
-		if _, err := s.actPoolLeaseTx(ctx, tx, lease.ID, clientID, action, 0); err != nil {
+		if actRes, err = s.actPoolLeaseTx(scopedCtx, tx, lease.ID, clientID, action, 0); err != nil {
 			return v, err
 		}
 		v.Status = "expired"
 	} else {
 		var usable bool
-		if err := s.txQueryRowContext(ctx, tx, `SELECT EXISTS(SELECT 1 FROM aliases al JOIN accounts a ON a.id=al.account_id
+		if err := s.txQueryRowContext(scopedCtx, tx, `SELECT EXISTS(SELECT 1 FROM aliases al JOIN accounts a ON a.id=al.account_id
 		 WHERE al.id=? AND al.enabled=TRUE AND a.enabled=TRUE)`, lease.AliasID).Scan(&usable); err != nil {
 			return v, err
 		}
 		if !usable {
-			if _, err := s.actPoolLeaseTx(ctx, tx, lease.ID, clientID, "release", 0); err != nil {
+			if actRes, err = s.actPoolLeaseTx(scopedCtx, tx, lease.ID, clientID, "release", 0); err != nil {
 				return v, err
 			}
 			v.Status = "cancelled"
 		} else {
-			code, summary, err := s.matchPoolIntentTx(ctx, tx, v, lease.AliasID, now)
+			code, summary, err := s.matchPoolIntentTx(scopedCtx, tx, v, lease.AliasID, now)
 			if err != nil {
 				return v, err
 			}
@@ -88,7 +95,7 @@ func (s *Store) ResolvePoolIntent(ctx context.Context, clientID, id string) (Poo
 				return v, nil
 			}
 			if v.Options.AutoReleaseOnCode {
-				if _, err := s.actPoolLeaseTx(ctx, tx, lease.ID, clientID, "release", 0); err != nil {
+				if actRes, err = s.actPoolLeaseTx(scopedCtx, tx, lease.ID, clientID, "release", 0); err != nil {
 					return v, err
 				}
 				v.AutoReleased = true
@@ -105,17 +112,31 @@ func (s *Store) ResolvePoolIntent(ctx context.Context, clientID, id string) (Poo
 		}
 		summaryJSON, fulfilledAt = string(data), timestamp(now)
 	}
-	_, err = s.txExecContext(ctx, tx, `UPDATE pool_intents SET status=?,otp_code=?,message_summary=?,auto_released=?,fulfilled_at=? WHERE id=?`,
+	_, err = s.txExecContext(scopedCtx, tx, `UPDATE pool_intents SET status=?,otp_code=?,message_summary=?,auto_released=?,fulfilled_at=? WHERE id=?`,
 		v.Status, v.OTPCode, summaryJSON, v.AutoReleased, fulfilledAt, v.ID)
 	if err != nil {
 		return v, err
 	}
+	invalidateScope := func() {
+		if actRes.rotated && actRes.lease.AliasID > 0 {
+			s.InvalidateRotatedAliases(
+				[]int64{actRes.lease.AliasID},
+				[]int64{actRes.accountID},
+				[][]byte{actRes.oldKeyHash},
+				[][]byte{actRes.newKeyHash},
+			)
+		}
+		if actRes.lease.ID != "" || actRes.lease.AliasID > 0 {
+			s.InvalidatePoolLeaseScope(actRes.lease.ID, actRes.lease.AliasID)
+		} else if lease.ID != "" || lease.AliasID > 0 {
+			s.InvalidatePoolLeaseScope(lease.ID, lease.AliasID)
+		}
+	}
+	invalidateScope()
 	if err := tx.Commit(); err != nil {
 		return v, err
 	}
-	if lease.AliasID > 0 && (v.AutoReleased || v.Status != "fulfilled") {
-		s.invalidateAllMailboxCache()
-	}
+	invalidateScope()
 	return v, nil
 }
 

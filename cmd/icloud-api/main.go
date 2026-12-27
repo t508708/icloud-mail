@@ -351,6 +351,8 @@ func run() error {
 		defer activeReceiver.Close()
 		manager.SetAccountEvictionHook(activeReceiver.CancelAccount)
 		web.SetMailboxWatchHealth(activeReceiver.Healthy)
+		web.SetAccountArmer(activeReceiver.ArmAccount)
+		web.SetAccountPrewarmer(activeReceiver.PrewarmAccount)
 		web.SetSharedMailboxReceiver(activeReceiver.SyncAlias)
 		publicIMAPService.SetAliasDemandSync(activeReceiver.SyncAlias)
 		combinedMailboxChanges := combineMailboxChanges(workerContext, db.MailboxChanges, activeReceiver.MailboxChanges)
@@ -368,6 +370,7 @@ func run() error {
 	fetcher.SetNativeAuthProvider(familyService)
 	mailEgressGuard := newMailEgressGuard(db, familyService, fetcher.EvictAllIdleConnections)
 	fetcher.SetEgressGuard(mailEgressGuard)
+	fetcher.SetEgressBreakerStateFunc(familyService.EgressBreakerRouteState)
 	seenWorker.SetEgressGuard(mailEgressGuard)
 	hmeService.SetAntiBanGuard(familyService)
 	familyService.SetAccountRiskWake(hmeService.NotifyAutomaticLogin)
@@ -476,7 +479,7 @@ func run() error {
 		ReadTimeout:       cfg.ReadTimeout,
 		WriteTimeout:      cfg.WriteTimeout,
 		IdleTimeout:       cfg.IdleTimeout,
-		MaxHeaderBytes:    32 << 10,
+		MaxHeaderBytes:    64 << 10,
 	}
 	if err := publicIMAPService.Listen(cfg.PublicIMAPAddr); err != nil {
 		return fmt.Errorf("启动 IMAPS 监听器: %w", err)

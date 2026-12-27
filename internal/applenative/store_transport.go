@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/http/httpguts"
@@ -94,6 +95,18 @@ func validStoreAuthURL(raw string) bool {
 	return (host == "auth.itunes.apple.com" || storeBuyHost(host)) && storeAuthPath(u.Path, host == "auth.itunes.apple.com")
 }
 
+func normalizeStoreAuthEndpoint(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || !validStoreAuthURL(raw) {
+		return raw
+	}
+	if storeBuyHost(strings.ToLower(u.Hostname())) && u.Path == "/WebObjects/MZFinance.woa/wa/authenticate" {
+		u.Path = "/WebObjects/MZFinance.woa/wa/authenticate/"
+		return u.String()
+	}
+	return raw
+}
+
 // StoreHTTPTransportOptions configures optional double-hop proxy and session
 // keying metadata forwarded to the sidecar /v1/store/http endpoint.
 type StoreHTTPTransportOptions struct {
@@ -104,11 +117,14 @@ type StoreHTTPTransportOptions struct {
 	Timeout          time.Duration
 }
 
+var storeSidecarEdgeRetrySeq atomic.Uint64
+
 type storeSidecarTransport struct {
 	client           *DeviceSidecarClient
 	proxyURL         string
 	upstreamProxyURL string
 	accountKey       string
+	baseAccountKey   string
 	directEgress     bool
 	timeout          time.Duration
 }
@@ -129,14 +145,45 @@ func (c *DeviceSidecarClient) StoreHTTPTransportWithOptions(opts StoreHTTPTransp
 	if upstreamProxyURL == "" && !opts.DirectEgress && c != nil && c.deviceOptions != nil {
 		upstreamProxyURL = strings.TrimSpace(c.deviceOptions.UpstreamProxyURL)
 	}
+	cleanKey := strings.TrimSpace(opts.AccountKey)
 	return &storeSidecarTransport{
 		client:           c,
 		proxyURL:         strings.TrimSpace(opts.ProxyURL),
 		upstreamProxyURL: upstreamProxyURL,
-		accountKey:       strings.TrimSpace(opts.AccountKey),
+		accountKey:       cleanKey,
+		baseAccountKey:   cleanKey,
 		directEgress:     opts.DirectEgress,
 		timeout:          opts.Timeout,
 	}
+}
+
+// NewFreshEdgeRetryTransport returns a cloned sidecar Store transport with a
+// process-unique rotated account_key generation so the sidecar opens a fresh
+// OpenSSL socket instead of reusing a connection stuck in an upstream
+// edge-shield tarpit across retries or consecutive StoreClient instances.
+func (t *storeSidecarTransport) NewFreshEdgeRetryTransport() http.RoundTripper {
+	if t == nil {
+		return nil
+	}
+	next := *t
+	base := next.baseAccountKey
+	if base == "" {
+		base = next.accountKey
+	}
+	if base != "" {
+		seq := storeSidecarEdgeRetrySeq.Add(1)
+		suffix := "-r" + strconv.FormatUint(seq, 10)
+		const maxSidecarAccountKeyLen = 128
+		if len(base)+len(suffix) > maxSidecarAccountKeyLen {
+			keep := maxSidecarAccountKeyLen - len(suffix)
+			if keep < 0 {
+				keep = 0
+			}
+			base = base[:keep]
+		}
+		next.accountKey = base + suffix
+	}
+	return &next
 }
 
 const (

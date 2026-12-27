@@ -95,6 +95,41 @@ func (s *Store) GetAccount(ctx context.Context, id int64) (domain.Account, error
 	))
 }
 
+func (s *Store) GetAccountLightCached(ctx context.Context, id int64) (domain.Account, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.Account{}, err
+	}
+	key := mailboxCacheKey{kind: mailboxAccountLightKey, aliasID: id}
+	clone := func(a domain.Account) domain.Account {
+		return copyMailboxBinding(domain.MailboxBinding{Account: a}).Account
+	}
+	if cached, _ := s.cachedMailbox(key); cached != nil {
+		return clone(cached.(domain.Account)), nil
+	}
+	return loadMailboxCold(ctx, s, key, func() (domain.Account, error) {
+		return scanAccount(s.queryRowContext(ctx, `SELECT `+accountLightColumns+` FROM accounts a`+accountExtraJoins+` WHERE a.id = ?`, id))
+	}, clone)
+}
+
+// Cache only the aggregate, never account status, credentials or routing data.
+type accountListCounts struct {
+	epoch uint64
+	until time.Time
+	byID  map[int64][2]int
+}
+
+func (s *Store) cachedAccountCounts() (*accountListCounts, uint64) {
+	e := s.mailboxCache.shared
+	if !e.isListening() {
+		return nil, 0
+	}
+	epoch := e.aliasCountEpoch.Load()
+	if counts := s.mailboxCache.counts.Load(); counts != nil && counts.epoch == epoch && time.Now().Before(counts.until) {
+		return counts, epoch
+	}
+	return nil, epoch
+}
+
 func (s *Store) GetAccountByEmail(ctx context.Context, email string) (domain.Account, error) {
 	return scanAccount(s.queryRowContext(ctx,
 		`SELECT `+accountColumns+accountJoins+` WHERE a.email = ?`,
@@ -153,12 +188,18 @@ func (s *Store) ListAccountsPage(ctx context.Context, filter AccountListFilter) 
 		return AccountPage{}, fmt.Errorf("count accounts page: %w", err)
 	}
 
-	pageIDs := `WITH page_ids AS (
+	// The cold path counts via the covering index only after LIMIT/OFFSET.
+	counts, _ := s.cachedAccountCounts()
+	columns, countJoin := accountListColumns, accountAliasCountJoin
+	if counts != nil {
+		columns, countJoin = accountLightColumns, ""
+	}
+	pageIDs := `WITH page_ids AS MATERIALIZED (
 		SELECT a.id FROM accounts a
 		LEFT JOIN account_mailbox_settings ams ON ams.account_id = a.id` + predicate +
 		` ORDER BY CASE WHEN a.account_role = 'primary' THEN 0 ELSE 1 END, a.id ASC LIMIT ? OFFSET ?
 	)
-	SELECT ` + accountListColumns + ` FROM page_ids pi JOIN accounts a ON a.id = pi.id` + accountExtraJoins + accountAliasCountJoin +
+	SELECT ` + columns + ` FROM page_ids pi JOIN accounts a ON a.id = pi.id` + accountExtraJoins + countJoin +
 		` ORDER BY CASE WHEN a.account_role = 'primary' THEN 0 ELSE 1 END, a.id ASC`
 	args := append(append([]any{}, filterArgs...), filter.Limit, filter.Offset)
 	rows, err := s.queryContext(ctx, pageIDs, args...)
@@ -172,6 +213,10 @@ func (s *Store) ListAccountsPage(ctx context.Context, filter AccountListFilter) 
 		account, err := scanAccount(rows)
 		if err != nil {
 			return AccountPage{}, err
+		}
+		if counts != nil {
+			pair := counts.byID[account.ID]
+			account.AliasCount, account.DisabledAliasCount = pair[0], pair[1]
 		}
 		accounts = append(accounts, account)
 	}
@@ -187,10 +232,13 @@ func (s *Store) ListEnabledAccounts(ctx context.Context) ([]domain.Account, erro
 
 func (s *Store) listAccounts(ctx context.Context, enabledOnly bool) ([]domain.Account, error) {
 	var query string
+	counts, epoch := s.cachedAccountCounts()
 	if enabledOnly {
 		// Syncer polling only needs account & transport metadata; skipping alias
 		// aggregation avoids scanning aliases every sync cycle.
 		query = `SELECT ` + accountLightColumns + ` FROM accounts a` + accountExtraJoins + ` WHERE a.enabled = TRUE`
+	} else if counts != nil {
+		query = `SELECT ` + accountLightColumns + ` FROM accounts a` + accountExtraJoins
 	} else {
 		query = `SELECT ` + accountListColumns + accountListJoins
 	}
@@ -209,10 +257,21 @@ func (s *Store) listAccounts(ctx context.Context, enabledOnly bool) ([]domain.Ac
 		if err != nil {
 			return nil, err
 		}
+		if !enabledOnly && counts != nil {
+			pair := counts.byID[account.ID]
+			account.AliasCount, account.DisabledAliasCount = pair[0], pair[1]
+		}
 		accounts = append(accounts, account)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate accounts: %w", err)
+	}
+	if !enabledOnly && counts == nil && s.mailboxCache.shared.isListening() && s.mailboxCache.shared.aliasCountEpoch.Load() == epoch {
+		byID := make(map[int64][2]int, len(accounts))
+		for _, a := range accounts {
+			byID[a.ID] = [2]int{a.AliasCount, a.DisabledAliasCount}
+		}
+		s.mailboxCache.counts.Store(&accountListCounts{epoch: epoch, until: time.Now().Add(5 * time.Second), byID: byID})
 	}
 	return accounts, nil
 }

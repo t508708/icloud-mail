@@ -44,7 +44,7 @@ func effectiveLastSyncedAt(binding domain.MailboxBinding) *time.Time {
 }
 
 func aliasSnapshotFreshlySynced(binding domain.MailboxBinding) bool {
-	if binding.Alias.LastSyncStatus == domain.SyncStatusError {
+	if binding.Account.LastSyncStatus == domain.SyncStatusError || binding.Alias.LastSyncStatus == domain.SyncStatusError {
 		return false
 	}
 	if binding.Alias.LastSyncStatus == domain.SyncStatusOK {

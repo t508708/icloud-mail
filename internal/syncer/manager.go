@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -171,7 +172,7 @@ type Manager struct {
 	logger                     *slog.Logger
 	interval                   time.Duration
 	syncTimeout                time.Duration
-	syncSlots                  chan struct{}
+	syncSlots                  *dynamicSemaphore
 	withTimeout                func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	waitInterval               func(context.Context, time.Duration) bool
 	retryDelays                []time.Duration
@@ -182,7 +183,7 @@ type Manager struct {
 	onDemandOnly               bool
 	demandMu                   sync.Mutex
 	demandFlights              map[int64]*aliasDemandFlight
-	demandSlots                chan struct{}
+	demandSlots                *dynamicSemaphore
 	demandJobs                 sync.WaitGroup
 
 	locksMu      sync.Mutex
@@ -201,9 +202,20 @@ type Manager struct {
 	runSeq     atomic.Uint64
 }
 
+func defaultAdaptiveSyncConcurrency() int {
+	return min(max(runtime.GOMAXPROCS(0)*4, 8), 64)
+}
+
+func demandSlotsForSyncConcurrency(concurrency int) int {
+	return min(max(concurrency*3, 32), 1024)
+}
+
 func New(repo Repository, cipher CredentialCipher, fetcher MailFetcher, logger *slog.Logger, interval time.Duration, concurrency int) *Manager {
 	if logger == nil {
 		logger = slog.Default()
+	}
+	if concurrency <= 0 {
+		concurrency = defaultAdaptiveSyncConcurrency()
 	}
 	return &Manager{
 		repo:                   repo,
@@ -213,7 +225,7 @@ func New(repo Repository, cipher CredentialCipher, fetcher MailFetcher, logger *
 		interval:               interval,
 		syncTimeout:            2 * time.Minute,
 		webMailPrepareTimeout:  defaultWebMailPrepareTimeout,
-		syncSlots:              make(chan struct{}, concurrency),
+		syncSlots:              newDynamicSemaphore(concurrency),
 		withTimeout:            context.WithTimeout,
 		waitInterval:           waitForInterval,
 		retryDelays:            append([]time.Duration(nil), defaultAutomaticIMAPRetryDelays...),
@@ -226,7 +238,25 @@ func New(repo Repository, cipher CredentialCipher, fetcher MailFetcher, logger *
 		manualDone:             make(chan struct{}),
 		progress:               make(map[int64]activeMailboxSync),
 		fetchTimes:             make(map[int64]time.Time),
-		demandSlots:            make(chan struct{}, min(max(concurrency*2, 1), 128)),
+		demandSlots:            newDynamicSemaphore(demandSlotsForSyncConcurrency(concurrency)),
+	}
+}
+
+// SetSyncConcurrency adjusts global IMAP sync slot concurrency at runtime
+// without disturbing active slot holders. Values <= 0 restore the adaptive
+// default based on GOMAXPROCS.
+func (m *Manager) SetSyncConcurrency(n int) {
+	if m == nil {
+		return
+	}
+	if n <= 0 {
+		n = defaultAdaptiveSyncConcurrency()
+	}
+	if m.syncSlots != nil {
+		m.syncSlots.SetLimit(n)
+	}
+	if m.demandSlots != nil {
+		m.demandSlots.SetLimit(demandSlotsForSyncConcurrency(n))
 	}
 }
 
@@ -723,7 +753,7 @@ func (r *failureRecorder) update(operation func(context.Context) error) error {
 }
 
 func (r *failureRecorder) record(syncErr error) {
-	if r.manager.stopping.Load() {
+	if r.manager.stopping.Load() || isEgressPacedError(syncErr) {
 		return
 	}
 	var sensitive []string

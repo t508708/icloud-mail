@@ -153,14 +153,12 @@ func TestPoolIntentAdmissionAndRateIsolation(t *testing.T) {
 	}
 	relA()
 	relScoped()
-	if active := rateSrv.accountPickupActive[10]; active != 0 {
+	if active := rateSrv.accountPickupShards[10].active[10]; active != 0 {
 		t.Fatalf("expected accountPickupActive[10]==0 after releases, got %d", active)
 	}
 
 	// Shared mode burst & refill on merged scoped/unscoped path.
 	rateSrv.sharedMailboxReceiver = true
-	rateSrv.aliasDemandRate = nil
-	rateSrv.aliasScopedDemandRate = nil
 	for i := 0; i < sharedPickupBurst; i++ {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/otp", nil)
@@ -173,12 +171,11 @@ func TestPoolIntentAdmissionAndRateIsolation(t *testing.T) {
 	recBurst := httptest.NewRecorder()
 	cBurst, _ := gin.CreateTestContext(recBurst)
 	cBurst.Request = httptest.NewRequest(http.MethodGet, "/api/v1/otp", nil)
-	if _, ok := rateSrv.beginScopedMailboxPickupMode(cBurst, 20, 200, "proj:A", true); ok {
-		t.Fatal("exceeding sharedPickupBurst should be rate limited")
+	relBurst, ok := rateSrv.beginScopedMailboxPickupMode(cBurst, 20, 200, "proj:A", true)
+	if !ok || !publicSilentRateLimited(cBurst) || recBurst.Code != http.StatusOK {
+		t.Fatal("shared burst should serve only local mail")
 	}
-	if recBurst.Code != http.StatusTooManyRequests || recBurst.Header().Get("X-RateLimit-Reason") != "mailbox_rate" {
-		t.Fatalf("expected 429 mailbox_rate, got %d reason=%q", recBurst.Code, recBurst.Header().Get("X-RateLimit-Reason"))
-	}
+	relBurst()
 	// Different scope still has full credit.
 	cOtherScope, _ := gin.CreateTestContext(httptest.NewRecorder())
 	cOtherScope.Request = httptest.NewRequest(http.MethodGet, "/api/v1/otp", nil)
@@ -307,7 +304,7 @@ func TestPoolCreateIntentWaitAdmissionBeforeCreate(t *testing.T) {
 	} else if reason != "account_concurrency" || retry <= 0 || recTry.Code != http.StatusOK {
 		t.Fatalf("expected non-destructive account_concurrency rejection, got reason=%q retry=%v status=%d", reason, retry, recTry.Code)
 	}
-	if active := capSrv.accountPickupActive[42]; active != pickupAccountLimit {
+	if active := capSrv.accountPickupShards[42].active[42]; active != pickupAccountLimit {
 		t.Fatalf("expected accountPickupActive[42]==%d, got %d", pickupAccountLimit, active)
 	}
 }

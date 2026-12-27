@@ -14,7 +14,7 @@ const (
 	aliasDemandMinimumInterval  = 2 * time.Second
 	pickupConcurrentLimit       = 16
 	pickupAccountLimit          = 2
-	pickupRateMaxEntries        = 8192
+	pickupRateMaxEntries        = 65536
 	sharedPickupBurst           = 2
 	sharedPickupConcurrentLimit = 512
 	sharedPickupWaitingLimit    = 384
@@ -23,6 +23,7 @@ const (
 
 	pickupAdmissionHeldSlotKey   = "_pickup_admission_held_slot"
 	pickupAdmissionHeldWaiterKey = "_pickup_admission_held_waiter"
+	pickupExecHandleKey          = "_pickup_exec_handle"
 )
 
 type aliasDemandRateState struct {
@@ -37,6 +38,8 @@ type aliasDemandRateState struct {
 
 type pickupAdmissionGate struct {
 	shared       bool
+	dynamicExec  *AdaptiveLimiter
+	dynamicWait  *WaiterLimiter
 	slots        chan struct{}
 	waiters      chan struct{}
 	tickets      chan struct{}
@@ -86,7 +89,7 @@ func (s *Server) currentPickupAdmissionGate() *pickupAdmissionGate {
 	defer s.pickupGateMu.Unlock()
 	if s.pickupGate == nil {
 		if s.sharedMailboxReceiver {
-			s.pickupGate = newSharedPickupAdmissionGate(sharedPickupConcurrentLimit, sharedPickupWaitingLimit, sharedPickupQueueLimit, sharedPickupQueueTimeout)
+			s.pickupGate = s.sharedGate()
 		} else {
 			s.pickupGate = newStandardPickupAdmissionGate(pickupConcurrentLimit)
 		}
@@ -148,13 +151,26 @@ func (s *Server) pickupAdmission() gin.HandlerFunc {
 	}
 }
 
+func (s *Server) sharedGate() *pickupAdmissionGate {
+	if s.pickupExecution == nil {
+		return newSharedPickupAdmissionGate(sharedPickupConcurrentLimit, sharedPickupWaitingLimit, sharedPickupQueueLimit, sharedPickupQueueTimeout)
+	}
+	return &pickupAdmissionGate{shared: true, dynamicExec: s.pickupExecution, dynamicWait: s.pickupWaiters, queueTimeout: sharedPickupQueueTimeout}
+}
+
 func (s *Server) sharedPickupAdmission() gin.HandlerFunc {
-	return s.sharedPickupAdmissionWithCapacity(sharedPickupConcurrentLimit, sharedPickupWaitingLimit, sharedPickupQueueLimit, sharedPickupQueueTimeout)
+	gate := s.sharedGate()
+	s.setPickupAdmissionGate(gate)
+	return s.sharedPickupAdmissionHandler(gate)
 }
 
 func (s *Server) sharedPickupAdmissionWithCapacity(concurrentLimit, waitingLimit, queueLimit int, queueTimeout time.Duration) gin.HandlerFunc {
 	gate := newSharedPickupAdmissionGate(concurrentLimit, waitingLimit, queueLimit, queueTimeout)
 	s.setPickupAdmissionGate(gate)
+	return s.sharedPickupAdmissionHandler(gate)
+}
+
+func (s *Server) sharedPickupAdmissionHandler(gate *pickupAdmissionGate) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if !isPickupAdmissionPath(c.FullPath()) {
 			c.Next()
@@ -182,6 +198,53 @@ func (s *Server) sharedPickupAdmissionWithCapacity(concurrentLimit, waitingLimit
 func (s *Server) acquireGateAdmission(c *gin.Context, gate *pickupAdmissionGate, needSlot, needWaiter bool) (func(), bool) {
 	if gate == nil || (!needSlot && !needWaiter) {
 		return func() {}, true
+	}
+	if gate.dynamicExec != nil {
+		var releaseWaiter func()
+		var h *pickupExecHandle
+		if needWaiter && gate.dynamicWait != nil {
+			r, ok := gate.dynamicWait.Acquire(c.Request.Context())
+			if !ok {
+				s.rejectMailboxPickup(c, "wait_concurrency", "等待新码请求较多，请稍后重试", time.Second)
+				return nil, false
+			}
+			releaseWaiter = r
+			c.Set(pickupAdmissionHeldWaiterKey, true)
+		}
+		if needSlot {
+			execCtx, cancel := context.WithTimeout(c.Request.Context(), max(gate.queueTimeout, 3*time.Second))
+			r, ok, reason := gate.dynamicExec.Acquire(execCtx, c.ClientIP())
+			cancel()
+			if !ok {
+				if releaseWaiter != nil {
+					releaseWaiter()
+					c.Set(pickupAdmissionHeldWaiterKey, false)
+				}
+				if c.Request.Context().Err() != nil {
+					c.Abort()
+					return nil, false
+				}
+				if reason == "client_concurrency" {
+					s.rejectMailboxPickup(c, "global_concurrency", "取件服务繁忙，请稍后重试", time.Second)
+				} else {
+					s.rejectMailboxPickup(c, "global_queue", "取件服务繁忙，请稍后重试", time.Second)
+				}
+				return nil, false
+			}
+			h = &pickupExecHandle{release: r, activeStart: time.Now()}
+			c.Set(pickupExecHandleKey, h)
+			c.Set(pickupAdmissionHeldSlotKey, true)
+		}
+		return sync.OnceFunc(func() {
+			if h != nil {
+				h.finish(gate.dynamicExec)
+				c.Set(pickupAdmissionHeldSlotKey, false)
+			}
+			if releaseWaiter != nil {
+				releaseWaiter()
+				c.Set(pickupAdmissionHeldWaiterKey, false)
+			}
+		}), true
 	}
 	if !gate.shared {
 		if !needSlot {
@@ -278,6 +341,98 @@ func (s *Server) acquireGateAdmission(c *gin.Context, gate *pickupAdmissionGate,
 	return sync.OnceFunc(rollback), true
 }
 
+// The outer defer owns the current permit, even after multiple wakeups.
+type pickupExecHandle struct {
+	mu          sync.Mutex
+	release     func()
+	activeStart time.Time
+	finished    bool
+}
+
+func (h *pickupExecHandle) endSegmentLocked(l *AdaptiveLimiter) {
+	if h.release == nil {
+		return
+	}
+	elapsed := time.Since(h.activeStart)
+	h.release()
+	h.release = nil
+	l.ObserveLatency(elapsed)
+}
+
+func (h *pickupExecHandle) finish(l *AdaptiveLimiter) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.finished = true
+	h.endSegmentLocked(l)
+}
+
+func (h *pickupExecHandle) suspend(l *AdaptiveLimiter) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.endSegmentLocked(l)
+}
+
+func (s *Server) suspendPickupExecutionSlot(c *gin.Context) func(context.Context) bool {
+	v, _ := c.Get(pickupExecHandleKey)
+	h, _ := v.(*pickupExecHandle)
+	if h == nil || s == nil || s.pickupExecution == nil || !c.GetBool(pickupAdmissionHeldSlotKey) {
+		return func(context.Context) bool { return true }
+	}
+	h.suspend(s.pickupExecution)
+	c.Set(pickupAdmissionHeldSlotKey, false)
+	return func(ctx context.Context) bool {
+		h.mu.Lock()
+		if h.finished || h.release != nil {
+			active := !h.finished
+			h.mu.Unlock()
+			return active
+		}
+		h.mu.Unlock()
+		release, ok, _ := s.pickupExecution.Acquire(ctx, c.ClientIP())
+		if !ok {
+			return false
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.finished || h.release != nil {
+			release()
+			return !h.finished
+		}
+		h.release, h.activeStart = release, time.Now()
+		c.Set(pickupAdmissionHeldSlotKey, true)
+		return true
+	}
+}
+
+func (s *Server) pickupResumeTimeout() time.Duration {
+	queueTimeout := sharedPickupQueueTimeout
+	if gate := s.currentPickupAdmissionGate(); gate != nil && gate.queueTimeout > 0 {
+		queueTimeout = gate.queueTimeout
+	}
+	return max(queueTimeout, 3*time.Second)
+}
+
+func (s *Server) tryResumePickupExecutionSlot(c *gin.Context, resume func(context.Context) bool, timeout time.Duration) bool {
+	ctx := c.Request.Context()
+	if ctx.Err() != nil {
+		return false
+	}
+	execCtx, cancel := context.WithTimeout(ctx, timeout)
+	ok := resume(execCtx)
+	cancel()
+	return ok
+}
+
+func (s *Server) resumePickupExecutionSlot(c *gin.Context, resume func(context.Context) bool) bool {
+	if s.tryResumePickupExecutionSlot(c, resume, s.pickupResumeTimeout()) {
+		return true
+	}
+	if c.Request.Context().Err() == nil {
+		s.rejectMailboxPickup(c, "global_queue", "取件服务繁忙，请稍后重试", time.Second)
+	}
+	return false
+}
+
 // acquirePickupAdmission ensures pickup requests (including POST /api/v1/pool/intents
 // whose wait_seconds lives in the JSON body) reserve any missing gate quota in a single
 // consistent waiter -> slot order without double-acquiring slots already held by middleware.
@@ -331,9 +486,45 @@ func (s *Server) tryBeginMailboxPickupMode(c *gin.Context, accountID, aliasID in
 	return release, reason, retry, ok
 }
 
+const pickupShardCapacity = pickupRateMaxEntries / 64
+
+type aliasDemandShard struct {
+	mu                    sync.Mutex
+	aliasDemandRate       map[int64]aliasDemandRateState
+	aliasScopedDemandRate map[string]aliasDemandRateState
+	pickupRateCleanupAt   time.Time
+}
+
+type accountPickupShard struct {
+	mu     sync.Mutex
+	active map[int64]int
+}
+
+func (a *accountPickupShard) reserve(id int64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.active[id] >= pickupAccountLimit {
+		return false
+	}
+	if a.active == nil {
+		a.active = make(map[int64]int)
+	}
+	a.active[id]++
+	return true
+}
+
+func (a *accountPickupShard) release(id int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.active[id]--
+	if a.active[id] == 0 {
+		delete(a.active, id)
+	}
+}
+
 // Both maps share one cleanup clock and one capacity budget. Caller holds the mutex.
-func (s *Server) cleanupMailboxPickupRatesLocked(now time.Time) {
-	if now.Before(s.pickupRateCleanupAt) && len(s.aliasDemandRate)+len(s.aliasScopedDemandRate) < pickupRateMaxEntries {
+func (s *aliasDemandShard) cleanupMailboxPickupRatesLocked(now time.Time) {
+	if now.Before(s.pickupRateCleanupAt) && len(s.aliasDemandRate)+len(s.aliasScopedDemandRate) < pickupShardCapacity {
 		return
 	}
 	for id, state := range s.aliasDemandRate {
@@ -375,25 +566,25 @@ func (s *Server) tryBeginScopedMailboxPickupMode(c *gin.Context, accountID, alia
 	if scoped {
 		scopeKey = strconv.FormatInt(aliasID, 10) + "|" + scope
 	}
-	s.aliasDemandRateMu.Lock()
-	if s.aliasDemandRate == nil {
-		s.aliasDemandRate = make(map[int64]aliasDemandRateState)
-		s.accountPickupActive = make(map[int64]int)
+	sh := &s.aliasDemandShards[uint64(aliasID)&63]
+	sh.mu.Lock()
+	if sh.aliasDemandRate == nil {
+		sh.aliasDemandRate = make(map[int64]aliasDemandRateState)
 	}
-	if scoped && s.aliasScopedDemandRate == nil {
-		s.aliasScopedDemandRate = make(map[string]aliasDemandRateState)
+	if scoped && sh.aliasScopedDemandRate == nil {
+		sh.aliasScopedDemandRate = make(map[string]aliasDemandRateState)
 	}
-	s.cleanupMailboxPickupRatesLocked(now)
+	sh.cleanupMailboxPickupRatesLocked(now)
 	var state aliasDemandRateState
 	var exists bool
 	if scoped {
-		state, exists = s.aliasScopedDemandRate[scopeKey]
+		state, exists = sh.aliasScopedDemandRate[scopeKey]
 	} else {
-		state, exists = s.aliasDemandRate[aliasID]
+		state, exists = sh.aliasDemandRate[aliasID]
 	}
-	totalEntries := len(s.aliasDemandRate) + len(s.aliasScopedDemandRate)
+	totalEntries := len(sh.aliasDemandRate) + len(sh.aliasScopedDemandRate)
 	if s.sharedMailboxReceiver {
-		return s.tryBeginSharedMailboxPickupLocked(accountID, aliasID, scopeKey, waiting, now, state, exists, totalEntries)
+		return sh.tryBeginSharedMailboxPickupLocked(aliasID, scopeKey, waiting, now, state, exists, totalEntries)
 	}
 	message := ""
 	reason := ""
@@ -404,36 +595,44 @@ func (s *Server) tryBeginScopedMailboxPickupMode(c *gin.Context, accountID, alia
 	case now.Before(state.nextAt):
 		reason, message = "mailbox_cooldown", "此邮箱取件冷却中，请按剩余时间重试"
 		retry = state.nextAt.Sub(now)
-	case s.accountPickupActive[accountID] >= pickupAccountLimit:
-		reason, message = "account_concurrency", "此主号取件请求已满，请稍后重试"
-	case !exists && totalEntries >= pickupRateMaxEntries:
+	case !exists && totalEntries >= pickupShardCapacity:
 		reason, message = "mailbox_capacity", "取件邮箱较多，请稍后重试"
 	}
 	if message != "" {
-		s.aliasDemandRateMu.Unlock()
+		sh.mu.Unlock()
 		return nil, reason, message, retry, false
 	}
-	s.setMailboxPickupStateLocked(aliasID, scopeKey, aliasDemandRateState{inFlight: true})
-	s.accountPickupActive[accountID]++
-	s.aliasDemandRateMu.Unlock()
+	// inFlight protects the reservation while the account shard is locked separately.
+	sh.setMailboxPickupStateLocked(aliasID, scopeKey, aliasDemandRateState{inFlight: true})
+	sh.mu.Unlock()
+	account := &s.accountPickupShards[uint64(accountID)&63]
+	if !account.reserve(accountID) {
+		sh.mu.Lock()
+		if exists {
+			sh.setMailboxPickupStateLocked(aliasID, scopeKey, state)
+		} else if scoped {
+			delete(sh.aliasScopedDemandRate, scopeKey)
+		} else {
+			delete(sh.aliasDemandRate, aliasID)
+		}
+		sh.mu.Unlock()
+		return nil, "account_concurrency", "此主号取件请求已满，请稍后重试", retry, false
+	}
 	return sync.OnceFunc(func() {
 		finished := s.now()
-		s.aliasDemandRateMu.Lock()
-		defer s.aliasDemandRateMu.Unlock()
+		account.release(accountID)
+		sh.mu.Lock()
+		defer sh.mu.Unlock()
 		// Rejections above do not mutate the state. The cooldown is anchored to
 		// this completed pickup, so repeated refreshes cannot push it forward.
-		s.setMailboxPickupStateLocked(aliasID, scopeKey, aliasDemandRateState{nextAt: finished.Add(aliasDemandMinimumInterval)})
-		s.accountPickupActive[accountID]--
-		if s.accountPickupActive[accountID] == 0 {
-			delete(s.accountPickupActive, accountID)
-		}
+		sh.setMailboxPickupStateLocked(aliasID, scopeKey, aliasDemandRateState{nextAt: finished.Add(aliasDemandMinimumInterval)})
 	}), "", "", 0, true
 }
 
-// Called with aliasDemandRateMu held; every path releases it. Rejected attempts
+// Called with the alias shard locked; every path releases it. Rejected attempts
 // never spend credit or change its refill anchor. Only admissions mutate it.
-func (s *Server) tryBeginSharedMailboxPickupLocked(
-	accountID, aliasID int64,
+func (s *aliasDemandShard) tryBeginSharedMailboxPickupLocked(
+	aliasID int64,
 	scopeKey string,
 	waiting bool,
 	now time.Time,
@@ -452,14 +651,14 @@ func (s *Server) tryBeginSharedMailboxPickupLocked(
 	reason, message := "", ""
 	retry := time.Second
 	switch {
-	case !exists && totalEntries >= pickupRateMaxEntries:
+	case !exists && totalEntries >= pickupShardCapacity:
 		reason, message = "mailbox_capacity", "取件邮箱较多，请稍后重试"
 	case state.credit < aliasDemandMinimumInterval:
 		reason, message = "mailbox_rate", "此邮箱短时刷新较多，请按剩余时间重试"
 		retry = aliasDemandMinimumInterval - state.credit
 	}
 	if reason != "" {
-		s.aliasDemandRateMu.Unlock()
+		s.mu.Unlock()
 		return nil, reason, message, retry, false
 	}
 	state.credit -= aliasDemandMinimumInterval
@@ -472,11 +671,10 @@ func (s *Server) tryBeginSharedMailboxPickupLocked(
 		state.inFlight = true
 	}
 	s.setMailboxPickupStateLocked(aliasID, scopeKey, state)
-	s.accountPickupActive[accountID]++
-	s.aliasDemandRateMu.Unlock()
+	s.mu.Unlock()
 	return sync.OnceFunc(func() {
-		s.aliasDemandRateMu.Lock()
-		defer s.aliasDemandRateMu.Unlock()
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		current := s.getMailboxPickupStateLocked(aliasID, scopeKey)
 		if waiting {
 			current.waiters--
@@ -487,21 +685,17 @@ func (s *Server) tryBeginSharedMailboxPickupLocked(
 		}
 		// Waiting, failures and cancellation do not restart a completion timer.
 		s.setMailboxPickupStateLocked(aliasID, scopeKey, current)
-		s.accountPickupActive[accountID]--
-		if s.accountPickupActive[accountID] == 0 {
-			delete(s.accountPickupActive, accountID)
-		}
 	}), "", "", 0, true
 }
 
-func (s *Server) getMailboxPickupStateLocked(aliasID int64, scopeKey string) aliasDemandRateState {
+func (s *aliasDemandShard) getMailboxPickupStateLocked(aliasID int64, scopeKey string) aliasDemandRateState {
 	if scopeKey != "" {
 		return s.aliasScopedDemandRate[scopeKey]
 	}
 	return s.aliasDemandRate[aliasID]
 }
 
-func (s *Server) setMailboxPickupStateLocked(aliasID int64, scopeKey string, state aliasDemandRateState) {
+func (s *aliasDemandShard) setMailboxPickupStateLocked(aliasID int64, scopeKey string, state aliasDemandRateState) {
 	if scopeKey != "" {
 		s.aliasScopedDemandRate[scopeKey] = state
 		return

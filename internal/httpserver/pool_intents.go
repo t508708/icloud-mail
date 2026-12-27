@@ -22,7 +22,7 @@ var (
 		return s.store.GetPoolLease(ctx, leaseID, clientID)
 	}
 	poolIntentGetAliasFunc = func(s *Server, ctx context.Context, aliasID int64) (domain.Alias, error) {
-		return s.store.GetAlias(ctx, aliasID)
+		return s.getAliasLightCached(ctx, aliasID)
 	}
 	poolIntentResolveFunc = func(s *Server, ctx context.Context, clientID, intentID string) (store.PoolIntent, error) {
 		return s.store.ResolvePoolIntent(ctx, clientID, intentID)
@@ -49,7 +49,7 @@ func (s *Server) mutatePoolIntent(c *gin.Context, operation func() error) bool {
 		if errors.As(err, &busy) && busy.AliasID > 0 && attempt < 2 {
 			scope := "alias:" + strconv.FormatInt(busy.AliasID, 10)
 			if _, already := drainedScopes[scope]; already {
-				if waitErr := s.store.WaitPublicationDrain(c.Request.Context(), scope); waitErr != nil {
+				if waitErr := s.waitPublicationDrain(c.Request.Context(), scope); waitErr != nil {
 					s.poolError(c, waitErr)
 					return false
 				}
@@ -164,6 +164,9 @@ func (s *Server) waitPoolIntent(c *gin.Context, intent store.PoolIntent, wait ti
 			defer release()
 		}
 	}
+	if s.armAccount != nil && accountID > 0 && (createdNow || wait > 0) {
+		s.armAccount(accountID, max(90*time.Second, wait*2))
+	}
 	waitCtx := c.Request.Context()
 	if wait > 0 {
 		var cancel context.CancelFunc
@@ -194,6 +197,8 @@ func (s *Server) waitPoolIntent(c *gin.Context, intent store.PoolIntent, wait ti
 	lastAuthAt := s.currentTime()
 	initialAuthFresh := true
 	forceAuth := false
+	firstIter := true
+	var lastClosedChanged <-chan struct{}
 	fallbackTimer := time.NewTimer(poolIntentFallbackPollInterval)
 	if !fallbackTimer.Stop() {
 		select {
@@ -214,7 +219,7 @@ func (s *Server) waitPoolIntent(c *gin.Context, intent store.PoolIntent, wait ti
 				return
 			}
 			client = refreshed
-			lastAuthAt = now
+			lastAuthAt = s.currentTime()
 			forceAuth = false
 			authCheckedThisIter = true
 		}
@@ -225,10 +230,17 @@ func (s *Server) waitPoolIntent(c *gin.Context, intent store.PoolIntent, wait ti
 		} else if s.store != nil {
 			changed, _ = s.store.MailboxChanges(accountID)
 		}
+		if changed != nil && changed == lastClosedChanged {
+			changed = nil
+		}
 		if !s.mutatePoolIntent(c, func() (err error) {
 			intent, err = poolIntentResolveFunc(s, c.Request.Context(), client.ID, intent.ID)
 			return err
 		}) {
+			return
+		}
+		if publicSilentRateLimited(c) {
+			c.JSON(http.StatusOK, intent)
 			return
 		}
 		if wait == 0 && intent.Status == "waiting" {
@@ -243,31 +255,50 @@ func (s *Server) waitPoolIntent(c *gin.Context, intent store.PoolIntent, wait ti
 			c.JSON(http.StatusOK, intent)
 			return
 		}
-		if s.demandAliasSync != nil && aliasID > 0 {
-			if err := s.demandAliasSync(waitCtx, aliasID); err != nil && waitCtx.Err() == nil {
-				c.Header("Retry-After", "3")
-				if createdNow {
-					c.Header("X-Pickup-Wait-Deferred", "sync_unavailable")
-					c.JSON(http.StatusOK, intent)
+		watchUnhealthy := s.mailboxWatchHealthy != nil && accountID > 0 && !s.mailboxWatchHealthy(accountID)
+		shouldSync := firstIter || changed == nil || watchUnhealthy
+		firstIter = false
+		if shouldSync {
+			if s.demandAliasSync != nil && aliasID > 0 {
+				if err := s.demandAliasSync(waitCtx, aliasID); err != nil && waitCtx.Err() == nil {
+					c.Header("Retry-After", "3")
+					if createdNow {
+						c.Header("X-Pickup-Wait-Deferred", "sync_unavailable")
+						c.JSON(http.StatusOK, intent)
+						return
+					}
+					s.writeAPIError(c, http.StatusServiceUnavailable, "SYNC_UNAVAILABLE", "取件尚未完成，请稍后读取意图单")
 					return
 				}
-				s.writeAPIError(c, http.StatusServiceUnavailable, "SYNC_UNAVAILABLE", "取件尚未完成，请稍后读取意图单")
+			} else {
+				s.requestMailboxSync(accountID, s.currentTime())
+			}
+		}
+		if waitCtx.Err() != nil {
+			if c.Request.Context().Err() != nil {
 				return
 			}
-		} else {
-			s.requestMailboxSync(accountID, s.currentTime())
-		}
-		waitDelay := poolIntentFallbackPollInterval
-		if authRemaining := poolIntentAuthRevalidateInterval - s.currentTime().Sub(lastAuthAt); authRemaining < waitDelay {
-			if authRemaining < 0 {
-				authRemaining = 0
-			}
-			waitDelay = authRemaining
-		}
-		if waitDelay == 0 {
 			continue
 		}
+		// Refresh auth baseline if this iteration consumed the revalidation
+		// window so we never spin with waitDelay == 0 while holding an execution slot.
+		if s.currentTime().Sub(lastAuthAt) >= poolIntentAuthRevalidateInterval {
+			refreshed, authOK := authenticate()
+			if !authOK {
+				return
+			}
+			client = refreshed
+			lastAuthAt = s.currentTime()
+		}
+		waitDelay := poolIntentFallbackPollInterval
+		if authRemaining := poolIntentAuthRevalidateInterval - s.currentTime().Sub(lastAuthAt); authRemaining > 0 && authRemaining < waitDelay {
+			waitDelay = authRemaining
+		}
+		if waitDelay <= 0 {
+			waitDelay = 50 * time.Millisecond
+		}
 		fallbackTimer.Reset(waitDelay)
+		resume := s.suspendPickupExecutionSlot(c)
 		select {
 		case <-waitCtx.Done():
 			forceAuth = true
@@ -279,6 +310,7 @@ func (s *Server) waitPoolIntent(c *gin.Context, intent store.PoolIntent, wait ti
 			}
 		case <-changed:
 			forceAuth = true
+			lastClosedChanged = changed
 			if !fallbackTimer.Stop() {
 				select {
 				case <-fallbackTimer.C:
@@ -286,6 +318,22 @@ func (s *Server) waitPoolIntent(c *gin.Context, intent store.PoolIntent, wait ti
 				}
 			}
 		case <-fallbackTimer.C:
+		}
+		if waitCtx.Err() != nil {
+			if c.Request.Context().Err() != nil {
+				return
+			}
+			// Re-acquire an AdaptiveLimiter slot before performing the final
+			// transactional ResolvePoolIntent; under real congestion, return
+			// the latest confirmed snapshot instead of bypassing admission.
+			if !s.tryResumePickupExecutionSlot(c, resume, min(s.pickupResumeTimeout(), 500*time.Millisecond)) {
+				c.JSON(http.StatusOK, intent)
+				return
+			}
+			continue
+		}
+		if !s.resumePickupExecutionSlot(c, resume) {
+			return
 		}
 	}
 }

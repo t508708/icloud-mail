@@ -96,7 +96,7 @@ func (p *preparedAccountSyncBase) finish(ctx context.Context, syncErr error) {
 		return
 	}
 	if syncErr != nil && !errors.Is(syncErr, ErrSyncPending) && !errors.Is(syncErr, ErrSyncDeferred) &&
-		!retryWindowInterrupted(ctx, syncErr) {
+		!isEgressPacedError(syncErr) && !retryWindowInterrupted(ctx, syncErr) {
 		p.failures.record(syncErr)
 	}
 	p.failures.close()
@@ -140,7 +140,8 @@ func (m *Manager) prepareAccountSyncBase(
 		}
 		enabled, err = m.repo.ListEnabledAliasesByAccount(ctx, accountID)
 		if err != nil {
-			if !errors.Is(err, ErrSyncPending) && !errors.Is(err, ErrSyncDeferred) && !retryWindowInterrupted(ctx, err) {
+			if !errors.Is(err, ErrSyncPending) && !errors.Is(err, ErrSyncDeferred) &&
+				!isEgressPacedError(err) && !retryWindowInterrupted(ctx, err) {
 				failures.record(err)
 			}
 			failures.close()
@@ -189,6 +190,9 @@ func (m *Manager) publishWebMailAccountResult(
 	if err != nil {
 		return err
 	}
+	if len(result.ArchivedMessages) > 0 {
+		markActiveSyncNewMail(ctx)
+	}
 	if result.AfterPublish != nil {
 		return result.AfterPublish(ctx)
 	}
@@ -222,6 +226,9 @@ func (m *Manager) publishWebMailAliasResult(
 	if err != nil {
 		return err
 	}
+	if len(result.ArchivedMessages) > 0 {
+		markActiveSyncNewMail(ctx)
+	}
 	if result.AfterPublish != nil {
 		return result.AfterPublish(ctx)
 	}
@@ -236,7 +243,11 @@ func (m *Manager) syncNativeGatewayWithLifecycle(
 	manual bool,
 	prefetched *fallbackToNativeGatewayError,
 ) (syncErr error) {
-	defer func() { m.observePacingFailure(ctx, accountID, syncErr) }()
+	defer func() {
+		if !isEgressPacedError(syncErr) {
+			m.observePacingFailure(ctx, accountID, syncErr)
+		}
+	}()
 	if manual {
 		defer func() {
 			if syncErr == nil {
@@ -660,7 +671,7 @@ func (m *Manager) syncAccountLocked(
 		return errors.As(err, &fbNative) || errors.As(err, &fbShared)
 	}
 	defer func() {
-		if !isHandoffError(syncErr) {
+		if !isHandoffError(syncErr) && !isEgressPacedError(syncErr) {
 			m.observePacingFailure(ctx, accountID, syncErr)
 		}
 	}()
@@ -753,7 +764,7 @@ func (m *Manager) syncAccountLocked(
 	defer failures.close()
 	defer func() {
 		if syncErr != nil && !isHandoffError(syncErr) && !errors.Is(syncErr, ErrSyncPending) && !errors.Is(syncErr, ErrSyncDeferred) &&
-			!retryWindowInterrupted(ctx, syncErr) {
+			!isEgressPacedError(syncErr) && !retryWindowInterrupted(ctx, syncErr) {
 			failures.record(syncErr)
 		}
 	}()
@@ -921,6 +932,17 @@ func (m *Manager) syncAccountLocked(
 			if err := result.AfterPublish(ctx); err != nil {
 				return err
 			}
+		}
+	}
+	if active && cursorAdvanced {
+		newMail := (previousState == nil && (committed.LastUID > 0 || result.State.LastUID > 0)) ||
+			(previousState != nil && (committed.UIDValidity != previousState.UIDValidity ||
+				committed.LastUID > previousState.LastUID ||
+				result.State.UIDValidity != previousState.UIDValidity ||
+				result.State.LastUID > previousState.LastUID)) ||
+			len(result.ArchivedMessages) > 0
+		if newMail {
+			markActiveSyncNewMail(ctx)
 		}
 	}
 	if active && reportBatch {

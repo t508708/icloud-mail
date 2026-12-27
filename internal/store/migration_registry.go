@@ -55,6 +55,8 @@ var orderedSchemaRevisions = []schemaRevision{
 	{"account_proxy_egress_profiles", (*Store).migrateAccountProxyEgressProfiles},
 	{"account_antiban_events_and_warmup", (*Store).migrateAccountAntiBanEventsAndWarmup},
 	{"system_default_proxy_config", (*Store).migrateSystemDefaultProxyConfig},
+	{"pool_members_account_id", (*Store).migratePoolMembersAccountID},
+	{"pool_members_sync_triggers_schema_safe", (*Store).migratePoolMembersSyncTriggersSchemaSafe},
 }
 
 func ExpectedUnifiedSchemaRevision() int { return len(orderedSchemaRevisions) }

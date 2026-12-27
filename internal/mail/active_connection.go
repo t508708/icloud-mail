@@ -1,6 +1,7 @@
 package mail
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -20,6 +21,8 @@ const (
 	nativeIMAPFastWindow = 5 * time.Second
 	cnICloudIMAPHost     = "imap.mail.icloud.com.cn"
 )
+
+var errStaleIdleSession = errors.New("stale idle archive session")
 
 func nativeIMAPHostRegion(host string) string {
 	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
@@ -87,6 +90,7 @@ type activeConnection struct {
 	watching    bool
 	listening   bool
 	lastUsed    time.Time
+	lruElem     *list.Element // guarded by connectionPool.mu
 }
 
 func (s *activeConnection) notifyPreemptIdle() {
@@ -273,6 +277,32 @@ func leaseArchiveConnectionWithDial(ctx context.Context, accountID int64, addres
 			_ = session.stopIdle()
 		}
 	}
+	// Pace cold connections strictly AFTER confirming client == nil and strictly
+	// BEFORE onSlotAcquired() starts the setupBudget countdown, so pacer queueing
+	// never burns setupBudget and hot connection reuse pays zero pacing cost.
+	var pacedEgressKey string
+	if client == nil && settings.egressPacer != nil {
+		egressKey, isProxy := resolveIMAPEgressKey(host, settings)
+		pacedEgressKey = egressKey
+		waitCtx := ctx
+		var cancelWait context.CancelFunc
+		var stopWaitOwner func() bool
+		if session != nil && session.ctx != nil {
+			waitCtx, cancelWait = context.WithCancel(ctx)
+			stopWaitOwner = context.AfterFunc(session.ctx, cancelWait)
+		}
+		waitErr := settings.egressPacer.Wait(waitCtx, egressKey, isProxy)
+		if stopWaitOwner != nil {
+			if !stopWaitOwner() && ctx.Err() == nil && session.ctx.Err() != nil {
+				waitErr = session.ctx.Err()
+			}
+			cancelWait()
+		}
+		if waitErr != nil {
+			unlock()
+			return nil, false, nil, waitErr
+		}
+	}
 	if settings.onSlotAcquired != nil {
 		settings.onSlotAcquired()
 	}
@@ -292,6 +322,9 @@ func leaseArchiveConnectionWithDial(ctx context.Context, accountID int64, addres
 		var err error
 		client, err = dial(ctx, address, host, settings)
 		if err != nil {
+			if settings.egressPacer != nil && pacedEgressKey != "" && isUpstreamThrottleError(err) {
+				settings.egressPacer.ObserveThrottle(pacedEgressKey, 0)
+			}
 			unlock()
 			return nil, false, nil, fmt.Errorf("connect IMAP %s: %w", address, err)
 		}
@@ -330,8 +363,17 @@ func leaseArchiveConnectionWithDial(ctx context.Context, accountID int64, addres
 			return nil, false, nil, context.Canceled
 		}
 		if err := session.stopIdleWithin(settings.timeout); err != nil {
+			if !reused || ctx.Err() != nil || session.ctx.Err() != nil {
+				release(false)
+				return nil, false, nil, fmt.Errorf("stop IMAP IDLE: %w", err)
+			}
+			stoppedCleanly := stop()
+			session.forgetClient(client)
 			release(false)
-			return nil, false, nil, fmt.Errorf("stop IMAP IDLE: %w", err)
+			if !stoppedCleanly || ctx.Err() != nil || session.ctx.Err() != nil {
+				return nil, false, nil, fmt.Errorf("stop IMAP IDLE: %w", err)
+			}
+			return nil, false, nil, fmt.Errorf("%w: %w", errStaleIdleSession, err)
 		}
 	}
 	if !reused {
@@ -392,6 +434,9 @@ func leaseArchiveConnectionWithDial(ctx context.Context, accountID int64, addres
 			err = client.Login(username, password).Wait()
 		}
 		if err != nil {
+			if settings.egressPacer != nil && pacedEgressKey != "" && isUpstreamThrottleError(err) {
+				settings.egressPacer.ObserveThrottle(pacedEgressKey, 0)
+			}
 			release(false)
 			if ctx.Err() != nil {
 				return nil, false, nil, ctx.Err()
@@ -419,6 +464,9 @@ func leaseArchiveConnectionWithDial(ctx context.Context, accountID int64, addres
 			err = finishNativeIMAPDenial(ctx, settings, err)
 			return nil, false, nil, fmt.Errorf("login IMAP account: %w", err)
 		}
+	}
+	if !reused && settings.egressPacer != nil && pacedEgressKey != "" {
+		settings.egressPacer.ObserveSuccess(pacedEgressKey)
 	}
 	if reused && settings.pool != nil {
 		settings.pool.hit()

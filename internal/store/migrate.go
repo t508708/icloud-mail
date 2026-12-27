@@ -152,15 +152,106 @@ DO $icloud_epoch$
 DECLARE
 	schema_name text := current_schema();
 	tbl text;
-	update_columns text;
+	kind text;
+	relation_name text;
+	event_name text;
+	refs text;
 BEGIN
-	IF to_regproc(format('%I.icloud_notify_mailbox_epoch', schema_name)) IS NULL THEN
-		CREATE OR REPLACE FUNCTION icloud_notify_mailbox_epoch() RETURNS trigger LANGUAGE plpgsql AS $fn$
-		BEGIN
+	CREATE OR REPLACE FUNCTION icloud_notify_mailbox_epoch() RETURNS trigger LANGUAGE plpgsql AS $fn$
+	DECLARE
+		source_sql text;
+		kind text;
+		ids text[];
+		slots text[];
+		lo integer := 1;
+		hi integer;
+		payload text;
+	BEGIN
+		IF TG_OP = 'TRUNCATE' OR TG_NARGS = 0 THEN
+			PERFORM pg_notify('icloud_mailbox_epoch_v2', 'g:' || octet_length(TG_TABLE_SCHEMA)::text || ':' || TG_TABLE_SCHEMA);
 			PERFORM pg_notify('icloud_mailbox_epoch', TG_TABLE_SCHEMA);
 			RETURN NULL;
-		END;
-		$fn$;
+		END IF;
+		kind := TG_ARGV[0];
+		source_sql := CASE TG_OP
+			WHEN 'INSERT' THEN 'SELECT * FROM new_rows'
+			WHEN 'DELETE' THEN 'SELECT * FROM old_rows'
+			ELSE 'SELECT * FROM old_rows UNION ALL SELECT * FROM new_rows' END;
+		IF kind = 'k' THEN
+			IF TG_OP = 'UPDATE' THEN
+				source_sql := $changes$
+					SELECT COALESCE(o.id,n.id) AS id, o.api_key_hash AS old_key, n.api_key_hash AS new_key
+					FROM old_rows o FULL JOIN new_rows n USING (id)
+					WHERE (to_jsonb(o) - 'last_accessed_at')
+						IS DISTINCT FROM (to_jsonb(n) - 'last_accessed_at')
+				$changes$;
+			ELSE
+				source_sql := format('SELECT id, api_key_hash AS old_key, api_key_hash AS new_key FROM (%s) r', source_sql);
+			END IF;
+			-- One slot string per id keeps both sides of a rotation in the same packet.
+			EXECUTE format($keys$
+				SELECT array_agg(id::text ORDER BY id), array_agg(concat_ws(',', prev, NULLIF(curr,prev)) ORDER BY id)
+				FROM (SELECT id,
+					CASE WHEN octet_length(old_key) >= 2 THEN get_byte(old_key,0)*256 + get_byte(old_key,1) ELSE 0 END AS prev,
+					CASE WHEN octet_length(new_key) >= 2 THEN get_byte(new_key,0)*256 + get_byte(new_key,1) ELSE 0 END AS curr
+					FROM (%s) changed LIMIT 257) keys
+			$keys$, source_sql) INTO ids, slots;
+		ELSE
+			IF TG_TABLE_NAME = 'archived_messages' THEN
+				-- Cascading deletes also publish former owners through alias_messages.
+				source_sql := format('SELECT am.alias_id FROM (%s) r JOIN %I.alias_messages am ON am.message_id = r.id', source_sql, TG_TABLE_SCHEMA);
+			END IF;
+			EXECUTE format('SELECT array_agg(k) FROM (SELECT DISTINCT %I::text AS k FROM (%s) changed LIMIT 257) keys',
+				CASE WHEN kind = 'm' THEN 'alias_id' ELSE 'id' END, source_sql) INTO ids;
+		END IF;
+		IF ids IS NULL THEN RETURN NULL; END IF;
+		-- Older instances listen for one schema-wide notification per transaction.
+		PERFORM pg_notify('icloud_mailbox_epoch', TG_TABLE_SCHEMA);
+		IF cardinality(ids) > 256 OR EXISTS (SELECT 1 FROM unnest(ids) v
+			WHERE v IS NULL OR v LIKE '%,%' OR v = '' OR v <> btrim(v)) THEN
+			PERFORM pg_notify('icloud_mailbox_epoch_v2', 'g:' || octet_length(TG_TABLE_SCHEMA)::text || ':' || TG_TABLE_SCHEMA);
+			RETURN NULL;
+		END IF;
+		WHILE lo <= cardinality(ids) LOOP
+			hi := LEAST(lo + 63, cardinality(ids));
+			LOOP
+				payload := kind || ':' || octet_length(TG_TABLE_SCHEMA)::text || ':' || TG_TABLE_SCHEMA || ':' ||
+					CASE WHEN kind = 'k' THEN array_to_string(slots[lo:hi], ',') || '|' ELSE '' END || array_to_string(ids[lo:hi], ',');
+				EXIT WHEN octet_length(payload) < 7000;
+				IF hi = lo THEN
+					PERFORM pg_notify('icloud_mailbox_epoch_v2', 'g:' || octet_length(TG_TABLE_SCHEMA)::text || ':' || TG_TABLE_SCHEMA);
+					RETURN NULL;
+				END IF;
+				hi := (lo + hi) / 2;
+			END LOOP;
+			PERFORM pg_notify('icloud_mailbox_epoch_v2', payload);
+			lo := hi + 1;
+		END LOOP;
+		RETURN NULL;
+	END;
+	$fn$;
+
+	CREATE OR REPLACE FUNCTION icloud_notify_runtime_membership() RETURNS trigger LANGUAGE plpgsql AS $fn$
+	BEGIN
+		PERFORM pg_notify('icloud_mailbox_epoch_v2', 'rt:' || octet_length(TG_TABLE_SCHEMA)::text || ':' || TG_TABLE_SCHEMA || ':changed');
+		RETURN NULL;
+	END;
+	$fn$;
+	IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass(format('%I.runtime_instances',schema_name))
+		AND tgname = 'icloud_runtime_membership_trg') THEN
+		EXECUTE format('CREATE TRIGGER icloud_runtime_membership_trg AFTER INSERT OR DELETE OR UPDATE OF stopped_at ON %I.runtime_instances FOR EACH ROW EXECUTE FUNCTION %I.icloud_notify_runtime_membership()', schema_name, schema_name);
+	END IF;
+
+	CREATE OR REPLACE FUNCTION icloud_notify_fastpath_lease() RETURNS trigger LANGUAGE plpgsql AS $fn$
+	BEGIN
+		PERFORM pg_notify('icloud_mailbox_epoch_v2', 'fp:' || octet_length(TG_TABLE_SCHEMA)::text || ':' || TG_TABLE_SCHEMA || ':' || COALESCE(NEW.holder_id, '') || ':' || CASE WHEN NEW.revoked THEN '1' ELSE '0' END);
+		RETURN NULL;
+	END;
+	$fn$;
+	IF to_regclass(format('%I.credential_publish_fastpath_lease', schema_name)) IS NOT NULL
+		AND NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass(format('%I.credential_publish_fastpath_lease', schema_name))
+			AND tgname = 'icloud_fastpath_lease_trg') THEN
+		EXECUTE format('CREATE TRIGGER icloud_fastpath_lease_trg AFTER UPDATE OF holder_id, revoked ON %I.credential_publish_fastpath_lease FOR EACH ROW WHEN (OLD.holder_id IS DISTINCT FROM NEW.holder_id OR OLD.revoked IS DISTINCT FROM NEW.revoked) EXECUTE FUNCTION %I.icloud_notify_fastpath_lease()', schema_name, schema_name);
 	END IF;
 
 	FOREACH tbl IN ARRAY ARRAY[
@@ -174,34 +265,36 @@ BEGIN
 		'latest_messages',
 		'alias_messages',
 		'archived_messages',
-		'alias_receive_revisions'
+		'alias_receive_revisions',
+		'pool_clients',
+		'pool_leases',
+		'credential_publication_generation'
 	] LOOP
-		IF tbl = 'aliases' THEN
-			EXECUTE format('DROP TRIGGER IF EXISTS icloud_mailbox_epoch_trg ON %I.%I', schema_name, tbl);
-			EXECUTE format('DROP TRIGGER IF EXISTS icloud_mailbox_epoch_trg_update ON %I.%I', schema_name, tbl);
-		END IF;
-		IF to_regclass(format('%I.%I', schema_name, tbl)) IS NOT NULL AND NOT EXISTS (
-			SELECT 1
-			FROM pg_trigger t
-			JOIN pg_class c ON c.oid = t.tgrelid
-			JOIN pg_namespace n ON n.oid = c.relnamespace
-			WHERE n.nspname = schema_name
-			  AND c.relname = tbl
-			  AND t.tgname = 'icloud_mailbox_epoch_trg'
-			  AND NOT t.tgisinternal
-		) THEN
-			IF tbl = 'aliases' THEN
-				EXECUTE format('CREATE TRIGGER icloud_mailbox_epoch_trg AFTER INSERT OR DELETE OR TRUNCATE ON %I.%I FOR EACH STATEMENT EXECUTE FUNCTION icloud_notify_mailbox_epoch()', schema_name, tbl);
-				SELECT string_agg(format('%I', a.attname), ', ' ORDER BY a.attnum) INTO update_columns
-				FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-				WHERE n.nspname = schema_name AND c.relname = tbl AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> 'last_accessed_at';
-				IF update_columns IS NOT NULL THEN
-					EXECUTE format('CREATE TRIGGER icloud_mailbox_epoch_trg_update AFTER UPDATE OF %s ON %I.%I FOR EACH STATEMENT EXECUTE FUNCTION icloud_notify_mailbox_epoch()', update_columns, schema_name, tbl);
-				END IF;
-			ELSE
-				EXECUTE format('CREATE TRIGGER icloud_mailbox_epoch_trg AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON %I.%I FOR EACH STATEMENT EXECUTE FUNCTION icloud_notify_mailbox_epoch()', schema_name, tbl);
+		relation_name := format('%I.%I', schema_name, tbl);
+		IF to_regclass(relation_name) IS NULL THEN CONTINUE; END IF;
+		kind := CASE tbl WHEN 'accounts' THEN 'ac' WHEN 'aliases' THEN 'k'
+			WHEN 'pool_clients' THEN 'pc' WHEN 'pool_leases' THEN 'pl'
+			WHEN 'latest_messages' THEN 'm' WHEN 'alias_messages' THEN 'm'
+			WHEN 'archived_messages' THEN 'm' WHEN 'alias_receive_revisions' THEN 'm' END;
+		IF kind IS NULL THEN
+			IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass(relation_name) AND tgname = 'icloud_mailbox_epoch_trg') THEN
+				EXECUTE format('CREATE TRIGGER icloud_mailbox_epoch_trg AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON %s FOR EACH STATEMENT EXECUTE FUNCTION %I.icloud_notify_mailbox_epoch()', relation_name, schema_name);
 			END IF;
+			CONTINUE;
 		END IF;
+		IF (SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass(relation_name) AND tgname IN
+			('icloud_mailbox_epoch_trg_insert','icloud_mailbox_epoch_trg_update','icloud_mailbox_epoch_trg_delete','icloud_mailbox_epoch_trg_truncate')) = 4 THEN CONTINUE; END IF;
+		EXECUTE format('DROP TRIGGER IF EXISTS icloud_mailbox_epoch_trg ON %s', relation_name);
+		FOREACH event_name IN ARRAY ARRAY['INSERT','UPDATE','DELETE','TRUNCATE'] LOOP
+			refs := CASE event_name
+				WHEN 'INSERT' THEN 'REFERENCING NEW TABLE AS new_rows'
+				WHEN 'DELETE' THEN 'REFERENCING OLD TABLE AS old_rows'
+				WHEN 'UPDATE' THEN 'REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows'
+				ELSE '' END;
+			EXECUTE format('DROP TRIGGER IF EXISTS icloud_mailbox_epoch_trg_%s ON %s', lower(event_name), relation_name);
+			EXECUTE format('CREATE TRIGGER icloud_mailbox_epoch_trg_%s AFTER %s ON %s %s FOR EACH STATEMENT EXECUTE FUNCTION %I.icloud_notify_mailbox_epoch(%L)',
+				lower(event_name), event_name, relation_name, refs, schema_name, kind);
+		END LOOP;
 	END LOOP;
 END
 $icloud_epoch$;`)

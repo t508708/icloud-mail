@@ -460,9 +460,18 @@ func (s *Store) StartPoolAliasRetirement(ctx context.Context, clientID, operatio
 			return PoolAliasRetirementJob{}, false, err
 		}
 	}
+	invalidateScopes := func() {
+		for _, item := range job.Items {
+			if item.LeaseID != "" || item.AliasID > 0 {
+				s.InvalidatePoolLeaseScope(item.LeaseID, item.AliasID)
+			}
+		}
+	}
+	invalidateScopes()
 	if err := tx.Commit(); err != nil {
 		return PoolAliasRetirementJob{}, false, err
 	}
+	invalidateScopes()
 	return job, true, nil
 }
 
@@ -548,6 +557,9 @@ func (s *Store) FinalizePoolAliasRetirement(ctx context.Context, operationID str
 		WHERE operation_id=? AND ordinal=?`, timestamp(now), operationID, ordinal); err != nil {
 		return err
 	}
+	if item.LeaseID != "" || item.AliasID > 0 {
+		s.InvalidatePoolLeaseScope(item.LeaseID, item.AliasID)
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -611,11 +623,19 @@ func (s *Store) RestorePoolAliasRetirement(ctx context.Context, operationID stri
 		WHERE operation_id=? AND ordinal=?`, strings.TrimSpace(code), strings.TrimSpace(message), timestamp(now), operationID, ordinal); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if item.LeaseID != "" || item.AliasID > 0 {
+		s.InvalidatePoolLeaseScope(item.LeaseID, item.AliasID)
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if item.LeaseID != "" || item.AliasID > 0 {
+		s.InvalidatePoolLeaseScope(item.LeaseID, item.AliasID)
+	}
+	return nil
 }
 
 // MarkPoolAliasRetirementReview records an ambiguous or interrupted result.
-// The lease intentionally remains retiring, which closes every Pool action.
 func (s *Store) MarkPoolAliasRetirementReview(ctx context.Context, operationID string, ordinal int, code, message string) error {
 	tx, err := s.poolTx(ctx)
 	if err != nil {

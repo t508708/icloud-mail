@@ -541,6 +541,12 @@ func (rt *appleRoundTripper) NewHTTP1Transport() http.RoundTripper {
 	return wrapAppleTransport(rt.base, rt.dialContext, true, rt.singleUse)
 }
 
+// NewIsolatedHTTP1Transport returns a fresh, non-pooled HTTP/1.1 Safari uTLS
+// RoundTripper with keep-alives enabled for a single Store session lifecycle.
+func (rt *appleRoundTripper) NewIsolatedHTTP1Transport() http.RoundTripper {
+	return wrapAppleTransport(rt.base, rt.dialContext, true, false)
+}
+
 func (rt *appleRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil || req.URL == nil {
 		return rt.base.RoundTrip(req)

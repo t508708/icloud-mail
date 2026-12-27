@@ -147,6 +147,7 @@ func (s *Service) Close() {
 	s.challengeMu.Unlock()
 	s.lifecycle.Unlock()
 	s.stopProxyGeoBatch()
+	s.stopEgressBreakerPersister()
 	for _, ch := range challenges {
 		ch.dispose()
 	}

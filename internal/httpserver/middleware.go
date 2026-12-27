@@ -33,14 +33,26 @@ type limiterEntry struct {
 	seq   uint64
 }
 
-type windowLimiter struct {
+const (
+	windowLimiterShards          = 64
+	defaultWindowLimiterMaxItems = 8192
+)
+
+type windowLimiterShard struct {
 	mu          sync.Mutex
-	limit       int
-	window      time.Duration
-	maxItems    int
 	seq         uint64
 	nextCleanup time.Time
 	items       map[string]limiterEntry
+}
+
+type windowLimiter struct {
+	limit    int
+	window   time.Duration
+	maxItems int
+	shards   [windowLimiterShards]windowLimiterShard
+	// items tracks live keys across all shards so len(l.items) works in O(1)
+	// without reintroducing a global map mutex.
+	items chan struct{}
 }
 
 type requestSample struct {
@@ -130,7 +142,40 @@ func httpOperation(path, method string) string {
 }
 
 func newWindowLimiter(limit int, window time.Duration) *windowLimiter {
-	return &windowLimiter{limit: limit, window: window, maxItems: 8192, items: make(map[string]limiterEntry)}
+	return &windowLimiter{
+		limit:    limit,
+		window:   window,
+		maxItems: defaultWindowLimiterMaxItems,
+		items:    make(chan struct{}, defaultWindowLimiterMaxItems+windowLimiterShards),
+	}
+}
+
+func (l *windowLimiter) perShardLimit() int {
+	maxItems := l.maxItems
+	if maxItems <= 0 {
+		maxItems = defaultWindowLimiterMaxItems
+	}
+	return max(1, maxItems/windowLimiterShards)
+}
+
+func (l *windowLimiter) incItemCount() {
+	if l.items == nil {
+		return
+	}
+	select {
+	case l.items <- struct{}{}:
+	default:
+	}
+}
+
+func (l *windowLimiter) decItemCount() {
+	if l.items == nil {
+		return
+	}
+	select {
+	case <-l.items:
+	default:
+	}
 }
 
 func (l *windowLimiter) Allow(key string) bool {
@@ -145,45 +190,50 @@ func (l *windowLimiter) blockedAt(key string, now time.Time) bool {
 	if l == nil {
 		return false
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	entry, exists := l.items[key]
+	sh := &l.shards[publicShard(key)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	entry, exists := sh.items[key]
 	if !exists || !entry.reset.After(now) {
 		return false
 	}
 	return entry.count >= l.limit
 }
 
-func (l *windowLimiter) sweepExpiredLocked(now time.Time) {
-	for itemKey, item := range l.items {
+func (l *windowLimiter) sweepExpiredLocked(sh *windowLimiterShard, now time.Time) {
+	for itemKey, item := range sh.items {
 		if !item.reset.After(now) {
-			delete(l.items, itemKey)
+			delete(sh.items, itemKey)
+			l.decItemCount()
 		}
 	}
 }
 
 func (l *windowLimiter) allowAt(key string, now time.Time) time.Duration {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.nextCleanup.IsZero() || !now.Before(l.nextCleanup) {
-		l.sweepExpiredLocked(now)
+	sh := &l.shards[publicShard(key)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if sh.nextCleanup.IsZero() || !now.Before(sh.nextCleanup) {
+		l.sweepExpiredLocked(sh, now)
 		cleanupInterval := min(l.window, time.Minute)
 		if cleanupInterval <= 0 {
 			cleanupInterval = time.Minute
 		}
-		l.nextCleanup = now.Add(cleanupInterval)
+		sh.nextCleanup = now.Add(cleanupInterval)
 	}
-	entry, exists := l.items[key]
-	if !exists && len(l.items) >= l.maxItems {
-		l.sweepExpiredLocked(now)
-		if len(l.items) >= l.maxItems {
+	entry, exists := sh.items[key]
+	shardCap := l.perShardLimit()
+	evicted := false
+	if !exists && len(sh.items) >= shardCap {
+		l.sweepExpiredLocked(sh, now)
+		if len(sh.items) >= shardCap {
 			if l.limit <= 0 {
 				return max(l.window, time.Second)
 			}
 			var oldestKey string
 			var oldest limiterEntry
 			found := false
-			for itemKey, item := range l.items {
+			for itemKey, item := range sh.items {
 				earlier := item.reset.Before(oldest.reset) || (item.reset.Equal(oldest.reset) && item.seq < oldest.seq)
 				if !found || item.count < oldest.count || (item.count == oldest.count && earlier) {
 					oldestKey = itemKey
@@ -194,18 +244,28 @@ func (l *windowLimiter) allowAt(key string, now time.Time) time.Duration {
 			if !found {
 				return max(l.window, time.Second)
 			}
-			delete(l.items, oldestKey)
+			delete(sh.items, oldestKey)
+			evicted = true
 		}
 	}
 	if !entry.reset.After(now) {
-		l.seq++
-		entry = limiterEntry{reset: now.Add(l.window), seq: l.seq}
+		sh.seq++
+		entry = limiterEntry{reset: now.Add(l.window), seq: sh.seq}
 	}
 	if entry.count >= l.limit {
+		if evicted {
+			l.decItemCount()
+		}
 		return max(entry.reset.Sub(now), time.Millisecond)
 	}
 	entry.count++
-	l.items[key] = entry
+	if sh.items == nil {
+		sh.items = make(map[string]limiterEntry)
+	}
+	sh.items[key] = entry
+	if !exists && !evicted {
+		l.incItemCount()
+	}
 	return 0
 }
 
@@ -217,6 +277,20 @@ func quietInspection(path string) bool {
 	switch route {
 	case "events/recent", "system/metrics", "system/self-check", "system/self-test",
 		"system/key-rotation/status", "system/key-rotation/inventory":
+		return true
+	}
+	return false
+}
+
+func sampledSuccessPostRoute(fullPath string) bool {
+	switch fullPath {
+	case "/api/v1/pool/claim",
+		"/api/v1/pool/intents",
+		"/api/v1/pool/leases/commit",
+		"/api/v1/pool/leases/:leaseID/commit",
+		"/api/v1/pool/leases/:leaseID/renew",
+		"/api/v1/pool/leases/:leaseID/release",
+		"/oauth2/v2.0/token":
 		return true
 	}
 	return false
@@ -281,7 +355,9 @@ func (s *Server) requestContext() gin.HandlerFunc {
 				key += " " + fmt.Sprint(reason)
 			}
 		}
-		if duration < 3*time.Second && (status == http.StatusTooManyRequests || pickupBusy || c.Request.Method == http.MethodGet && status < http.StatusBadRequest && duration < time.Second) {
+		sampledSuccess := status < http.StatusBadRequest && duration < time.Second &&
+			(c.Request.Method == http.MethodGet || (c.Request.Method == http.MethodPost && sampledSuccessPostRoute(c.FullPath())))
+		if duration < 3*time.Second && (status == http.StatusTooManyRequests || pickupBusy || sampledSuccess) {
 			if ok, suppressed := sampler.allow(key, time.Now()); !ok {
 				return
 			} else if suppressed > 0 {
@@ -425,6 +501,9 @@ func (s *Server) apiKeyAuthWithToken(
 			return
 		}
 		binding, err := s.mailboxBindingForToken(c, token, allowDirectLinkToken)
+		if s.writeColdAuthError(c, err) {
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) || (err == nil && (!binding.Alias.Enabled || !binding.Account.Enabled)) {
 			s.writeAPIError(c, http.StatusUnauthorized, "INVALID_API_KEY", "API Key 无效")
 			c.Abort()
@@ -446,23 +525,24 @@ func (s *Server) apiKeyAuthWithToken(
 }
 
 func (s *Server) mailboxBindingForToken(c *gin.Context, token string, allowDirectLinkToken bool) (domain.MailboxBinding, error) {
+	coldGate := s.coldAuthGateFunc(c)
 	if allowDirectLinkToken && s.cipher != nil {
 		if aliasID, candidate := secure.RecentMailTokenAliasID(token); candidate {
-			alias, err := s.store.GetAlias(c.Request.Context(), aliasID)
+			alias, err := s.store.GetAliasAuthMetaWithColdGate(c.Request.Context(), aliasID, coldGate)
 			switch {
 			case err == nil && alias.CredentialMode == domain.AliasCredentialModeV2 &&
 				s.cipher.VerifyRecentMailToken(token, aliasID, alias.APIKeyHash):
-				return s.store.GetMailboxBindingByAPIKeyHash(c.Request.Context(), alias.APIKeyHash)
+				return s.store.GetMailboxBindingByAPIKeyHashWithColdGate(c.Request.Context(), alias.APIKeyHash, coldGate)
 			case err != nil && !errors.Is(err, store.ErrNotFound):
 				return domain.MailboxBinding{}, err
 			}
 		}
 		if aliasID, candidate := secure.DirectLinkTokenAliasID(token); candidate {
-			alias, err := s.store.GetAlias(c.Request.Context(), aliasID)
+			alias, err := s.store.GetAliasAuthMetaWithColdGate(c.Request.Context(), aliasID, coldGate)
 			switch {
 			case err == nil && alias.CredentialMode == domain.AliasCredentialModeLegacy &&
 				s.cipher.VerifyDirectLinkToken(token, aliasID, alias.APIKeyHash):
-				return s.store.GetMailboxBindingByAPIKeyHash(c.Request.Context(), alias.APIKeyHash)
+				return s.store.GetMailboxBindingByAPIKeyHashWithColdGate(c.Request.Context(), alias.APIKeyHash, coldGate)
 			case err != nil && !errors.Is(err, store.ErrNotFound):
 				return domain.MailboxBinding{}, err
 			}
@@ -474,7 +554,7 @@ func (s *Server) mailboxBindingForToken(c *gin.Context, token string, allowDirec
 		}
 		c.Set("recent_mail_raw_query", true)
 	}
-	return s.store.GetMailboxBindingByAPIKeyHash(c.Request.Context(), secure.HashToken(token))
+	return s.store.GetMailboxBindingByAPIKeyHashWithColdGate(c.Request.Context(), secure.HashToken(token), coldGate)
 }
 
 func mustSession(c *gin.Context) domain.Session {
@@ -548,5 +628,8 @@ func writeErrorEnvelopeEx(c *gin.Context, status int, code, message string, opts
 }
 
 func (s *Server) writeAPIError(c *gin.Context, status int, code, message string) {
+	if status == http.StatusUnauthorized && s.enforcePublicAuthFailureLimit(c) {
+		return
+	}
 	writeErrorEnvelope(c, status, code, message, nil)
 }

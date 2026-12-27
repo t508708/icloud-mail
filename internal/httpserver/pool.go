@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -20,7 +21,11 @@ func poolNoStore(c *gin.Context) {
 }
 
 func (s *Server) poolAuth() gin.HandlerFunc {
-	return s.poolAuthWith(s.store.AuthenticatePoolClient)
+	return s.poolAuthWith(nil)
+}
+
+func (s *Server) authenticatePoolRequest(c *gin.Context, token string) (store.PoolClient, error) {
+	return s.store.AuthenticatePoolClientWithColdGate(c.Request.Context(), token, s.coldAuthGateFunc(c))
 }
 
 func (s *Server) poolAuthWith(authenticate func(context.Context, string) (store.PoolClient, error)) gin.HandlerFunc {
@@ -29,7 +34,14 @@ func (s *Server) poolAuthWith(authenticate func(context.Context, string) (store.
 		var client store.PoolClient
 		err := store.ErrNotFound
 		if ok && strings.HasPrefix(token, "pool_") {
-			client, err = authenticate(c.Request.Context(), token)
+			if authenticate != nil {
+				client, err = authenticate(c.Request.Context(), token)
+			} else {
+				client, err = s.authenticatePoolRequest(c, token)
+			}
+			if s.writeColdAuthError(c, err) {
+				return
+			}
 		}
 		if errors.Is(err, store.ErrNotFound) {
 			if retry := s.externalAPILimiter.allowAt(c.ClientIP(), s.now()); retry > 0 {
@@ -133,6 +145,9 @@ func (s *Server) registerAdminPoolRoutes(api *gin.RouterGroup) {
 func (s *Server) poolError(c *gin.Context, err error) {
 	status, code, message := 503, "POOL_UNAVAILABLE", "邮箱池暂不可用"
 	switch {
+	case errors.Is(err, store.ErrPoolBusy):
+		c.Header("Retry-After", "1")
+		status, code, message = http.StatusServiceUnavailable, "POOL_BUSY", "邮箱池并发繁忙，请稍后重试"
 	case errors.Is(err, store.ErrPoolInput):
 		status, code, message = 400, "INVALID_POOL_REQUEST", "请检查数量、项目名称、领取时间和请求编号"
 	case errors.Is(err, store.ErrNotFound):
@@ -141,6 +156,8 @@ func (s *Server) poolError(c *gin.Context, err error) {
 		status, code, message = 409, "POOL_EMPTY", "空闲邮箱数量不足"
 	case errors.Is(err, store.ErrPoolQuotaExceeded):
 		status, code, message = 429, "POOL_QUOTA_EXCEEDED", "该项目每日领取额度或并发活跃租约数已达上限"
+	case errors.Is(err, store.ErrPoolClientUnauthorized):
+		status, code, message = http.StatusUnauthorized, "INVALID_POOL_KEY", "项目 Key 无效"
 	case errors.Is(err, store.ErrPoolClientExpired):
 		status, code, message = 401, "POOL_KEY_EXPIRED", "项目 Key 已过期"
 	case errors.Is(err, store.ErrPoolRequestConflict):
@@ -179,13 +196,34 @@ func poolPagination(c *gin.Context) (int, int) {
 	return limit, offset
 }
 
+type poolClaimStore interface {
+	ClaimPool(ctx context.Context, clientID string, input store.PoolClaim) ([]store.PoolLease, error)
+	PoolLeaseAliases(ctx context.Context, leases []store.PoolLease) (map[int64]domain.Alias, error)
+	NotifyPoolMaintenance()
+}
+
+var poolClaimStoreOverrides sync.Map
+
+func (s *Server) claimStore() poolClaimStore {
+	if s != nil {
+		if override, ok := poolClaimStoreOverrides.Load(s); ok {
+			return override.(poolClaimStore)
+		}
+		return s.store
+	}
+	return nil
+}
+
 func (s *Server) poolClaim(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	input := store.PoolClaim{Count: 1, TTLSeconds: 1800}
 	if !decodeAdminAPIJSON(c, &input) {
 		return
 	}
-	clientID := poolClient(c).ID
+	client := poolClient(c)
+	clientID := client.ID
+	input.TokenHash = client.TokenHash
+	claimStore := s.claimStore()
 	var (
 		leases       []store.PoolLease
 		err          error
@@ -200,12 +238,12 @@ func (s *Server) poolClaim(c *gin.Context) {
 	defer releaseDrains()
 	drainedScopes := make(map[string]struct{})
 	for attempt := 0; attempt < 3; attempt++ {
-		leases, err = s.store.ClaimPool(c.Request.Context(), clientID, input)
+		leases, err = claimStore.ClaimPool(c.Request.Context(), clientID, input)
 		var busyErr *store.PoolAliasPublishBusyError
 		if errors.As(err, &busyErr) && busyErr.AliasID > 0 && attempt < 2 {
 			scope := "alias:" + strconv.FormatInt(busyErr.AliasID, 10)
 			if _, already := drainedScopes[scope]; already {
-				if waitErr := s.store.WaitPublicationDrain(c.Request.Context(), scope); waitErr != nil {
+				if waitErr := s.waitPublicationDrain(c.Request.Context(), scope); waitErr != nil {
 					err = waitErr
 					break
 				}
@@ -226,7 +264,7 @@ func (s *Server) poolClaim(c *gin.Context) {
 		s.poolError(c, err)
 		return
 	}
-	aliases, err := s.store.PoolLeaseAliases(c.Request.Context(), leases)
+	aliases, err := claimStore.PoolLeaseAliases(c.Request.Context(), leases)
 	if err != nil {
 		s.poolError(c, err)
 		return
@@ -240,7 +278,21 @@ func (s *Server) poolClaim(c *gin.Context) {
 		}
 		result = append(result, v)
 	}
-	s.store.NotifyPoolMaintenance()
+	if s.armAccount != nil || s.prewarmAccount != nil {
+		armed := make(map[int64]bool)
+		for _, alias := range aliases {
+			if id := alias.AccountID; id > 0 && !armed[id] {
+				armed[id] = true
+				if s.armAccount != nil {
+					s.armAccount(id, 90*time.Second)
+				}
+				if s.prewarmAccount != nil {
+					s.prewarmAccount(id)
+				}
+			}
+		}
+	}
+	claimStore.NotifyPoolMaintenance()
 	s.invalidateDashboardSummaryCache()
 	s.audit(c, nil, poolClient(c).Project, "pool_claim", "pool_request", input.RequestID, "success", "")
 	c.Set(publicationCommittedKey, true)
@@ -378,12 +430,12 @@ func (s *Server) poolLeaseCode(c *gin.Context) {
 		s.poolError(c, store.ErrPoolClosed)
 		return
 	}
-	alias, err := s.store.GetAlias(c.Request.Context(), v.AliasID)
+	alias, err := s.getAliasLightCached(c.Request.Context(), v.AliasID)
 	if err != nil {
 		s.poolError(c, err)
 		return
 	}
-	account, err := s.store.GetAccount(c.Request.Context(), alias.AccountID)
+	account, err := s.getAccountLightCached(c.Request.Context(), alias.AccountID)
 	if err != nil {
 		s.poolError(c, err)
 		return
@@ -422,6 +474,9 @@ func (s *Server) poolLeaseCode(c *gin.Context) {
 	}
 	waitCtx := c.Request.Context()
 	if wait > 0 {
+		if s.armAccount != nil {
+			s.armAccount(account.ID, max(90*time.Second, wait*2))
+		}
 		var cancel context.CancelFunc
 		waitCtx, cancel = context.WithTimeout(waitCtx, wait)
 		defer cancel()
@@ -442,6 +497,7 @@ func (s *Server) poolLeaseCode(c *gin.Context) {
 	} else {
 		s.requestMailboxSync(alias.AccountID, s.now())
 	}
+	var lastClosedChanged <-chan struct{}
 	for {
 		if c.Request.Context().Err() != nil {
 			return
@@ -452,24 +508,45 @@ func (s *Server) poolLeaseCode(c *gin.Context) {
 			// Subscribe before checking the archive to avoid a lost commit between
 			// the local read and the start of the wait.
 			changed, nextCheck = s.mailboxChanges(account.ID)
+			if changed != nil && changed == lastClosedChanged {
+				changed = nil
+			}
 		}
 		if s.writePoolCodeIfReady(c, v, alias, account, after, changed == nil) {
 			return
 		}
 		// A defensive floor also bounds a stale or custom notification hook.
 		timer := time.NewTimer(max(nextCheck, 50*time.Millisecond))
+		resume := s.suspendPickupExecutionSlot(c)
+		wokeByChange := false
 		select {
 		case <-waitCtx.Done():
-			timer.Stop()
-			if c.Request.Context().Err() == nil {
-				s.writePoolCodeIfReady(c, v, alias, account, after, true)
-			}
-			return
 		case <-changed:
+			wokeByChange = true
+			lastClosedChanged = changed
 		case <-timer.C:
 		}
-		timer.Stop()
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
 		if waitCtx.Err() != nil {
+			if c.Request.Context().Err() != nil {
+				return
+			}
+			if !s.resumePickupExecutionSlot(c, resume) {
+				return
+			}
+			continue
+		}
+		if !s.resumePickupExecutionSlot(c, resume) {
+			return
+		}
+		if wokeByChange {
+			// A mailbox change already committed to the archive; re-read directly
+			// instead of triggering a redundant demand sync storm.
 			continue
 		}
 		if err := s.syncDemandMailbox(waitCtx, alias.ID, account.ID); err != nil {
@@ -509,7 +586,10 @@ func (s *Server) writePoolCodeIfReady(c *gin.Context, v store.PoolLease, alias d
 	s.credentialRotationMu.RLock()
 	defer s.credentialRotationMu.RUnlock()
 	token, _ := strictBearerToken(c.Request)
-	currentClient, err := s.store.AuthenticatePoolClient(c.Request.Context(), token)
+	currentClient, err := s.authenticatePoolRequest(c, token)
+	if s.writeColdAuthError(c, err) {
+		return true
+	}
 	if errors.Is(err, store.ErrNotFound) || err == nil && currentClient.ID != poolClient(c).ID {
 		s.writeAPIError(c, http.StatusUnauthorized, "INVALID_POOL_KEY", "项目 Key 已更新或停用")
 		return true
@@ -523,8 +603,8 @@ func (s *Server) writePoolCodeIfReady(c *gin.Context, v store.PoolLease, alias d
 		s.poolError(c, store.ErrPoolClosed)
 		return true
 	}
-	currentAlias, aliasErr := s.store.GetAlias(c.Request.Context(), alias.ID)
-	currentAccount, accountErr := s.store.GetAccount(c.Request.Context(), alias.AccountID)
+	currentAlias, aliasErr := s.getAliasLightCached(c.Request.Context(), alias.ID)
+	currentAccount, accountErr := s.getAccountLightCached(c.Request.Context(), alias.AccountID)
 	if aliasErr != nil || accountErr != nil || !currentAlias.Enabled || !currentAccount.Enabled || currentAlias.AccountID != account.ID {
 		s.poolError(c, store.ErrPoolClosed)
 		return true

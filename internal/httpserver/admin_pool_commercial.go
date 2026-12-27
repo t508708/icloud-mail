@@ -33,11 +33,10 @@ func (b poolClientRateBucket) available(now time.Time) float64 {
 
 func (s *Server) allowPoolClientRequest(client store.PoolClient, lifecycleOp bool) (bool, time.Duration) {
 	key := client.ID
-	rate, burst := defaultPoolClientRatePerMin, defaultPoolClientRateBurst
-	if client.RequestRate > 0 {
-		rate = client.RequestRate
-		burst = min(rate, max(20, rate/4))
+	if client.RequestRate <= 0 {
+		return true, 0
 	}
+	rate, burst := client.RequestRate, min(client.RequestRate, max(20, client.RequestRate/4))
 	if lifecycleOp {
 		key += ":lifecycle"
 		rate = max(rate*2, defaultPoolClientRatePerMin)

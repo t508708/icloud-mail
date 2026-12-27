@@ -265,15 +265,13 @@ func (s *Store) PoolDashboardStats(ctx context.Context) (stats DashboardPoolStat
 			SELECT DISTINCT alias_id FROM pool_project_aliases
 		)
 		SELECT (SELECT COUNT(*) FROM aliases al WHERE COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'),
-		       COALESCE(SUM(CASE WHEN m.state = 'available' AND al.enabled=TRUE AND a.enabled=TRUE
-				AND ua.account_id IS NULL
-				AND al.credential_mode='v2' AND al.credential_version>0
-				AND ca.alias_id IS NULL AND sa.alias_id IS NULL
-				AND c.address IS NULL AND cla.address IS NULL
-				THEN 1 ELSE 0 END), 0),
-		       COALESCE(SUM(CASE WHEN m.state = 'leased' THEN 1 ELSE 0 END), 0),
-		       COALESCE(SUM(CASE WHEN m.state = 'used' THEN 1 ELSE 0 END), 0),
-		       COALESCE(SUM(CASE WHEN m.state = 'paused' THEN 1 ELSE 0 END), 0)
+		       COUNT(*) FILTER (WHERE m.state = 'available' AND al.enabled=TRUE AND a.enabled=TRUE
+		           AND al.credential_mode='v2' AND al.credential_version>0
+		           AND ua.account_id IS NULL AND ca.alias_id IS NULL AND sa.alias_id IS NULL
+		           AND c.address IS NULL AND cla.address IS NULL),
+		       COUNT(*) FILTER (WHERE m.state = 'leased'),
+		       COUNT(*) FILTER (WHERE m.state = 'used'),
+		       COUNT(*) FILTER (WHERE m.state = 'paused')
 		FROM pool_members m
 		JOIN aliases al ON al.id = m.alias_id
 		JOIN accounts a ON a.id = al.account_id
@@ -283,7 +281,7 @@ func (s *Store) PoolDashboardStats(ctx context.Context) (stats DashboardPoolStat
 		LEFT JOIN shared_aliases sa ON sa.alias_id = m.alias_id
 		LEFT JOIN consumed_addrs c ON c.address = lower(trim(al.address))
 		LEFT JOIN consumed_lease_addresses cla ON cla.address = lower(trim(al.address))
-		WHERE COALESCE(ms.mailbox_type, 'icloud') = 'icloud'`,
+		WHERE (ms.mailbox_type IS NULL OR ms.mailbox_type = 'icloud')`,
 		timestamp(s.now()),
 	).Scan(&totalAliases, &stats.Available, &stats.Leased, &stats.Used, &stats.Paused); err != nil {
 		return stats, fmt.Errorf("dashboard pool member stats: %w", err)

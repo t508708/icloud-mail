@@ -697,7 +697,9 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 		}
 	}
 	s.fuseAutoLoginAfterNativeAuth(ctx, account, inferredRegion, fusionPassword, ch.onboarding)
-	_, _ = s.promotePendingDeviceOnboardAutoLogin(ctx, account.ID)
+	if !ch.onboarding {
+		_, _ = s.promotePendingDeviceOnboardAutoLogin(ctx, account.ID)
+	}
 	status, err := s.GetAccountNativeStatus(ctx, account.ID)
 	if err != nil {
 		return NativeAuthResult{}, err

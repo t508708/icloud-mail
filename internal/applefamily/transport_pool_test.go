@@ -696,3 +696,92 @@ func TestEgressObservedTransport_NewSingleUseTransportIsolatesAppleUTLS(t *testi
 	}
 	single.CloseIdleConnections()
 }
+
+func TestNewObservedStoreClient_UsesIsolatedHTTP1TransportAndRotatesOnEdgeRetry(t *testing.T) {
+	cipher, err := secure.NewCipher([]byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := newFakePhase2Repo()
+	acct := testAccountWithProxy(t, 502, cipher, "http://u:p@198.51.100.10:8080", "", 1)
+	repo.accounts[acct.ID] = acct
+
+	svc := New(repo, cipher, config.Config{
+		NativeTimeout:      10 * time.Second,
+		StoreHTTPTransport: "go",
+	}, nil)
+	defer svc.Close()
+
+	pooledH1, err := svc.familyTransportHTTP1(acct)
+	if err != nil {
+		t.Fatalf("familyTransportHTTP1: %v", err)
+	}
+	sharedObserved, ok := svc.familyHTTPTransport(pooledH1).(egressObservedTransport)
+	if !ok || !sharedObserved.IsPooled() || !sharedObserved.IsHTTP1Only() {
+		t.Fatalf("expected pooled HTTP/1.1 observed transport, got %#v", sharedObserved)
+	}
+
+	// Verify NewIsolatedHTTP1Transport produces an unpooled HTTP/1.1 instance
+	// detached from the shared account pool.
+	isoRaw := sharedObserved.NewIsolatedHTTP1Transport()
+	iso, ok := isoRaw.(egressObservedTransport)
+	if !ok || iso.IsPooled() || !iso.IsHTTP1Only() {
+		t.Fatalf("expected unpooled HTTP/1.1 isolated transport, got %#v", isoRaw)
+	}
+	if fmt.Sprintf("%p", iso.base) == fmt.Sprintf("%p", sharedObserved.base) {
+		t.Fatal("isolated Store transport must not alias shared account pool uTLS instance")
+	}
+
+	// Verify NewFreshEdgeRetryTransport rotates cleanly without panicking on
+	// uncomparable egressObservedTransport (which holds http1Pool func field).
+	fresh1, ok := iso.NewFreshEdgeRetryTransport().(egressObservedTransport)
+	if !ok || fresh1.IsPooled() || !fresh1.IsHTTP1Only() {
+		t.Fatalf("expected unpooled HTTP/1.1 fresh edge retry transport #1, got %#v", fresh1)
+	}
+	fresh2, ok := fresh1.NewFreshEdgeRetryTransport().(egressObservedTransport)
+	if !ok || fresh2.IsPooled() || !fresh2.IsHTTP1Only() {
+		t.Fatalf("expected unpooled HTTP/1.1 fresh edge retry transport #2, got %#v", fresh2)
+	}
+	ptrs := map[string]struct{}{
+		fmt.Sprintf("%p", sharedObserved.base): {},
+		fmt.Sprintf("%p", iso.base):            {},
+		fmt.Sprintf("%p", fresh1.base):         {},
+		fmt.Sprintf("%p", fresh2.base):         {},
+	}
+	if len(ptrs) != 4 {
+		t.Fatalf("expected 4 distinct uTLS transport instances across pool/iso/fresh1/fresh2, got %d", len(ptrs))
+	}
+
+	// Closing idle connections on isolated/rotated instances must not evict or
+	// disturb the shared account pool transport.
+	iso.CloseIdleConnections()
+	fresh1.CloseIdleConnections()
+	fresh2.CloseIdleConnections()
+	if !svc.isPooledFamilyTransport(pooledH1) {
+		t.Fatal("closing isolated Store transport must not disturb shared account pool")
+	}
+
+	// End-to-end check on newObservedStoreClient: calling Close() must preserve
+	// the account's shared HTTP/1.1 pool entry.
+	sc, err := svc.newObservedStoreClient(context.Background(), acct)
+	if err != nil {
+		t.Fatalf("newObservedStoreClient: %v", err)
+	}
+	sc.Close()
+	if !svc.isPooledFamilyTransport(pooledH1) {
+		t.Fatal("StoreClient.Close() must not evict shared account transport pool")
+	}
+
+	// Sidecar mode: NewFreshEdgeRetryTransport must delegate to underlying
+	// storeSidecarTransport and keep pooled=false.
+	sidecar := applenative.NewDeviceSidecarClient("http://127.0.0.1:9999", "0123456789abcdef0123456789abcdef", nil, 5*time.Second)
+	scRT := sidecar.StoreHTTPTransportWithOptions(applenative.StoreHTTPTransportOptions{AccountKey: "acct-502"})
+	obsSidecar := observeEgressTransport(scRT).(egressObservedTransport)
+	rotatedSidecar, ok := obsSidecar.NewFreshEdgeRetryTransport().(egressObservedTransport)
+	if !ok || rotatedSidecar.IsPooled() {
+		t.Fatalf("expected unpooled rotated sidecar transport, got %#v", rotatedSidecar)
+	}
+	if fmt.Sprintf("%p", rotatedSidecar.base) == fmt.Sprintf("%p", obsSidecar.base) {
+		t.Fatal("expected sidecar edge retry rotation to return a new sidecar transport instance")
+	}
+}

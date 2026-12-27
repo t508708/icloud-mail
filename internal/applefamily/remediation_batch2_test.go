@@ -1424,7 +1424,7 @@ func TestBatch2_B9_SaveStoreIdentityPersistsFrameworkState(t *testing.T) {
 	svc, repo, acc, _ := setupW2AStoreService(t, nil)
 	wantState := &applenative.StoreFrameworkState{
 		GUID:                "001122334455",
-		BagAuthEndpoint:     "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate",
+		BagAuthEndpoint:     "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/",
 		SetupURL:            "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/sapSetup",
 		CertificateURL:      "https://init.itunes.apple.com/WebObjects/MZInit.woa/wa/signSapSetupCert",
 		SAPVersion:          200,

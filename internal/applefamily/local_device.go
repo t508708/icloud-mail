@@ -301,6 +301,32 @@ func deviceBundleMatchesIdentity(bundle deviceGenerationBundle, loginID string, 
 
 type inDeviceOnboardContextKey struct{}
 
+func (s *Service) hasActiveDeviceOnboardChallenge(ctx context.Context, accountID int64) (bool, error) {
+	now := s.now()
+	s.challengeMu.Lock()
+	ch := s.challenges[accountID]
+	activeMem := ch != nil && !ch.retired && ch.onboarding && now.Before(ch.expiresAt)
+	s.challengeMu.Unlock()
+	if activeMem {
+		return true, nil
+	}
+	if repo, ok := s.repo.(challengeRepository); ok {
+		rows, err := repo.ListAuthChallenges(ctx, "pending", accountID, "device_onboard", 20)
+		if err != nil {
+			if readinessMissing(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		for _, row := range rows {
+			if row.AccountID == accountID && row.Purpose == "device_onboard" && row.Status == "pending" && now.Before(row.ExpiresAt) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 // MigrateLegacyTrustedDevice idempotently upgrades or synchronizes a trusted local
 // virtual device when the account either has zero device_generations rows, has an
 // unactivated candidate row for the exact same authenticated & APS-registered device,
@@ -385,6 +411,15 @@ func (s *Service) migrateLegacyTrustedDevice(ctx context.Context, accountID int6
 		if hasPriorLatest {
 			switch latest.Status {
 			case "candidate":
+				activeOnboard, activeErr := s.hasActiveDeviceOnboardChallenge(ctx, accountID)
+				if activeErr != nil {
+					clear(identifier)
+					return activeErr
+				}
+				if activeOnboard {
+					clear(identifier)
+					return nil
+				}
 				nativeStatus, statusErr := s.localNativeSessionStatus(ctx, account)
 				if statusErr != nil || nativeStatus != "authenticated" {
 					clear(identifier)
@@ -498,6 +533,13 @@ func (s *Service) migrateLegacyTrustedDevice(ctx context.Context, accountID int6
 				return nil
 			}
 			if latest.Status == "candidate" {
+				activeOnboard, activeErr := s.hasActiveDeviceOnboardChallenge(ctx, accountID)
+				if activeErr != nil {
+					return activeErr
+				}
+				if activeOnboard {
+					return nil
+				}
 				nativeStatus, statusErr := s.localNativeSessionStatus(ctx, account)
 				if statusErr != nil || nativeStatus != "authenticated" {
 					return statusErr

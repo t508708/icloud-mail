@@ -55,6 +55,11 @@ const (
 // Store owns the application's persistence layer.
 type Store struct {
 	runtimeInstanceID                   string
+	runtimeHeartbeatStarted             atomic.Bool
+	activeRuntimeInstances              atomic.Int32
+	fastPathEpoch                       atomic.Uint64
+	fastPathHeldInPG                    atomic.Bool
+	localPublish                        localPublishGuard
 	stopRuntime                         func() error
 	operationalEvents                   atomic.Pointer[events.Bus]
 	db                                  *sql.DB
@@ -98,6 +103,9 @@ type Store struct {
 	archiveDirSync             sync.Map
 	webhookActivity            atomic.Pointer[webhookActivity]
 	mailboxCache               mailboxHotCache
+	pubGenFlightMu             sync.Mutex
+	pubGenFlight               *pubGenCall
+	aliasAccess                aliasAccessWriter
 	slowQueryThresholdNS       atomic.Int64
 	slowQueryLogger            atomic.Pointer[slog.Logger]
 	mailboxChangesMu           sync.Mutex
@@ -186,12 +194,13 @@ func openPostgres(ctx context.Context, dataSource string, maxOpenConns int) (*St
 	if wildcardSchema {
 		schemaKey = strings.TrimSpace(pgxCfg.RuntimeParams["search_path"])
 	}
-	key := struct {
-		host, database, schema string
-		port                   uint16
-	}{normHost, pgxCfg.Database, schemaKey, pgxCfg.Port}
-	value, _ := sharedMailboxEpochs.LoadOrStore(key, &sharedMailboxEpoch{})
-	shared := value.(*sharedMailboxEpoch)
+	key := sharedMailboxEpochKey{
+		host:     normHost,
+		database: pgxCfg.Database,
+		schema:   schemaKey,
+		port:     pgxCfg.Port,
+	}
+	shared, releaseShared := acquireSharedMailboxEpoch(key)
 	pgxCfg.Tracer = newMailboxWriteTracer(shared)
 	db := stdlib.OpenDB(*pgxCfg)
 	maxOpen := resolveDBMaxOpenConns(maxOpenConns)
@@ -202,15 +211,13 @@ func openPostgres(ctx context.Context, dataSource string, maxOpenConns int) (*St
 
 	s := newStore(db)
 	s.mailboxCache.shared = shared
+	s.mailboxCache.releaseFn = releaseShared
 	if err := s.Migrate(ctx); err != nil {
+		s.mailboxCache.close()
 		_ = db.Close()
 		return nil, err
 	}
-	if err := s.startRuntimeHeartbeat(ctx); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("register runtime instance: %w", err)
-	}
-	s.mailboxCache.releaseFn = acquireMailboxNotifyHub(
+	releaseHub := acquireMailboxNotifyHub(
 		ctx,
 		mailboxDBEndpointKey{host: normHost, database: pgxCfg.Database, port: pgxCfg.Port},
 		pgxCfg,
@@ -218,6 +225,15 @@ func openPostgres(ctx context.Context, dataSource string, maxOpenConns int) (*St
 		wildcardSchema,
 		shared,
 	)
+	s.mailboxCache.releaseFn = func() {
+		releaseHub()
+		releaseShared()
+	}
+	if err := s.startRuntimeHeartbeat(ctx); err != nil {
+		s.mailboxCache.close()
+		_ = db.Close()
+		return nil, fmt.Errorf("register runtime instance: %w", err)
+	}
 	s.startBackgroundAnalyze()
 	return s, nil
 }
@@ -671,8 +687,9 @@ func (s *Store) PingContext(ctx context.Context) error {
 // Observe the driver's commit result, including transactions using raw sql.Tx
 // helpers and autocommit writes with RETURNING. Rollbacks do not publish data.
 type mailboxWriteTraceState struct {
-	mu      sync.Mutex
-	pending map[*pgx.Conn]bool
+	mu           sync.Mutex
+	pending      map[*pgx.Conn]bool
+	policyClient map[*pgx.Conn]string
 }
 
 type mailboxWriteTracer struct {
@@ -683,7 +700,9 @@ type mailboxWriteTracer struct {
 type mailboxWriteRelevantKey struct{}
 
 func newMailboxWriteTracer(shared *sharedMailboxEpoch) *mailboxWriteTracer {
-	return &mailboxWriteTracer{shared: shared, state: &mailboxWriteTraceState{pending: make(map[*pgx.Conn]bool)}}
+	return &mailboxWriteTracer{shared: shared, state: &mailboxWriteTraceState{
+		pending: make(map[*pgx.Conn]bool), policyClient: make(map[*pgx.Conn]string),
+	}}
 }
 
 var mailboxCoreWriteTableSet = map[string]struct{}{
@@ -694,62 +713,115 @@ var mailboxCoreWriteTableSet = map[string]struct{}{
 	"account_proxy_configs":    {},
 	"hme_forwarding_snapshots": {},
 	"mail_groups":              {},
-	"latest_messages":          {},
-	"alias_messages":           {},
-	"archived_messages":        {},
-	"alias_receive_revisions":  {},
 	"pool_accounts":            {},
 	"pool_clients":             {},
 	"pool_project_aliases":     {},
-	"pool_leases":              {},
 }
 
 func isSQLIdentByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
+// Keep quoted identifiers distinct from keywords. Ignore SQL inside comments,
+// literals and function bodies, including nested PostgreSQL block comments.
+func mailboxSQLToken(q string) (string, string) {
+	for len(q) != 0 {
+		switch {
+		case strings.HasPrefix(q, "--"):
+			_, q, _ = strings.Cut(q, "\n")
+		case strings.HasPrefix(q, "/*"):
+			q = q[2:]
+			for depth := 1; depth > 0 && len(q) > 0; {
+				switch {
+				case strings.HasPrefix(q, "/*"):
+					depth++
+					q = q[2:]
+				case strings.HasPrefix(q, "*/"):
+					depth--
+					q = q[2:]
+				default:
+					q = q[1:]
+				}
+			}
+		case q[0] == '$':
+			if end := postgresDollarDelimiterEnd(q, 0); end > 0 {
+				_, q, _ = strings.Cut(q[end:], q[:end])
+				return "?", q
+			}
+			return "$", q[1:]
+		case q[0] == '\'' || q[0] == '"' || strings.HasPrefix(q, "E'") || strings.HasPrefix(q, "e'"):
+			escape := q[0] == 'E' || q[0] == 'e'
+			if escape {
+				q = q[1:]
+			}
+			for i := 1; i < len(q); i++ {
+				if escape && q[i] == '\\' {
+					i++
+					continue
+				}
+				if q[i] != q[0] {
+					continue
+				}
+				if i+1 < len(q) && q[i+1] == q[0] {
+					i++
+					continue
+				}
+				return q[:i+1], q[i+1:]
+			}
+			return "", ""
+		case isSQLIdentByte(q[0]):
+			i := 1
+			for i < len(q) && (isSQLIdentByte(q[i]) || q[i] == '$') {
+				i++
+			}
+			return q[:i], q[i:]
+		case q[0] <= ' ':
+			q = q[1:]
+		default:
+			return q[:1], q[1:]
+		}
+	}
+	return "", ""
+}
+
 func mailboxCoreWriteSQL(query string) bool {
-	var firstToken string
-	hasWriteVerb := false
-	hasCoreTable := false
-	for i := 0; i < len(query); {
-		for i < len(query) && !isSQLIdentByte(query[i]) {
-			i++
-		}
-		if i >= len(query) {
-			break
-		}
-		start := i
-		for i < len(query) && isSQLIdentByte(query[i]) {
-			i++
-		}
-		tok := strings.ToLower(query[start:i])
-		if firstToken == "" {
-			firstToken = tok
-			if firstToken == "select" || firstToken == "show" {
-				return false
+	for len(query) > 0 {
+		verb, rest := mailboxSQLToken(query)
+		query = rest
+		switch {
+		case strings.EqualFold(verb, "insert"), strings.EqualFold(verb, "delete"):
+			prep, after := mailboxSQLToken(rest)
+			if !(strings.EqualFold(verb, "insert") && strings.EqualFold(prep, "into") ||
+				strings.EqualFold(verb, "delete") && strings.EqualFold(prep, "from")) {
+				continue
 			}
-			if firstToken == "insert" || firstToken == "update" || firstToken == "delete" {
-				hasWriteVerb = true
-			}
+			rest = after
+		case strings.EqualFold(verb, "update"):
+		default:
 			continue
 		}
-		if !hasWriteVerb && (tok == "insert" || tok == "update" || tok == "delete") {
-			hasWriteVerb = true
+		table, rest := mailboxSQLToken(rest)
+		if strings.EqualFold(table, "only") {
+			table, rest = mailboxSQLToken(rest)
 		}
-		if _, ok := mailboxCoreWriteTableSet[tok]; ok {
-			hasCoreTable = true
+		for {
+			dot, after := mailboxSQLToken(rest)
+			if dot != "." {
+				break
+			}
+			table, rest = mailboxSQLToken(after)
 		}
-		if hasWriteVerb && hasCoreTable {
+		if _, ok := mailboxCoreWriteTableSet[strings.ToLower(strings.Trim(table, `"`))]; ok {
 			return true
 		}
 	}
-	return hasWriteVerb && hasCoreTable
+	return false
 }
 
 type mailboxWriteTraceMeta struct {
-	relevant bool
-	txEnd    bool
+	relevant     bool
+	txEnd        bool
+	policyClient string
 }
 
 func isMailboxTxEndSQL(query string) bool {
@@ -765,10 +837,24 @@ func isMailboxTxEndSQL(query string) bool {
 }
 
 func (mailboxWriteTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	return context.WithValue(ctx, mailboxWriteRelevantKey{}, mailboxWriteTraceMeta{
-		relevant: mailboxCoreWriteSQL(data.SQL),
+	meta := mailboxWriteTraceMeta{
+		relevant: !scopedMailboxInvalidation(ctx) && mailboxCoreWriteSQL(data.SQL),
 		txEnd:    isMailboxTxEndSQL(data.SQL),
-	})
+	}
+	// Both UpdatePoolClientPolicy variants bind a single client ID last.
+	if meta.relevant && strings.HasPrefix(strings.TrimSpace(data.SQL), "UPDATE pool_clients SET") {
+		n := len(data.Args)
+		if (n == 9 || n == 10) && strings.Contains(data.SQL, "webhook_policy_version = $"+strconv.Itoa(n-1)) &&
+			strings.HasSuffix(strings.TrimSpace(data.SQL), "WHERE id = $"+strconv.Itoa(n)) {
+			meta.policyClient, _ = data.Args[n-1].(string)
+		}
+	}
+	return context.WithValue(ctx, mailboxWriteRelevantKey{}, meta)
+}
+
+func (st *mailboxWriteTraceState) clearLocked(conn *pgx.Conn) {
+	delete(st.pending, conn)
+	delete(st.policyClient, conn)
 }
 
 func (t mailboxWriteTracer) pruneClosedPendingLocked() {
@@ -777,7 +863,7 @@ func (t mailboxWriteTracer) pruneClosedPendingLocked() {
 	}
 	for c := range t.state.pending {
 		if c == nil || c.IsClosed() {
-			delete(t.state.pending, c)
+			t.state.clearLocked(c)
 		}
 	}
 }
@@ -787,7 +873,7 @@ func (t mailboxWriteTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, d
 	if data.Err != nil {
 		if meta.txEnd || conn == nil || conn.IsClosed() {
 			t.state.mu.Lock()
-			delete(t.state.pending, conn)
+			t.state.clearLocked(conn)
 			t.pruneClosedPendingLocked()
 			t.state.mu.Unlock()
 		}
@@ -798,20 +884,31 @@ func (t mailboxWriteTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, d
 	defer t.state.mu.Unlock()
 	if tag.String() == "COMMIT" {
 		if t.state.pending[conn] {
-			t.shared.epoch.Add(1)
+			t.shared.bumpGlobal()
+		} else if id := t.state.policyClient[conn]; id != "" {
+			t.shared.bumpClient(id)
 		}
-		delete(t.state.pending, conn)
+		t.state.clearLocked(conn)
 		return
 	}
 	if tag.String() == "ROLLBACK" {
-		delete(t.state.pending, conn)
+		t.state.clearLocked(conn)
 		return
 	}
-	if !meta.relevant || !(tag.Insert() || tag.Update() || tag.Delete()) {
+	if !meta.relevant || !(tag.Insert() || tag.Update() || tag.Delete() || tag.Select()) {
 		return
 	}
-	if conn != nil && conn.PgConn() != nil && conn.PgConn().TxStatus() == 'I' {
-		t.shared.epoch.Add(1)
+	autocommit := conn != nil && conn.PgConn() != nil && conn.PgConn().TxStatus() == 'I'
+	if id := meta.policyClient; id != "" && tag.Update() && tag.RowsAffected() == 1 {
+		t.shared.bumpClient(id)
+		if conn != nil && !autocommit {
+			prev := t.state.policyClient[conn]
+			t.state.pending[conn] = t.state.pending[conn] || (prev != "" && prev != id)
+			t.state.policyClient[conn] = id
+			t.pruneClosedPendingLocked()
+		}
+	} else if autocommit {
+		t.shared.bumpGlobal()
 	} else if conn != nil {
 		t.state.pending[conn] = true
 		t.pruneClosedPendingLocked()
@@ -823,8 +920,157 @@ const (
 	runtimeHeartbeatPruneEvery = 40 // ~10m between 24h stale-instance purges
 )
 
+func (s *Store) IsSingleRuntimeInstance() bool {
+	return s.fastPathSelfHeld()
+}
+
+func (s *Store) releaseFastPathInPG(ctx context.Context) error {
+	_, err := s.db.ExecContext(WithScopedMailboxInvalidation(ctx),
+		`UPDATE credential_publish_fastpath_lease
+		SET holder_id = '', lease_until = to_timestamp(0), revoked = FALSE
+		WHERE id = 1 AND holder_id = $1`, s.runtimeInstanceID)
+	if err == nil {
+		s.fastPathHeldInPG.Store(false)
+	}
+	return err
+}
+
+func (s *Store) drainAndReleaseLocalFastPath() {
+	drainCtx, drainStop := context.WithTimeout(context.Background(), fastPathWriteMax+500*time.Millisecond)
+	drainErr := s.WaitLocalPublishDrain(drainCtx, []string{"*"})
+	drainStop()
+	if drainErr == nil {
+		relCtx, relStop := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = s.releaseFastPathInPG(relCtx)
+		relStop()
+	}
+}
+
+func (s *Store) syncFastPathOnce(ctx context.Context, wake chan<- struct{}) {
+	shared := s.mailboxCache.shared
+	// Never renew when LISTEN is not ready; drain and release any held PG
+	// lease once, then wait quietly for reconnect or the next 5s tick.
+	if shared == nil || !shared.isListening() {
+		s.activeRuntimeInstances.Store(0)
+		s.invalidateLocalFastPath()
+		if s.fastPathHeldInPG.Load() {
+			s.drainAndReleaseLocalFastPath()
+		}
+		return
+	}
+	gen := s.fastPathEpoch.Load()
+	reqStart := time.Now()
+	scopedCtx := WithScopedMailboxInvalidation(ctx)
+	tx, err := s.db.BeginTx(scopedCtx, nil)
+	if err != nil {
+		s.activeRuntimeInstances.Store(0)
+		s.invalidateLocalFastPath()
+		return
+	}
+	defer tx.Rollback()
+
+	// Statement 1: lock the single lease row FOR UPDATE to serialize
+	// strictly against BeginPublicationDrain on every peer.
+	var prevHolder string
+	var prevActive, prevRevoked bool
+	err = tx.QueryRowContext(scopedCtx,
+		`SELECT holder_id, lease_until > clock_timestamp(), revoked
+		FROM credential_publish_fastpath_lease
+		WHERE id = 1 FOR UPDATE`).Scan(&prevHolder, &prevActive, &prevRevoked)
+	if err != nil {
+		s.activeRuntimeInstances.Store(0)
+		s.invalidateLocalFastPath()
+		return
+	}
+	s.fastPathHeldInPG.Store(prevHolder == s.runtimeInstanceID)
+
+	// Statement 2: read active instances and drains in a fresh READ
+	// COMMITTED snapshot AFTER acquiring the row lock so any preceding
+	// BeginPublicationDrain commit is guaranteed visible.
+	var activeCount int32
+	var selfAlive, hasDrain bool
+	err = tx.QueryRowContext(scopedCtx, `WITH active AS (
+			SELECT count(*) AS cnt, COALESCE(bool_or(instance_id = $1), FALSE) AS self_alive
+			FROM runtime_instances
+			WHERE heartbeat_at > clock_timestamp() - ($2 * interval '1 second') AND stopped_at IS NULL
+		)
+		SELECT
+			(SELECT cnt FROM active),
+			(SELECT self_alive FROM active),
+			EXISTS(
+				SELECT 1 FROM credential_publish_drains
+				WHERE expires_at > LEAST($3::bigint, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000000000)::bigint)
+			)`,
+		s.runtimeInstanceID,
+		int64((3*runtimeHeartbeatInterval)/time.Second),
+		time.Now().UnixNano(),
+	).Scan(&activeCount, &selfAlive, &hasDrain)
+	if err != nil {
+		s.activeRuntimeInstances.Store(0)
+		s.invalidateLocalFastPath()
+		return
+	}
+	s.activeRuntimeInstances.Store(activeCount)
+
+	// Only an UNEXPIRED, unrevoked self-held lease qualifies for renewal.
+	// An expired self-held lease MUST follow fresh-grant rules (!hasDrain).
+	selfValidRenew := prevHolder == s.runtimeInstanceID && prevActive && !prevRevoked
+	freshGrant := !hasDrain && (prevHolder == "" || !prevActive)
+	canAcquire := activeCount == 1 && selfAlive && (selfValidRenew || freshGrant) &&
+		shared.isListening() && s.fastPathEpoch.Load() == gen
+
+	if canAcquire {
+		if _, err = tx.ExecContext(scopedCtx,
+			`UPDATE credential_publish_fastpath_lease
+			SET holder_id = $1,
+				lease_until = clock_timestamp() + ($2 * interval '1 second'),
+				revoked = FALSE
+			WHERE id = 1`,
+			s.runtimeInstanceID,
+			int64(fastPathLeaseTTL/time.Second),
+		); err != nil {
+			s.invalidateLocalFastPath()
+			return
+		}
+		// Mark conservatively before Commit so an ambiguous commit timeout still
+		// triggers an idempotent release on subsequent disconnect.
+		s.fastPathHeldInPG.Store(true)
+		if err = tx.Commit(); err != nil {
+			s.invalidateLocalFastPath()
+			return
+		}
+		validUntil := reqStart.Add(fastPathLeaseTTL - fastPathSafetyMargin)
+		if !s.localPublish.grantFastPathIfEpochMatches(shared, &s.fastPathEpoch, gen, validUntil) {
+			if shared.isListening() {
+				if wake != nil {
+					select {
+					case wake <- struct{}{}:
+					default:
+					}
+				}
+			} else {
+				s.drainAndReleaseLocalFastPath()
+			}
+		}
+		return
+	}
+
+	_ = tx.Rollback()
+	s.invalidateLocalFastPath()
+	if prevHolder == s.runtimeInstanceID {
+		s.drainAndReleaseLocalFastPath()
+	} else if prevHolder != "" && prevHolder != s.runtimeInstanceID && prevActive && !prevRevoked {
+		s.revokeForeignFastPathLease(ctx, prevHolder)
+	}
+}
+
 func (s *Store) startRuntimeHeartbeat(ctx context.Context) error {
 	started := s.now().UTC()
+	wake := make(chan struct{}, 1)
+	shared := s.mailboxCache.shared
+	if shared != nil {
+		shared.runtimeWatchers.Store(s, wake)
+	}
 	heartbeat := func(ctx context.Context, pruneExpired bool) error {
 		// Re-register after a long outage. A SELECT command tag keeps this
 		// periodic write from invalidating the shared mailbox cache.
@@ -845,23 +1091,43 @@ func (s *Store) startRuntimeHeartbeat(ctx context.Context) error {
 		) SELECT * FROM refreshed`, s.runtimeInstanceID, started).Scan(&alive)
 	}
 	if err := heartbeat(ctx, true); err != nil {
+		if shared != nil {
+			shared.runtimeWatchers.Delete(s)
+		}
 		return err
 	}
+	s.runtimeHeartbeatStarted.Store(true)
+	s.syncFastPathOnce(ctx, wake)
 	runCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(runtimeHeartbeatInterval)
+		ticker := time.NewTicker(fastPathRenewInterval)
 		defer ticker.Stop()
+		heartbeatStride := max(1, int(runtimeHeartbeatInterval/fastPathRenewInterval))
 		ticks := 0
+		hbTicks := 0
 		for {
 			select {
 			case <-runCtx.Done():
 				return
+			case <-wake:
+				refreshCtx, stop := context.WithTimeout(runCtx, 3*time.Second)
+				s.syncFastPathOnce(refreshCtx, wake)
+				stop()
 			case <-ticker.C:
 				ticks++
 				pulseCtx, stop := context.WithTimeout(runCtx, 3*time.Second)
-				_ = heartbeat(pulseCtx, ticks%runtimeHeartbeatPruneEvery == 0)
+				if ticks%heartbeatStride == 0 {
+					hbTicks++
+					if err := heartbeat(pulseCtx, hbTicks%runtimeHeartbeatPruneEvery == 0); err != nil {
+						s.activeRuntimeInstances.Store(0)
+						s.invalidateLocalFastPath()
+						stop()
+						continue
+					}
+				}
+				s.syncFastPathOnce(pulseCtx, wake)
 				stop()
 			}
 		}
@@ -869,10 +1135,22 @@ func (s *Store) startRuntimeHeartbeat(ctx context.Context) error {
 	s.stopRuntime = sync.OnceValue(func() error {
 		cancel()
 		<-done
+		if shared != nil {
+			shared.runtimeWatchers.Delete(s)
+		}
+		s.activeRuntimeInstances.Store(0)
+		s.invalidateLocalFastPath()
+		drainCtx, drainStop := context.WithTimeout(context.Background(), fastPathWriteMax+500*time.Millisecond)
+		drainErr := s.WaitLocalPublishDrain(drainCtx, []string{"*"})
+		drainStop()
 		stopCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
 		defer stop()
-		_, err := s.db.ExecContext(stopCtx, `UPDATE runtime_instances SET stopped_at = now() WHERE instance_id = $1`, s.runtimeInstanceID)
-		return err
+		var releaseErr error
+		if drainErr == nil {
+			releaseErr = s.releaseFastPathInPG(stopCtx)
+		}
+		_, stopRowErr := s.db.ExecContext(stopCtx, `UPDATE runtime_instances SET stopped_at = now() WHERE instance_id = $1`, s.runtimeInstanceID)
+		return errors.Join(drainErr, releaseErr, stopRowErr)
 	})
 	return nil
 }
@@ -893,8 +1171,18 @@ func (s *Store) Close() error {
 	}
 	s.closeArchiveCleanupWorker()
 	s.closeMailJourneyRecorder()
+	accessErr := s.closeAliasAccessWriter()
 	s.mailboxCache.close()
-	return errors.Join(stopErr, s.db.Close())
+	return errors.Join(stopErr, accessErr, s.db.Close())
+}
+
+// DBStats returns the current database/sql pool statistics for adaptive
+// admission and backpressure controllers.
+func (s *Store) DBStats() sql.DBStats {
+	if s == nil || s.db == nil {
+		return sql.DBStats{}
+	}
+	return s.db.Stats()
 }
 
 // ValidatePostgresURL verifies that dataSource uses the URL form supported by
@@ -941,7 +1229,7 @@ func (s *Store) execContext(ctx context.Context, query string, args ...any) (sql
 		defer s.recordSlowQuery(time.Now(), "exec")
 	}
 	result, err := s.db.ExecContext(ctx, s.rebind(query), args...)
-	if err == nil && mailboxCoreWriteSQL(query) {
+	if err == nil && !scopedMailboxInvalidation(ctx) && mailboxCoreWriteSQL(query) {
 		s.mailboxCache.bump()
 	}
 	return result, err

@@ -99,6 +99,13 @@ const (
 	maxTrackedEgressPaceEntries       = 2048
 	maxConcurrentSensitiveOpEventLog  = 16
 
+	egressPersistDebounce        = 300 * time.Millisecond
+	egressPersistMaxDirtyKeys    = 4096
+	egressPersistMaxObservedKeys = 8192
+	egressPersistMaxConcurrency  = 4
+	egressPersistWriteTimeout    = 3 * time.Second
+	egressPersistIdleExitTimeout = 2 * time.Second
+
 	diagUnsupportedDeviceHTTP = "DELEGATE_HTTP_409_ICLOUD_UNSUPPORTED_DEVICE"
 	diagUnsupportedDeviceErr  = "DELEGATE_ERR_ICLOUD_UNSUPPORTED_DEVICE"
 )
@@ -136,9 +143,253 @@ type egressPaceRecord struct {
 	accountID int64
 }
 
-type egressPersistLock struct {
-	mu   sync.Mutex
-	refs int
+type pendingEgressPersist struct {
+	key           string
+	seq           uint64
+	stateJSON     string
+	openUntil     *time.Time
+	trippedByRisk bool
+	affectedCount int
+	shouldDelete  bool
+	updatedAt     time.Time
+	dueAt         time.Time
+}
+
+type egressPersistObserved struct {
+	openUntil     *time.Time
+	trippedByRisk bool
+	shouldDelete  bool
+}
+
+type egressBreakerPersister struct {
+	mu             sync.Mutex
+	dirty          map[string]pendingEgressPersist
+	lastObserved   map[string]egressPersistObserved
+	signalCh       chan struct{}
+	stopCh         chan struct{}
+	doneCh         chan struct{}
+	running        bool
+	stopped        bool
+	debounce       time.Duration
+	idleExit       time.Duration
+	maxConcurrency int
+	maxDirtyKeys   int
+}
+
+func newEgressBreakerPersister() *egressBreakerPersister {
+	return &egressBreakerPersister{
+		dirty:          make(map[string]pendingEgressPersist),
+		lastObserved:   make(map[string]egressPersistObserved),
+		signalCh:       make(chan struct{}, 1),
+		stopCh:         make(chan struct{}),
+		debounce:       egressPersistDebounce,
+		idleExit:       egressPersistIdleExitTimeout,
+		maxConcurrency: egressPersistMaxConcurrency,
+		maxDirtyKeys:   egressPersistMaxDirtyKeys,
+	}
+}
+
+func openUntilTransitioned(prev, next *time.Time) bool {
+	switch {
+	case prev == nil && next == nil:
+		return false
+	case prev == nil && next != nil:
+		return true
+	case prev != nil && next == nil:
+		return true
+	default:
+		return next.After(*prev)
+	}
+}
+
+func (p *egressBreakerPersister) debounceDurationLocked() time.Duration {
+	if p.debounce > 0 {
+		return p.debounce
+	}
+	return egressPersistDebounce
+}
+
+func (p *egressBreakerPersister) idleExitDurationLocked() time.Duration {
+	if p.idleExit > 0 {
+		return p.idleExit
+	}
+	return egressPersistIdleExitTimeout
+}
+
+func (p *egressBreakerPersister) maxConcurrencyLocked() int {
+	if p.maxConcurrency > 0 {
+		return p.maxConcurrency
+	}
+	return egressPersistMaxConcurrency
+}
+
+func (p *egressBreakerPersister) maxDirtyKeysLocked() int {
+	if p.maxDirtyKeys > 0 {
+		return p.maxDirtyKeys
+	}
+	return egressPersistMaxDirtyKeys
+}
+
+func (p *egressBreakerPersister) evictDirtyOverflowLocked() {
+	limit := p.maxDirtyKeysLocked()
+	if len(p.dirty) < limit {
+		return
+	}
+	// 优先淘汰非熔断/非删除的最早同态计数项，确保关键状态跃迁不丢失且内存有界。
+	var dropKey string
+	var dropDue time.Time
+	var fallbackKey string
+	var fallbackDue time.Time
+	for k, v := range p.dirty {
+		if fallbackKey == "" || v.dueAt.Before(fallbackDue) {
+			fallbackKey = k
+			fallbackDue = v.dueAt
+		}
+		if !v.shouldDelete && v.openUntil == nil && !v.trippedByRisk {
+			if dropKey == "" || v.dueAt.Before(dropDue) {
+				dropKey = k
+				dropDue = v.dueAt
+			}
+		}
+	}
+	if dropKey != "" {
+		delete(p.dirty, dropKey)
+		return
+	}
+	if fallbackKey != "" {
+		delete(p.dirty, fallbackKey)
+	}
+}
+
+func (p *egressBreakerPersister) pruneObservedLocked() {
+	limit := max(p.maxDirtyKeysLocked()*2, egressPersistMaxObservedKeys)
+	if len(p.lastObserved) <= limit {
+		return
+	}
+	for k := range p.lastObserved {
+		if _, inDirty := p.dirty[k]; !inDirty {
+			delete(p.lastObserved, k)
+			if len(p.lastObserved) <= limit {
+				return
+			}
+		}
+	}
+}
+
+func (p *egressBreakerPersister) enqueue(item pendingEgressPersist, startFlusher func()) {
+	realNow := time.Now()
+	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		return
+	}
+	if existing, exists := p.dirty[item.key]; exists && item.seq < existing.seq {
+		p.mu.Unlock()
+		return
+	}
+	prev, seen := p.lastObserved[item.key]
+	transition := !seen ||
+		item.shouldDelete ||
+		prev.shouldDelete != item.shouldDelete ||
+		prev.trippedByRisk != item.trippedByRisk ||
+		openUntilTransitioned(prev.openUntil, item.openUntil)
+
+	if transition {
+		item.dueAt = realNow
+	} else {
+		item.dueAt = realNow.Add(p.debounceDurationLocked())
+	}
+	if existing, exists := p.dirty[item.key]; exists && existing.dueAt.Before(item.dueAt) {
+		item.dueAt = existing.dueAt
+	}
+	if _, exists := p.dirty[item.key]; !exists {
+		p.evictDirtyOverflowLocked()
+	}
+	p.dirty[item.key] = item
+	p.lastObserved[item.key] = egressPersistObserved{
+		openUntil:     item.openUntil,
+		trippedByRisk: item.trippedByRisk,
+		shouldDelete:  item.shouldDelete,
+	}
+	p.pruneObservedLocked()
+
+	needStart := !p.running
+	if needStart {
+		p.running = true
+		p.doneCh = make(chan struct{})
+	}
+	p.mu.Unlock()
+
+	if needStart {
+		go startFlusher()
+	}
+	select {
+	case p.signalCh <- struct{}{}:
+	default:
+	}
+}
+
+func (p *egressBreakerPersister) nextWork(now time.Time) (batch []pendingEgressPersist, nextDue time.Time, stopped bool, idleExit time.Duration, maxConc int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	maxConc = p.maxConcurrencyLocked()
+	idleExit = p.idleExitDurationLocked()
+	stopped = p.stopped
+	for k, item := range p.dirty {
+		if !item.dueAt.After(now) {
+			batch = append(batch, item)
+			delete(p.dirty, k)
+		} else if nextDue.IsZero() || item.dueAt.Before(nextDue) {
+			nextDue = item.dueAt
+		}
+	}
+	return batch, nextDue, stopped, idleExit, maxConc
+}
+
+func (p *egressBreakerPersister) tryExitIdle() (chan struct{}, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.dirty) > 0 && !p.stopped {
+		return nil, false
+	}
+	done := p.doneCh
+	p.doneCh = nil
+	p.running = false
+	return done, true
+}
+
+func (p *egressBreakerPersister) drainAllAndStopRunning() (remaining []pendingEgressPersist, maxConc int, done chan struct{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	maxConc = p.maxConcurrencyLocked()
+	if len(p.dirty) > 0 {
+		remaining = make([]pendingEgressPersist, 0, len(p.dirty))
+		for k, item := range p.dirty {
+			remaining = append(remaining, item)
+			delete(p.dirty, k)
+		}
+	}
+	done = p.doneCh
+	p.doneCh = nil
+	p.running = false
+	return remaining, maxConc, done
+}
+
+func (p *egressBreakerPersister) stopAndWait() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if !p.stopped {
+		p.stopped = true
+		close(p.stopCh)
+	}
+	done := p.doneCh
+	running := p.running
+	p.mu.Unlock()
+	if running && done != nil {
+		<-done
+	}
 }
 
 type AntiBanOverview struct {
@@ -207,7 +458,7 @@ type antiBanGuardState struct {
 	breakerPersistBound      bool
 	breakerRestored          bool
 	unsupportedDeviceCleaned bool
-	breakerPersistLocks      map[string]*egressPersistLock
+	breakerPersister         *egressBreakerPersister
 	sensitiveOpEventSem      chan struct{}
 	reprovisionBound         bool
 	reprovisionMu            sync.Mutex
@@ -227,6 +478,26 @@ func (s *Service) clock() time.Time {
 	return time.Now().UTC()
 }
 
+func (s *Service) isServiceClosed() bool {
+	if s == nil {
+		return true
+	}
+	s.lifecycle.RLock()
+	closed := s.closed
+	s.lifecycle.RUnlock()
+	return closed
+}
+
+func (s *Service) stopEgressBreakerPersister() {
+	if s == nil {
+		return
+	}
+	s.antiBan.mu.Lock()
+	p := s.antiBan.breakerPersister
+	s.antiBan.mu.Unlock()
+	p.stopAndWait()
+}
+
 func (s *Service) attachEgressBreakerPersistence() {
 	if s == nil || s.breaker == nil || s.repo == nil {
 		return
@@ -241,9 +512,168 @@ func (s *Service) attachEgressBreakerPersistence() {
 		return
 	}
 	s.antiBan.breakerPersistBound = true
+	if s.antiBan.breakerPersister == nil {
+		s.antiBan.breakerPersister = newEgressBreakerPersister()
+	}
+	persister := s.antiBan.breakerPersister
 	s.antiBan.mu.Unlock()
 
 	breaker := s.breaker
+	writeItem := func(item pendingEgressPersist) {
+		if !breaker.isLatestPersistSequence(item.key, item.seq) {
+			return
+		}
+		writeCtx, cancel := context.WithTimeout(context.Background(), egressPersistWriteTimeout)
+		defer cancel()
+		if item.shouldDelete {
+			if err := repo.DeleteEgressBreakerState(writeCtx, item.key); err != nil {
+				slog.WarnContext(writeCtx, "egress_breaker_state_delete_failed",
+					slog.String("egress_key", item.key),
+					slog.String("error", err.Error()))
+				return
+			}
+			persister.mu.Lock()
+			if _, stillDirty := persister.dirty[item.key]; !stillDirty {
+				if obs, ok := persister.lastObserved[item.key]; ok && obs.shouldDelete {
+					delete(persister.lastObserved, item.key)
+				}
+			}
+			persister.mu.Unlock()
+			return
+		}
+		if err := repo.SaveEgressBreakerState(writeCtx, domain.EgressBreakerPersistedState{
+			EgressKey:            item.key,
+			StateJSON:            item.stateJSON,
+			OpenUntil:            item.openUntil,
+			TrippedByRisk:        item.trippedByRisk,
+			AffectedAccountCount: item.affectedCount,
+			UpdatedAt:            item.updatedAt,
+		}); err != nil {
+			slog.WarnContext(writeCtx, "egress_breaker_state_save_failed",
+				slog.String("egress_key", item.key),
+				slog.String("error", err.Error()))
+		}
+	}
+
+	flushBatch := func(batch []pendingEgressPersist, maxConc int) {
+		if len(batch) == 0 {
+			return
+		}
+		if len(batch) == 1 || maxConc <= 1 {
+			for _, item := range batch {
+				writeItem(item)
+			}
+			return
+		}
+		workers := min(len(batch), maxConc)
+		jobs := make(chan pendingEgressPersist, len(batch))
+		for _, item := range batch {
+			jobs <- item
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				defer wg.Done()
+				for item := range jobs {
+					writeItem(item)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	runFlusher := func() {
+		var exitDone chan struct{}
+		defer func() {
+			if exitDone != nil {
+				close(exitDone)
+				return
+			}
+			persister.mu.Lock()
+			done := persister.doneCh
+			persister.doneCh = nil
+			persister.running = false
+			persister.mu.Unlock()
+			if done != nil {
+				close(done)
+			}
+		}()
+
+		var timer *time.Timer
+		stopTimer := func() {
+			if timer == nil {
+				return
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}
+		defer stopTimer()
+
+		for {
+			batch, nextDue, stopped, idleExit, maxConc := persister.nextWork(time.Now())
+			if len(batch) > 0 {
+				flushBatch(batch, maxConc)
+				continue
+			}
+
+			if stopped {
+				remaining, conc, done := persister.drainAllAndStopRunning()
+				flushBatch(remaining, conc)
+				exitDone = done
+				return
+			}
+
+			var waitDur time.Duration
+			isIdleWait := false
+			if !nextDue.IsZero() {
+				waitDur = time.Until(nextDue)
+				if waitDur <= 0 {
+					continue
+				}
+			} else {
+				if s.isServiceClosed() {
+					if done, ok := persister.tryExitIdle(); ok {
+						exitDone = done
+						return
+					}
+					continue
+				}
+				isIdleWait = true
+				waitDur = idleExit
+			}
+
+			if timer == nil {
+				timer = time.NewTimer(waitDur)
+			} else {
+				stopTimer()
+				timer.Reset(waitDur)
+			}
+
+			select {
+			case <-persister.signalCh:
+			case <-persister.stopCh:
+				// 退出前尽力把已入队的最新状态刷净一次，不丢失最终一致状态。
+				remaining, conc, done := persister.drainAllAndStopRunning()
+				flushBatch(remaining, conc)
+				exitDone = done
+				return
+			case <-timer.C:
+				if isIdleWait {
+					if done, ok := persister.tryExitIdle(); ok {
+						exitDone = done
+						return
+					}
+				}
+			}
+		}
+	}
+
 	breaker.SetOnSequencedStateChange(func(_ context.Context, key string, seq uint64, stateJSON string, openUntil *time.Time, trippedByRisk bool, affectedCount int) {
 		if !breaker.isLatestPersistSequence(key, seq) {
 			return
@@ -256,57 +686,16 @@ func (s *Service) attachEgressBreakerPersistence() {
 		updatedAt := s.clock()
 		shouldDelete := isEmptyPersistedEgressState(stateJSON, openCopy, trippedByRisk, affectedCount)
 
-		s.antiBan.mu.Lock()
-		if s.antiBan.breakerPersistLocks == nil {
-			s.antiBan.breakerPersistLocks = make(map[string]*egressPersistLock)
-		}
-		keyMu := s.antiBan.breakerPersistLocks[key]
-		if keyMu == nil {
-			keyMu = &egressPersistLock{}
-			s.antiBan.breakerPersistLocks[key] = keyMu
-		}
-		keyMu.refs++
-		s.antiBan.mu.Unlock()
-
-		// 非阻塞异步落库并带独立超时，绝不阻塞主请求路径。
-		go func() {
-			keyMu.mu.Lock()
-			defer func() {
-				keyMu.mu.Unlock()
-				s.antiBan.mu.Lock()
-				keyMu.refs--
-				if keyMu.refs == 0 {
-					delete(s.antiBan.breakerPersistLocks, key)
-				}
-				s.antiBan.mu.Unlock()
-			}()
-			if !breaker.isLatestPersistSequence(key, seq) {
-				return
-			}
-
-			writeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			if shouldDelete {
-				if err := repo.DeleteEgressBreakerState(writeCtx, key); err != nil {
-					slog.WarnContext(writeCtx, "egress_breaker_state_delete_failed",
-						slog.String("egress_key", key),
-						slog.String("error", err.Error()))
-				}
-				return
-			}
-			if err := repo.SaveEgressBreakerState(writeCtx, domain.EgressBreakerPersistedState{
-				EgressKey:            key,
-				StateJSON:            stateJSON,
-				OpenUntil:            openCopy,
-				TrippedByRisk:        trippedByRisk,
-				AffectedAccountCount: affectedCount,
-				UpdatedAt:            updatedAt,
-			}); err != nil {
-				slog.WarnContext(writeCtx, "egress_breaker_state_save_failed",
-					slog.String("egress_key", key),
-					slog.String("error", err.Error()))
-			}
-		}()
+		persister.enqueue(pendingEgressPersist{
+			key:           key,
+			seq:           seq,
+			stateJSON:     stateJSON,
+			openUntil:     openCopy,
+			trippedByRisk: trippedByRisk,
+			affectedCount: affectedCount,
+			shouldDelete:  shouldDelete,
+			updatedAt:     updatedAt,
+		}, runFlusher)
 	})
 }
 
@@ -748,6 +1137,16 @@ func (s *Service) IsAccountEgressOpen(account domain.Account) bool {
 	}
 	identity.AccountID = account.ID
 	return s.breaker.IsOpen(identity)
+}
+
+// EgressBreakerRouteState returns the shared egress breaker state ("open",
+// "half_open", or "closed") and retry-after hint for a canonical egress key
+// ("direct" or "egress:<sha256>").
+func (s *Service) EgressBreakerRouteState(egressKey string) (string, time.Duration) {
+	if s == nil || s.breaker == nil {
+		return "closed", 0
+	}
+	return s.breaker.RouteState(egressKey)
 }
 
 func (s *Service) accountHasAuthoritativeRegionBinding(ctx context.Context, accountID int64) bool {

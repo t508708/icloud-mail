@@ -2,6 +2,17 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.13 - 2026-12-27
+
+- **一键连接商店协议根治与登录后全态商店余额展示**：
+  - **彻底根治 `STORE_UPSTREAM_REJECTED`（`204/301/403/404/503`、`originating_system=""`）**：定位并根治双重协议根因——（1）修复 Apple Commerce Shield 对缺少末尾 `/` 的 `/WebObjects/MZFinance.woa/wa/authenticate` 路径直接边缘拦截，在 `normalizeStoreAuthEndpoint`、默认 `storeLoginURL`、Bag 拉取、框架状态恢复、礼品卡 Bag 缓存与 30x 重定向全入口统一补齐末尾 `/` 并检测归一化后的重定向环，彻底移除死亡 `/auth/v1/native/fast/` 204 兼容路径与 `compatibilityGUID`；（2）实证定位 Apple Daiquiri 边缘黑洞为返回 `Connection: keep-alive` 的**连接级粘性黑洞**（同一毒 TCP/TLS 连接复用 100% 持续撞黑洞，丢弃重拨全新连接即穿透），新增 `NewIsolatedHTTP1Transport` / `NewFreshEdgeRetryTransport` 将 `StoreClient` 隔离至独立非共享 HTTP/1.1 Safari uTLS 连接池（绝不污染账号共享池），并在 `isStoreEdgeShieldResponse` 触发 `edge_retry` 时同步驱逐毒 TCP/TLS 连接并轮换全新连接（同步支持 Sidecar OpenSSL `account_key` 代际轮换 `<= 128` 字节）；将共享发送预算微调至 `storeAuthMaxSends = 5` 以覆盖 `buy -> 302 -> pXX-buy` 双跳加独立重拨余量（严禁重发 502/504/429/`Retry-After`/源站头/JSON/plist，2FA 阶段严禁重发 403/404/500/503），每次重发刷新 Anisette OTP 与 SAP 签名，并通过 `readOnlyCookieJar` 阻断边缘错误响应 `Set-Cookie` 毒化会话 Jar。
+  - **全态 App Store 余额采集、原子 CAS 持久化与控制台展示**：登录认证响应解析支持顶层与 `accountInfo.creditDisplay` 回退（不被顶层空占位遮蔽）、覆盖多币种规范零余额格式化（`FormatStoreZeroBalance` / `NormalizeStoreBalanceDisplay` / `IsStoreZeroBalance`），并在礼品卡预检与兑换成功后实时回写余额快照；服务端新增 `SaveAppleStoreFrameworkStateIfMatch` 数据库层原子 CAS（按 `account_id`/`apple_id`/`status='authenticated'`/`guid`/`encrypted_payload` 原子更新且绝不触碰 `updated_at`）并将无 2FA 登录落盘纳入 `withAccountLock`，按观测时间戳合并保留较新余额；`refreshLatestStoreSession` 在单飞刷新后同步最新商店状态并在 `ErrNotFound` 或 `AppleID` 失配时统一清零残留 `expired`/错误码/余额与可用动作；全部 `PlusOverview`/礼品卡/商店验证入口升级为 `enterLifecycleContext` 消除关服自锁死锁。前端支持有余额、0 余额显式标注「无余额」、老会话「待同步」与断连清零 4 态展示，覆盖面板顶部标签、账单摘要、套餐卡片、商店详情弹窗与登录成功提示，并同步更新 [docs/openapi.yaml](docs/openapi.yaml)。
+- **弹性无封顶高并发与 Apple 生态和谐架构**：
+  - **外部请求弹性承载与内部极简低噪对接 Apple**：新增基于 AIMD/动态并发的自适应限流器（`adaptive_limiter.go`）与无惊群邮箱池限流（`public_ratelimit.go`），重构邮箱池领取为智能打散选号器（`pool_account_picker.go` + 复合部分索引迁移 `pool_members_account_migrate.go`）消除大并发下的假空池、热点账号扎堆与扫表放大；新增 `mailbox_hot_cache` 零 DB 读热路径与批量提交合批（`pool_commit_batch.go`），在零读写风暴的前提下大幅拉升外部并发吞吐上限。
+  - **IMAP IDLE 实时推送三态与出口冷连平滑节拍**：重构 `active_receiver` 为三态弹性模型（闲置休眠 / IDLE 实时推送 / 活跃按需收信）并落实版本跳读与 3m 兜底防空扫；引入按代理出口隔离的 IMAP 冷连平滑节拍器（`egress_pacer.go`）与连接池 LRU 复用（`connection_pool.go`），确保外部请求无论如何突增，对 Apple 仅维持少量稳态长连接与平滑冷连，避免触发风控限流。
+- **真实高并发任务缺陷全栈修复**：
+  - 修复真实取件任务压测中暴露的 IMAP 读超时自愈（`archive_fetcher_v2.go`）、IDLE 断线退避自愈与预热（`idle_watcher.go`）、HTTP 冷连预算与预热接线（`pool.go`/`alias_demand.go`）、新增主号 Onboard 与 APS 审批边界缺陷（`device_onboard.go`/`aps_service.go`）及批量防封事件合并记账（`antiban_guard.go`）；同步修复 Go 工具链 CI 版本对齐与全仓并发竞态测试稳定性。
+
 ## v0.3.0-rc.12 - 2026-12-27
 
 - **10x～50x 规模 PostgreSQL 扩展性彻底根治、零关联扫表与 HOT `fillfactor` 治理**：

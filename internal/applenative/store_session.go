@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/net/http/httpguts"
@@ -25,11 +26,16 @@ import (
 )
 
 const (
-	storeLoginURL = "https://auth.itunes.apple.com/auth/v1/native/fast/"
+	storeLoginURL = "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/"
 	// Default to a single attempt (no automatic password/2FA retries) to avoid
 	// burning one-time 6-digit codes or triggering Apple account lockout.
 	storeMaxRetryAttempts    = 1
 	storeMaxRetryAttemptsCap = 2
+	// Hard upper bound on real network sends across a single Authenticate call
+	// (including redirects, edge-shield retries, and pre-send dial retries).
+	// 5 allows a normal buy -> 302 -> pXX-buy hop pair plus fresh-socket edge
+	// redials while keeping origin credential submissions strictly bounded.
+	storeAuthMaxSends = 5
 	// Configurator/2.21 causes Apple bag.xml?ix=6 to return auth.itunes.apple.com/auth/v1/native,
 	// which rejects legacy password+6-digit auto-2FA submissions with AMD-Action:authenticate:SP.
 	// Configurator/2.18 aligns with device_persona.go and routes through buy.itunes.apple.com.
@@ -56,6 +62,9 @@ type StoreFrameworkState struct {
 	RedeemLandingPage   string    `json:"redeem_landing_page,omitempty"`
 	LastAuthHost        string    `json:"last_auth_host,omitempty"`
 	ConfiguratorProfile string    `json:"configurator_profile,omitempty"`
+	BalanceDisplay      string    `json:"balance_display,omitempty"`
+	BalanceKnown        bool      `json:"balance_known,omitempty"`
+	BalanceObservedAt   time.Time `json:"balance_observed_at,omitempty"`
 	UpdatedAt           time.Time `json:"updated_at,omitempty"`
 }
 
@@ -85,18 +94,21 @@ func applyStoreConfiguratorHeaders(req *http.Request, persona domain.DevicePerso
 }
 
 type StoreIdentity struct {
-	Persona         domain.DevicePersona `json:"-"`
-	AppleID         string               `json:"-"`
-	MMEAuthToken    string               `json:"-"`
-	ADSID           string               `json:"-"`
-	StorageBuyToken string               `json:"-"`
-	GUID            string
-	StoreFront      string
-	Pod             string
-	Currency        string
-	Attempts        int                      `json:"attempts"`
-	Secrets         domain.AppleStoreSecrets `json:"-"`
-	FrameworkState  *StoreFrameworkState     `json:"-"`
+	Persona           domain.DevicePersona `json:"-"`
+	AppleID           string               `json:"-"`
+	MMEAuthToken      string               `json:"-"`
+	ADSID             string               `json:"-"`
+	StorageBuyToken   string               `json:"-"`
+	GUID              string
+	StoreFront        string
+	Pod               string
+	Currency          string
+	BalanceDisplay    string
+	BalanceKnown      bool
+	BalanceObservedAt time.Time
+	Attempts          int                      `json:"attempts"`
+	Secrets           domain.AppleStoreSecrets `json:"-"`
+	FrameworkState    *StoreFrameworkState     `json:"-"`
 }
 
 type StoreAuthenticationError struct {
@@ -145,12 +157,22 @@ func isStorePreSendDialError(err error) bool {
 	return false
 }
 
+// readOnlyCookieJar lets http.Client attach session cookies on outbound requests
+// while preventing unvalidated responses (such as edge-shield 204/403/503 blocks)
+// from mutating the cookie jar before captureStoreCookies validates the response.
+type readOnlyCookieJar struct{ http.CookieJar }
+
+func (readOnlyCookieJar) SetCookies(*url.URL, []*http.Cookie) {}
+
 // storeReadAuth executes a single Store authentication request without hidden
 // transport-level replay and reports whether failure occurred before send (dial).
 func storeReadAuth(client *http.Client, req *http.Request) ([]byte, http.Header, int, bool, error) {
 	local := *client
 	if local.Transport == nil {
 		local.Transport = http.DefaultTransport
+	}
+	if local.Jar != nil {
+		local.Jar = readOnlyCookieJar{CookieJar: local.Jar}
 	}
 	local.Transport = storeRetryTransport{local.Transport}
 	resp, err := local.Do(req)
@@ -214,12 +236,15 @@ type StoreClient struct {
 	sapBagGUID                string
 	redeemLandingPage         string
 	lastAuthHost              string
-	compatibilityGUID         string
 	establishedAuthEndpoint   string
 	establishedAuthGUID       string
 	lastAppAdamID             string
 	lastAppExtVrsID           string
+	balanceDisplay            string
+	balanceKnown              bool
+	balanceObservedAt         time.Time
 	retryBackoff              func(attempt int) time.Duration
+	edgeShieldBackoff         func(edgeRetries int) time.Duration
 	cookies                   []domain.AppleStoreCookie
 	TransportName             string
 	PurchaseWriteTracing      bool
@@ -267,21 +292,57 @@ func (c *StoreClient) Close() {
 	c.sapBagGUID = ""
 	c.redeemLandingPage = ""
 	c.lastAuthHost = ""
-	c.compatibilityGUID = ""
 	c.establishedAuthEndpoint = ""
 	c.establishedAuthGUID = ""
 	c.lastAppAdamID = ""
 	c.lastAppExtVrsID = ""
+	c.balanceDisplay = ""
+	c.balanceKnown = false
+	c.balanceObservedAt = time.Time{}
 	c.AnisetteHeaders = nil
 	c.SAPSigner = nil
 }
 
+// SetBalanceSnapshot stores a sanitized account balance snapshot on the client,
+// clearing all fields when known is false or display sanitizes to empty.
+func (c *StoreClient) SetBalanceSnapshot(display string, known bool, observedAt time.Time) {
+	if c == nil {
+		return
+	}
+	cleaned := cleanStoreBalanceDisplay(display)
+	if !known || cleaned == "" {
+		c.balanceDisplay = ""
+		c.balanceKnown = false
+		c.balanceObservedAt = time.Time{}
+		return
+	}
+	c.balanceDisplay = cleaned
+	c.balanceKnown = true
+	if !observedAt.IsZero() {
+		c.balanceObservedAt = observedAt.UTC()
+	} else {
+		c.balanceObservedAt = time.Time{}
+	}
+}
+
+// BalanceSnapshot returns the currently recorded Store account balance snapshot.
+func (c *StoreClient) BalanceSnapshot() (display string, known bool, observedAt time.Time) {
+	if c == nil || !c.balanceKnown || c.balanceDisplay == "" {
+		return "", false, time.Time{}
+	}
+	return c.balanceDisplay, true, c.balanceObservedAt
+}
+
 // ExportFrameworkState exports validated Store provisioning and routing metadata.
 func (c *StoreClient) ExportFrameworkState(guid string) StoreFrameworkState {
+	balDisplay, balKnown, balObservedAt := c.BalanceSnapshot()
 	state := StoreFrameworkState{
 		GUID:              guid,
 		RedeemLandingPage: c.redeemLandingPage,
 		LastAuthHost:      c.lastAuthHost,
+		BalanceDisplay:    balDisplay,
+		BalanceKnown:      balKnown,
+		BalanceObservedAt: balObservedAt,
 		UpdatedAt:         time.Now().UTC(),
 	}
 	if c.ConfiguratorProfileActive {
@@ -304,7 +365,7 @@ func (c *StoreClient) ExportFrameworkState(guid string) StoreFrameworkState {
 func (c *StoreClient) RestoreFrameworkState(state StoreFrameworkState) {
 	legacyConfigurator221 := strings.EqualFold(strings.TrimSpace(state.ConfiguratorProfile), "Configurator/2.21")
 	if !legacyConfigurator221 && validStoreGUID(state.GUID) && validStoreSAPURL(state.SetupURL) && validStoreSAPURL(state.CertificateURL) {
-		authEndpoint := strings.TrimSpace(state.BagAuthEndpoint)
+		authEndpoint := normalizeStoreAuthEndpoint(strings.TrimSpace(state.BagAuthEndpoint))
 		parsedAuth, parseErr := url.Parse(authEndpoint)
 		// Drop stale auth.itunes.apple.com bag snapshots so Store login re-fetches
 		// buy.itunes.apple.com via bag.xml under Configurator/2.18.
@@ -336,6 +397,7 @@ func (c *StoreClient) RestoreFrameworkState(state StoreFrameworkState) {
 	if !legacyConfigurator221 && state.ConfiguratorProfile == storeConfiguratorProduct {
 		c.ConfiguratorProfileActive = true
 	}
+	c.SetBalanceSnapshot(state.BalanceDisplay, state.BalanceKnown, state.BalanceObservedAt)
 }
 
 // MarshalFrameworkState serializes current framework state to compact JSON.
@@ -485,6 +547,216 @@ func storeRetryBackoff(attempt int) time.Duration {
 	return minDelay + cryptoRandDuration(span+1)
 }
 
+func storeEdgeShieldBackoff(edgeRetries int) time.Duration {
+	if edgeRetries < 0 {
+		edgeRetries = 0
+	}
+	base := time.Duration(edgeRetries+1) * 180 * time.Millisecond
+	if base > time.Second {
+		base = time.Second
+	}
+	minDelay := base * 3 / 4
+	span := base / 2
+	delay := minDelay + cryptoRandDuration(span+1)
+	if delay > time.Second {
+		delay = time.Second
+	}
+	return delay
+}
+
+func isStoreEdgeShieldResponse(status int, header http.Header, raw []byte, docOK bool, verifying bool) bool {
+	if status == http.StatusTooManyRequests || header.Get("Retry-After") != "" {
+		return false
+	}
+	if header.Get("Apple-Originating-System") != "" || header.Get("X-Responding-Instance") != "" {
+		return false
+	}
+	if docOK {
+		return false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') && json.Valid(trimmed) {
+		return false
+	}
+	if status == http.StatusNoContent && len(raw) == 0 {
+		return true
+	}
+	if (status == http.StatusMovedPermanently || status == http.StatusFound || status == http.StatusTemporaryRedirect || status == http.StatusPermanentRedirect) &&
+		strings.TrimSpace(header.Get("Location")) == "" {
+		return true
+	}
+	if !verifying {
+		switch status {
+		case http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError, http.StatusServiceUnavailable:
+			return true
+		}
+	}
+	return false
+}
+
+func cleanStoreBalanceDisplay(raw string) string {
+	if strings.ContainsFunc(raw, unicode.IsControl) {
+		return ""
+	}
+	cleaned := normalizeGiftCardSpaces(raw)
+	if cleaned == "" || len(cleaned) > 64 {
+		return ""
+	}
+	return cleaned
+}
+
+// FormatStoreZeroBalance returns the canonical zero-balance display string for a currency code.
+func FormatStoreZeroBalance(currency string) string {
+	code := strings.ToUpper(strings.TrimSpace(currency))
+	switch code {
+	case "CNY":
+		return "¥0.00"
+	case "USD":
+		return "$0.00"
+	case "HKD":
+		return "HK$0.00"
+	case "TWD":
+		return "NT$0.00"
+	case "MOP":
+		return "MOP$0.00"
+	case "JPY":
+		return "¥0"
+	case "KRW":
+		return "₩0"
+	case "EUR":
+		return "€0.00"
+	case "GBP":
+		return "£0.00"
+	case "CAD":
+		return "CA$0.00"
+	case "AUD":
+		return "A$0.00"
+	case "SGD":
+		return "S$0.00"
+	case "NZD":
+		return "NZ$0.00"
+	case "TRY":
+		return "₺0.00"
+	case "BRL":
+		return "R$0.00"
+	case "INR":
+		return "₹0.00"
+	case "MYR":
+		return "RM0.00"
+	case "THB":
+		return "฿0.00"
+	case "PHP":
+		return "₱0.00"
+	case "NGN":
+		return "₦0.00"
+	case "VND":
+		return "₫0"
+	case "IDR":
+		return "Rp0.00"
+	}
+	if len(code) != 3 {
+		return ""
+	}
+	for i := 0; i < 3; i++ {
+		if code[i] < 'A' || code[i] > 'Z' {
+			return ""
+		}
+	}
+	switch giftCardCurrencyMinorDigits(code) {
+	case 0:
+		return code + " 0"
+	case 3:
+		return code + " 0.000"
+	default:
+		return code + " 0.00"
+	}
+}
+
+// NormalizeStoreBalanceDisplay validates and normalizes an upstream creditDisplay value.
+func NormalizeStoreBalanceDisplay(raw string, keyPresent bool, currency string) (display string, known bool) {
+	if !keyPresent {
+		return "", false
+	}
+	if strings.ContainsFunc(raw, unicode.IsControl) {
+		return "", false
+	}
+	normalized := normalizeGiftCardSpaces(raw)
+	if normalized == "" {
+		zero := FormatStoreZeroBalance(currency)
+		if zero == "" {
+			return "", false
+		}
+		return zero, true
+	}
+	if len(normalized) > 64 {
+		return "", false
+	}
+	if _, ok := giftCardMoney(normalized, currency); !ok {
+		return "", false
+	}
+	return normalized, true
+}
+
+// IsStoreZeroBalance reports whether display represents an exact zero Store balance.
+func IsStoreZeroBalance(display string) bool {
+	cleaned := cleanStoreBalanceDisplay(display)
+	if cleaned == "" || strings.ContainsAny(cleaned, "-−") {
+		return false
+	}
+	firstDigit, lastDigit := -1, -1
+	for i := 0; i < len(cleaned); i++ {
+		if cleaned[i] >= '0' && cleaned[i] <= '9' {
+			if firstDigit == -1 {
+				firstDigit = i
+			}
+			lastDigit = i
+		}
+	}
+	if firstDigit == -1 || lastDigit == -1 {
+		return false
+	}
+	prefix := strings.TrimSpace(cleaned[:firstDigit])
+	numPart := cleaned[firstDigit : lastDigit+1]
+	suffix := strings.TrimSpace(cleaned[lastDigit+1:])
+	if prefix != "" && suffix != "" {
+		return false
+	}
+	n, ok := parseGiftCardAmount(numPart, 3)
+	if !ok {
+		n, ok = parseGiftCardAmount(numPart, 0)
+	}
+	return ok && n == 0
+}
+
+func extractStoreAuthCreditDisplay(doc map[string]any) (raw string, keyPresent bool) {
+	if doc == nil {
+		return "", false
+	}
+	sawEmptyStringKey := false
+	if val, exists := doc["creditDisplay"]; exists {
+		if s, ok := val.(string); ok {
+			if strings.TrimSpace(s) != "" {
+				return s, true
+			}
+			sawEmptyStringKey = true
+		}
+	}
+	if accountInfo, ok := doc["accountInfo"].(map[string]any); ok {
+		if val, exists := accountInfo["creditDisplay"]; exists {
+			if s, ok := val.(string); ok {
+				if strings.TrimSpace(s) != "" {
+					return s, true
+				}
+				sawEmptyStringKey = true
+			}
+		}
+	}
+	if sawEmptyStringKey {
+		return "", true
+	}
+	return "", false
+}
+
 // Preserve the reference login bytes while rejecting invalid XML 1.0 text.
 func writeStoreXMLString(body *bytes.Buffer, value []byte) error {
 	for len(value) > 0 {
@@ -597,14 +869,12 @@ func (c *StoreClient) Authenticate(ctx context.Context, email, guid string, pass
 	}
 	sends := 0
 	var trace storeRouteTrace
-	compatibility := len(code) != 0 && c.compatibilityGUID == guid
 	if len(code) == 0 {
-		c.compatibilityGUID = ""
 		c.establishedAuthEndpoint = ""
 		c.establishedAuthGUID = ""
 	}
 	var headers http.Header
-	for attempt := 0; attempt < attempts; attempt++ {
+	for attempt := 0; attempt < attempts && sends < storeAuthMaxSends; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return storeAuthenticationResult(StoreIdentity{}, sends, err)
 		}
@@ -656,24 +926,20 @@ func (c *StoreClient) Authenticate(ctx context.Context, email, guid string, pass
 			requestHeaders = updated
 		}
 		trace.sawValidRedirect = false
-		identity, retry, sent, usedCompat, finalEndpoint, err := c.authenticateOnceMode(ctx, guid, attemptBody, requestHeaders, len(code) != 0, &trace, compatibility)
+		remainingSends := storeAuthMaxSends - sends
+		identity, retry, sent, finalEndpoint, err := c.authenticateOnceMode(ctx, guid, attemptBody, requestHeaders, len(code) != 0, &trace, remainingSends)
 		clear(attemptBody)
 		sends += sent
 		if errors.Is(err, ErrStoreTwoFactor) {
-			if usedCompat {
-				c.compatibilityGUID = guid
-				c.establishedAuthEndpoint = ""
-				c.establishedAuthGUID = ""
-			} else if len(code) == 0 && validStoreAuthURL(finalEndpoint) {
-				c.establishedAuthEndpoint = finalEndpoint
+			if len(code) == 0 && validStoreAuthURL(finalEndpoint) {
+				c.establishedAuthEndpoint = normalizeStoreAuthEndpoint(finalEndpoint)
 				c.establishedAuthGUID = guid
 			}
 		} else if err == nil {
-			c.compatibilityGUID = ""
 			c.establishedAuthEndpoint = ""
 			c.establishedAuthGUID = ""
 		}
-		if !retry || attempt+1 == attempts {
+		if !retry || attempt+1 == attempts || sends >= storeAuthMaxSends {
 			if err != nil {
 				var upstream *StoreUpstreamError
 				if errors.As(err, &upstream) && upstream.RouteSummary == "" {
@@ -733,10 +999,41 @@ func (t *storeRouteTrace) summary() string {
 	return strings.Join(parts, ",")
 }
 
-func (c *StoreClient) authenticateOnceMode(ctx context.Context, guid string, body []byte, headers http.Header, verifying bool, trace *storeRouteTrace, compatibility bool) (identity StoreIdentity, retry bool, sends int, usedCompatibility bool, finalEndpoint string, resultErr error) {
+// resetAuthTransportForEdgeRetry evicts the poisoned Keep-Alive TCP/TLS socket
+// after an Apple Daiquiri edge-shield response (which sticks to the connection
+// even though it returns Connection: keep-alive) and rotates to a fresh,
+// isolated transport instance when supported.
+func (c *StoreClient) resetAuthTransportForEdgeRetry() {
+	if c == nil || c.http == nil || c.http.Transport == nil {
+		return
+	}
+	current := c.http.Transport
+	if factory, ok := current.(interface{ NewFreshEdgeRetryTransport() http.RoundTripper }); ok {
+		if fresh := factory.NewFreshEdgeRetryTransport(); fresh != nil {
+			closeIdleIfUnpooled(c.http, nil)
+			c.http.Transport = fresh
+			return
+		}
+	}
+	if !isPooledRoundTripper(current) {
+		if factory, ok := current.(interface{ NewIsolatedHTTP1Transport() http.RoundTripper }); ok {
+			if fresh := factory.NewIsolatedHTTP1Transport(); fresh != nil {
+				closeIdleIfUnpooled(c.http, nil)
+				c.http.Transport = fresh
+				return
+			}
+		}
+	}
+	closeIdleIfUnpooled(c.http, nil)
+}
+
+func (c *StoreClient) authenticateOnceMode(ctx context.Context, guid string, body []byte, headers http.Header, verifying bool, trace *storeRouteTrace, maxSends int) (identity StoreIdentity, retry bool, sends int, finalEndpoint string, resultErr error) {
 	stage := "auth_password"
 	if verifying {
 		stage = "auth_code"
+	}
+	if maxSends <= 0 {
+		maxSends = storeAuthMaxSends
 	}
 	var raw []byte
 	var header http.Header
@@ -745,30 +1042,38 @@ func (c *StoreClient) authenticateOnceMode(ctx context.Context, guid string, bod
 	defer func() {
 		clear(raw)
 		if resultErr != nil && ctx.Err() == nil {
+			var existing *StoreUpstreamError
+			if errors.As(resultErr, &existing) && existing != nil {
+				if existing.Transport == "" {
+					existing.Transport = c.TransportName
+				}
+				if existing.RouteSummary == "" {
+					existing.RouteSummary = trace.summary()
+				}
+				return
+			}
 			resultErr = &StoreUpstreamError{Stage: stage, HTTPStatus: status, OriginatingSystem: storeOriginatingSystem(header), Transport: c.TransportName, RouteSummary: trace.summary(), FailureType: failureType, MessageKind: messageKind, Err: resultErr}
 		}
 	}()
-	endpoint := storeLoginURL
+	endpoint := normalizeStoreAuthEndpoint(storeLoginURL)
 	redirects := 0
+	edgeRetries := 0
 	redirectedToLegacy := false
-	compatFallbackUsed := false
 	if c.SAPSigner != nil && c.sapBag != nil && c.sapBag.AuthEndpoint != "" {
-		endpoint = c.sapBag.AuthEndpoint
+		endpoint = normalizeStoreAuthEndpoint(c.sapBag.AuthEndpoint)
 	}
-	if verifying && !compatibility && c.establishedAuthGUID == guid && validStoreAuthURL(c.establishedAuthEndpoint) {
-		endpoint = c.establishedAuthEndpoint
+	if verifying && c.establishedAuthGUID == guid && validStoreAuthURL(c.establishedAuthEndpoint) {
+		endpoint = normalizeStoreAuthEndpoint(c.establishedAuthEndpoint)
 	}
-	if compatibility {
-		endpoint = storeLoginURL
-	}
-	usedCompatibility = compatibility
 	finalEndpoint = endpoint
+	visitedEndpoints := make(map[string]bool, maxSends)
 	for {
+		endpoint = normalizeStoreAuthEndpoint(endpoint)
 		finalEndpoint = endpoint
-		usedCompatibility = compatibility
+		visitedEndpoints[endpoint] = true
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 		if err != nil {
-			return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrStoreRejected
+			return StoreIdentity{}, false, sends, finalEndpoint, ErrStoreRejected
 		}
 		req.GetBody = nil
 		req.Header = headers.Clone()
@@ -783,26 +1088,92 @@ func (c *StoreClient) authenticateOnceMode(ctx context.Context, guid string, bod
 		raw, header, status, dialFailed, err = storeReadAuth(c.http, req)
 		if status == http.StatusTooManyRequests || header.Get("Retry-After") != "" {
 			trace.record(req.URL.Hostname(), status, storeOriginatingSystem(header), "")
-			return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, retryError(ErrRateLimited, header)
+			return StoreIdentity{}, false, sends, finalEndpoint, retryError(ErrRateLimited, header)
 		}
 		if err != nil {
 			trace.record(req.URL.Hostname(), status, storeOriginatingSystem(header), "")
-			// Only retry when the connection failed before send (dial) and no 2FA code was sent.
-			return StoreIdentity{}, !verifying && dialFailed, sends, usedCompatibility, finalEndpoint, err
+			// Only retry when the connection failed before send (dial), no 2FA code was sent, and send budget remains.
+			return StoreIdentity{}, !verifying && dialFailed && sends < maxSends, sends, finalEndpoint, err
 		}
 		doc, ok := plusDocument(raw)
 		failureType, messageKind = storeFailureType(doc["failureType"]), storeMessageKind(doc)
+		if isStoreEdgeShieldResponse(status, header, raw, ok, verifying) {
+			if sends >= maxSends {
+				closeIdleIfUnpooled(c.http, nil)
+				trace.record(req.URL.Hostname(), status, storeOriginatingSystem(header), "")
+				return StoreIdentity{}, false, sends, finalEndpoint, ErrStoreRejected
+			}
+			trace.record(req.URL.Hostname(), status, "", "edge_retry")
+			clear(raw)
+			raw = nil
+			c.resetAuthTransportForEdgeRetry()
+			delay := storeEdgeShieldBackoff(edgeRetries)
+			if c.edgeShieldBackoff != nil {
+				delay = c.edgeShieldBackoff(edgeRetries)
+			}
+			if waitErr := waitNativeRetry(ctx, delay); waitErr != nil {
+				return StoreIdentity{}, false, sends, finalEndpoint, waitErr
+			}
+			if c.AnisetteHeaders != nil {
+				fresh, freshErr := c.AnisetteHeaders(ctx)
+				updated := headers.Clone()
+				if freshErr != nil || !applyStoreAnisetteHeaders(updated, fresh) {
+					stage = "auth_edge_anisette"
+					status = 0
+					header = nil
+					failureType, messageKind = "", ""
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return StoreIdentity{}, false, sends, finalEndpoint, ctxErr
+					}
+					return StoreIdentity{}, false, sends, finalEndpoint, ErrUpstreamService
+				}
+				headers = updated
+			}
+			if c.SAPSigner != nil {
+				if c.sapBag == nil || c.sapBagGUID != guid {
+					bag, bagErr := loadStoreSAPBagWithPersona(ctx, c.http, guid, c.captureStoreCookies, c.Persona)
+					if bagErr != nil {
+						stage = "auth_edge_bag"
+						status = 0
+						header = nil
+						failureType, messageKind = "", ""
+						return StoreIdentity{}, false, sends, finalEndpoint, bagErr
+					}
+					c.sapBag, c.sapBagGUID = &bag, guid
+				}
+				signature, signErr := c.signStoreSAP(ctx, guid, *c.sapBag, body)
+				if signErr != nil || !validStoreSAPSignature(signature) {
+					stage = "auth_edge_sap"
+					status = 0
+					header = nil
+					failureType, messageKind = "", ""
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return StoreIdentity{}, false, sends, finalEndpoint, ctxErr
+					}
+					return StoreIdentity{}, false, sends, finalEndpoint, ErrUpstreamService
+				}
+				headers = headers.Clone()
+				headers.Set("X-Apple-ActionSignature", signature)
+			}
+			edgeRetries++
+			continue
+		}
 		c.captureStoreCookies(req.URL, header)
-		if (status == 301 || status == 302 || status == 307 || status == 308) && header.Get("Location") != "" {
-			next, err := req.URL.Parse(header.Get("Location"))
+		if (status == 301 || status == 302 || status == 307 || status == 308) && strings.TrimSpace(header.Get("Location")) != "" {
+			next, parseErr := req.URL.Parse(strings.TrimSpace(header.Get("Location")))
 			redirectHost := ""
 			if next != nil {
 				redirectHost = next.Hostname()
 			}
 			trace.record(req.URL.Hostname(), status, storeOriginatingSystem(header), redirectHost)
-			if err != nil || !validStoreAuthURL(next.String()) || redirects >= 4 {
+			if parseErr != nil || !validStoreAuthURL(next.String()) || redirects >= 4 || sends >= maxSends {
 				stage = "auth_redirect"
-				return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrStoreRejected
+				return StoreIdentity{}, false, sends, finalEndpoint, ErrStoreRejected
+			}
+			nextEndpoint := normalizeStoreAuthEndpoint(next.String())
+			if visitedEndpoints[nextEndpoint] {
+				stage = "auth_redirect"
+				return StoreIdentity{}, false, sends, finalEndpoint, ErrStoreRejected
 			}
 			fromNativeFast := strings.EqualFold(req.URL.Hostname(), "auth.itunes.apple.com") &&
 				strings.HasPrefix(req.URL.Path, "/auth/v1/native")
@@ -815,9 +1186,9 @@ func (c *StoreClient) authenticateOnceMode(ctx context.Context, guid string, bod
 					if freshErr != nil || !applyStoreAnisetteHeaders(updated, fresh) {
 						stage = "auth_redirect_anisette"
 						if ctxErr := ctx.Err(); ctxErr != nil {
-							return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ctxErr
+							return StoreIdentity{}, false, sends, finalEndpoint, ctxErr
 						}
-						return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrUpstreamService
+						return StoreIdentity{}, false, sends, finalEndpoint, ErrUpstreamService
 					}
 					headers = updated
 				}
@@ -830,7 +1201,7 @@ func (c *StoreClient) authenticateOnceMode(ctx context.Context, guid string, bod
 					bag, bagErr := loadStoreSAPBagWithPersona(ctx, c.http, guid, c.captureStoreCookies, c.Persona)
 					if bagErr != nil {
 						stage = "auth_redirect_bag"
-						return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, bagErr
+						return StoreIdentity{}, false, sends, finalEndpoint, bagErr
 					}
 					c.sapBag, c.sapBagGUID = &bag, guid
 				}
@@ -838,102 +1209,63 @@ func (c *StoreClient) authenticateOnceMode(ctx context.Context, guid string, bod
 				if signErr != nil || !validStoreSAPSignature(signature) {
 					stage = "auth_redirect_sap"
 					if ctxErr := ctx.Err(); ctxErr != nil {
-						return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ctxErr
+						return StoreIdentity{}, false, sends, finalEndpoint, ctxErr
 					}
-					return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrUpstreamService
+					return StoreIdentity{}, false, sends, finalEndpoint, ErrUpstreamService
 				}
 				headers = headers.Clone()
 				headers.Set("X-Apple-ActionSignature", signature)
 			}
-			endpoint = next.String()
+			endpoint = nextEndpoint
 			c.lastAuthHost = strings.ToLower(next.Hostname())
 			trace.sawValidRedirect = true
 			redirects++
 			clear(raw)
-			continue
-		}
-		isCompatEndpoint := strings.EqualFold(req.URL.Hostname(), "auth.itunes.apple.com") &&
-			(req.URL.Path == "/auth/v1/native/fast" || req.URL.Path == "/auth/v1/native/fast/")
-		// Only recover from an edge-level empty HTTP 204 during first-stage password auth.
-		// Never replay a 6-digit 2FA verification code (verifying == true) across endpoints.
-		if !verifying && !compatibility && !compatFallbackUsed && !isCompatEndpoint &&
-			status == http.StatusNoContent && len(raw) == 0 && storeOriginatingSystem(header) == "" {
-			trace.record(req.URL.Hostname(), status, "", "auth.itunes.apple.com")
-			if c.AnisetteHeaders != nil {
-				fresh, freshErr := c.AnisetteHeaders(ctx)
-				updated := headers.Clone()
-				if freshErr != nil || !applyStoreAnisetteHeaders(updated, fresh) {
-					stage = "auth_compat_anisette"
-					status = 0
-					header = nil
-					if ctxErr := ctx.Err(); ctxErr != nil {
-						return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ctxErr
-					}
-					return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrUpstreamService
-				}
-				headers = updated
-			}
-			if c.SAPSigner != nil {
-				if c.sapBag == nil || c.sapBagGUID != guid {
-					bag, bagErr := loadStoreSAPBagWithPersona(ctx, c.http, guid, c.captureStoreCookies, c.Persona)
-					if bagErr != nil {
-						stage = "auth_compat_bag"
-						status = 0
-						header = nil
-						return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, bagErr
-					}
-					c.sapBag, c.sapBagGUID = &bag, guid
-				}
-				signature, signErr := c.signStoreSAP(ctx, guid, *c.sapBag, body)
-				if signErr != nil || !validStoreSAPSignature(signature) {
-					stage = "auth_compat_sap"
-					status = 0
-					header = nil
-					if ctxErr := ctx.Err(); ctxErr != nil {
-						return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ctxErr
-					}
-					return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrUpstreamService
-				}
-				headers = headers.Clone()
-				headers.Set("X-Apple-ActionSignature", signature)
-			}
-			compatFallbackUsed = true
-			compatibility = true
-			usedCompatibility = true
-			redirectedToLegacy = false
-			endpoint = storeLoginURL
-			c.lastAuthHost = "auth.itunes.apple.com"
-			clear(raw)
+			raw = nil
 			continue
 		}
 		trace.record(req.URL.Hostname(), status, storeOriginatingSystem(header), "")
 		if status != http.StatusOK {
 			// Once the server replied with any HTTP status, do not blindly replay credentials or 2FA codes.
-			return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrStoreRejected
+			return StoreIdentity{}, false, sends, finalEndpoint, ErrStoreRejected
 		}
 		if !ok {
-			return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrStoreRejected
+			return StoreIdentity{}, false, sends, finalEndpoint, ErrStoreRejected
 		}
 		if err := storeAuthStatus(doc, verifying); err != nil {
-			return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, err
+			return StoreIdentity{}, false, sends, finalEndpoint, err
 		}
 		front := header.Get("X-Set-Apple-Store-Front")
 		pod := header.Get("Pod")
 		dsid, token := numericDSID(doc["dsPersonId"]), plusText(doc["passwordToken"])
 		if dsid == "" || token == "" || len(token) > 8192 || strings.ContainsAny(token, "\r\n") ||
 			!storeFrontPattern.MatchString(front) || !validStorePod(pod) {
-			return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrStoreRejected
+			return StoreIdentity{}, false, sends, finalEndpoint, ErrStoreRejected
 		}
 		c.lastAuthHost = strings.ToLower(req.URL.Hostname())
 		persona := c.Persona
 		persona.Route.Storefront = front
+		currency := storeFrontCurrency(front)
+		rawBalance, balanceKeyPresent := extractStoreAuthCreditDisplay(doc)
+		balDisplay, balKnown := NormalizeStoreBalanceDisplay(rawBalance, balanceKeyPresent, currency)
+		var observedAt time.Time
+		if balKnown {
+			observedAt = time.Now().UTC()
+		}
+		c.SetBalanceSnapshot(balDisplay, balKnown, observedAt)
 		fwState := c.ExportFrameworkState(guid)
 		return StoreIdentity{
-			Persona: persona,
-			GUID:    guid, StoreFront: front, Pod: pod, Currency: storeFrontCurrency(front),
-			Secrets:        domain.AppleStoreSecrets{DSID: dsid, PasswordToken: token, Cookies: slices.Clone(c.cookies)},
-			FrameworkState: &fwState,
-		}, false, sends, usedCompatibility, finalEndpoint, nil
+			Persona:           persona,
+			GUID:              guid,
+			StoreFront:        front,
+			Pod:               pod,
+			Currency:          currency,
+			BalanceDisplay:    balDisplay,
+			BalanceKnown:      balKnown,
+			BalanceObservedAt: observedAt,
+			Secrets:           domain.AppleStoreSecrets{DSID: dsid, PasswordToken: token, Cookies: slices.Clone(c.cookies)},
+			FrameworkState:    &fwState,
+		}, false, sends, finalEndpoint, nil
 	}
 }
 

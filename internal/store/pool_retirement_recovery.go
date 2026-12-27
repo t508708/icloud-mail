@@ -159,9 +159,11 @@ func (s *Store) RecoverPoolAliasRetirementSnapshot(ctx context.Context, input Po
 	if _, err := s.createAuditLogTx(ctx, tx, domain.AuditLog{Username: "offline-operator", Action: poolAliasRetirementRecoveryAction, ResourceType: "pool_retirement_operation", ResourceID: input.OperationID, Result: "review", Detail: digest, CreatedAt: now}); err != nil {
 		return PoolAliasRetirementJob{}, false, err
 	}
+	s.InvalidatePoolLeaseScope(input.LeaseID, input.AliasID)
 	if err := tx.Commit(); err != nil {
 		return PoolAliasRetirementJob{}, false, err
 	}
+	s.InvalidatePoolLeaseScope(input.LeaseID, input.AliasID)
 	s.PublishOperationalEvent("audit", "info", 0, now)
 	return job, true, nil
 }

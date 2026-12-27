@@ -2,10 +2,97 @@ package store
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"icloud-api/internal/domain"
 )
+
+type mailboxColdFlight struct {
+	done      chan struct{}
+	value     any
+	err       error
+	token     mailboxCacheToken
+	completed bool
+}
+
+// Recheck after admission. Waiters retain their own deadlines and never reuse
+// a result across a credential rotation or a listener reconnect.
+func loadMailboxCold[T any](ctx context.Context, s *Store, key mailboxCacheKey, load func() (T, error), clone func(T) T) (T, error) {
+	var zero T
+	c := &s.mailboxCache
+	shard := c.shard(key)
+	for {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		if !c.cacheable(key) {
+			return load()
+		}
+		shard.mu.Lock()
+		if f := shard.flights[key]; f != nil {
+			shard.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return zero, ctx.Err()
+			case <-f.done:
+			}
+			if !f.completed || errors.Is(f.err, context.Canceled) || errors.Is(f.err, context.DeadlineExceeded) {
+				continue
+			}
+			c.shared.ownerMu.RLock()
+			var valid bool
+			if f.err != nil {
+				now := c.token(key)
+				now.fillFence = f.token.fillFence
+				valid = now == f.token && c.shared.isListening()
+			} else {
+				valid = c.validFill(key, f.token, f.value) && c.shared.isListening()
+			}
+			c.shared.ownerMu.RUnlock()
+			if !valid {
+				continue
+			}
+			if f.err != nil {
+				return zero, f.err
+			}
+			v, ok := f.value.(T)
+			if !ok {
+				continue
+			}
+			return clone(v), nil
+		}
+		if shard.flights == nil {
+			shard.flights = make(map[mailboxCacheKey]*mailboxColdFlight)
+		}
+		f := &mailboxColdFlight{done: make(chan struct{})}
+		shard.flights[key] = f
+		shard.mu.Unlock()
+		defer func() {
+			shard.mu.Lock()
+			delete(shard.flights, key)
+			close(f.done)
+			shard.mu.Unlock()
+		}()
+		f.value, f.token = s.cachedMailbox(key)
+		if f.value != nil {
+			f.completed = true
+			return clone(f.value.(T)), nil
+		}
+		v, err := load()
+		f.err = err
+		if err != nil {
+			f.completed = true
+			return zero, err
+		}
+		f.value = clone(v)
+		f.completed = true
+		if b, ok := f.value.(domain.MailboxBinding); !ok || b.Message == nil || len(b.Message.HTMLBody)+len(b.Message.TextBody) <= 64<<10 {
+			c.put(key, f.token, f.value)
+		}
+		return v, nil
+	}
+}
 
 const mailboxIdentityAliasColumns = `
 	al.id, al.account_id, ac.email, al.address, al.label,
@@ -29,16 +116,82 @@ func (s *Store) GetMailboxBindingByAPIKeyHash(
 	ctx context.Context,
 	apiKeyHash []byte,
 ) (domain.MailboxBinding, error) {
-	return s.mailboxByAPIKeyHash(ctx, apiKeyHash, true)
+	return s.mailboxByAPIKeyHash(ctx, apiKeyHash, true, nil)
+}
+
+// GetMailboxBindingByAPIKeyHashWithColdGate resolves the mailbox binding and
+// invokes coldGate (when non-nil) strictly on hot-cache miss right before
+// querying PostgreSQL.
+func (s *Store) GetMailboxBindingByAPIKeyHashWithColdGate(
+	ctx context.Context,
+	apiKeyHash []byte,
+	coldGate ColdAuthGate,
+) (domain.MailboxBinding, error) {
+	return s.mailboxByAPIKeyHash(ctx, apiKeyHash, true, coldGate)
 }
 
 // GetMailboxIdentityByAPIKeyHash resolves credentials and ownership without
 // loading a message snapshot or aggregating the archive.
 func (s *Store) GetMailboxIdentityByAPIKeyHash(ctx context.Context, apiKeyHash []byte) (domain.MailboxBinding, error) {
-	return s.mailboxByAPIKeyHash(ctx, apiKeyHash, false)
+	return s.mailboxByAPIKeyHash(ctx, apiKeyHash, false, nil)
 }
 
-func (s *Store) mailboxByAPIKeyHash(ctx context.Context, apiKeyHash []byte, includeMessage bool) (domain.MailboxBinding, error) {
+// GetMailboxIdentityByAPIKeyHashWithColdGate resolves credentials and ownership
+// and invokes coldGate (when non-nil) strictly on hot-cache miss right before
+// querying PostgreSQL.
+func (s *Store) GetMailboxIdentityByAPIKeyHashWithColdGate(
+	ctx context.Context,
+	apiKeyHash []byte,
+	coldGate ColdAuthGate,
+) (domain.MailboxBinding, error) {
+	return s.mailboxByAPIKeyHash(ctx, apiKeyHash, false, coldGate)
+}
+
+// GetAliasAuthMetaWithColdGate resolves minimal alias authentication metadata
+// from the hot cache and invokes coldGate strictly on a cache miss before
+// performing a primary-key lookup in PostgreSQL.
+func (s *Store) GetAliasAuthMetaWithColdGate(
+	ctx context.Context,
+	aliasID int64,
+	coldGate ColdAuthGate,
+) (_ AliasAuthMeta, retErr error) {
+	if aliasID <= 0 {
+		return AliasAuthMeta{}, ErrNotFound
+	}
+	if err := ctx.Err(); err != nil {
+		return AliasAuthMeta{}, err
+	}
+	key := mailboxCacheKey{kind: mailboxAliasAuthKey, aliasID: aliasID}
+	cached, _ := s.cachedMailbox(key)
+	if cached != nil {
+		return copyAliasAuthMeta(cached.(AliasAuthMeta)), nil
+	}
+	if coldGate != nil {
+		release, err := coldGate(ctx)
+		if err != nil {
+			return AliasAuthMeta{}, err
+		}
+		if release != nil {
+			defer func() {
+				release(errors.Is(retErr, ErrNotFound))
+			}()
+		}
+	}
+	return loadMailboxCold(ctx, s, key, func() (AliasAuthMeta, error) {
+		var meta AliasAuthMeta
+		err := s.queryRowContext(ctx,
+			`SELECT id, account_id, credential_mode, api_key_hash FROM aliases WHERE id = ?`, aliasID,
+		).Scan(&meta.ID, &meta.AccountID, &meta.CredentialMode, &meta.APIKeyHash)
+		return meta, err
+	}, copyAliasAuthMeta)
+}
+
+func (s *Store) mailboxByAPIKeyHash(
+	ctx context.Context,
+	apiKeyHash []byte,
+	includeMessage bool,
+	coldGate ColdAuthGate,
+) (_ domain.MailboxBinding, retErr error) {
 	if len(apiKeyHash) == 0 {
 		return domain.MailboxBinding{}, ErrNotFound
 	}
@@ -51,15 +204,24 @@ func (s *Store) mailboxByAPIKeyHash(ctx context.Context, apiKeyHash []byte, incl
 	if err := ctx.Err(); err != nil {
 		return domain.MailboxBinding{}, err
 	}
-	cached, token := s.cachedMailbox(key)
+	cached, _ := s.cachedMailbox(key)
 	if cached != nil {
 		return copyMailboxBinding(cached.(domain.MailboxBinding)), nil
 	}
-	binding, err := s.readMailboxBinding(ctx, query, apiKeyHash, includeMessage)
-	if err == nil && s.mailboxCache.cacheable(key) && (binding.Message == nil || len(binding.Message.HTMLBody)+len(binding.Message.TextBody) <= 64<<10) {
-		s.mailboxCache.put(key, token, copyMailboxBinding(binding))
+	if coldGate != nil {
+		release, err := coldGate(ctx)
+		if err != nil {
+			return domain.MailboxBinding{}, err
+		}
+		if release != nil {
+			defer func() {
+				release(errors.Is(retErr, ErrNotFound))
+			}()
+		}
 	}
-	return binding, err
+	return loadMailboxCold(ctx, s, key, func() (domain.MailboxBinding, error) {
+		return s.readMailboxBinding(ctx, query, apiKeyHash, includeMessage)
+	}, copyMailboxBinding)
 }
 
 const mailboxJoin = ` FROM aliases al JOIN accounts a ON a.id = al.account_id`

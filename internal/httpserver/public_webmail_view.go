@@ -111,26 +111,21 @@ func (s *Server) publicInboxViewPage(c *gin.Context) {
 func (s *Server) tryAcquireHTMLInboxSync(aliasID int64) bool {
 	key := strconv.FormatInt(aliasID, 10) + "|inbox_html"
 	now := s.now()
-	s.aliasDemandRateMu.Lock()
-	defer s.aliasDemandRateMu.Unlock()
-	if s.aliasScopedDemandRate == nil {
-		s.aliasScopedDemandRate = make(map[string]aliasDemandRateState)
+	sh := &s.aliasDemandShards[uint64(aliasID)&63]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if sh.aliasScopedDemandRate == nil {
+		sh.aliasScopedDemandRate = make(map[string]aliasDemandRateState)
 	}
-	state := s.aliasScopedDemandRate[key]
-	if now.Before(state.nextAt) {
+	sh.cleanupMailboxPickupRatesLocked(now)
+	state, exists := sh.aliasScopedDemandRate[key]
+	if state.inFlight || state.waiting || now.Before(state.nextAt) {
 		return false
 	}
-	if len(s.aliasScopedDemandRate) >= 1024 {
-		for cached, value := range s.aliasScopedDemandRate {
-			if !now.Before(value.nextAt) {
-				delete(s.aliasScopedDemandRate, cached)
-			}
-		}
-		if len(s.aliasScopedDemandRate) >= 4096 {
-			return false
-		}
+	if !exists && len(sh.aliasScopedDemandRate)+len(sh.aliasDemandRate) >= pickupShardCapacity {
+		return false
 	}
-	s.aliasScopedDemandRate[key] = aliasDemandRateState{nextAt: now.Add(3 * time.Second)}
+	sh.aliasScopedDemandRate[key] = aliasDemandRateState{nextAt: now.Add(3 * time.Second)}
 	return true
 }
 

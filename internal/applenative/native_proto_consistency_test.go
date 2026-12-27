@@ -227,23 +227,34 @@ func TestStoreSession_UnifiedUA_DynamicAttempt_StopOnEmptyOrWAF_AndJitterBackoff
 		}
 	})
 
-	t.Run("empty body or HTML 403/WAF immediately stops retry", func(t *testing.T) {
+	t.Run("origin_and_edge_shield_retry_bounds", func(t *testing.T) {
 		cases := []struct {
-			name   string
-			status int
-			ct     string
-			body   string
+			name      string
+			status    int
+			ct        string
+			header    http.Header
+			body      string
+			wantCalls int32
 		}{
-			{"empty 503", http.StatusServiceUnavailable, "text/plain", ""},
-			{"html 403", http.StatusForbidden, "text/html", "<html><body>Access Denied</body></html>"},
-			{"empty 403", http.StatusForbidden, "", ""},
-			{"waf html 503", http.StatusServiceUnavailable, "text/html", "<!DOCTYPE html><html>Cloudflare</html>"},
+			{"origin 503 stops immediately", http.StatusServiceUnavailable, "text/plain", http.Header{"Apple-Originating-System": {"MZFinance"}}, "", 1},
+			{"origin 403 stops immediately", http.StatusForbidden, "text/html", http.Header{"X-Responding-Instance": {"pod42"}}, "<html><body>Access Denied</body></html>", 1},
+			{"json 403 stops immediately", http.StatusForbidden, "application/json", http.Header{}, `{"error":"denied"}`, 1},
+			{"gateway 502 stops immediately", http.StatusBadGateway, "text/plain", http.Header{}, "", 1},
+			{"gateway 504 stops immediately", http.StatusGatewayTimeout, "text/plain", http.Header{}, "", 1},
+			{"pure edge empty 503 capped at max sends", http.StatusServiceUnavailable, "text/plain", http.Header{}, "", storeAuthMaxSends},
+			{"pure edge html 403 capped at max sends", http.StatusForbidden, "text/html", http.Header{}, "<html><body>Access Denied</body></html>", storeAuthMaxSends},
+			{"pure edge waf html 503 capped at max sends", http.StatusServiceUnavailable, "text/html", http.Header{}, "<!DOCTYPE html><html>Cloudflare</html>", storeAuthMaxSends},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				var calls atomic.Int32
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					calls.Add(1)
+					for k, vals := range tc.header {
+						for _, v := range vals {
+							w.Header().Add(k, v)
+						}
+					}
 					if tc.ct != "" {
 						w.Header().Set("Content-Type", tc.ct)
 					}
@@ -254,6 +265,7 @@ func TestStoreSession_UnifiedUA_DynamicAttempt_StopOnEmptyOrWAF_AndJitterBackoff
 				client := NewStoreClient(familyTestTransport{server: srv, base: srv.Client().Transport}, 5*time.Second)
 				client.MaxRetryAttempts = 4
 				client.retryBackoff = func(int) time.Duration { return 0 }
+				client.edgeShieldBackoff = func(int) time.Duration { return 0 }
 				client.sapBag = &StoreSAPBag{AuthEndpoint: storeLoginURL, SetupURL: "https://buy.itunes.apple.com/setup", CertificateURL: "https://buy.itunes.apple.com/cert", Version: 200}
 				client.sapBagGUID = "001122334455"
 				client.SAPSigner = func(context.Context, string, StoreSAPBag, []byte) (string, error) {
@@ -263,8 +275,8 @@ func TestStoreSession_UnifiedUA_DynamicAttempt_StopOnEmptyOrWAF_AndJitterBackoff
 				if err == nil {
 					t.Fatal("expected error")
 				}
-				if got := calls.Load(); got != 1 {
-					t.Fatalf("expected immediate stop (1 call), got %d", got)
+				if got := calls.Load(); got != tc.wantCalls {
+					t.Fatalf("got %d calls, want %d", got, tc.wantCalls)
 				}
 			})
 		}
@@ -942,8 +954,8 @@ func TestStoreFrameworkState_DiscardsLegacyConfigurator221AndAuthHost(t *testing
 			LastAuthHost:        "p25-buy.itunes.apple.com",
 			ConfiguratorProfile: "Configurator/2.18",
 		})
-		if c.sapBag == nil || c.sapBag.AuthEndpoint != "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate" || !c.ConfiguratorProfileActive || c.lastAuthHost != "p25-buy.itunes.apple.com" {
-			t.Fatalf("valid Configurator/2.18 buy host snapshot was not preserved: sapBag=%+v active=%v host=%q", c.sapBag, c.ConfiguratorProfileActive, c.lastAuthHost)
+		if c.sapBag == nil || c.sapBag.AuthEndpoint != "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/" || !c.ConfiguratorProfileActive || c.lastAuthHost != "p25-buy.itunes.apple.com" {
+			t.Fatalf("valid Configurator/2.18 buy host snapshot was not preserved/normalized: sapBag=%+v active=%v host=%q", c.sapBag, c.ConfiguratorProfileActive, c.lastAuthHost)
 		}
 	})
 }

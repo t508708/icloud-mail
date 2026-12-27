@@ -163,21 +163,22 @@ func (s *Store) applyAliasMailboxSyncOnce(
 	syncedAt = syncedAt.UTC()
 	observedAt := result.State.UpdatedAt.UTC()
 
-	publication, err := s.beginArchivePublication(ctx, false)
+	scopedCtx := WithScopedMailboxInvalidation(ctx)
+	publication, err := s.beginArchivePublication(scopedCtx, false)
 	if err != nil {
 		return fmt.Errorf("begin alias mailbox sync: %w", err)
 	}
 	defer publication.Rollback()
 	tx := publication.Tx
-	accountVersion, err := s.lockAccountVersionForUpdate(ctx, tx, alias.AccountID)
+	accountVersion, err := s.lockAccountVersionForUpdate(scopedCtx, tx, alias.AccountID)
 	if err != nil {
 		return fmt.Errorf("lock account for alias mailbox sync: %w", err)
 	}
 	if observed != nil {
-		if err := s.checkMailboxObservationTx(ctx, tx, *observed); err != nil {
+		if err := s.checkMailboxObservationTx(scopedCtx, tx, *observed); err != nil {
 			return err
 		}
-		aliases, _, err := s.filterMailboxRecipientsTx(ctx, tx, alias.AccountID, []domain.Alias{alias}, result)
+		aliases, _, err := s.filterMailboxRecipientsTx(scopedCtx, tx, alias.AccountID, []domain.Alias{alias}, result)
 		if err != nil {
 			return err
 		}
@@ -189,7 +190,7 @@ func (s *Store) applyAliasMailboxSyncOnce(
 	}
 	var accountEnabled, aliasEnabled bool
 	var address string
-	err = s.txQueryRowContext(ctx, tx, `
+	err = s.txQueryRowContext(scopedCtx, tx, `
 		SELECT account.enabled, a.enabled, a.address
 		FROM aliases a JOIN accounts account ON account.id = a.account_id
 		WHERE a.id = ? AND a.account_id = ?`, alias.ID, alias.AccountID,
@@ -207,7 +208,7 @@ func (s *Store) applyAliasMailboxSyncOnce(
 	var currentUIDValidity, currentLastUID, currentUpdatedAt int64
 	currentStateExists := false
 	if !webmail {
-		err = s.txQueryRowContext(ctx, tx, `
+		err = s.txQueryRowContext(scopedCtx, tx, `
 		SELECT uid_validity, last_uid, updated_at
 		FROM alias_imap_sync_states WHERE alias_id = ?`, alias.ID,
 		).Scan(&currentUIDValidity, &currentLastUID, &currentUpdatedAt)
@@ -248,11 +249,11 @@ func (s *Store) applyAliasMailboxSyncOnce(
 		}
 	}
 
-	if err := s.persistArchivedMessagesTx(ctx, tx, result.ArchivedMessages, stagedArchive, syncedAt); err != nil {
+	if err := s.persistArchivedMessagesTx(scopedCtx, tx, result.ArchivedMessages, stagedArchive, syncedAt); err != nil {
 		return fmt.Errorf("persist alias mailbox archive: %w", err)
 	}
 	if webmail {
-		if _, err := s.txExecContext(ctx, tx, `DELETE FROM latest_messages WHERE alias_id = ? AND uid_validity <> ?`, alias.ID, int64(result.State.UIDValidity)); err != nil {
+		if _, err := s.txExecContext(scopedCtx, tx, `DELETE FROM latest_messages WHERE alias_id = ? AND uid_validity <> ?`, alias.ID, int64(result.State.UIDValidity)); err != nil {
 			return fmt.Errorf("reset stale webmail legacy snapshot: %w", err)
 		}
 	}
@@ -263,7 +264,7 @@ func (s *Store) applyAliasMailboxSyncOnce(
 			query += ` AND uid_validity <> ?`
 			args = append(args, int64(result.State.UIDValidity))
 		}
-		if _, err := s.txExecContext(ctx, tx, query, args...); err != nil {
+		if _, err := s.txExecContext(scopedCtx, tx, query, args...); err != nil {
 			return fmt.Errorf("reset alias legacy mailbox snapshot: %w", err)
 		}
 	}
@@ -271,11 +272,11 @@ func (s *Store) applyAliasMailboxSyncOnce(
 	// alias above, then use its ordinary dual-write and empty-snapshot paths.
 	legacyResult := result
 	legacyResult.Reset = false
-	if err := s.persistLegacyLatestMessagesTx(ctx, tx, alias.AccountID, legacyResult, syncedAt, false); err != nil {
+	if err := s.persistLegacyLatestMessagesTx(scopedCtx, tx, alias.AccountID, legacyResult, syncedAt, false); err != nil {
 		return fmt.Errorf("persist alias legacy mailbox snapshot: %w", err)
 	}
 	if !webmail {
-		if _, err := s.txExecContext(ctx, tx, `
+		if _, err := s.txExecContext(scopedCtx, tx, `
 		INSERT INTO alias_imap_sync_states(alias_id, uid_validity, last_uid, updated_at)
 		VALUES(?, ?, ?, ?)
 		ON CONFLICT(alias_id) DO UPDATE SET
@@ -291,7 +292,7 @@ func (s *Store) applyAliasMailboxSyncOnce(
 	if result.HasMore {
 		syncStatus = domain.SyncStatusPending
 	}
-	if _, err := s.txExecContext(ctx, tx, `
+	if _, err := s.txExecContext(scopedCtx, tx, `
 		UPDATE aliases
 		SET last_sync_status = ?, last_sync_error = '', last_synced_at = ?, updated_at = ?
 		WHERE id = ? AND account_id = ? AND enabled = TRUE`,
@@ -303,7 +304,7 @@ func (s *Store) applyAliasMailboxSyncOnce(
 	if err != nil {
 		return fmt.Errorf("advance account version after alias mailbox sync: %w", err)
 	}
-	accountResult, err := s.txExecContext(ctx, tx, `
+	accountResult, err := s.txExecContext(scopedCtx, tx, `
 		UPDATE accounts
 		SET last_sync_status = ?, last_sync_error = '', last_synced_at = ?, updated_at = ?
 		WHERE id = ? AND updated_at = ?`,
@@ -315,17 +316,21 @@ func (s *Store) applyAliasMailboxSyncOnce(
 	if err := requireAffected(accountResult, "account"); err != nil {
 		return err
 	}
-	if err := s.observeSelfHealTx(ctx, tx, alias.AccountID, "", syncedAt); err != nil {
+	if err := s.observeSelfHealTx(scopedCtx, tx, alias.AccountID, "", syncedAt); err != nil {
 		return fmt.Errorf("record account health: %w", err)
 	}
 	if !result.HasMore {
-		if err := s.recordPacingEventTx(ctx, tx, alias.AccountID, "sync_success", syncedAt); err != nil {
+		if err := s.recordPacingEventTx(scopedCtx, tx, alias.AccountID, "sync_success", syncedAt); err != nil {
 			return err
 		}
 	}
+	s.InvalidateAccountScope(alias.AccountID)
+	s.invalidateAliasCache(alias.ID)
 	if err := publication.Commit(); err != nil {
 		return fmt.Errorf("commit alias mailbox sync: %w", err)
 	}
+	s.InvalidateAccountScope(alias.AccountID)
+	s.invalidateAliasCache(alias.ID)
 	archiveCommitted = true
 	s.recordArchivedMailJourneys(result.ArchivedMessages)
 	s.notifyMailboxChanges(alias.AccountID)

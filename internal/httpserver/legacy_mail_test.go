@@ -475,3 +475,125 @@ func TestMailLatestDegradedFreshnessWindow(t *testing.T) {
 		}
 	})
 }
+
+func TestAliasDemandSyncBudgetDefaultAndClientCancel(t *testing.T) {
+	if demandMailboxSyncBudget != 20*time.Second {
+		t.Fatalf("demandMailboxSyncBudget = %v, want 20s", demandMailboxSyncBudget)
+	}
+
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	fresh := now.Add(-15 * time.Second)
+	binding := domain.MailboxBinding{
+		Account: domain.Account{
+			ID:             4,
+			Enabled:        true,
+			ReceiveMode:    domain.ReceiveModeIMAP,
+			LastSyncStatus: domain.SyncStatusOK,
+			LastSyncedAt:   &fresh,
+		},
+		Alias: domain.Alias{
+			ID:             40,
+			AccountID:      4,
+			Address:        "cancel@icloud.com",
+			Enabled:        true,
+			APIKeyHash:     []byte("alias-key-hash-cancel"),
+			LastSyncStatus: domain.SyncStatusOK,
+			LastSyncedAt:   &fresh,
+		},
+	}
+	st := &fakeLegacyMailStore{identity: binding, msg: nil}
+	srv := newTestLegacyMailServer(t, now, st)
+	srv.SetAliasDemandSync(func(ctx context.Context, _ int64) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(40*time.Millisecond, cancel)
+
+	started := time.Now()
+	rec := invokeLatestMail(srv, binding, reqCtx)
+	elapsed := time.Since(started)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("client cancel took %v, expected immediate abort well under 20s budget", elapsed)
+	}
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on client cancel, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestMailLatestAccountErrorWithResidualAliasOKReturns503(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	freshTime := now.Add(-15 * time.Second)
+	keyHash := []byte("alias-key-hash-acct-err")
+
+	makeResidualBinding := func() domain.MailboxBinding {
+		return domain.MailboxBinding{
+			Account: domain.Account{
+				ID:             5,
+				Enabled:        true,
+				ReceiveMode:    domain.ReceiveModeIMAP,
+				LastSyncStatus: domain.SyncStatusError,
+				LastSyncedAt:   &freshTime,
+			},
+			Alias: domain.Alias{
+				ID:             50,
+				AccountID:      5,
+				Address:        "residual-ok@icloud.com",
+				Enabled:        true,
+				APIKeyHash:     keyHash,
+				LastSyncStatus: domain.SyncStatusOK,
+				LastSyncedAt:   &freshTime,
+			},
+		}
+	}
+
+	binding := makeResidualBinding()
+	if aliasSnapshotFreshlySynced(binding) {
+		t.Fatalf("aliasSnapshotFreshlySynced must return false when account.LastSyncStatus==error even if alias.LastSyncStatus==ok")
+	}
+
+	t.Run("empty_snapshot_returns_503_not_404", func(t *testing.T) {
+		b := makeResidualBinding()
+		st := &fakeLegacyMailStore{identity: b, msg: nil}
+		srv := newTestLegacyMailServer(t, now, st)
+		srv.SetAliasDemandSync(func(context.Context, int64) error { return nil })
+
+		rec := invokeLatestMail(srv, b, nil)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 SYNC_UNAVAILABLE (never 404) when account is error and alias is residual ok, got %d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("empty_snapshot_with_transient_error_returns_503_not_404", func(t *testing.T) {
+		b := makeResidualBinding()
+		st := &fakeLegacyMailStore{identity: b, msg: nil}
+		srv := newTestLegacyMailServer(t, now, st)
+		srv.SetAliasDemandSync(func(context.Context, int64) error { return context.DeadlineExceeded })
+
+		rec := invokeLatestMail(srv, b, nil)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 on transient sync error with empty snapshot, got %d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("cached_message_does_not_degrade_when_account_already_error", func(t *testing.T) {
+		b := makeResidualBinding()
+		msg := &domain.LatestMessage{
+			UIDValidity:  7,
+			UID:          8,
+			InternalDate: freshTime,
+			Subject:      "Old Code",
+			TextBody:     "111222",
+			SyncedAt:     freshTime,
+		}
+		st := &fakeLegacyMailStore{identity: b, msg: msg}
+		srv := newTestLegacyMailServer(t, now, st)
+		srv.SetAliasDemandSync(func(context.Context, int64) error { return context.DeadlineExceeded })
+
+		rec := invokeLatestMail(srv, b, nil)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 when account is already in error state, got %d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+}

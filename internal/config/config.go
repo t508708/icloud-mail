@@ -310,7 +310,7 @@ func Load() (Config, error) {
 	if cfg.WriteTimeout, err = envDuration("ICLOUD_API_WRITE_TIMEOUT", 2*cfg.SyncTimeout+10*time.Second); err != nil {
 		return Config{}, err
 	}
-	if cfg.IdleTimeout, err = envDuration("ICLOUD_API_IDLE_TIMEOUT", time.Minute); err != nil {
+	if cfg.IdleTimeout, err = envDuration("ICLOUD_API_IDLE_TIMEOUT", 90*time.Second); err != nil {
 		return Config{}, err
 	}
 	if cfg.DBSlowQueryMS, err = envInt("ICLOUD_DB_SLOW_QUERY_MS", 500); err != nil {
@@ -320,7 +320,7 @@ func Load() (Config, error) {
 	if cfg.ShutdownTimeout, err = envDuration("ICLOUD_API_SHUTDOWN_TIMEOUT", 10*time.Second); err != nil {
 		return Config{}, err
 	}
-	if cfg.SyncConcurrency, err = envInt("ICLOUD_API_SYNC_CONCURRENCY", 3); err != nil {
+	if cfg.SyncConcurrency, err = envInt("ICLOUD_API_SYNC_CONCURRENCY", 0); err != nil {
 		return Config{}, err
 	}
 	if cfg.MaxMessageBytes, err = envInt64("ICLOUD_API_MAX_MESSAGE_BYTES", 100<<20); err != nil {
@@ -484,8 +484,11 @@ func Load() (Config, error) {
 	if cfg.OAuthToken != "" && (len(cfg.OAuthToken) < 32 || len(cfg.OAuthToken) > 4096 || strings.ContainsAny(cfg.OAuthToken, " \t\r\n")) {
 		return Config{}, fmt.Errorf("ICLOUD_API_OAUTH_TOKEN 必须为 32 到 4096 个不含空白的字符")
 	}
-	if cfg.SyncConcurrency < 1 || cfg.SyncConcurrency > 16 {
-		return Config{}, fmt.Errorf("ICLOUD_API_SYNC_CONCURRENCY 必须在 1 到 16 之间")
+	if cfg.SyncConcurrency < 0 || cfg.SyncConcurrency > 512 {
+		return Config{}, fmt.Errorf("ICLOUD_API_SYNC_CONCURRENCY 必须在 0 到 512 之间")
+	}
+	if cfg.SyncConcurrency == 0 {
+		cfg.SyncConcurrency = resolveAdaptiveSyncConcurrency(cfg.DBMaxOpenConns)
 	}
 	if cfg.PollInterval < minPollInterval || cfg.PollInterval > maxPollInterval {
 		return Config{}, fmt.Errorf("ICLOUD_API_POLL_INTERVAL 必须在 10s 到 24h 之间")
@@ -570,6 +573,11 @@ func CheckSecretFilePermissions(path string) error {
 		return fmt.Errorf("secret file %s has mode %04o; regular file with chmod 600 recommended", path, info.Mode().Perm())
 	}
 	return nil
+}
+
+func resolveAdaptiveSyncConcurrency(dbMaxOpenConns int) int {
+	target := min(runtime.GOMAXPROCS(0)*4, dbMaxOpenConns/2)
+	return min(max(target, 8), 64)
 }
 
 func parseDBMaxOpenConns(raw string, logger *slog.Logger) int {

@@ -5,8 +5,15 @@ import { normalizeUnifiedVerificationMeta } from "./shared.js";
 import { normalizeFamilySnapshot } from "./nativeFamilyNormalizers.js";
 import { normalizeFamilyCapabilities } from "../../components/family/familyCapabilities.js";
 
+const STORE_BALANCE_SCHEMA = {
+  balanceDisplay: F.str(""),
+  balanceKnown: F.bool(false),
+  balanceObservedAt: F.isoDate(null),
+};
+
 const STORE_SESSION_SCHEMA = {
   status: F.nonEmpty("not_configured"),
+  ...STORE_BALANCE_SCHEMA,
   storeFront: F.str(""),
   currency: F.str(""),
   pod: F.str(""),
@@ -83,6 +90,11 @@ export function normalizeICloudPlusOverview(raw = {}) {
       "",
   ).trim();
   const rawActions = firstDefined(source, "available_actions", "availableActions", "AvailableActions");
+  const storeSession = normalizeStoreSession(firstDefined(source, "store_session", "storeSession", "StoreSession"));
+  const connected = storeSession.status === "authenticated";
+  const balance = connected
+    ? normalizeRecord(source, STORE_BALANCE_SCHEMA, { fallback: storeSession })
+    : normalizeRecord({}, STORE_BALANCE_SCHEMA);
 
   const subscription = normalizeRecord(subRaw, {
     checked: F.bool(false),
@@ -118,7 +130,10 @@ export function normalizeICloudPlusOverview(raw = {}) {
         items: F.arr(normalizeICloudPlusPlan),
         error: F.str(""),
       }),
-    storeSession: F.fn((v) => normalizeStoreSession(v || {})),
+    storeSession: () => (connected ? storeSession : { ...storeSession, ...balance }),
+    balanceDisplay: () => balance.balanceDisplay,
+    balanceKnown: () => balance.balanceKnown,
+    balanceObservedAt: () => balance.balanceObservedAt,
     subscription: () => subscription,
     hasServerAvailableActions: () => Array.isArray(rawActions),
     availableActions: () => (Array.isArray(rawActions) ? rawActions.map(String) : []),

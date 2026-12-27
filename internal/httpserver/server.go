@@ -2,6 +2,7 @@ package httpserver
 
 import (
 	"context"
+	"database/sql"
 	"embed"
 	"errors"
 	"fmt"
@@ -74,6 +75,13 @@ type Server struct {
 	seenNotify           func()
 	ready                func() bool
 	adminSPA             *adminSPA
+	pickupExecution      *AdaptiveLimiter
+	pickupWaiters        *WaiterLimiter
+	armAccount           func(int64, time.Duration)
+	prewarmAccount       func(int64)
+	coldAuthLimiter      *windowLimiter
+	coldAuthCleanLimiter *windowLimiter
+	coldAuthSem          chan struct{}
 
 	mailSyncWakeMu            sync.Mutex
 	mailSyncWake              map[int64]time.Time
@@ -101,11 +109,8 @@ type Server struct {
 	demandAliasSync         func(context.Context, int64) error
 	mailboxChanges          func(int64) (<-chan struct{}, time.Duration)
 	sharedMailboxReceiver   bool
-	aliasDemandRateMu       sync.Mutex
-	aliasDemandRate         map[int64]aliasDemandRateState
-	aliasScopedDemandRate   map[string]aliasDemandRateState
-	accountPickupActive     map[int64]int
-	pickupRateCleanupAt     time.Time
+	aliasDemandShards       [64]aliasDemandShard
+	accountPickupShards     [64]accountPickupShard
 	aliasCreationJobs       aliasCreationJobRuntime
 	aliasDeletionJobs       aliasDeletionJobRuntime
 	poolAliasRetirementJobs poolAliasRetirementJobRuntime
@@ -455,6 +460,10 @@ func (s *Server) SetMailboxWatchHealth(healthy func(int64) bool) {
 	s.mailboxWatchHealthy = healthy
 }
 
+func (s *Server) SetAccountArmer(fn func(int64, time.Duration)) { s.armAccount = fn }
+
+func (s *Server) SetAccountPrewarmer(fn func(int64)) { s.prewarmAccount = fn }
+
 func (s *Server) SetAliasDemandSync(sync func(context.Context, int64) error) {
 	s.demandAliasSync = sync
 }
@@ -547,8 +556,13 @@ func New(st *store.Store, cipher *secure.Cipher, cfg config.Config, logger *slog
 	oauthTokenHash := secure.HashToken(cfg.OAuthToken)
 	cfg.OAuthToken = ""
 	eventBus := events.New()
-	st.SetEventBus(eventBus)
-	return &Server{
+	var dbStats func() sql.DBStats
+	if st != nil {
+		st.SetEventBus(eventBus)
+		dbStats = st.DBStats
+	}
+	waiters := NewWaiterLimiter()
+	server := &Server{
 		shutdown:                    make(chan struct{}),
 		batchEvictSem:               make(chan struct{}, adminBatchEvictConcurrency),
 		store:                       st,
@@ -569,7 +583,13 @@ func New(st *store.Store, cipher *secure.Cipher, cfg config.Config, logger *slog
 		externalAPILimiter:          newWindowLimiter(300, time.Minute),
 		oauthTokenHash:              oauthTokenHash,
 		oauthTokenConfigured:        oauthTokenConfigured,
-	}, nil
+		pickupWaiters:               waiters,
+		coldAuthLimiter:             newWindowLimiter(120, time.Minute),
+		coldAuthCleanLimiter:        newWindowLimiter(3000, time.Minute),
+		coldAuthSem:                 make(chan struct{}, 32),
+	}
+	server.pickupExecution = startAdaptiveLimiter(dbStats, server.shutdown, waiters)
+	return server, nil
 }
 
 func loadAdminSPA(webRoot string) (*adminSPA, error) {

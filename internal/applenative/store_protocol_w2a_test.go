@@ -258,10 +258,10 @@ func TestStoreSAPSign_ForwardsUserAgentAndOSVersionWithoutAKDDrift(t *testing.T)
 	})
 }
 
-func TestStoreSession_FirstStageEdge204SwitchesToNativeFastAndPinsSecondStage(t *testing.T) {
+func TestStoreSession_FirstStageEdge204RetriesInPlaceWithFreshSignatures(t *testing.T) {
 	guid := "001122334455"
 
-	t.Run("stage1_edge_204_recovers_on_native_fast_with_cookies_and_pins_stage2", func(t *testing.T) {
+	t.Run("stage1_edge_204_retries_in_place_without_cookie_poisoning_and_pins_stage2", func(t *testing.T) {
 		var (
 			mu          sync.Mutex
 			seenURLs    []string
@@ -279,8 +279,10 @@ func TestStoreSession_FirstStageEdge204SwitchesToNativeFastAndPinsSecondStage(t 
 		}, plist.XMLFormat)
 		okPlist, _ := plist.Marshal(map[string]any{
 			"dsPersonId":    "100001",
-			"passwordToken": "tok-compat-2fa",
+			"passwordToken": "tok-edge-2fa",
 		}, plist.XMLFormat)
+
+		const wantPodURL = "https://p42-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/"
 
 		client := NewStoreClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			raw, _ := io.ReadAll(r.Body)
@@ -298,7 +300,7 @@ func TestStoreSession_FirstStageEdge204SwitchesToNativeFastAndPinsSecondStage(t 
 
 			switch step {
 			case 1:
-				// buy.itunes.apple.com redirects to pod host and sets session cookie.
+				// buy.itunes.apple.com redirects to pod host (missing trailing slash) and sets session cookie.
 				return &http.Response{
 					StatusCode: http.StatusFound,
 					Header: http.Header{
@@ -309,33 +311,35 @@ func TestStoreSession_FirstStageEdge204SwitchesToNativeFastAndPinsSecondStage(t 
 					Request: r,
 				}, nil
 			case 2:
-				// Pod edge returns empty HTTP 204 without Apple-Originating-System.
+				// Pod edge returns empty HTTP 204 without Apple-Originating-System plus a poisoned cookie that must be ignored.
 				return &http.Response{
 					StatusCode: http.StatusNoContent,
-					Header:     http.Header{},
-					Body:       io.NopCloser(strings.NewReader("")),
-					Request:    r,
+					Header: http.Header{
+						"Set-Cookie": {"mz_at0=poisoned-edge-cookie; Domain=.itunes.apple.com; Path=/; Secure"},
+					},
+					Body:    io.NopCloser(strings.NewReader("")),
+					Request: r,
 				}, nil
 			case 3:
-				// Compatibility native/fast endpoint requests 2FA.
+				// In-place fresh-signed retry reaches origin and requests 2FA.
 				if pwd != "secret" {
-					t.Fatalf("stage1 compat expected password only, got %q", pwd)
+					t.Fatalf("stage1 edge retry expected password only, got %q", pwd)
 				}
 				return &http.Response{
 					StatusCode: http.StatusOK,
-					Header:     http.Header{"Apple-Originating-System": {"MZAuth"}},
+					Header:     http.Header{"Apple-Originating-System": {"MZFinance"}},
 					Body:       io.NopCloser(bytes.NewReader(twoFactorPlist)),
 					Request:    r,
 				}, nil
 			default:
-				// Stage 2 must hit native/fast directly with password+6-digit code.
+				// Stage 2 must hit normalized pod endpoint directly with password+6-digit code.
 				if pwd != "secret654321" {
 					t.Fatalf("stage2 expected password+code, got %q", pwd)
 				}
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header: http.Header{
-						"Apple-Originating-System": {"MZAuth"},
+						"Apple-Originating-System": {"MZFinance"},
 						"X-Set-Apple-Store-Front":  {"143441-1,29"},
 						"Pod":                      {"42"},
 					},
@@ -344,6 +348,7 @@ func TestStoreSession_FirstStageEdge204SwitchesToNativeFastAndPinsSecondStage(t 
 				}, nil
 			}
 		}), 5*time.Second)
+		client.edgeShieldBackoff = func(int) time.Duration { return 0 }
 		client.sapBag = &StoreSAPBag{
 			AuthEndpoint:   "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate",
 			SetupURL:       "https://buy.itunes.apple.com/setup",
@@ -368,65 +373,66 @@ func TestStoreSession_FirstStageEdge204SwitchesToNativeFastAndPinsSecondStage(t 
 		}
 		for _, wantSegment := range []string{
 			"buy.itunes.apple.com:302->p42-buy.itunes.apple.comx1",
-			"p42-buy.itunes.apple.com:204->auth.itunes.apple.comx1",
-			"auth.itunes.apple.com:200(MZAuth)x1",
+			"p42-buy.itunes.apple.com:204->edge_retryx1",
+			"p42-buy.itunes.apple.com:200(MZFinance)x1",
 		} {
 			if !strings.Contains(upstream.RouteSummary, wantSegment) {
 				t.Fatalf("RouteSummary %q missing %q", upstream.RouteSummary, wantSegment)
 			}
 		}
-		if client.compatibilityGUID != guid {
-			t.Fatalf("expected compatibilityGUID=%q to be pinned, got %q", guid, client.compatibilityGUID)
+		if client.establishedAuthEndpoint != wantPodURL {
+			t.Fatalf("expected establishedAuthEndpoint=%q, got %q", wantPodURL, client.establishedAuthEndpoint)
 		}
-		if !strings.Contains(seenCookies[2], "mz_at0=session-cookie-1") {
-			t.Fatalf("native/fast fallback must preserve session cookies, got %q", seenCookies[2])
+		if !strings.Contains(seenCookies[2], "mz_at0=session-cookie-1") || strings.Contains(seenCookies[2], "poisoned-edge-cookie") {
+			t.Fatalf("edge retry must preserve session cookie and ignore edge Set-Cookie, got %q", seenCookies[2])
 		}
 		if seenOTPs[2] == seenOTPs[1] || seenSigs[2] == seenSigs[1] {
-			t.Fatalf("native/fast fallback must refresh Anisette and SAP: otps=%v sigs=%v", seenOTPs, seenSigs)
+			t.Fatalf("edge retry must refresh Anisette and SAP: otps=%v sigs=%v", seenOTPs, seenSigs)
 		}
 
-		// Stage 2: must go directly to storeLoginURL (pinned via compatibilityGUID).
+		// Stage 2: must go directly to normalized established pod endpoint.
 		id, err := client.Authenticate(context.Background(), "u@example.com", guid, []byte("secret"), []byte("654321"))
 		if err != nil {
-			t.Fatalf("stage2 on pinned native/fast failed: %v", err)
+			t.Fatalf("stage2 on pinned pod endpoint failed: %v", err)
 		}
-		if id.Secrets.PasswordToken != "tok-compat-2fa" {
+		if id.Secrets.PasswordToken != "tok-edge-2fa" {
 			t.Fatalf("unexpected identity: %+v", id)
 		}
-		if len(seenURLs) != 4 || seenURLs[2] != storeLoginURL || seenURLs[3] != storeLoginURL {
-			t.Fatalf("expected stage1 fallback and stage2 both on %s, got %v", storeLoginURL, seenURLs)
+		if len(seenURLs) != 4 || seenURLs[0] != storeLoginURL || seenURLs[1] != wantPodURL || seenURLs[2] != wantPodURL || seenURLs[3] != wantPodURL {
+			t.Fatalf("unexpected URL sequence: %v", seenURLs)
 		}
 	})
 
-	t.Run("application_204_and_4xx_never_trigger_compat_fallback", func(t *testing.T) {
+	t.Run("origin_and_non_edge_responses_never_trigger_edge_retry", func(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
 			status int
-			orig   string
+			header http.Header
 			body   string
 		}{
-			{"app_layer_204_with_orig", http.StatusNoContent, "MZAuth", ""},
-			{"non_empty_204", http.StatusNoContent, "", "x"},
-			{"http_403", http.StatusForbidden, "", ""},
-			{"http_400", http.StatusBadRequest, "", ""},
+			{"app_layer_204_with_orig", http.StatusNoContent, http.Header{"Apple-Originating-System": {"MZAuth"}}, ""},
+			{"non_empty_204", http.StatusNoContent, http.Header{}, "x"},
+			{"origin_403", http.StatusForbidden, http.Header{"Apple-Originating-System": {"MZFinance"}}, ""},
+			{"responding_instance_403", http.StatusForbidden, http.Header{"X-Responding-Instance": {"pod42"}}, ""},
+			{"json_error_403", http.StatusForbidden, http.Header{}, `{"error":"forbidden"}`},
+			{"http_400", http.StatusBadRequest, http.Header{}, ""},
+			{"http_502", http.StatusBadGateway, http.Header{}, ""},
+			{"http_504", http.StatusGatewayTimeout, http.Header{}, ""},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var calls atomic.Int32
 				client := NewStoreClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
 					calls.Add(1)
-					h := make(http.Header)
-					if tc.orig != "" {
-						h.Set("Apple-Originating-System", tc.orig)
-					}
 					return &http.Response{
 						StatusCode: tc.status,
-						Header:     h,
+						Header:     tc.header.Clone(),
 						Body:       io.NopCloser(strings.NewReader(tc.body)),
 						Request:    r,
 					}, nil
 				}), 5*time.Second)
+				client.edgeShieldBackoff = func(int) time.Duration { return 0 }
 				client.sapBag = &StoreSAPBag{
-					AuthEndpoint:   "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate",
+					AuthEndpoint:   "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/",
 					SetupURL:       "https://buy.itunes.apple.com/setup",
 					CertificateURL: "https://buy.itunes.apple.com/cert",
 					Version:        200,
@@ -441,82 +447,185 @@ func TestStoreSession_FirstStageEdge204SwitchesToNativeFastAndPinsSecondStage(t 
 					t.Fatalf("expected ErrStoreRejected, got %v", err)
 				}
 				if got := calls.Load(); got != 1 {
-					t.Fatalf("must not fallback/replay on %s: calls=%d", tc.name, got)
+					t.Fatalf("must not retry on %s: calls=%d", tc.name, got)
 				}
 			})
 		}
 	})
 }
 
-func TestStoreSession_SecondStage204NeverReplaysTwoFactorCode(t *testing.T) {
+func TestStoreSession_SecondStageEdgeRetryPolicy(t *testing.T) {
 	guid := "001122334455"
-	var stage2Calls atomic.Int32
-	var seenStage2URLs []string
+	const wantPodURL = "https://p42-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/"
 
 	twoFactorPlist, _ := plist.Marshal(map[string]any{
 		"failureType":     "",
 		"customerMessage": "MZFinance.BadLogin.Configurator_message",
 		"m-allowed":       false,
 	}, plist.XMLFormat)
+	okPlist, _ := plist.Marshal(map[string]any{
+		"dsPersonId":    "100001",
+		"passwordToken": "tok-stage2-edge-recovered",
+	}, plist.XMLFormat)
 
-	client := NewStoreClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		raw, _ := io.ReadAll(r.Body)
-		var doc map[string]any
-		_, _ = plist.Unmarshal(raw, &doc)
-		pwd := plusText(doc["password"])
-		if pwd == "secret" {
-			if r.URL.Hostname() == "buy.itunes.apple.com" {
+	t.Run("stage2_pure_empty_204_recovers_with_fresh_signature", func(t *testing.T) {
+		var stage2Calls atomic.Int32
+		var seenStage2URLs []string
+		var aniSeq, sapSeq atomic.Int32
+		var seenStage2OTPs, seenStage2Sigs []string
+
+		client := NewStoreClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			raw, _ := io.ReadAll(r.Body)
+			var doc map[string]any
+			_, _ = plist.Unmarshal(raw, &doc)
+			pwd := plusText(doc["password"])
+			if pwd == "secret" {
+				if r.URL.Hostname() == "buy.itunes.apple.com" {
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": {"https://p42-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate"}},
+						Body:       io.NopCloser(strings.NewReader("")),
+						Request:    r,
+					}, nil
+				}
 				return &http.Response{
-					StatusCode: http.StatusFound,
-					Header:     http.Header{"Location": {"https://p42-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate"}},
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Apple-Originating-System": {"MZFinance"}},
+					Body:       io.NopCloser(bytes.NewReader(twoFactorPlist)),
+					Request:    r,
+				}, nil
+			}
+			call := stage2Calls.Add(1)
+			seenStage2URLs = append(seenStage2URLs, r.URL.String())
+			seenStage2OTPs = append(seenStage2OTPs, r.Header.Get("X-Apple-I-MD"))
+			seenStage2Sigs = append(seenStage2Sigs, r.Header.Get("X-Apple-ActionSignature"))
+			if call == 1 {
+				return &http.Response{
+					StatusCode: http.StatusNoContent,
+					Header:     http.Header{},
 					Body:       io.NopCloser(strings.NewReader("")),
 					Request:    r,
 				}, nil
 			}
 			return &http.Response{
 				StatusCode: http.StatusOK,
-				Header:     http.Header{"Apple-Originating-System": {"MZFinance"}},
-				Body:       io.NopCloser(bytes.NewReader(twoFactorPlist)),
-				Request:    r,
+				Header: http.Header{
+					"Apple-Originating-System": {"MZFinance"},
+					"X-Set-Apple-Store-Front":  {"143441-1,29"},
+					"Pod":                      {"42"},
+				},
+				Body:    io.NopCloser(bytes.NewReader(okPlist)),
+				Request: r,
 			}, nil
+		}), 5*time.Second)
+		client.edgeShieldBackoff = func(int) time.Duration { return 0 }
+		client.sapBag = &StoreSAPBag{
+			AuthEndpoint:   "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate",
+			SetupURL:       "https://buy.itunes.apple.com/setup",
+			CertificateURL: "https://buy.itunes.apple.com/cert",
+			Version:        200,
 		}
-		stage2Calls.Add(1)
-		seenStage2URLs = append(seenStage2URLs, r.URL.String())
-		// Edge-level empty HTTP 204 during stage-2 2FA verification: MUST NOT replay code!
-		return &http.Response{
-			StatusCode: http.StatusNoContent,
-			Header:     http.Header{},
-			Body:       io.NopCloser(strings.NewReader("")),
-			Request:    r,
-		}, nil
-	}), 5*time.Second)
-	client.MaxRetryAttempts = 2
-	client.sapBag = &StoreSAPBag{
-		AuthEndpoint:   "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate",
-		SetupURL:       "https://buy.itunes.apple.com/setup",
-		CertificateURL: "https://buy.itunes.apple.com/cert",
-		Version:        200,
-	}
-	client.sapBagGUID = guid
-	client.SAPSigner = func(context.Context, string, StoreSAPBag, []byte) (string, error) {
-		return base64.StdEncoding.EncodeToString([]byte("sap-sig-stage2")), nil
-	}
+		client.sapBagGUID = guid
+		client.AnisetteHeaders = func(context.Context) (map[string]string, error) {
+			return map[string]string{"X-Apple-I-MD": "otp-" + strconv.Itoa(int(aniSeq.Add(1)))}, nil
+		}
+		client.SAPSigner = func(context.Context, string, StoreSAPBag, []byte) (string, error) {
+			return base64.StdEncoding.EncodeToString([]byte("sap-sig-" + strconv.Itoa(int(sapSeq.Add(1))))), nil
+		}
 
-	if _, err := client.Authenticate(context.Background(), "u@example.com", guid, []byte("secret"), nil); !errors.Is(err, ErrStoreTwoFactor) {
-		t.Fatalf("stage1 expected ErrStoreTwoFactor, got %v", err)
-	}
-	id, err := client.Authenticate(context.Background(), "u@example.com", guid, []byte("secret"), []byte("123456"))
-	if !errors.Is(err, ErrStoreRejected) {
-		t.Fatalf("stage2 expected ErrStoreRejected, got %v", err)
-	}
-	if stage2Calls.Load() != 1 || id.Attempts != 1 {
-		t.Fatalf("stage2 MUST NEVER replay 2FA code on HTTP 204: calls=%d attempts=%d", stage2Calls.Load(), id.Attempts)
-	}
-	if len(seenStage2URLs) != 1 || seenStage2URLs[0] != "https://p42-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate" {
-		t.Fatalf("stage2 should reuse established pod endpoint without cross-endpoint replay, got %v", seenStage2URLs)
-	}
-	var upstream *StoreUpstreamError
-	if !errors.As(err, &upstream) || upstream.Stage != "auth_code" || upstream.HTTPStatus != http.StatusNoContent {
-		t.Fatalf("expected StoreUpstreamError{Stage:auth_code, HTTPStatus:204}, got %+v", upstream)
-	}
+		if _, err := client.Authenticate(context.Background(), "u@example.com", guid, []byte("secret"), nil); !errors.Is(err, ErrStoreTwoFactor) {
+			t.Fatalf("stage1 expected ErrStoreTwoFactor, got %v", err)
+		}
+		id, err := client.Authenticate(context.Background(), "u@example.com", guid, []byte("secret"), []byte("123456"))
+		if err != nil {
+			t.Fatalf("stage2 pure empty 204 recovery failed: %v", err)
+		}
+		if id.Secrets.PasswordToken != "tok-stage2-edge-recovered" {
+			t.Fatalf("unexpected identity: %+v", id)
+		}
+		if stage2Calls.Load() != 2 || len(seenStage2URLs) != 2 || seenStage2URLs[0] != wantPodURL || seenStage2URLs[1] != wantPodURL {
+			t.Fatalf("stage2 expected 2 calls on %s, got calls=%d urls=%v", wantPodURL, stage2Calls.Load(), seenStage2URLs)
+		}
+		if seenStage2OTPs[0] == seenStage2OTPs[1] || seenStage2Sigs[0] == seenStage2Sigs[1] {
+			t.Fatalf("stage2 edge retry must refresh OTP and SAP: otps=%v sigs=%v", seenStage2OTPs, seenStage2Sigs)
+		}
+	})
+
+	t.Run("stage2_never_replays_on_origin_204_or_403_404_500_503", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			header http.Header
+		}{
+			{"origin_204", http.StatusNoContent, http.Header{"Apple-Originating-System": {"MZFinance"}}},
+			{"edge_403", http.StatusForbidden, http.Header{}},
+			{"edge_404", http.StatusNotFound, http.Header{}},
+			{"edge_500", http.StatusInternalServerError, http.Header{}},
+			{"edge_503", http.StatusServiceUnavailable, http.Header{}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var stage2Calls atomic.Int32
+				var seenStage2URLs []string
+				client := NewStoreClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					raw, _ := io.ReadAll(r.Body)
+					var doc map[string]any
+					_, _ = plist.Unmarshal(raw, &doc)
+					if plusText(doc["password"]) == "secret" {
+						if r.URL.Hostname() == "buy.itunes.apple.com" {
+							return &http.Response{
+								StatusCode: http.StatusFound,
+								Header:     http.Header{"Location": {"https://p42-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate"}},
+								Body:       io.NopCloser(strings.NewReader("")),
+								Request:    r,
+							}, nil
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Apple-Originating-System": {"MZFinance"}},
+							Body:       io.NopCloser(bytes.NewReader(twoFactorPlist)),
+							Request:    r,
+						}, nil
+					}
+					stage2Calls.Add(1)
+					seenStage2URLs = append(seenStage2URLs, r.URL.String())
+					return &http.Response{
+						StatusCode: tc.status,
+						Header:     tc.header.Clone(),
+						Body:       io.NopCloser(strings.NewReader("")),
+						Request:    r,
+					}, nil
+				}), 5*time.Second)
+				client.MaxRetryAttempts = 2
+				client.edgeShieldBackoff = func(int) time.Duration { return 0 }
+				client.sapBag = &StoreSAPBag{
+					AuthEndpoint:   "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate",
+					SetupURL:       "https://buy.itunes.apple.com/setup",
+					CertificateURL: "https://buy.itunes.apple.com/cert",
+					Version:        200,
+				}
+				client.sapBagGUID = guid
+				client.SAPSigner = func(context.Context, string, StoreSAPBag, []byte) (string, error) {
+					return base64.StdEncoding.EncodeToString([]byte("sap-sig-stage2")), nil
+				}
+
+				if _, err := client.Authenticate(context.Background(), "u@example.com", guid, []byte("secret"), nil); !errors.Is(err, ErrStoreTwoFactor) {
+					t.Fatalf("stage1 expected ErrStoreTwoFactor, got %v", err)
+				}
+				id, err := client.Authenticate(context.Background(), "u@example.com", guid, []byte("secret"), []byte("123456"))
+				if !errors.Is(err, ErrStoreRejected) {
+					t.Fatalf("stage2 expected ErrStoreRejected, got %v", err)
+				}
+				if stage2Calls.Load() != 1 || id.Attempts != 1 {
+					t.Fatalf("stage2 MUST NEVER replay 2FA code on %s: calls=%d attempts=%d", tc.name, stage2Calls.Load(), id.Attempts)
+				}
+				if len(seenStage2URLs) != 1 || seenStage2URLs[0] != wantPodURL {
+					t.Fatalf("stage2 should reuse normalized pod endpoint %s, got %v", wantPodURL, seenStage2URLs)
+				}
+				var upstream *StoreUpstreamError
+				if !errors.As(err, &upstream) || upstream.Stage != "auth_code" || upstream.HTTPStatus != tc.status {
+					t.Fatalf("expected StoreUpstreamError{Stage:auth_code, HTTPStatus:%d}, got %+v", tc.status, upstream)
+				}
+			})
+		}
+	})
 }

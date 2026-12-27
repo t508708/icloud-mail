@@ -93,6 +93,7 @@ func (s *Store) ConsumeLatestMessage(
 		  AND al.enabled = TRUE AND account.enabled = TRUE
 		  AND al.api_key_hash = ?
 		  AND al.last_sync_status <> ?
+		  AND account.last_sync_status <> ?
 		  AND (
 		        (al.last_sync_status = ? AND al.last_synced_at = ?)
 		        OR (
@@ -104,6 +105,7 @@ func (s *Store) ConsumeLatestMessage(
 		  AND lm.synced_at = ? AND lm.uid_validity = ? AND lm.uid = ?
 		ON CONFLICT(alias_id,receiver_id,source_version, uid_validity, uid) DO NOTHING`,
 		receiverID, sourceVersion, timestamp(consumedAt), aliasID, accountID, expectedAPIKeyHash,
+		domain.SyncStatusError,
 		domain.SyncStatusError,
 		domain.SyncStatusOK, timestamp(expectedLastSyncedAt),
 		domain.SyncStatusOK, timestamp(expectedLastSyncedAt),
