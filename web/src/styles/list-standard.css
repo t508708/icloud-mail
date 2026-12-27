@@ -66,12 +66,10 @@ html[data-lg-reduced-transparency="1"] :is(.admin-shell, body) .list-sticky-tool
   gap: 10px;
 }
 
-.pool-table-viewport :deep(.el-table),
 .pool-table-viewport .el-table {
   flex: 0 1 auto;
 }
 
-.pool-table-viewport :deep(.el-table__header-wrapper),
 .pool-table-viewport .el-table__header-wrapper {
   position: relative;
   z-index: 3;

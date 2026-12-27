@@ -655,10 +655,11 @@ func (s *Service) buildAntiBanRiskGraph(ctx context.Context, snapshot *antiBanGr
 	// Reprovision uses a seven-day window; velocity is per operation over 24 hours.
 	cutoff24h := now.Add(-24 * time.Hour)
 	type reprovStat struct {
-		count7d    int
-		count24h   int
-		lastReason string
-		lastAt     time.Time
+		count7d         int
+		count24h        int
+		lastReason      string
+		lastAt          time.Time
+		nonFirstOrError bool
 	}
 	type velStat struct {
 		count24h int
@@ -683,6 +684,9 @@ func (s *Service) buildAntiBanRiskGraph(ctx context.Context, snapshot *antiBanGr
 			st.count7d++
 			if !ev.CreatedAt.Before(cutoff24h) {
 				st.count24h++
+			}
+			if ev.Reason != "first_provision" || strings.TrimSpace(ev.Detail) != "" {
+				st.nonFirstOrError = true
 			}
 			if ev.CreatedAt.After(st.lastAt) {
 				st.lastAt = ev.CreatedAt
@@ -723,6 +727,9 @@ func (s *Service) buildAntiBanRiskGraph(ctx context.Context, snapshot *antiBanGr
 		dailyLimit = domain.DefaultAntiBanPolicy().ReprovisionDailyLimit
 	}
 	for acctID, st := range reprovStats {
+		if st.count7d == 1 && !st.nonFirstOrError {
+			continue
+		}
 		if st.count7d <= 2 && st.count24h < dailyLimit {
 			continue
 		}

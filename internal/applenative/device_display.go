@@ -7,8 +7,10 @@ import (
 	"unicode"
 )
 
+const maxRealisticIOSMajor = 26
+
 var deviceWindowsCompat = regexp.MustCompile(`(?i)^(?:Windows(?:\s+PC)?\s*;?\s*)?\(?\s*(?:NT\s*)?6\.2\s*(?:\+\)?|\(\s*0\s*,\s*0\s*\))$`)
-var deviceIOSVersion = regexp.MustCompile(`(?i)^(?:iOS\s*)?(\d+)(?:\.\d+)*$`)
+var deviceIOSVersion = regexp.MustCompile(`(?i)^(?:(iOS|iPadOS)\s*)?(\d+(?:\.\d+)*)$`)
 var deviceOwnerPlaceholder = regexp.MustCompile(`(?i)^(?:无[^的]*的\s*)+(iPhone|iPad)(\b.*)$`)
 var deviceShortSuffix = regexp.MustCompile(`^[A-Za-z0-9]{4}$`)
 
@@ -51,21 +53,23 @@ func NormalizeAccountDeviceDisplay(device AccountDevice) AccountDevice {
 			}
 		}
 	}
-	ios := strings.Contains(strings.ToLower(device.Name+" "+device.ModelName+" "+device.OSVersion), "ios") ||
-		strings.Contains(strings.ToLower(device.ModelName), "iphone") || strings.Contains(strings.ToLower(device.ModelName), "ipad")
-	if version := deviceIOSVersion.FindStringSubmatch(device.OSVersion); ios && len(version) > 0 {
-		if major, err := strconv.Atoi(version[1]); err == nil && major >= 26 {
-			mapped := major - 9
-			raw := strings.TrimSpace(device.OSVersion)
-			if len(raw) >= 4 && strings.EqualFold(raw[:4], "ios ") {
-				raw = strings.TrimSpace(raw[4:])
-			}
-			rest := ""
-			if len(raw) > len(version[1]) {
-				rest = raw[len(version[1]):]
-			}
-			device.OSVersion = "iOS " + strconv.Itoa(mapped) + rest
+	if !strings.Contains(labels, "ios") && !strings.Contains(labels, "iphone") && !strings.Contains(labels, "ipad") {
+		return device
+	}
+	version := deviceIOSVersion.FindStringSubmatch(device.OSVersion)
+	if version == nil {
+		return device
+	}
+	prefix, raw := version[1], version[2]
+	majorText, _, _ := strings.Cut(raw, ".")
+	// The regex guarantees decimal digits; overflow also exceeds the display cap.
+	major, _ := strconv.ParseUint(majorText, 10, 64)
+	if major > maxRealisticIOSMajor {
+		family := "iOS"
+		if strings.EqualFold(prefix, "iPadOS") || (prefix == "" && strings.Contains(strings.ToLower(device.ModelName), "ipad")) {
+			family = "iPadOS"
 		}
+		device.OSVersion = family + " " + strconv.Itoa(maxRealisticIOSMajor) + " (Reported " + raw + ")"
 	}
 	return device
 }

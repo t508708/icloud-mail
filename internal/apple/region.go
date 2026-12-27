@@ -217,15 +217,9 @@ func (op *operation) parseApprovedSetupLocation(location, action string, origQue
 	default:
 		return "", "", false, false
 	}
-	raw := location
-	if strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") {
-		baseOrigin, _, valid := normalizeSetupServiceURL(op.endpoints.Setup)
-		if !valid {
-			return "", "", false, false
-		}
-		raw = baseOrigin + raw
-	}
-	u, region, ok := parseSetupURL(raw)
+	// parseSetupURL requires an absolute HTTPS URL on an approved setup host.
+	// A relative path cannot move the POST to a different host.
+	u, region, ok := parseSetupURL(location)
 	if !ok {
 		return "", "", false, false
 	}
@@ -302,11 +296,7 @@ func (op *operation) nextSetupRedirectURL(response responseData, action string, 
 	if !locOK || (hintOnly && locRegion != hintRegion) {
 		return "", false
 	}
-	// A relative path stays on the current host, even after a partition redirect.
-	if strings.HasPrefix(location, "/") {
-		return "", false
-	}
-	// The action is fixed for this chain. Query changes do not justify another POST.
+	// Only follow a new setup host. A query change must never replay the POST.
 	origin := setupOriginFromURL(locURL)
 	for previous, visited := range seen {
 		if visited && setupOriginFromURL(previous) == origin {

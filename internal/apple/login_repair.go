@@ -251,7 +251,12 @@ type repairBoot struct {
 	} `json:"direct"`
 }
 
-func decodeRepairBoot(body []byte, widget string) (repairBoot, bool) {
+func isAllowedRepairBootOrigin(origin, widgetHost string) bool {
+	return origin == "https://idmsa.apple.com" ||
+		(origin == "https://idmsa.apple.com.cn" && strings.HasSuffix(strings.ToLower(strings.TrimSpace(widgetHost)), ".cn"))
+}
+
+func decodeRepairBoot(body []byte, widget, widgetHost string) (repairBoot, bool) {
 	raw, ok := applerepair.ExtractBootArgsJSON(body, true)
 	if !ok {
 		return repairBoot{}, false
@@ -260,7 +265,7 @@ func decodeRepairBoot(body []byte, widget string) (repairBoot, bool) {
 	if json.Unmarshal(raw, &boot) != nil {
 		return repairBoot{}, false
 	}
-	if boot.Direct.SessionID == "" || boot.Direct.SCNT == "" || boot.Direct.Origin != "https://idmsa.apple.com" || boot.Direct.WidgetKey != widget {
+	if boot.Direct.SessionID == "" || boot.Direct.SCNT == "" || !isAllowedRepairBootOrigin(boot.Direct.Origin, widgetHost) || boot.Direct.WidgetKey != widget {
 		return repairBoot{}, false
 	}
 	return boot, true
@@ -318,7 +323,7 @@ func (c *Client) repairPhoneRequirement(ctx context.Context, auth AccountSession
 	if err != nil {
 		return auth, r, err
 	}
-	boot, ok := decodeRepairBoot(r.body, widget)
+	boot, ok := decodeRepairBoot(r.body, widget, u.Hostname())
 	if !ok {
 		return auth, r, r.operationError("decode Apple repair widget", ErrInvalidResponse, nil)
 	}
