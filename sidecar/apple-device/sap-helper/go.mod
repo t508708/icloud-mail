@@ -1,6 +1,6 @@
 module sidecar-sap-helper
 
-go 1.26.0
+go 1.26.12
 
 require (
 	github.com/blacktop/go-macho v1.1.282
