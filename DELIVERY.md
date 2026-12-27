@@ -1,6 +1,6 @@
 # 安装与交付
 
-官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.11**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
+官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.12**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
 ## 1. 标准镜像安装（GHCR / 私有镜像仓库）
 
@@ -82,8 +82,8 @@ docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-unzip icloud-mail-v0.3.0-rc.11-linux-amd64.zip
-cd icloud-mail-v0.3.0-rc.11
+unzip icloud-mail-v0.3.0-rc.12-linux-amd64.zip
+cd icloud-mail-v0.3.0-rc.12
 cp -n .env.example .env
 chmod 600 .env
 docker load -i images/linux-amd64.tar.gz
@@ -91,6 +91,12 @@ docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull n
 ```
 
 ## 发布记录
+
+### v0.3.0-rc.12（2026-12-27 · 预发布候选版）
+
+- **10x～50x 规模 PostgreSQL 扩展性根治与 HOT `fillfactor` 治理**：消除邮箱池、仪表盘、别名分页、账号列表、健康信号与收件箱检索中的 N×M 关联子查询与读放大热点；修复跨表 `OR` 导致 `pg_trgm` GIN 索引失效问题并统一 `COALESCE(last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'` 部分索引谓词；新增 18 条 `CONCURRENTLY` 精准覆盖/部分索引（含 `/self-check` 专用 `account_jobs_recent_obs_idx`）并下线 9 条冗余旧索引，落地 `account_runtime_leases`/`account_jobs`/`pool_leases`/`pool_members` 幂等免锁 `fillfactor` 治理与全量清理任务分批有界化。
+- **远端协议与防封 Issues 修复（#112、#113）**：修复 iOS≥26 展示版本误降版、CN 登录修复 `widgetOrigin` 硬编码与 setup 相对 `Location` 死代码；将 Anisette 首次 provisioning 纳入 `ReprovisionDailyLimit` 频控、审计与保存失败退避，落库后遇取头 502 立即止损防切服覆盖新身份，并补齐 `saveFailStates` 带节流间隔的过期回收。
+- **全仓 21 组依赖升级、CVE 清零与 Vite 8 零告警构建**：升级主仓与 `sap-helper` Go 依赖、GitHub Actions 及前端至 Vite 8（0 warnings，99/99 前端测试通过），双 Go 模块 `govulncheck` 零已知漏洞。
 
 ### v0.3.0-rc.11（2026-12-26 · 预发布候选版）
 

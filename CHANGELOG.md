@@ -2,6 +2,17 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.12 - 2026-12-27
+
+- **10x～50x 规模 PostgreSQL 扩展性彻底根治、零关联扫表与 HOT `fillfactor` 治理**：
+  - **消除全部 N×M 关联子查询与读放大热点**：重构 `ListPoolAccounts`、`PoolDashboardStats`、`ListPoolClaimableAccounts`、`ListPoolMembers`、`listPoolLeases` 与 `sort_spec.go` 为多 CTE 反连接聚合（严格保留停用账号下 `leased`/`used`/`paused` 成员统计口径）；将 `ListAliasesPage`、`SuggestInboxAliases`、`GetAccount`、`ListAccountsPage`、`ListAccounts`、`ListAccountHealthSignals`、`GetMailboxBinding*` 升级为先分页后 `LATERAL` / 单遍聚合，热路径 `ListEnabledAccounts` 与 `listAliases` 跳过冗余表扫描；合并仪表盘 `apple_alias_creation_events` 两次全表统计为单遍 `FILTER` 聚合；修复 `ListFamilyOverview` 500 条分页遍历防止 5,000+ 规模静默截断。
+  - **恢复 `pg_trgm` GIN 索引生效并补齐 18 条精准覆盖/部分索引**：将收件箱、别名列表与建议查询中的跨表 `OR` 模糊检索改写为 `IN` 子查询隔离与 `AND` 表达式预筛，彻底恢复 `pg_trgm` GIN 索引命中；统一全仓 `COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'` 谓词以 100% 匹配 `aliases_account_enabled_confirmed_idx`；新增 18 条 `CONCURRENTLY` 覆盖与部分索引（含 `/self-check` 专用 `account_jobs_recent_obs_idx`、`archived_messages_created_at_sla_idx`、`archived_messages_available_bytes_idx`、`audit_logs_trusted_account_idx`、`audit_logs_admin_created_idx` 及全量有界清理索引），下线 9 条冗余/伤 HOT 旧索引并保留 `pool_members_state_alias_idx` 服务稀疏状态筛选；新增 `account_runtime_leases(70)`、`account_jobs(75)`、`pool_leases(80)`、`pool_members(80)` 幂等免锁 `fillfactor` 收敛治理；全部历史清理/回收任务升级为 `LIMIT` 有界分批删除，防止大库单事务长锁。
+- **远端协议与防封 Issues 修复（#112、#113）**：
+  - **修复 Issue #112（设备展示与登录修复协议缺陷）**：修正 iOS/iPadOS/macOS ≥26 展示版本被错误 `-9` 降版落库并与前端契约矛盾的问题；修复 CN 账号登录修复页 `widgetOrigin` 硬编码全球域的问题；清理 `region.go` 中未生效的 setup 相对 `Location` 死代码并补齐回归测试。
+  - **修复 Issue #113（Anisette 首次 Provision 频控与防覆盖加固）**：将 `AdiPB` 为空的首次 provisioning 路径统一纳入 `ReprovisionDailyLimit` 频控、防封事件审计与保存失败指数退避；在风险图汇总中对单次无错误 `first_provision` 精准豁免避免误报；当首次 Provision 已成功落库但紧随其后的取头请求失败（如 502）时立即终止切服，保留已落库身份并透传错误（绝不切备用节点覆盖新 CAS 版本）；为 `saveFailStates` 增加带最短间隔（`1h` / 超 64 条 `1m`）的持锁过期回收，防止删号孤儿记录长期驻留与批量失败时 `O(N²)` 扫描。
+- **全仓 21 组依赖安全升级、CVE 清零与 Vite 8 零告警构建**：
+  - 统一升级主仓 Go 依赖、`sidecar/apple-device/sap-helper` 依赖、GitHub Actions（`checkout`/`setup-go`/`setup-node`/`docker` 等）及 `web/` 前端依赖（升级至 Vue 3.5.48、Element Plus 2.14.10、Vue Router 5.7.6、Vite 8，并清理 `:deep` 选择器实现 0 warning 打包）；主仓与 `sap-helper` 双 Go 模块 `govulncheck ./...` 全部实现 0 已知漏洞。
+
 ## v0.3.0-rc.11 - 2026-12-26
 
 - **运行期 PostgreSQL 零空转重构、HOT 写放大根治与全控制台 SLA 全面提速**：
