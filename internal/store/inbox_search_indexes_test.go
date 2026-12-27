@@ -22,10 +22,11 @@ func TestInboxSearchEscapesLiteralTokens(t *testing.T) {
 				}
 				queries++
 				for _, expression := range []string{
-					"LOWER(m.subject || chr(10) || m.from_json || chr(10) || m.to_json || chr(10) || m.cc_json || chr(10) || m.search_text || chr(10) || m.search_body)",
-					"LOWER(am.otp)", "LOWER(al.address || chr(10) || al.label)",
+					"m.id IN (SELECT id FROM archived_messages WHERE " + inboxMessageSearchExpression("") + " LIKE $",
+					"am.alias_id IN (SELECT id FROM aliases WHERE " + inboxAliasSearchExpression("") + " LIKE $",
+					"LOWER(am.otp) LIKE $",
 				} {
-					if !strings.Contains(q, expression+" LIKE $") {
+					if !strings.Contains(q, expression) {
 						t.Fatalf("missing searchable expression %s: %s", expression, q)
 					}
 				}

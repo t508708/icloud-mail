@@ -65,13 +65,12 @@ func TestW3A2ListAccountHealthSignalsByIDsAndNoCorrelatedSubquery(t *testing.T) 
 			queries = append(queries, q)
 			mu.Unlock()
 			if strings.Contains(q, "WHERE a.id=ANY(") {
-				if len(args) != 6 {
-					t.Fatalf("expected 6 args for ByIDs query, got %d", len(args))
+				if len(args) != 5 {
+					t.Fatalf("expected 5 args for ByIDs query, got %d", len(args))
 				}
 				ids1, ok1 := args[4].Value.([]int64)
-				ids2, ok2 := args[5].Value.([]int64)
-				if !ok1 || !ok2 || !reflect.DeepEqual(ids1, ids2) {
-					t.Fatalf("expected matching []int64 args at $5 and $6, got %#v / %#v", args[4].Value, args[5].Value)
+				if !ok1 {
+					t.Fatalf("expected []int64 arg at $5, got %#v", args[4].Value)
 				}
 				mu.Lock()
 				capturedID = append([]int64(nil), ids1...)
@@ -141,11 +140,12 @@ func TestW3A2ListAccountHealthSignalsByIDsAndNoCorrelatedSubquery(t *testing.T) 
 		t.Fatalf("expected 2 DB queries, got %d", len(queries))
 	}
 	for i, q := range queries {
-		if strings.Contains(q, "WHERE am.account_id=a.id") {
-			t.Fatalf("query[%d] still contains correlated archived_messages subquery: %s", i, q)
+		if !strings.Contains(q, "LEFT JOIN LATERAL (SELECT created_at AS max_created_at FROM archived_messages") ||
+			!strings.Contains(q, "ORDER BY created_at DESC LIMIT 1) am ON TRUE") {
+			t.Fatalf("query[%d] missing LATERAL top-1 archived_messages lookup: %s", i, q)
 		}
-		if !strings.Contains(q, "LEFT JOIN (SELECT account_id, MAX(created_at) AS max_created_at FROM archived_messages") {
-			t.Fatalf("query[%d] missing batch LEFT JOIN archived_messages aggregation: %s", i, q)
+		if strings.Contains(q, "GROUP BY account_id") {
+			t.Fatalf("query[%d] should use LATERAL top-1 instead of full archived_messages GROUP BY: %s", i, q)
 		}
 		if strings.Contains(q, "OR als.demanded_at IS NOT NULL") {
 			t.Fatalf("query[%d] must not condemn authenticated native accounts via secondary demanded_at needs_action: %s", i, q)
@@ -157,9 +157,8 @@ func TestW3A2ListAccountHealthSignalsByIDsAndNoCorrelatedSubquery(t *testing.T) 
 			t.Fatalf("query[%d] missing normalized receive_mode guard for mail_receiver: %s", i, q)
 		}
 	}
-	if !strings.Contains(queries[0], "FROM archived_messages WHERE account_id=ANY($5::bigint[]) GROUP BY account_id) am") ||
-		!strings.Contains(queries[0], "WHERE a.id=ANY($6::bigint[])") {
-		t.Fatalf("ByIDs query missing rebound ANY($5/$6::bigint[]) predicates: %s", queries[0])
+	if !strings.Contains(queries[0], "WHERE a.id=ANY($5::bigint[])") {
+		t.Fatalf("ByIDs query missing rebound ANY($5::bigint[]) predicate: %s", queries[0])
 	}
 }
 

@@ -275,39 +275,56 @@ func (s *Store) ReconcileMailArchive(ctx context.Context) error {
 	if err := s.reconcileUnattributedArchive(ctx); err != nil {
 		return err
 	}
-	rows, err := s.queryContext(ctx, `
-		SELECT id, content_path, content_bytes
-		FROM archived_messages WHERE content_state = 'available'
-		ORDER BY id`)
-	if err != nil {
-		return fmt.Errorf("list archived content for reconciliation: %w", err)
-	}
+	const reconcileBatchSize = 1000
 	type candidate struct {
 		id    int64
 		path  string
 		bytes int64
 	}
-	var missing []candidate
-	for rows.Next() {
-		var item candidate
-		if err := rows.Scan(&item.id, &item.path, &item.bytes); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("scan archived content for reconciliation: %w", err)
+	var lastID int64
+	for {
+		rows, err := s.queryContext(ctx, `
+			SELECT id, content_path, content_bytes
+			FROM archived_messages
+			WHERE content_state = 'available' AND id > ?
+			ORDER BY id ASC LIMIT 1000`, lastID)
+		if err != nil {
+			return fmt.Errorf("list archived content for reconciliation: %w", err)
 		}
-		path, ok := s.safeArchivePath(item.path)
-		info, statErr := os.Stat(path)
-		if !ok || statErr != nil || !info.Mode().IsRegular() || info.Size() != item.bytes {
-			missing = append(missing, item)
+		var missing []candidate
+		batchCount := 0
+		for rows.Next() {
+			var item candidate
+			if err := rows.Scan(&item.id, &item.path, &item.bytes); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan archived content for reconciliation: %w", err)
+			}
+			batchCount++
+			if item.id > lastID {
+				lastID = item.id
+			}
+			path, ok := s.safeArchivePath(item.path)
+			info, statErr := os.Stat(path)
+			if !ok || statErr != nil || !info.Mode().IsRegular() || info.Size() != item.bytes {
+				missing = append(missing, item)
+			}
 		}
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("close archived content reconciliation rows: %w", err)
-	}
-	for _, item := range missing {
-		if _, err := s.execContext(ctx, `
-			UPDATE archived_messages SET content_path = '', content_state = 'missing'
-			WHERE id = ? AND content_state = 'available' AND content_path=? AND content_bytes=?`, item.id, item.path, item.bytes); err != nil {
-			return fmt.Errorf("mark missing archived content: %w", err)
+		rowsErr := rows.Err()
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close archived content reconciliation rows: %w", err)
+		}
+		if rowsErr != nil {
+			return fmt.Errorf("iterate archived content for reconciliation: %w", rowsErr)
+		}
+		for _, item := range missing {
+			if _, err := s.execContext(ctx, `
+				UPDATE archived_messages SET content_path = '', content_state = 'missing'
+				WHERE id = ? AND content_state = 'available' AND content_path=? AND content_bytes=?`, item.id, item.path, item.bytes); err != nil {
+				return fmt.Errorf("mark missing archived content: %w", err)
+			}
+		}
+		if batchCount < reconcileBatchSize {
+			break
 		}
 	}
 	return nil

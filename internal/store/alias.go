@@ -20,7 +20,7 @@ const aliasBusinessMailRows = ` FROM alias_messages am JOIN archived_messages m 
 
 const aliasLatestBusinessMail = `(SELECT MAX(m.internal_date)` + aliasBusinessMailRows + `)`
 
-const aliasColumns = `
+const aliasColumnsPrefix = `
 	al.id, al.account_id, ac.email, al.address, al.label,
 	al.group_id, COALESCE(mg.name, ''), al.api_key_hash,
 	al.api_key_prefix, al.credential_mode, al.credential_ciphertext, al.imap_password_hash,
@@ -28,14 +28,22 @@ const aliasColumns = `
 	al.mailbox_uid_validity, al.mailbox_uid_next,
 	al.enabled, al.last_sync_status, al.last_sync_error,
 	al.last_synced_at, al.last_accessed_at, al.created_at, al.updated_at,
-	` + aliasLatestBusinessMail + `, NOT ac.enabled,
-	COALESCE((SELECT revision FROM alias_receive_revisions WHERE alias_id = al.id), 0),
+	`
+
+const aliasColumnsSuffix = `, NOT ac.enabled,
+	COALESCE(arr.revision, 0),
 	ac.receive_mode, ac.receiver_id`
 
-const aliasJoins = `
+const aliasColumns = aliasColumnsPrefix + aliasLatestBusinessMail + aliasColumnsSuffix
+const aliasLightColumns = aliasColumnsPrefix + `NULL::bigint` + aliasColumnsSuffix
+
+const aliasFilterJoins = `
 	FROM aliases al
 	JOIN accounts ac ON ac.id = al.account_id
 	LEFT JOIN mail_groups mg ON mg.id = al.group_id`
+
+const aliasJoins = aliasFilterJoins + `
+	LEFT JOIN alias_receive_revisions arr ON arr.alias_id = al.id`
 
 type AliasListFilter struct {
 	AccountID           *int64
@@ -286,15 +294,9 @@ func (s *Store) ListAliasesPage(ctx context.Context, filter AliasListFilter) (Al
 	}
 	if query := strings.TrimSpace(sanitizePostgresText(filter.Query)); query != "" {
 		pattern := "%" + escapeLikePattern(query) + "%"
-		predicates = append(predicates, `(
-			LOWER(al.address) LIKE LOWER(?) ESCAPE '!'
-			OR LOWER(al.label) LIKE LOWER(?) ESCAPE '!'
-		)`)
-		filterArgs = append(filterArgs, pattern, pattern)
-	}
-	predicate := ""
-	if len(predicates) > 0 {
-		predicate = ` WHERE ` + strings.Join(predicates, ` AND `)
+		predicates = append(predicates, "("+inboxAliasSearchExpression("al.")+" LIKE ? ESCAPE '!' AND (LOWER(al.address) LIKE ? ESCAPE '!' OR LOWER(al.label) LIKE ? ESCAPE '!'))")
+		lowerPattern := strings.ToLower(pattern)
+		filterArgs = append(filterArgs, lowerPattern, lowerPattern, lowerPattern)
 	}
 
 	if filter.AccountIDs != nil {
@@ -309,29 +311,57 @@ func (s *Store) ListAliasesPage(ctx context.Context, filter AliasListFilter) (Al
 			predicates = append(predicates, "al.account_id IN ("+strings.Join(marks, ",")+")")
 		}
 	}
-	predicate = " WHERE " + strings.Join(predicates, " AND ")
+	predicate := " WHERE " + strings.Join(predicates, " AND ")
 	var summary AliasCountSummary
-	if err := s.queryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(CASE WHEN al.enabled = TRUE AND ac.enabled = TRUE THEN 1 ELSE 0 END), 0)`+aliasJoins+predicate, filterArgs...).Scan(&summary.AllTotal, &summary.ActiveTotal); err != nil {
+	if err := s.queryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(CASE WHEN al.enabled = TRUE AND ac.enabled = TRUE THEN 1 ELSE 0 END), 0)`+aliasFilterJoins+predicate, filterArgs...).Scan(&summary.AllTotal, &summary.ActiveTotal); err != nil {
 		return AliasPage{}, fmt.Errorf("summarize aliases page: %w", err)
 	}
 	summary.DisabledTotal = summary.AllTotal - summary.ActiveTotal
 	if filter.Enabled != nil {
-		predicate += ` AND (al.enabled AND EXISTS (SELECT 1 FROM accounts ac WHERE ac.id = al.account_id AND ac.enabled = TRUE)) = ?`
-		filterArgs = append(filterArgs, *filter.Enabled)
+		if *filter.Enabled {
+			predicate += ` AND al.enabled = TRUE AND ac.enabled = TRUE`
+		} else {
+			predicate += ` AND (al.enabled = FALSE OR ac.enabled = FALSE)`
+		}
 	}
 	total := summary.AllTotal
 	if filter.Enabled != nil {
-		if err := s.queryRowContext(ctx,
-			`SELECT COUNT(*) FROM aliases al`+predicate,
-			filterArgs...,
-		).Scan(&total); err != nil {
-			return AliasPage{}, fmt.Errorf("count aliases page: %w", err)
+		if *filter.Enabled {
+			total = summary.ActiveTotal
+		} else {
+			total = summary.DisabledTotal
 		}
 	}
 
-	query := `SELECT ` + aliasColumns + aliasJoins + predicate +
-		` ORDER BY ` + listOrderBy(ctx, "aliases", "al.address, al.id") + ` LIMIT ? OFFSET ?`
+	orderBy := listOrderBy(ctx, "aliases", "al.address, al.id")
 	args := append(append([]any{}, filterArgs...), filter.Limit, filter.Offset)
+	var query string
+	if strings.Contains(orderBy, aliasLatestBusinessMail) {
+		sortedOrderBy := strings.ReplaceAll(orderBy, aliasLatestBusinessMail, "lm.latest_received_at")
+		query = `WITH latest_mail AS (
+			SELECT am.alias_id, MAX(m.internal_date) AS latest_received_at
+			FROM alias_messages am JOIN archived_messages m ON m.id = am.message_id
+			WHERE ` + aliasBusinessMailSubjectFilter + `
+			GROUP BY am.alias_id
+		), page_ids AS (
+			SELECT al.id` + aliasFilterJoins + ` LEFT JOIN latest_mail lm ON lm.alias_id = al.id` + predicate + ` ORDER BY ` + sortedOrderBy + ` LIMIT ? OFFSET ?
+		)
+		SELECT ` + aliasColumnsPrefix + `lm.latest_received_at` + aliasColumnsSuffix + aliasJoins +
+			` JOIN page_ids pi ON pi.id = al.id LEFT JOIN latest_mail lm ON lm.alias_id = al.id
+			ORDER BY ` + sortedOrderBy
+	} else {
+		query = `WITH page_ids AS (
+			SELECT al.id` + aliasFilterJoins + predicate + ` ORDER BY ` + orderBy + ` LIMIT ? OFFSET ?
+		), latest_mail AS (
+			SELECT am.alias_id, MAX(m.internal_date) AS latest_received_at
+			FROM alias_messages am JOIN archived_messages m ON m.id = am.message_id
+			WHERE am.alias_id IN (SELECT id FROM page_ids) AND ` + aliasBusinessMailSubjectFilter + `
+			GROUP BY am.alias_id
+		)
+		SELECT ` + aliasColumnsPrefix + `lm.latest_received_at` + aliasColumnsSuffix + aliasJoins +
+			` JOIN page_ids pi ON pi.id = al.id LEFT JOIN latest_mail lm ON lm.alias_id = al.id
+			ORDER BY ` + orderBy
+	}
 	rows, err := s.queryContext(ctx, query, args...)
 	if err != nil {
 		return AliasPage{}, fmt.Errorf("list aliases page: %w", err)
@@ -367,7 +397,7 @@ func (s *Store) listAliases(ctx context.Context, enabledOnly bool, accountIDs ..
 	if len(accountIDs) > 1 {
 		return nil, fmt.Errorf("list aliases: expected at most one account id")
 	}
-	query := `SELECT ` + aliasColumns + aliasJoins
+	query := `SELECT ` + aliasLightColumns + aliasJoins
 	var args []any
 	var predicates []string
 	if len(accountIDs) == 1 {

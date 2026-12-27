@@ -93,13 +93,14 @@ func TestListPoolMembersSanitizesSearchInCountAndPage(t *testing.T) {
 			return issueRow(int64(0), int64(0), int64(0), int64(0)), nil
 		}
 		calls++
-		if len(args) < 3 || args[2].Value != "%a\ufffdb!%!_!!%" || !strings.Contains(q, "LIKE $3 ESCAPE '!'") {
+		if len(args) < 2 || args[0].Value != "%a\ufffdb!%!_!!%" || args[1].Value != "%a\ufffdb!%!_!!%" ||
+			!strings.Contains(q, "LIKE $1 ESCAPE '!'") || !strings.Contains(q, "LIKE $2 ESCAPE '!'") {
 			t.Errorf("bad search: %s %v", q, args)
 		}
-		if len(args) == 3 {
+		if len(args) == 2 {
 			return issueRow(int64(0)), nil
 		}
-		if !strings.Contains(q, "LIMIT $4 OFFSET $5") {
+		if !strings.Contains(q, "LIMIT $3 OFFSET $4") {
 			t.Errorf("pagination: %s", q)
 		}
 		return &stubRows{}, nil

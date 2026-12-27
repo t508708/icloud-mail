@@ -512,7 +512,6 @@ var postgresSchemaV4 = []string{
 		created_at BIGINT NOT NULL,
 		updated_at BIGINT NOT NULL
 	)`,
-	`CREATE INDEX aliases_account_id_idx ON aliases(account_id)`,
 	`CREATE INDEX aliases_account_address_idx ON aliases(account_id, address, id)`,
 	`CREATE INDEX aliases_enabled_account_address_idx ON aliases(account_id, address, id) WHERE enabled`,
 	`CREATE TABLE ` + postgresLatestMessagesTable,
@@ -617,8 +616,6 @@ var postgresMigrateV6ToV7 = []string{
 		PRIMARY KEY(alias_id, message_id),
 		UNIQUE(alias_id, mailbox_uid)
 	)`,
-	`CREATE INDEX alias_messages_alias_uid_idx
-		ON alias_messages(alias_id, mailbox_uid DESC)`,
 	`CREATE INDEX alias_messages_alias_otp_idx
 		ON alias_messages(alias_id, created_at DESC, message_id DESC) WHERE otp <> ''`,
 	`INSERT INTO archived_messages(
@@ -752,8 +749,6 @@ var postgresSchemaConvergence = []string{
 	`CREATE INDEX IF NOT EXISTS aliases_imap_password_hash_idx ON aliases(imap_password_hash)`,
 	`CREATE INDEX IF NOT EXISTS archived_messages_retention_idx
 		ON archived_messages(content_state, internal_date, id)`,
-	`CREATE INDEX IF NOT EXISTS alias_messages_alias_uid_idx
-		ON alias_messages(alias_id, mailbox_uid DESC)`,
 	`CREATE INDEX IF NOT EXISTS alias_messages_alias_otp_idx
 		ON alias_messages(alias_id, created_at DESC, message_id DESC) WHERE otp <> ''`,
 }

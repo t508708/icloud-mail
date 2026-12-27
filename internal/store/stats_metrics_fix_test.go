@@ -175,8 +175,8 @@ func TestPoolDashboardStatsIncludesSuspendedAndLeaseExclusion(t *testing.T) {
 		queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
 			switch {
 			case strings.Contains(q, "FROM pool_members m"):
-				if !strings.Contains(q, "pool_leases l") {
-					t.Fatalf("expected lease exclusion in available count SQL: %s", q)
+				if !strings.Contains(q, "active_lease_aliases AS") || !strings.Contains(q, "ca.alias_id IS NULL") {
+					t.Fatalf("expected lease exclusion CTE in available count SQL: %s", q)
 				}
 				return &stubRows{cols: []string{"t", "a", "l", "u", "p"}, data: [][]driver.Value{{int64(100), int64(60), int64(2), int64(20), int64(3)}}}, nil
 			case strings.Contains(q, "FROM pool_suspended_members"):

@@ -144,7 +144,12 @@ func (s *Store) BeginPublicationDrain(ctx context.Context, scope string, deadlin
 		return "", err
 	}
 	var overlap bool
-	if err = s.txQueryRowContext(ctx, tx, `SELECT EXISTS(SELECT 1 FROM credential_publish_drains WHERE expires_at>? AND (scope='*' OR scope=? OR ?='*'))`, now, scope, scope).Scan(&overlap); err != nil {
+	if scope == "*" {
+		err = s.txQueryRowContext(ctx, tx, `SELECT EXISTS(SELECT 1 FROM credential_publish_drains WHERE expires_at>?)`, now).Scan(&overlap)
+	} else {
+		err = s.txQueryRowContext(ctx, tx, `SELECT EXISTS(SELECT 1 FROM credential_publish_drains WHERE expires_at>? AND scope IN ('*', ?))`, now, scope).Scan(&overlap)
+	}
+	if err != nil {
 		return "", err
 	}
 	if overlap {
@@ -175,7 +180,13 @@ func (s *Store) WaitPublicationDrain(ctx context.Context, scope string) error {
 	defer ticker.Stop()
 	for {
 		var pending bool
-		if err := s.queryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM credential_publish_leases WHERE expires_at>? AND (scope='*' OR scope=? OR ?='*'))`, time.Now().UnixNano(), scope, scope).Scan(&pending); err != nil {
+		var err error
+		if scope == "*" {
+			err = s.queryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM credential_publish_leases WHERE expires_at>?)`, time.Now().UnixNano()).Scan(&pending)
+		} else {
+			err = s.queryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM credential_publish_leases WHERE expires_at>? AND scope IN ('*', ?))`, time.Now().UnixNano(), scope).Scan(&pending)
+		}
+		if err != nil {
 			return err
 		}
 		if !pending {

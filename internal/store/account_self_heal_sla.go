@@ -802,6 +802,9 @@ const (
 	LEFT JOIN samples s ON s.created_at >= w.start_at
 	GROUP BY w.name`
 
+	// Keep archived_messages references strictly within (created_at, account_id,
+	// internal_date) so PostgreSQL satisfies all four SLA delivery queries with an
+	// Index-Only Scan on archived_messages_created_at_sla_idx (zero heap fetches).
 	slaDeliveryAllFastQuery = `WITH samples AS (
 		SELECT
 			m.created_at,
@@ -827,7 +830,9 @@ const (
 		  AND m.internal_date > 0 AND m.internal_date <= m.created_at
 	),` + slaDeliveryAggregateSuffix
 
-	slaDeliveryTransitionsCTE = `WITH scoped_transitions AS (
+	// Materialize the small per-account transition set once so correlated checks
+	// per archived message never re-scan account_self_heal_transitions.
+	slaDeliveryTransitionsCTE = `WITH scoped_transitions AS MATERIALIZED (
 		SELECT t.account_id, t.created_at, t.id, t.to_state
 		FROM account_self_heal_transitions t
 		WHERE t.account_id = ANY(?::bigint[])

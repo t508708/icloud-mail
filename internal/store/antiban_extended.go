@@ -509,7 +509,11 @@ func (s *Store) RecordAccountAntiBanEvent(ctx context.Context, event domain.Acco
 	)
 	if err == nil && createdAt.Unix()%64 == 0 {
 		// 轻量机会式清理 14 天前历史事件，防止高敏操作审计表无限膨胀。
-		_, _ = s.execContext(ctx, `DELETE FROM account_antiban_events WHERE created_at < ? AND kind <> ?`, createdAt.Add(-14*24*time.Hour), domain.AntiBanEventKindTrustedPhoneSeen)
+		_, _ = s.execContext(ctx, `WITH batch AS (
+			SELECT id FROM account_antiban_events
+			WHERE created_at < ? AND kind <> ?
+			ORDER BY created_at ASC, id ASC LIMIT 500
+		) DELETE FROM account_antiban_events WHERE id IN (SELECT id FROM batch)`, createdAt.Add(-14*24*time.Hour), domain.AntiBanEventKindTrustedPhoneSeen)
 	}
 	return err
 }

@@ -122,7 +122,7 @@ func (s *Store) ListInboxMessages(ctx context.Context, filter InboxSearchFilter)
 		if token == "" {
 			continue
 		}
-		from += " AND (" + inboxMessageSearchExpression("m.") + " LIKE ? ESCAPE '!' OR LOWER(am.otp) LIKE ? ESCAPE '!' OR " + inboxAliasSearchExpression("al.") + " LIKE ? ESCAPE '!')"
+		from += " AND (m.id IN (SELECT id FROM archived_messages WHERE " + inboxMessageSearchExpression("") + " LIKE ? ESCAPE '!') OR am.alias_id IN (SELECT id FROM aliases WHERE " + inboxAliasSearchExpression("") + " LIKE ? ESCAPE '!') OR LOWER(am.otp) LIKE ? ESCAPE '!')"
 		pattern := "%" + escapeLikePattern(token) + "%"
 		args = append(args, pattern, pattern, pattern)
 	}

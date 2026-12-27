@@ -98,6 +98,9 @@ func TestDashboardAliasStatsAndAccountListAvoidCorrelatedSubqueries(t *testing.T
 		if strings.Contains(q, "FROM pool_clients WHERE deleted_at=0") {
 			return issueRow(int64(0), int64(0)), nil
 		}
+		if strings.Contains(q, "FROM apple_alias_creation_events") {
+			return issueRow(int64(0), int64(0)), nil
+		}
 		if strings.Contains(q, "FROM archived_messages") {
 			return issueRow(int64(0), int64(0), int64(0)), nil
 		}

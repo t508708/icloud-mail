@@ -426,16 +426,24 @@ func TestBatch2StoreA4ObsoleteIndexesCleanAndDroppedAfterAdditive(t *testing.T) 
 	_ = tx.Rollback()
 	checkStatements("migrateAppleNative", appleNativeDDL)
 
-	// Verify obsoleteQueryIndexes contains all 5 names with no duplicates.
-	if len(obsoleteQueryIndexes) != len(obsolete) {
-		t.Fatalf("obsoleteQueryIndexes len = %d, want %d", len(obsoleteQueryIndexes), len(obsolete))
-	}
+	// Verify obsoleteQueryIndexes contains all baseline obsolete names with no duplicates
+	// and never overlaps with additiveQueryIndexes.
 	seen := make(map[string]bool, len(obsoleteQueryIndexes))
 	for _, name := range obsoleteQueryIndexes {
-		if !obsoleteSet[name] || seen[name] {
-			t.Fatalf("unexpected/duplicate obsolete index entry: %s", name)
+		if seen[name] {
+			t.Fatalf("duplicate obsolete index entry: %s", name)
 		}
 		seen[name] = true
+	}
+	for _, name := range obsolete {
+		if !seen[name] {
+			t.Fatalf("missing baseline obsolete index entry: %s", name)
+		}
+	}
+	for _, idx := range additiveQueryIndexes {
+		if seen[idx.name] {
+			t.Fatalf("additiveQueryIndexes overlaps with obsoleteQueryIndexes on %s", idx.name)
+		}
 	}
 }
 

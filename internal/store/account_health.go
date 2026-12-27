@@ -106,10 +106,12 @@ const accountHealthSignalsSelectPrefix = `SELECT a.id,
 
 const (
 	accountHealthSignalsAllQuery = accountHealthSignalsSelectPrefix + `
-	 LEFT JOIN (SELECT account_id, MAX(created_at) AS max_created_at FROM archived_messages GROUP BY account_id) am ON am.account_id=a.id`
+	 LEFT JOIN LATERAL (SELECT created_at AS max_created_at FROM archived_messages
+	                    WHERE account_id=a.id ORDER BY created_at DESC LIMIT 1) am ON TRUE`
 
 	accountHealthSignalsByIDsQuery = accountHealthSignalsSelectPrefix + `
-	 LEFT JOIN (SELECT account_id, MAX(created_at) AS max_created_at FROM archived_messages WHERE account_id=ANY(?::bigint[]) GROUP BY account_id) am ON am.account_id=a.id
+	 LEFT JOIN LATERAL (SELECT created_at AS max_created_at FROM archived_messages
+	                    WHERE account_id=a.id ORDER BY created_at DESC LIMIT 1) am ON TRUE
 	 WHERE a.id=ANY(?::bigint[])`
 )
 
@@ -122,7 +124,7 @@ func (s *Store) listAccountHealthSignals(ctx context.Context, now time.Time, ids
 	)
 	if filterByIDs {
 		query = accountHealthSignalsByIDsQuery
-		args = []any{nowMS, nowNS, nowNS, nowNS, ids, ids}
+		args = []any{nowMS, nowNS, nowNS, nowNS, ids}
 	} else {
 		query = accountHealthSignalsAllQuery
 		args = []any{nowMS, nowNS, nowNS, nowNS}

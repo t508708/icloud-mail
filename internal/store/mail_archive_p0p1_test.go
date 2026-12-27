@@ -129,8 +129,8 @@ func TestMailArchivePolicyPersistenceAndConcurrentSnapshot(t *testing.T) {
 				governanceQueries++
 				if strings.Contains(query, "COALESCE(SUM(CASE WHEN content_state='available' THEN 1 ELSE 0 END),0)") {
 					return &stubRows{
-						cols: []string{"a", "e", "o", "m", "oldest"},
-						data: [][]driver.Value{{int64(2), int64(1), int64(0), int64(0), nil}},
+						cols: []string{"bytes", "a", "e", "o", "m", "oldest"},
+						data: [][]driver.Value{{int64(4096), int64(2), int64(1), int64(0), int64(0), nil}},
 					}, nil
 				}
 				return &stubRows{
@@ -275,8 +275,8 @@ func TestMailArchiveDiskLimitZeroDisablesEvictionAndGovernance(t *testing.T) {
 			}
 			if strings.Contains(query, "COALESCE(SUM(CASE WHEN content_state='available' THEN 1 ELSE 0 END),0)") {
 				return &stubRows{
-					cols: []string{"a", "e", "o", "m", "oldest"},
-					data: [][]driver.Value{{int64(5), int64(0), int64(0), int64(0), nil}},
+					cols: []string{"bytes", "a", "e", "o", "m", "oldest"},
+					data: [][]driver.Value{{int64(12345), int64(5), int64(0), int64(0), int64(0), nil}},
 				}, nil
 			}
 			return &stubRows{

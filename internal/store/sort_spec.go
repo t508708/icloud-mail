@@ -42,8 +42,8 @@ var listSortColumns = map[string]sortColumns{
 	}},
 	"pool/accounts": {"id", "a.id ASC", map[string]string{
 		"id": "a.id", "email": "a.email", "pool_enabled": "COALESCE(p.auto_enroll,FALSE)",
-		"total_aliases":     "(SELECT COUNT(*) FROM aliases counted WHERE counted.account_id=a.id)",
-		"available_aliases": "(SELECT COUNT(*) FROM pool_members m JOIN aliases al ON al.id=m.alias_id WHERE al.account_id=a.id AND m.state='available' AND " + poolClaimableAliasSQL + ")",
+		"total_aliases":     "COALESCE(stats.total_aliases_cnt,0)",
+		"available_aliases": "COALESCE(stats.available_cnt,0)",
 	}},
 	"pool/clients": {"created_at", "id ASC", map[string]string{
 		"id": "id", "name": "project", "enabled": "enabled", "rate_limit_rpm": "request_rate", "max_active_leases": "active_lease_limit", "created_at": "created_at",

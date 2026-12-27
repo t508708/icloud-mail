@@ -269,7 +269,6 @@ func (s *Store) migrateArchiveAliasDedup(ctx context.Context, tx *sql.Tx) error 
 	}
 	for _, query := range []string{
 		`CREATE INDEX IF NOT EXISTS archived_messages_account_message_id ON archived_messages(account_id,message_id)`,
-		`CREATE INDEX IF NOT EXISTS alias_messages_alias_otp ON alias_messages(alias_id,otp)`,
 		`CREATE INDEX IF NOT EXISTS pool_webhook_alias_message ON pool_webhook_deliveries(alias_id,message_id,client_id,event_type)`,
 	} {
 		if _, err := s.txExecContext(ctx, tx, query); err != nil {

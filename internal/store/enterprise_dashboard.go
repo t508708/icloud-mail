@@ -214,10 +214,16 @@ func (s *Store) GetDashboardSummary(ctx context.Context, now, todayStart, recent
 		return summary, fmt.Errorf("dashboard alias stats: %w", err)
 	}
 	summary.Aliases.Disabled = summary.Aliases.Total - summary.Aliases.Enabled
-	if err := s.queryRowContext(ctx, `SELECT COUNT(*) FROM apple_alias_creation_events WHERE created_at >= ?`, timestamp(recentSince.UTC())).Scan(&summary.Aliases.CreatedLastHour); err != nil {
-		return summary, fmt.Errorf("dashboard recent alias creation stats: %w", err)
+	creationSince := recentSince.UTC()
+	if todayStart.Before(creationSince) {
+		creationSince = todayStart.UTC()
 	}
-	if err := s.queryRowContext(ctx, `SELECT COUNT(*) FROM apple_alias_creation_events WHERE created_at >= ?`, timestamp(todayStart.UTC())).Scan(&summary.Aliases.CreatedToday); err != nil {
+	if err := s.queryRowContext(ctx, `
+		SELECT COUNT(*) FILTER (WHERE created_at >= ?),
+		       COUNT(*) FILTER (WHERE created_at >= ?)
+		FROM apple_alias_creation_events WHERE created_at >= ?`,
+		timestamp(recentSince.UTC()), timestamp(todayStart.UTC()), timestamp(creationSince),
+	).Scan(&summary.Aliases.CreatedLastHour, &summary.Aliases.CreatedToday); err != nil {
 		return summary, fmt.Errorf("dashboard daily alias creation stats: %w", err)
 	}
 
@@ -245,8 +251,26 @@ func (s *Store) GetDashboardSummary(ctx context.Context, now, todayStart, recent
 func (s *Store) PoolDashboardStats(ctx context.Context) (stats DashboardPoolStats, err error) {
 	var totalAliases int
 	if err = s.queryRowContext(ctx, `
-		SELECT (SELECT COUNT(*) FROM aliases WHERE COALESCE(last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'),
-		       COALESCE(SUM(CASE WHEN m.state = 'available' AND `+poolClaimableAliasSQL+` AND NOT EXISTS(SELECT 1 FROM pool_leases l WHERE l.alias_id=m.alias_id AND (l.state='used' OR (l.state='leased' AND l.expires_at>?))) THEN 1 ELSE 0 END), 0),
+		WITH unhealthy_accounts AS (
+			SELECT DISTINCT account_id FROM account_self_heal WHERE state <> 'healthy'
+		), consumed_addrs AS (
+			SELECT DISTINCT lower(trim(address_normalized)) AS address FROM pool_consumed_addresses
+		), consumed_lease_addresses AS (
+			SELECT DISTINCT lower(trim(address)) AS address FROM pool_leases
+			WHERE state IN ('used','retiring','retired')
+		), active_lease_aliases AS (
+			SELECT DISTINCT alias_id FROM pool_leases
+			WHERE alias_id IS NOT NULL AND (state='used' OR (state='leased' AND expires_at>?))
+		), shared_aliases AS (
+			SELECT DISTINCT alias_id FROM pool_project_aliases
+		)
+		SELECT (SELECT COUNT(*) FROM aliases al WHERE COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'),
+		       COALESCE(SUM(CASE WHEN m.state = 'available' AND al.enabled=TRUE AND a.enabled=TRUE
+				AND ua.account_id IS NULL
+				AND al.credential_mode='v2' AND al.credential_version>0
+				AND ca.alias_id IS NULL AND sa.alias_id IS NULL
+				AND c.address IS NULL AND cla.address IS NULL
+				THEN 1 ELSE 0 END), 0),
 		       COALESCE(SUM(CASE WHEN m.state = 'leased' THEN 1 ELSE 0 END), 0),
 		       COALESCE(SUM(CASE WHEN m.state = 'used' THEN 1 ELSE 0 END), 0),
 		       COALESCE(SUM(CASE WHEN m.state = 'paused' THEN 1 ELSE 0 END), 0)
@@ -254,6 +278,11 @@ func (s *Store) PoolDashboardStats(ctx context.Context) (stats DashboardPoolStat
 		JOIN aliases al ON al.id = m.alias_id
 		JOIN accounts a ON a.id = al.account_id
 		LEFT JOIN account_mailbox_settings ms ON ms.account_id = a.id
+		LEFT JOIN unhealthy_accounts ua ON ua.account_id = a.id
+		LEFT JOIN active_lease_aliases ca ON ca.alias_id = m.alias_id
+		LEFT JOIN shared_aliases sa ON sa.alias_id = m.alias_id
+		LEFT JOIN consumed_addrs c ON c.address = lower(trim(al.address))
+		LEFT JOIN consumed_lease_addresses cla ON cla.address = lower(trim(al.address))
 		WHERE COALESCE(ms.mailbox_type, 'icloud') = 'icloud'`,
 		timestamp(s.now()),
 	).Scan(&totalAliases, &stats.Available, &stats.Leased, &stats.Used, &stats.Paused); err != nil {

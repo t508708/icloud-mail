@@ -41,9 +41,7 @@ var additiveQueryIndexes = []queryIndex{
 	{"pool_clients_active_webhooks_idx", "ON pool_clients(id) WHERE enabled AND webhook_enabled AND webhook_url <> ''"},
 	{"account_jobs_account_status_idx", "ON account_jobs(account_id, status, job_type)"},
 	{"aliases_normalized_address_idx", "ON aliases(lower(trim(address)))"},
-	{"aliases_auto_enroll_account_id_idx", "ON aliases(account_id, id) WHERE auto_enroll_eligible=TRUE AND enabled=TRUE AND credential_mode='v2' AND credential_version>0"},
 	{"pool_requests_created_at_idx", "ON pool_requests(created_at)"},
-	{"pool_webhook_deliveries_done_created_idx", "ON pool_webhook_deliveries(created_at) WHERE status IN ('delivered', 'failed', 'canceled')"},
 	{"pool_webhook_pending_client_idx", "ON pool_webhook_deliveries(client_id) WHERE status IN ('pending', 'sending')"},
 	{"pool_leases_client_created_desc_idx", "ON pool_leases(client_id, created_at DESC)"},
 	{"pool_leases_client_live_expiry_idx", "ON pool_leases(client_id, state, expires_at) WHERE state IN ('used', 'leased')"},
@@ -60,6 +58,30 @@ var obsoleteQueryIndexes = []string{
 	"account_jobs_ready_idx",
 	"idx_account_jobs_due_pending",
 	"apple_family_snapshots_checked_idx",
+	"aliases_auto_enroll_account_id_idx",
+	"aliases_account_id_idx",
+	"alias_messages_alias_uid_idx",
+	"alias_messages_alias_otp",
+	"pool_members_state_alias_idx",
+	"pool_webhook_deliveries_done_created_idx",
+	"account_jobs_status_updated_at_idx",
+	"account_jobs_due_active_idx",
+	"audit_logs_resource_action_result_created_idx",
+	"archived_messages_created_at_idx",
+}
+
+type hotTableFillfactor struct {
+	table      string
+	fillfactor int
+}
+
+// Compile-time static whitelist of high-churn tables whose UPDATE paths rely on
+// Heap-Only Tuple (HOT) headroom to avoid index write amplification.
+var hotTableFillfactors = []hotTableFillfactor{
+	{table: "account_runtime_leases", fillfactor: 70},
+	{table: "account_jobs", fillfactor: 75},
+	{table: "pool_leases", fillfactor: 80},
+	{table: "pool_members", fillfactor: 80},
 }
 
 // Poll before opening a transaction; waiting SELECTs must not retain snapshots
@@ -132,6 +154,29 @@ func (s *Store) migratePostgresQueryIndexes(ctx context.Context, conn *sql.Conn)
 	for _, name := range obsoleteQueryIndexes {
 		if _, err := conn.ExecContext(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+name); err != nil {
 			return fmt.Errorf("drop obsolete query index %s: %w", name, err)
+		}
+	}
+	for _, target := range hotTableFillfactors {
+		option := fmt.Sprintf("fillfactor=%d", target.fillfactor)
+		var alreadyConfigured bool
+		err := conn.QueryRowContext(ctx, `SELECT NOT EXISTS (
+			SELECT 1
+			FROM pg_class c
+			WHERE c.oid = to_regclass($1)
+			  AND c.relkind IN ('r', 'p')
+			  AND NOT ($2 = ANY(COALESCE(c.reloptions, ARRAY[]::text[])))
+		)`, target.table, option).Scan(&alreadyConfigured)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return fmt.Errorf("read table fillfactor %s: %w", target.table, err)
+		}
+		if alreadyConfigured {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s SET (fillfactor = %d)", target.table, target.fillfactor)); err != nil {
+			return fmt.Errorf("set table fillfactor %s=%d: %w", target.table, target.fillfactor, err)
 		}
 	}
 	return nil

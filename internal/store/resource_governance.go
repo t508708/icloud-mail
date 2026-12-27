@@ -210,26 +210,32 @@ func (s *Store) ArchiveGovernance(ctx context.Context) (ArchiveGovernanceSummary
 func (s *Store) archiveGovernance(ctx context.Context) (ArchiveGovernanceSummary, error) {
 	policy := s.mailArchivePolicySnapshot()
 	r := ArchiveGovernanceSummary{Configured: s.mailArchiveDir != "", MaxBytes: policy.DiskLimitBytes, RetentionDays: policy.DiskRetentionDays}
-	stats, err := s.MailArchiveStats(ctx)
-	if err != nil {
-		return r, err
-	}
-	r.UsedBytes = stats.ContentBytes
-	if r.MaxBytes > 0 {
-		r.UsagePct = math.Round(float64(r.UsedBytes)/float64(r.MaxBytes)*10000) / 100
-	}
+	var availableBytes int64
 	var oldest sql.NullInt64
-	err = s.queryRowContext(ctx, `SELECT
+	if err := s.queryRowContext(ctx, `SELECT
+	 COALESCE(SUM(CASE WHEN content_state='available' THEN content_bytes ELSE 0 END),0),
 	 COALESCE(SUM(CASE WHEN content_state='available' THEN 1 ELSE 0 END),0),
 	 COALESCE(SUM(CASE WHEN content_state='evicted' THEN 1 ELSE 0 END),0),
 	 COALESCE(SUM(CASE WHEN content_state='oversized' THEN 1 ELSE 0 END),0),
 	 COALESCE(SUM(CASE WHEN content_state='missing' THEN 1 ELSE 0 END),0),
-	 MIN(CASE WHEN content_state='available' THEN internal_date ELSE NULL END) FROM archived_messages`).Scan(&r.AvailableMessages, &r.EvictedMessages, &r.OversizedMessages, &r.MissingMessages, &oldest)
+	 MIN(CASE WHEN content_state='available' THEN internal_date ELSE NULL END) FROM archived_messages`).Scan(
+		&availableBytes, &r.AvailableMessages, &r.EvictedMessages, &r.OversizedMessages, &r.MissingMessages, &oldest,
+	); err != nil {
+		return r, err
+	}
+	var quarantineBytes int64
+	if err := s.queryRowContext(ctx, `SELECT COALESCE(SUM(raw_content_bytes),0) FROM unattributed_messages WHERE raw_content_path<>''`).Scan(&quarantineBytes); err != nil {
+		return r, fmt.Errorf("read quarantined archive usage: %w", err)
+	}
+	r.UsedBytes = availableBytes + quarantineBytes
+	if r.MaxBytes > 0 {
+		r.UsagePct = math.Round(float64(r.UsedBytes)/float64(r.MaxBytes)*10000) / 100
+	}
 	if oldest.Valid {
 		at := time.Unix(0, oldest.Int64).UTC()
 		r.OldestAvailableAt = &at
 	}
-	return r, err
+	return r, nil
 }
 
 type ClientResourceShare struct {

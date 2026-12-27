@@ -126,8 +126,12 @@ func (s *Store) migrateWebhookDeliveries(ctx context.Context, tx *sql.Tx) error 
 }
 
 func (s *Store) journalWebhookTx(ctx context.Context, tx *sql.Tx, eventID, target, payload, event string) error {
-	if _, err := s.txExecContext(ctx, tx, `DELETE FROM webhook_deliveries WHERE status='pending' AND created_at<?
-		AND NOT EXISTS (SELECT 1 FROM pool_webhook_deliveries p WHERE p.id=webhook_deliveries.id AND p.status IN ('pending','sending'))`, timestamp(s.now().Add(-24*time.Hour))); err != nil {
+	if _, err := s.txExecContext(ctx, tx, `WITH stale AS (
+		SELECT id FROM webhook_deliveries
+		WHERE status='pending' AND created_at<?
+			AND NOT EXISTS (SELECT 1 FROM pool_webhook_deliveries p WHERE p.id=webhook_deliveries.id AND p.status IN ('pending','sending'))
+		ORDER BY created_at ASC, id ASC LIMIT 50
+	) DELETE FROM webhook_deliveries WHERE id IN (SELECT id FROM stale)`, timestamp(s.now().Add(-24*time.Hour))); err != nil {
 		return err
 	}
 	_, err := s.txExecContext(ctx, tx, `INSERT INTO webhook_deliveries(id,event_id,event_type,client_id,target_url,payload_json,created_at)
@@ -184,12 +188,25 @@ func (s *Store) ListWebhookDeliveries(ctx context.Context, clientID, status stri
 	if limit < 1 || limit > 200 || offset < 0 || (status != "" && status != "pending" && status != "delivered" && status != "failed" && status != "dead_letter") {
 		return page, ErrPoolInput
 	}
-	filter := ` FROM webhook_deliveries WHERE (?='' OR client_id=?) AND (?='' OR status=?)`
-	args := []any{clientID, clientID, status, status}
+	var conds []string
+	var args []any
+	if clientID != "" {
+		conds = append(conds, `client_id=?`)
+		args = append(args, clientID)
+	}
+	if status != "" {
+		conds = append(conds, `status=?`)
+		args = append(args, status)
+	}
+	filter := ` FROM webhook_deliveries`
+	if len(conds) > 0 {
+		filter += ` WHERE ` + strings.Join(conds, ` AND `)
+	}
 	if err := s.queryRowContext(ctx, `SELECT COUNT(*)`+filter, args...).Scan(&page.Total); err != nil {
 		return page, err
 	}
-	rows, err := s.queryContext(ctx, `SELECT id,event_id,event_type,client_id,target_url,payload_json,status,http_status,duration_ms,attempt_count,error_summary,created_at,delivered_at`+filter+` ORDER BY id DESC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+	pageArgs := append(append([]any(nil), args...), limit, offset)
+	rows, err := s.queryContext(ctx, `SELECT id,event_id,event_type,client_id,target_url,payload_json,status,http_status,duration_ms,attempt_count,error_summary,created_at,delivered_at`+filter+` ORDER BY id DESC LIMIT ? OFFSET ?`, pageArgs...)
 	if err != nil {
 		return page, err
 	}
@@ -213,7 +230,14 @@ func (s *Store) ListWebhookDeliveries(ctx context.Context, clientID, status stri
 	if err != nil {
 		return page, err
 	}
-	rows, err = s.queryContext(ctx, `SELECT status,COUNT(*) FROM webhook_deliveries WHERE (?='' OR client_id=?) GROUP BY status`, clientID, clientID)
+	summaryQuery := `SELECT status,COUNT(*) FROM webhook_deliveries`
+	var summaryArgs []any
+	if clientID != "" {
+		summaryQuery += ` WHERE client_id=?`
+		summaryArgs = append(summaryArgs, clientID)
+	}
+	summaryQuery += ` GROUP BY status`
+	rows, err = s.queryContext(ctx, summaryQuery, summaryArgs...)
 	if err != nil {
 		return page, err
 	}

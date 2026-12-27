@@ -57,7 +57,6 @@ var deviceFirstSchema = []string{
 	)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS account_jobs_dedupe_idx ON account_jobs(dedupe_key)
 		WHERE dedupe_key <> '' AND status IN ('pending','running')`,
-	`CREATE INDEX IF NOT EXISTS account_jobs_due_active_idx ON account_jobs (next_run_at) WHERE status IN ('pending', 'running')`,
 	`CREATE TABLE IF NOT EXISTS device_generations (
 		id TEXT PRIMARY KEY,
 		account_id BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,

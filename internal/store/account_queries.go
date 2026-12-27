@@ -33,17 +33,22 @@ const accountTrailingColumns = `
 	COALESCE(hfs.forward_to_emails_json, '[]')`
 
 const accountColumns = accountBaseColumns + `
-	(SELECT COUNT(*) FROM aliases al WHERE al.account_id = a.id AND al.enabled = TRUE AND COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING') AS alias_count,
-	(SELECT COUNT(*) FROM aliases al WHERE al.account_id = a.id AND al.enabled = FALSE AND COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING') AS disabled_alias_count,` + accountTrailingColumns
+	COALESCE(acnt.alias_count, 0) AS alias_count,
+	COALESCE(acnt.disabled_alias_count, 0) AS disabled_alias_count,` + accountTrailingColumns
 
 const accountListColumns = accountBaseColumns + `
 	COALESCE(acnt.alias_count, 0) AS alias_count,
 	COALESCE(acnt.disabled_alias_count, 0) AS disabled_alias_count,` + accountTrailingColumns
 
-const accountJoins = `
-	FROM accounts a` + accountExtraJoins
+const accountLightColumns = accountBaseColumns + `
+	0 AS alias_count,
+	0 AS disabled_alias_count,` + accountTrailingColumns
 
-const accountListJoins = accountJoins + `
+const accountJoins = `
+	FROM accounts a` + accountExtraJoins + accountAliasCountJoin
+
+const accountListJoins = `
+	FROM accounts a` + accountExtraJoins + `
 	LEFT JOIN (
 		SELECT account_id,
 		       COALESCE(SUM(CASE WHEN enabled = TRUE THEN 1 ELSE 0 END), 0) AS alias_count,
@@ -58,6 +63,14 @@ const accountExtraJoins = `
 	LEFT JOIN account_mail_transports amt ON amt.account_id = a.id
 	LEFT JOIN account_proxy_configs ap ON ap.account_id = a.id
 	LEFT JOIN hme_forwarding_snapshots hfs ON hfs.account_id = a.id`
+
+const accountAliasCountJoin = `
+	LEFT JOIN LATERAL (
+		SELECT COALESCE(SUM(CASE WHEN al.enabled = TRUE THEN 1 ELSE 0 END), 0) AS alias_count,
+		       COALESCE(SUM(CASE WHEN al.enabled = FALSE THEN 1 ELSE 0 END), 0) AS disabled_alias_count
+		FROM aliases al
+		WHERE al.account_id = a.id AND COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'
+	) acnt ON TRUE`
 
 type AccountListFilter struct {
 	AccountRole string
@@ -140,10 +153,15 @@ func (s *Store) ListAccountsPage(ctx context.Context, filter AccountListFilter) 
 		return AccountPage{}, fmt.Errorf("count accounts page: %w", err)
 	}
 
-	query := `SELECT ` + accountListColumns + accountListJoins + predicate +
-		` ORDER BY CASE WHEN a.account_role = 'primary' THEN 0 ELSE 1 END, a.id ASC LIMIT ? OFFSET ?`
+	pageIDs := `WITH page_ids AS (
+		SELECT a.id FROM accounts a
+		LEFT JOIN account_mailbox_settings ams ON ams.account_id = a.id` + predicate +
+		` ORDER BY CASE WHEN a.account_role = 'primary' THEN 0 ELSE 1 END, a.id ASC LIMIT ? OFFSET ?
+	)
+	SELECT ` + accountListColumns + ` FROM page_ids pi JOIN accounts a ON a.id = pi.id` + accountExtraJoins + accountAliasCountJoin +
+		` ORDER BY CASE WHEN a.account_role = 'primary' THEN 0 ELSE 1 END, a.id ASC`
 	args := append(append([]any{}, filterArgs...), filter.Limit, filter.Offset)
-	rows, err := s.queryContext(ctx, query, args...)
+	rows, err := s.queryContext(ctx, pageIDs, args...)
 	if err != nil {
 		return AccountPage{}, fmt.Errorf("list accounts page: %w", err)
 	}
@@ -168,9 +186,13 @@ func (s *Store) ListEnabledAccounts(ctx context.Context) ([]domain.Account, erro
 }
 
 func (s *Store) listAccounts(ctx context.Context, enabledOnly bool) ([]domain.Account, error) {
-	query := `SELECT ` + accountListColumns + accountListJoins
+	var query string
 	if enabledOnly {
-		query += ` WHERE a.enabled = TRUE`
+		// Syncer polling only needs account & transport metadata; skipping alias
+		// aggregation avoids scanning aliases every sync cycle.
+		query = `SELECT ` + accountLightColumns + ` FROM accounts a` + accountExtraJoins + ` WHERE a.enabled = TRUE`
+	} else {
+		query = `SELECT ` + accountListColumns + accountListJoins
 	}
 	query += ` ORDER BY CASE WHEN a.account_role = 'primary' THEN 0 ELSE 1 END, a.id ASC`
 	rows, err := s.queryContext(ctx,

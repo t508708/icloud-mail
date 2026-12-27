@@ -776,9 +776,16 @@ func TestPoolAndArchiveWave1PerformanceIndexes(t *testing.T) {
 	if len(dropped) != len(obsoleteQueryIndexes) {
 		t.Fatalf("dropped %d obsolete indexes, want %d: %v", len(dropped), len(obsoleteQueryIndexes), dropped)
 	}
+	droppedSet := make(map[string]bool, len(dropped))
 	for _, name := range dropped {
-		if !wantObsolete[name] {
+		if seenObsolete[name] != 1 {
 			t.Fatalf("unexpected dropped obsolete index: %s", name)
+		}
+		droppedSet[name] = true
+	}
+	for name := range wantObsolete {
+		if !droppedSet[name] {
+			t.Fatalf("baseline obsolete index was not dropped: %s", name)
 		}
 	}
 }
