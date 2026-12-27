@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"sort"
+	"sync"
 	"time"
 
 	imapv2 "github.com/emersion/go-imap/v2"
@@ -17,6 +18,51 @@ import (
 	"icloud-api/internal/domain"
 	"icloud-api/internal/netproxy"
 )
+
+type archiveConnSlotKey struct{}
+
+type archiveConnSlot struct {
+	mu   sync.Mutex
+	conn *idleDeadlineConn
+}
+
+func (s *archiveConnSlot) set(conn *idleDeadlineConn) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.conn = conn
+	s.mu.Unlock()
+}
+
+func (s *archiveConnSlot) setActiveTimeout(d time.Duration) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	conn := s.conn
+	s.mu.Unlock()
+	conn.setActiveTimeout(d)
+}
+
+func archiveProbeTimeout(timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		return 8 * time.Second
+	}
+	return timeout
+}
+
+func archiveActiveIOTimeout(timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		return 15 * time.Second
+	}
+	return timeout * 2
+}
+
+func isTimeoutError(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
 
 type archiveCandidate struct {
 	uid          uint32
@@ -72,15 +118,33 @@ func (f *Fetcher) fetchArchiveIncremental(
 		return failure, err
 	}
 
+	probeTimeout := archiveProbeTimeout(settings.timeout)
+	activeIOTimeout := archiveActiveIOTimeout(settings.timeout)
+	unpooledConn := &archiveConnSlot{}
+	acquireCtx := context.WithValue(ctx, archiveConnSlotKey{}, unpooledConn)
+
 	domain.ReportMailboxSyncProgress(ctx, domain.MailboxSyncPhaseConnecting, 5)
 	setupStarted := time.Now()
-	client, reused, release, err := acquireArchiveConnection(ctx, account.ID, address, host, username, password, settings)
+	lease, err := acquireArchiveLease(acquireCtx, account.ID, address, host, username, password, settings)
 	setupDuration := time.Since(setupStarted)
 	if err != nil {
 		return failure, err
 	}
+	client, session, reused, release := lease.client, lease.session, lease.reused, lease.release
+	setActiveTimeout := func(d time.Duration) {
+		if session != nil {
+			session.setActiveTimeout(client, d)
+			return
+		}
+		unpooledConn.setActiveTimeout(d)
+	}
 	reusable := true
-	defer func() { release(retErr == nil && reusable) }()
+	defer func() {
+		setActiveTimeout(0)
+		if release != nil {
+			release(retErr == nil && reusable)
+		}
+	}()
 	readStarted := time.Now()
 	defer func() {
 		out.ConnectionReused = reused
@@ -88,17 +152,68 @@ func (f *Fetcher) fetchArchiveIncremental(
 		out.MailboxReadDuration = time.Since(readStarted)
 		settings.pool.observeStage(false, out.MailboxReadDuration)
 	}()
+	selectInbox := func(timeout time.Duration) (*imapv2.SelectData, error) {
+		setActiveTimeout(timeout)
+		selectCtx, cancelSelect := context.WithTimeout(ctx, timeout)
+		stopSelect := watchArchiveClient(selectCtx, client)
+		data, selectErr := client.Select("INBOX", &imapv2.SelectOptions{ReadOnly: true}).Wait()
+		selectStoppedCleanly := stopSelect()
+		selectCtxErr := selectCtx.Err()
+		cancelSelect()
+		if selectErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			if !selectStoppedCleanly && selectCtxErr != nil &&
+				!errors.Is(selectErr, context.DeadlineExceeded) && !isTimeoutError(selectErr) {
+				return nil, fmt.Errorf("%w: %v", selectCtxErr, selectErr)
+			}
+			return nil, selectErr
+		}
+		if !selectStoppedCleanly && selectCtxErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return nil, selectCtxErr
+		}
+		return data, nil
+	}
 	domain.ReportMailboxSyncProgress(ctx, domain.MailboxSyncPhaseScanning, 15)
-	mailbox, err := client.Select("INBOX", &imapv2.SelectOptions{ReadOnly: true}).Wait()
+	initialSelectTimeout := activeIOTimeout
+	if reused {
+		initialSelectTimeout = probeTimeout
+	}
+	mailbox, err := selectInbox(initialSelectTimeout)
+	if err != nil && reused && ctx.Err() == nil {
+		setActiveTimeout(0)
+		unpooledConn.set(nil)
+		oldRelease := release
+		client, session, release = nil, nil, nil
+		oldRelease(false)
+
+		domain.ReportMailboxSyncProgress(ctx, domain.MailboxSyncPhaseConnecting, 5)
+		reconnectStarted := time.Now()
+		freshLease, reconnectErr := acquireArchiveLease(acquireCtx, account.ID, address, host, username, password, settings)
+		setupDuration += time.Since(reconnectStarted)
+		if reconnectErr != nil {
+			return failure, reconnectErr
+		}
+		client, session, reused, release = freshLease.client, freshLease.session, freshLease.reused, freshLease.release
+		domain.ReportMailboxSyncProgress(ctx, domain.MailboxSyncPhaseScanning, 15)
+		mailbox, err = selectInbox(activeIOTimeout)
+	}
 	if err != nil {
+		reusable = false
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return failure, ctxErr
 		}
 		return failure, fmt.Errorf("select INBOX read-only: %w", err)
 	}
 	if mailbox == nil || mailbox.UIDValidity == 0 || mailbox.UIDNext == 0 {
+		reusable = false
 		return failure, errors.New("select INBOX read-only: invalid mailbox UID state")
 	}
+	setActiveTimeout(activeIOTimeout)
 
 	syncedAt := settings.now().UTC()
 	upperUID := uint32(mailbox.UIDNext - 1)
@@ -385,7 +500,7 @@ func archiveTLSRetryTimeout(host string, timeout time.Duration) time.Duration {
 	if nativeIMAPHostRegion(host) != "cn" {
 		return 0
 	}
-	return max(timeout, min(2*timeout, 20*time.Second))
+	return min(timeout, 10*time.Second)
 }
 
 func dialArchiveTLS(ctx context.Context, address, serverName string, settings fetchSettings) (net.Conn, error) {
@@ -442,8 +557,8 @@ func dialArchiveIMAP(ctx context.Context, address, serverName string, settings f
 		return nil, err
 	}
 	options := &imapclientv2.Options{WordDecoder: headerWordDecoder}
+	wrapped := &idleDeadlineConn{Conn: tlsConnection}
 	if session := settings.connection; session != nil {
-		wrapped := &idleDeadlineConn{Conn: tlsConnection}
 		session.mu.Lock()
 		session.conn = wrapped
 		session.mu.Unlock()
@@ -460,7 +575,10 @@ func dialArchiveIMAP(ctx context.Context, address, serverName string, settings f
 		}}
 		return imapclientv2.New(wrapped, options), nil
 	}
-	return imapclientv2.New(tlsConnection, options), nil
+	if slot, ok := ctx.Value(archiveConnSlotKey{}).(*archiveConnSlot); ok && slot != nil {
+		slot.set(wrapped)
+	}
+	return imapclientv2.New(wrapped, options), nil
 }
 
 // discoverArchiveUIDs examines a bounded oldest sequence window after the

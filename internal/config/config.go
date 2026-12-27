@@ -262,8 +262,8 @@ func Load() (Config, error) {
 		dst      *int
 		fallback int
 	}{
-		{"ICLOUD_API_PUBLIC_RATE_LIMIT_IP_PER_MIN", &cfg.PublicRateLimitIPPerMin, 120},
-		{"ICLOUD_API_PUBLIC_RATE_LIMIT_IP_BURST", &cfg.PublicRateLimitIPBurst, 40},
+		{"ICLOUD_API_PUBLIC_RATE_LIMIT_IP_PER_MIN", &cfg.PublicRateLimitIPPerMin, 600},
+		{"ICLOUD_API_PUBLIC_RATE_LIMIT_IP_BURST", &cfg.PublicRateLimitIPBurst, 120},
 		{"ICLOUD_API_PUBLIC_RATE_LIMIT_KEY_PER_MIN", &cfg.PublicRateLimitKeyPerMin, 60},
 		{"ICLOUD_API_PUBLIC_RATE_LIMIT_KEY_BURST", &cfg.PublicRateLimitKeyBurst, 20},
 	} {
@@ -682,8 +682,8 @@ func NormalizePublicRateLimit(cfg *Config) error {
 		dst      *int
 		fallback int
 	}{
-		{"ICLOUD_API_PUBLIC_RATE_LIMIT_IP_PER_MIN", &cfg.PublicRateLimitIPPerMin, 120},
-		{"ICLOUD_API_PUBLIC_RATE_LIMIT_IP_BURST", &cfg.PublicRateLimitIPBurst, 40},
+		{"ICLOUD_API_PUBLIC_RATE_LIMIT_IP_PER_MIN", &cfg.PublicRateLimitIPPerMin, 600},
+		{"ICLOUD_API_PUBLIC_RATE_LIMIT_IP_BURST", &cfg.PublicRateLimitIPBurst, 120},
 		{"ICLOUD_API_PUBLIC_RATE_LIMIT_KEY_PER_MIN", &cfg.PublicRateLimitKeyPerMin, 60},
 		{"ICLOUD_API_PUBLIC_RATE_LIMIT_KEY_BURST", &cfg.PublicRateLimitKeyBurst, 20},
 	} {

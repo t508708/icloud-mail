@@ -165,6 +165,19 @@ func (s *activeConnection) forgetClient(client *imapclient.Client) {
 	s.mu.Unlock()
 }
 
+func (s *activeConnection) setActiveTimeout(client *imapclient.Client, d time.Duration) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	var conn *idleDeadlineConn
+	if client == nil || s.client == client {
+		conn = s.conn
+	}
+	s.mu.Unlock()
+	conn.setActiveTimeout(d)
+}
+
 // Join cancellation before handing the socket back or switching endpoints.
 func watchArchiveClient(ctx context.Context, client *imapclient.Client) func() bool {
 	cancelled := make(chan struct{})
@@ -180,10 +193,12 @@ func watchArchiveClient(ctx context.Context, client *imapclient.Client) func() b
 
 type archiveIMAPDial func(context.Context, string, string, fetchSettings) (*imapclient.Client, error)
 
+var archiveIMAPDialer archiveIMAPDial = dialArchiveIMAP
+
 // release(false) discards a failed or cancelled connection. SELECT is still
 // repeated on every batch to refresh UIDVALIDITY/UIDNEXT and the mailbox view.
 func leaseArchiveConnection(ctx context.Context, accountID int64, address, host, username, password string, settings fetchSettings) (*imapclient.Client, bool, func(bool), error) {
-	return leaseArchiveConnectionWithDial(ctx, accountID, address, host, username, password, settings, dialArchiveIMAP)
+	return leaseArchiveConnectionWithDial(ctx, accountID, address, host, username, password, settings, archiveIMAPDialer)
 }
 
 func leaseArchiveConnectionWithDial(ctx context.Context, accountID int64, address, host, username, password string, settings fetchSettings, dial archiveIMAPDial) (*imapclient.Client, bool, func(bool), error) {

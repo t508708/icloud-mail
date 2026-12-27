@@ -56,7 +56,7 @@ const (
 // publicAuthFailureLimit is the number of failed credential attempts one IP may
 // make per minute before every public surface answers 429.
 func publicAuthFailureLimit(ipPerMin int) int {
-	return max(60, ipPerMin/2)
+	return min(120, max(60, ipPerMin/2))
 }
 
 func (l *publicRateLimiter) failureRetry(now time.Time, key string, limit int) time.Duration {
@@ -312,11 +312,21 @@ func (s *Server) publicRateLimit(surface string) gin.HandlerFunc {
 		}
 		credentialKey := ""
 		if d.dimension == "" {
+			ipRate, ipBurst := s.cfg.PublicRateLimitIPPerMin, s.cfg.PublicRateLimitIPBurst
+			ipScope := surface
 			if token := publicRateCredential(c.Request, surface); token != "" && plausibleRateCredential(surface, token) {
-				credentialKey = publicRateFingerprint("cred:" + surface + ":" + token)
+				switch surface {
+				case "pool", "pool_quota", "pool_sandbox":
+					// Keep the larger IP budget separate from malformed requests.
+					// poolAuth charges the authenticated project, not the raw key.
+					ipScope += ":project"
+					ipRate, ipBurst = max(ipRate*10, 1200), max(ipBurst*10, 200)
+				default:
+					credentialKey = publicRateFingerprint("cred:" + surface + ":" + token)
+				}
 			}
-			d = s.publicRates.take(now, publicRateFingerprint("ip:"+surface+":"+client), credentialKey,
-				s.cfg.PublicRateLimitIPPerMin, s.cfg.PublicRateLimitIPBurst, s.cfg.PublicRateLimitKeyPerMin, s.cfg.PublicRateLimitKeyBurst)
+			d = s.publicRates.take(now, publicRateFingerprint("ip:"+ipScope+":"+client), credentialKey,
+				ipRate, ipBurst, s.cfg.PublicRateLimitKeyPerMin, s.cfg.PublicRateLimitKeyBurst)
 		}
 		if d.dimension == "" {
 			s.publicNext(c, now, enforce, failureKey)

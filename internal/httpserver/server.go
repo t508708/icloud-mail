@@ -119,7 +119,7 @@ type Server struct {
 	externalAPILimiter          *windowLimiter
 	publicRates                 publicRateLimiter
 	poolClientRateMu            sync.Mutex
-	poolClientRates             map[string]poolClientRateWindow
+	poolClientRates             map[string]poolClientRateBucket
 	capReconcileWatermarks      sync.Map
 	capReconcileMu              sync.Mutex
 	capReconcileNext            time.Time

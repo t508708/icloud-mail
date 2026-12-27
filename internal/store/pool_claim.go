@@ -67,7 +67,11 @@ func (s *Store) claimPool(ctx context.Context, clientID string, input PoolClaim,
 	if intent != nil {
 		service = intent.Service
 	}
-	// Keep LIMIT visible to the planner for the ordered member index scan.
+	// Keep LIMIT visible to the planner for two-stage ordered member index scans:
+	// drive strictly from pool_members_available_alias_idx via CROSS JOIN LATERAL
+	// (avoiding COALESCE(ms.mailbox_type,'icloud')='icloud' selectivity collapse
+	// that flips PG into a 780ms full-alias scan + sort), prefer accounts whose
+	// last_sync_status='ok' first, and short-circuit fallback when satisfied.
 	rows, err := s.txQueryContext(ctx, tx, `WITH policy AS MATERIALIZED (
 		SELECT r.fingerprint,
 			(c.active_lease_limit>0 AND c.active_lease_limit<$3::int+
@@ -75,19 +79,55 @@ func (s *Store) claimPool(ctx context.Context, clientID string, input PoolClaim,
 			OR (c.daily_claim_limit>0 AND c.daily_claim_limit<$3::int+
 				(SELECT count(*) FROM pool_leases WHERE client_id=$1 AND created_at>=$5)) AS over_limit
 		FROM pool_clients c LEFT JOIN pool_requests r ON r.client_id=c.id AND r.request_id=$2 WHERE c.id=$1
-	), candidates AS MATERIALIZED (
-		SELECT m.alias_id,al.credential_version FROM pool_members m
-		JOIN aliases al ON al.id=m.alias_id JOIN accounts a ON a.id=al.account_id
-		LEFT JOIN account_mailbox_settings ms ON ms.account_id=a.id
+	), healthy_candidates AS MATERIALIZED (
+		SELECT m.alias_id, cand.credential_version FROM pool_members m
+		CROSS JOIN LATERAL (
+			SELECT al.credential_version FROM aliases al
+			JOIN accounts a ON a.id=al.account_id
+			WHERE al.id=m.alias_id
+			AND NOT EXISTS (SELECT 1 FROM account_mailbox_settings ms WHERE ms.account_id=a.id AND ms.mailbox_type<>'icloud')
+			AND `+poolClaimableAliasSQL+`
+			AND a.last_sync_status='ok'
+			AND ($6::bigint=0 OR a.id=$6) AND ($7::bigint=0 OR al.group_id=$7)
+			AND ($8::text='' OR NOT EXISTS (SELECT 1 FROM pool_intents pi WHERE pi.service=$8 AND pi.status='fulfilled'
+				AND lower(trim(pi.address))=lower(trim(al.address))))
+			AND NOT EXISTS (SELECT 1 FROM credential_publish_leases p WHERE p.expires_at>$9
+				AND p.scope IN ('*','alias:' || m.alias_id::text))
+			FOR SHARE OF a SKIP LOCKED
+		) cand
 		WHERE (SELECT fingerprint IS NULL AND NOT over_limit FROM policy)
-		AND m.state='available' AND COALESCE(ms.mailbox_type,'icloud')='icloud' AND `+poolClaimableAliasSQL+`
-		AND ($6::bigint=0 OR a.id=$6) AND ($7::bigint=0 OR al.group_id=$7)
-		AND ($8::text='' OR NOT EXISTS (SELECT 1 FROM pool_intents pi WHERE pi.service=$8 AND pi.status='fulfilled'
-			AND lower(trim(pi.address))=lower(trim(al.address))))
-		AND NOT EXISTS (SELECT 1 FROM credential_publish_leases p WHERE p.expires_at>$9
-			AND p.scope IN ('*','alias:' || m.alias_id::text))
+		AND EXISTS (SELECT 1 FROM accounts ha WHERE ha.enabled=TRUE AND ha.last_sync_status='ok' AND ($6::bigint=0 OR ha.id=$6))
+		AND m.state='available'
 		ORDER BY m.alias_id LIMIT $3
-		FOR UPDATE OF m SKIP LOCKED FOR SHARE OF a SKIP LOCKED
+		FOR UPDATE OF m SKIP LOCKED
+	), fallback_candidates AS MATERIALIZED (
+		SELECT m.alias_id, cand.credential_version FROM pool_members m
+		CROSS JOIN LATERAL (
+			SELECT al.credential_version FROM aliases al
+			JOIN accounts a ON a.id=al.account_id
+			WHERE al.id=m.alias_id
+			AND NOT EXISTS (SELECT 1 FROM account_mailbox_settings ms WHERE ms.account_id=a.id AND ms.mailbox_type<>'icloud')
+			AND `+poolClaimableAliasSQL+`
+			AND (a.last_sync_status IS NULL OR a.last_sync_status<>'ok')
+			AND ($6::bigint=0 OR a.id=$6) AND ($7::bigint=0 OR al.group_id=$7)
+			AND ($8::text='' OR NOT EXISTS (SELECT 1 FROM pool_intents pi WHERE pi.service=$8 AND pi.status='fulfilled'
+				AND lower(trim(pi.address))=lower(trim(al.address))))
+			AND NOT EXISTS (SELECT 1 FROM credential_publish_leases p WHERE p.expires_at>$9
+				AND p.scope IN ('*','alias:' || m.alias_id::text))
+			FOR SHARE OF a SKIP LOCKED
+		) cand
+		WHERE (SELECT fingerprint IS NULL AND NOT over_limit FROM policy)
+		AND (SELECT count(*) < $3 FROM healthy_candidates)
+		AND EXISTS (SELECT 1 FROM accounts fa WHERE fa.enabled=TRUE AND (fa.last_sync_status IS NULL OR fa.last_sync_status<>'ok') AND ($6::bigint=0 OR fa.id=$6))
+		AND m.state='available'
+		ORDER BY m.alias_id LIMIT GREATEST(0, $3 - (SELECT count(*)::int FROM healthy_candidates))
+		FOR UPDATE OF m SKIP LOCKED
+	), candidates AS MATERIALIZED (
+		SELECT alias_id, credential_version FROM (
+			SELECT alias_id, credential_version, 0 AS prio FROM healthy_candidates
+			UNION ALL
+			SELECT alias_id, credential_version, 1 AS prio FROM fallback_candidates
+		) combined ORDER BY prio, alias_id LIMIT $3
 	), locked AS MATERIALIZED (
 		SELECT *, pg_advisory_xact_lock(-alias_id) FROM candidates ORDER BY alias_id DESC
 	)
@@ -130,16 +170,22 @@ func (s *Store) claimPool(ctx context.Context, clientID string, input PoolClaim,
 		// Mirror candidate eligibility, reversing only the publication filter.
 		var busyID int64
 		err := s.txQueryRowContext(ctx, tx, `SELECT m.alias_id FROM pool_members m
-			JOIN aliases al ON al.id=m.alias_id JOIN accounts a ON a.id=al.account_id
-			LEFT JOIN account_mailbox_settings ms ON ms.account_id=a.id
-			WHERE m.state='available' AND COALESCE(ms.mailbox_type,'icloud')='icloud' AND `+poolClaimableAliasSQL+`
-			AND ($1::bigint=0 OR a.id=$1) AND ($2::bigint=0 OR al.group_id=$2)
-			AND ($3::text='' OR NOT EXISTS (SELECT 1 FROM pool_intents pi WHERE pi.service=$3 AND pi.status='fulfilled'
-				AND lower(trim(pi.address))=lower(trim(al.address))))
-			AND EXISTS (SELECT 1 FROM credential_publish_leases p WHERE p.expires_at>$4
-				AND p.scope IN ('*','alias:' || m.alias_id::text))
+			CROSS JOIN LATERAL (
+				SELECT 1 FROM aliases al
+				JOIN accounts a ON a.id=al.account_id
+				WHERE al.id=m.alias_id
+				AND NOT EXISTS (SELECT 1 FROM account_mailbox_settings ms WHERE ms.account_id=a.id AND ms.mailbox_type<>'icloud')
+				AND `+poolClaimableAliasSQL+`
+				AND ($1::bigint=0 OR a.id=$1) AND ($2::bigint=0 OR al.group_id=$2)
+				AND ($3::text='' OR NOT EXISTS (SELECT 1 FROM pool_intents pi WHERE pi.service=$3 AND pi.status='fulfilled'
+					AND lower(trim(pi.address))=lower(trim(al.address))))
+				AND EXISTS (SELECT 1 FROM credential_publish_leases p WHERE p.expires_at>$4
+					AND p.scope IN ('*','alias:' || m.alias_id::text))
+				FOR SHARE OF a SKIP LOCKED
+			) cand
+			WHERE m.state='available'
 			ORDER BY m.alias_id LIMIT 1
-			FOR UPDATE OF m SKIP LOCKED FOR SHARE OF a SKIP LOCKED`,
+			FOR UPDATE OF m SKIP LOCKED`,
 			input.AccountID, input.GroupID, service, time.Now().UnixNano()).Scan(&busyID)
 		if err == nil {
 			return nil, &PoolAliasPublishBusyError{AliasID: busyID}

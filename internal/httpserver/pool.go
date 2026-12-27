@@ -20,24 +20,20 @@ func poolNoStore(c *gin.Context) {
 }
 
 func (s *Server) poolAuth() gin.HandlerFunc {
+	return s.poolAuthWith(s.store.AuthenticatePoolClient)
+}
+
+func (s *Server) poolAuthWith(authenticate func(context.Context, string) (store.PoolClient, error)) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		pickup := c.Request.Method == http.MethodGet && c.FullPath() == "/api/v1/pool/leases/:leaseID/code"
 		token, ok := strictBearerToken(c.Request)
-		if !ok || !strings.HasPrefix(token, "pool_") {
-			if !s.externalAPILimiter.Allow(c.ClientIP()) {
-				c.Header("Retry-After", "60")
-				s.writeAPIError(c, 429, "RATE_LIMITED", "请求过于频繁")
-				c.Abort()
-				return
-			}
-			s.writeAPIError(c, 401, "INVALID_POOL_KEY", "项目 Key 无效")
-			c.Abort()
-			return
+		var client store.PoolClient
+		err := store.ErrNotFound
+		if ok && strings.HasPrefix(token, "pool_") {
+			client, err = authenticate(c.Request.Context(), token)
 		}
-		client, err := s.store.AuthenticatePoolClient(c.Request.Context(), token)
 		if errors.Is(err, store.ErrNotFound) {
-			if !s.externalAPILimiter.Allow(c.ClientIP()) {
-				c.Header("Retry-After", "60")
+			if retry := s.externalAPILimiter.allowAt(c.ClientIP(), s.now()); retry > 0 {
+				c.Header("Retry-After", strconv.FormatInt(retrySeconds(retry), 10))
 				s.writeAPIError(c, 429, "RATE_LIMITED", "请求过于频繁")
 				c.Abort()
 				return
@@ -56,12 +52,25 @@ func (s *Server) poolAuth() gin.HandlerFunc {
 			c.Abort()
 			return
 		}
-		// Valid pool keys get independent per-client rate budgets so noisy neighbors on the same IP do not starve each other.
-		if !pickup && !s.allowPoolClientRequest(client) {
-			c.Header("Retry-After", "60")
-			s.writeAPIError(c, 429, "RATE_LIMITED", "该项目 Key 请求频率已达上限")
-			c.Abort()
-			return
+		pickup := c.Request.Method == http.MethodGet && c.FullPath() == "/api/v1/pool/leases/:leaseID/code"
+		if !pickup {
+			lifecycleOp := false
+			if c.Request.Method == http.MethodPost {
+				switch c.FullPath() {
+				case "/api/v1/pool/leases/:leaseID/commit", "/api/v1/pool/leases/commit",
+					"/api/v1/pool/leases/:leaseID/release", "/api/v1/pool/leases/:leaseID/renew":
+					lifecycleOp = true
+				}
+			}
+			if allowed, retry := s.allowPoolClientRequest(client, lifecycleOp); !allowed {
+				c.Header("Retry-After", strconv.FormatInt(retrySeconds(retry), 10))
+				millis := max(1, (retry+time.Millisecond-1)/time.Millisecond)
+				c.Header("X-Retry-After-Ms", strconv.FormatInt(int64(millis), 10))
+				c.Header("X-RateLimit-Reason", "pool_client_rate")
+				s.writeAPIError(c, 429, "RATE_LIMITED", "该项目 Key 请求频率已达上限")
+				c.Abort()
+				return
+			}
 		}
 		c.Set("pool_client", client)
 		c.Next()

@@ -2,6 +2,7 @@ package httpserver
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,56 +14,64 @@ import (
 	"icloud-api/internal/webhook"
 )
 
-type poolClientRateWindow struct {
-	limit       int
-	windowStart time.Time
-	count       int
+type poolClientRateBucket struct {
+	rate   int
+	burst  float64
+	tokens float64
+	at     time.Time
 }
 
-const maxPoolClientRateEntries = 4096
+const (
+	maxPoolClientRateEntries    = 4096
+	defaultPoolClientRatePerMin = 1200
+	defaultPoolClientRateBurst  = 200
+)
 
-func (s *Server) allowPoolClientRequest(client store.PoolClient) bool {
-	rate := client.RequestRate
-	if rate <= 0 {
-		if s.externalAPILimiter != nil {
-			rate = s.externalAPILimiter.limit
-		} else {
-			rate = 300
-		}
+func (b poolClientRateBucket) available(now time.Time) float64 {
+	return min(b.burst, b.tokens+max(0, now.Sub(b.at).Seconds())*float64(b.rate)/60)
+}
+
+func (s *Server) allowPoolClientRequest(client store.PoolClient, lifecycleOp bool) (bool, time.Duration) {
+	key := client.ID
+	rate, burst := defaultPoolClientRatePerMin, defaultPoolClientRateBurst
+	if client.RequestRate > 0 {
+		rate = client.RequestRate
+		burst = min(rate, max(20, rate/4))
 	}
-	if rate <= 0 {
-		return false
+	if lifecycleOp {
+		key += ":lifecycle"
+		rate = max(rate*2, defaultPoolClientRatePerMin)
+		burst = max(burst*2, defaultPoolClientRateBurst)
 	}
-	now := s.now()
 	s.poolClientRateMu.Lock()
 	defer s.poolClientRateMu.Unlock()
+	now := s.now()
 	if s.poolClientRates == nil {
-		s.poolClientRates = make(map[string]poolClientRateWindow)
+		s.poolClientRates = make(map[string]poolClientRateBucket)
 	}
-	entry, exists := s.poolClientRates[client.ID]
+	entry, exists := s.poolClientRates[key]
 	if !exists && len(s.poolClientRates) >= maxPoolClientRateEntries {
-		// Sweep only expired windows; NEVER evict an active window, otherwise an exhausted
-		// key could reset its quota by churning >4096 sibling keys within the same minute.
+		// Only a full bucket can be recreated without granting extra quota.
 		for k, item := range s.poolClientRates {
-			if now.Sub(item.windowStart) >= time.Minute {
+			if item.available(now) >= item.burst {
 				delete(s.poolClientRates, k)
 			}
 		}
 		if len(s.poolClientRates) >= maxPoolClientRateEntries {
-			// Capacity saturated by >=4096 distinct active keys in the current 1-minute window; fail closed.
-			return false
+			return false, time.Second
 		}
 	}
-	if !exists || entry.windowStart.IsZero() || now.Sub(entry.windowStart) >= time.Minute || entry.limit != rate {
-		entry = poolClientRateWindow{limit: rate, windowStart: now, count: 0}
+	if !exists || entry.rate != rate || entry.burst != float64(burst) {
+		entry = poolClientRateBucket{rate: rate, burst: float64(burst), tokens: float64(burst), at: now}
 	}
-	if entry.count >= rate {
-		s.poolClientRates[client.ID] = entry
-		return false
+	avail := entry.available(now)
+	if avail < 1 {
+		retry := time.Duration(math.Ceil((1 - avail) * 60 / float64(rate) * float64(time.Second)))
+		return false, max(time.Millisecond, retry)
 	}
-	entry.count++
-	s.poolClientRates[client.ID] = entry
-	return true
+	entry.tokens, entry.at = avail-1, maxTime(entry.at, now)
+	s.poolClientRates[key] = entry
+	return true, 0
 }
 
 func (s *Server) adminUpdatePoolClientPolicy(c *gin.Context) {
