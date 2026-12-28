@@ -16,6 +16,11 @@ type candidateReviewRepository interface {
 	ConfirmReviewedAliasFromDirectory(context.Context, int64, string) (domain.Alias, error)
 }
 
+type directoryPendingConfirmRepository interface {
+	ListDirectoryConfirmablePendingAliases(context.Context, int64) ([]domain.PendingAliasAPIKey, error)
+	ConfirmPendingAliasFromDirectory(context.Context, int64, string) (domain.Alias, error)
+}
+
 const staleAccountCandidateReviewAge = 24 * time.Hour
 
 // Two successful, independent reads permit a stale, unissued candidate to stop
@@ -82,29 +87,62 @@ func (s *Service) reviewOldAccountCandidate(ctx context.Context, account domain.
 	return true, nil, session, nil
 }
 
-func (s *Service) confirmReviewedDirectoryAliases(ctx context.Context, accountID int64, directory []apple.Alias) (int, error) {
-	repo, ok := s.repo.(candidateReviewRepository)
-	if !ok {
-		return 0, nil
+func directoryAliasForwardMatches(directory syncDirectory, accountEmail string, remote apple.Alias) bool {
+	if !remote.IsActive {
+		return false
 	}
-	pending, err := repo.ListReviewPendingAliases(ctx, accountID)
+	selected := domain.NormalizeEmail(directory.list.SelectedForwardTo)
+	if directory.accountAliasAddresses[domain.NormalizeEmail(remote.HME)] {
+		selected = domain.NormalizeEmail(directory.accountSelectedForwardTo)
+	}
+	if directory.fromNative {
+		return selected != "" && sameEmail(remote.ForwardToEmail, selected)
+	}
+	if selected != "" {
+		return sameEmail(remote.ForwardToEmail, selected)
+	}
+	return sameEmail(remote.ForwardToEmail, accountEmail)
+}
+
+func (s *Service) confirmReviewedDirectoryAliases(ctx context.Context, account domain.Account, directory syncDirectory, filtered []apple.Alias, skipAddress string) (int, []domain.Alias, error) {
+	var pending []domain.PendingAliasAPIKey
+	var confirm func(context.Context, int64, string) (domain.Alias, error)
+	var err error
+	switch repo := s.repo.(type) {
+	case directoryPendingConfirmRepository:
+		pending, err = repo.ListDirectoryConfirmablePendingAliases(ctx, account.ID)
+		confirm = repo.ConfirmPendingAliasFromDirectory
+	case candidateReviewRepository:
+		pending, err = repo.ListReviewPendingAliases(ctx, account.ID)
+		confirm = repo.ConfirmReviewedAliasFromDirectory
+	default:
+		return 0, nil, nil
+	}
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	confirmed := 0
+	var confirmed []domain.Alias
+	var limitErr error
 	for _, item := range pending {
-		remote, present := findAppleAlias(directory, item.Address)
-		if !present || !remote.IsActive {
+		if skipAddress != "" && sameEmail(item.Address, skipAddress) {
 			continue
 		}
-		// Directory entries have already passed the exact forwarding filter.
-		if _, err := repo.ConfirmReviewedAliasFromDirectory(ctx, accountID, item.Address); err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				continue
-			}
-			return confirmed, err
+		remote, present := findAppleAlias(filtered, item.Address)
+		if !present || !directoryAliasForwardMatches(directory, account.Email, remote) {
+			continue
 		}
-		confirmed++
+		alias, err := confirm(ctx, account.ID, item.Address)
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			continue
+		case errors.Is(err, store.ErrAliasLimit):
+			// A later pending alias may already hold its capacity slot.
+			limitErr = err
+			continue
+		case err != nil:
+			return len(confirmed), confirmed, err
+		}
+		confirmed = append(confirmed, alias)
 	}
-	return confirmed, nil
+	return len(confirmed), confirmed, limitErr
 }

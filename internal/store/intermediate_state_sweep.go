@@ -67,10 +67,10 @@ func (s *Store) SweepIntermediateStates(ctx context.Context, now time.Time) (Int
 	// out into an explicit error state so the UI surfaces them instead
 	// of an eternal 'pending' that also skews alias totals.
 	result, err = s.execContext(ctx, `UPDATE aliases
-		SET last_sync_status='error', last_sync_error='APPLE_ALIAS_CONFIRMATION_TIMEOUT', updated_at=?
+		SET last_sync_status='error', last_sync_error=?, updated_at=?
 		WHERE enabled=FALSE AND last_sync_error=? AND updated_at<?
 		AND NOT EXISTS (SELECT 1 FROM apple_alias_candidate_reviews r WHERE r.alias_id=aliases.id)`,
-		timestamp(now), domain.AppleAliasConfirmationPending, timestamp(now.Add(-aliasConfirmationTimeout)))
+		domain.AppleAliasConfirmationTimeout, timestamp(now), domain.AppleAliasConfirmationPending, timestamp(now.Add(-aliasConfirmationTimeout)))
 	if err != nil {
 		return report, err
 	}

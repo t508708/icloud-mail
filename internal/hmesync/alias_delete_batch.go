@@ -405,6 +405,7 @@ type aliasDeletionBatch struct {
 	ready        bool
 	stopped      error
 	directory    map[string]apple.Alias // Includes foreign aliases for ownership checks.
+	allowed      map[string]bool        // Addresses accepted by filterAliases / filterNativeAliases.
 	valid        bool
 	recovery     *aliasDeletionRecovery // Only opt-in DeleteAliases, never DeleteAlias.
 	waitCooldown func(context.Context, time.Duration) error
@@ -556,7 +557,9 @@ func (b *aliasDeletionBatch) delete(ctx context.Context, aliasID int64) error {
 			return mapped
 		}
 	} else {
-		delete(b.directory, domain.NormalizeEmail(alias.Address))
+		norm := domain.NormalizeEmail(alias.Address)
+		delete(b.directory, norm)
+		delete(b.allowed, norm)
 	}
 	return b.s.deleteLocalAliasAfterApple(ctx, b.repo, aliasID)
 }
@@ -617,6 +620,9 @@ func (b *aliasDeletionBatch) acceptResponse(ctx context.Context, returned apple.
 		return b.expire(ctx, mapped), true
 	}
 	prepared, err := b.s.prepareAliasDeletionSession(b.record, returned, b.session)
+	if err == nil && strings.TrimSpace(b.session.DSID) != "" {
+		err = validateSessionDSID(b.session.DSID, prepared)
+	}
 	if err == nil {
 		b.session = prepared
 		err = b.s.checkpointAliasDeletionSession(ctx, b.accountID, b.session)
@@ -693,23 +699,40 @@ func (b *aliasDeletionBatch) refreshDirectory(ctx context.Context, reconcile boo
 			return err
 		}
 	}
-	if _, _, err := filterAliases(directory, b.account.Email); err != nil {
+	filtered, _, err := filterAliases(directory, b.account.Email)
+	if err != nil {
 		return err
 	}
-	b.directory = make(map[string]apple.Alias, len(directory.Aliases))
-	for _, remote := range directory.Aliases {
-		b.directory[domain.NormalizeEmail(remote.HME)] = remote
-	}
+	b.setDirectory(directory.Aliases, filtered)
 	b.valid = true
 	return nil
 }
 
+func (b *aliasDeletionBatch) setDirectory(raw, filtered []apple.Alias) {
+	b.directory = make(map[string]apple.Alias, len(raw))
+	for _, remote := range raw {
+		b.directory[domain.NormalizeEmail(remote.HME)] = remote
+	}
+	b.allowed = make(map[string]bool, len(filtered))
+	for _, remote := range filtered {
+		b.allowed[domain.NormalizeEmail(remote.HME)] = true
+	}
+}
+
 func (b *aliasDeletionBatch) find(address string) (apple.Alias, bool, error) {
-	remote, found := b.directory[domain.NormalizeEmail(address)]
-	if found && !sameEmail(remote.ForwardToEmail, b.account.Email) {
+	norm := domain.NormalizeEmail(address)
+	remote, found := b.directory[norm]
+	if !found {
+		return apple.Alias{}, false, nil
+	}
+	if b.allowed != nil {
+		if !b.allowed[norm] {
+			return apple.Alias{}, false, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
+		}
+	} else if !sameEmail(remote.ForwardToEmail, b.account.Email) {
 		return apple.Alias{}, false, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
 	}
-	return remote, found, nil
+	return remote, true, nil
 }
 
 func (b *aliasDeletionBatch) reconcile(ctx context.Context, address string) (apple.Alias, bool, error) {

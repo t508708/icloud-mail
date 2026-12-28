@@ -148,7 +148,7 @@ func (s *Store) importAliases(
 		return domain.AliasImportResult{}, nil, intentErr
 	}
 	for _, candidate := range normalized {
-		if intentErr == nil && (candidate.Address == intent.Address || candidate.Label == intent.Label) {
+		if intentErr == nil && ((intent.Address != "" && candidate.Address == intent.Address) || (intent.Label != "" && candidate.Label == intent.Label)) {
 			if strict {
 				return result, nil, ErrAliasConfirmationPending
 			}

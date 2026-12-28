@@ -153,13 +153,11 @@ func (s *Service) retirementDirectory(ctx context.Context, accountID int64) (*al
 			if err := checkAccount(); err != nil {
 				return nil, err
 			}
-			if _, _, err := filterNativeAliases(directory, account.Email); err != nil {
+			filtered, _, err := filterNativeAliases(directory, account.Email)
+			if err != nil {
 				return nil, err
 			}
-			batch.directory = make(map[string]apple.Alias, len(directory.Aliases))
-			for _, remote := range directory.Aliases {
-				batch.directory[domain.NormalizeEmail(remote.HME)] = remote
-			}
+			batch.setDirectory(directory.Aliases, filtered)
 			batch.valid = true
 			s.operationMu.Lock()
 			delete(s.retirementReadCooldowns, accountID)
@@ -208,13 +206,11 @@ func (s *Service) retirementDirectory(ctx context.Context, accountID int64) (*al
 	if err := checkAccount(); err != nil {
 		return nil, err
 	}
-	if _, _, err := filterAliases(directory, account.Email); err != nil {
+	filtered, _, err := filterAliases(directory, account.Email)
+	if err != nil {
 		return nil, err
 	}
-	batch.directory = make(map[string]apple.Alias, len(directory.Aliases))
-	for _, remote := range directory.Aliases {
-		batch.directory[domain.NormalizeEmail(remote.HME)] = remote
-	}
+	batch.setDirectory(directory.Aliases, filtered)
 	batch.valid = true
 	s.operationMu.Lock()
 	delete(s.retirementReadCooldowns, accountID)

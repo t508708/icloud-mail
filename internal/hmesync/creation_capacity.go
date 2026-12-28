@@ -94,11 +94,15 @@ func (s *Service) reconcileCreationIntent(ctx context.Context, account domain.Ac
 	if intent.CreatedAt.After(listedAt) {
 		return creationRecovery{}, waitForIntent(ctx, intent.LeaseUntil)
 	}
-	if alias, found := findCreationIntentAlias(list, intent); found {
-		if intent.Address != "" && !sameEmail(intent.Address, alias.HME) {
+	alias, status := matchCreationIntentAlias(list, intent)
+	switch status {
+	case creationIntentMatchFound:
+		if strings.TrimSpace(intent.Address) != "" && !sameEmail(intent.Address, alias.HME) {
 			return creationRecovery{}, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
 		}
 		return creationRecovery{intent: intent, alias: alias, resumed: true}, nil
+	case creationIntentMatchAmbiguous:
+		return creationRecovery{}, waitForIntent(ctx, intent.LeaseUntil)
 	}
 	if strings.TrimSpace(intent.Address) != "" {
 		alias := apple.Alias{HME: intent.Address, AnonymousID: intent.RemoteID, Label: intent.Label}
@@ -239,24 +243,52 @@ func remoteCreationDefinitelyFailed(err error) bool {
 		explicitWebFailure(err, applenative.ErrNativeSessionExpired)
 }
 
-func findCreationIntentAlias(list []apple.Alias, intent *store.HMECreationIntent) (apple.Alias, bool) {
+type creationIntentMatchStatus uint8
+
+const (
+	creationIntentMatchMissing creationIntentMatchStatus = iota
+	creationIntentMatchFound
+	creationIntentMatchAmbiguous
+)
+
+func matchCreationIntentAlias(list []apple.Alias, intent *store.HMECreationIntent) (apple.Alias, creationIntentMatchStatus) {
+	if intent == nil {
+		return apple.Alias{}, creationIntentMatchMissing
+	}
 	if strings.TrimSpace(intent.Address) != "" {
 		if alias, found := findAppleAlias(list, intent.Address); found {
-			return alias, true
+			return alias, creationIntentMatchFound
 		}
+		return apple.Alias{}, creationIntentMatchMissing
 	}
 	remoteID := strings.TrimSpace(intent.RemoteID)
 	var found apple.Alias
 	count := 0
 	for _, alias := range list {
-		if remoteID != "" && strings.TrimSpace(alias.AnonymousID) == remoteID {
-			return alias, true
+		aliasRemoteID := strings.TrimSpace(alias.AnonymousID)
+		if remoteID != "" && aliasRemoteID == remoteID {
+			return alias, creationIntentMatchFound
 		}
-		if strings.TrimSpace(intent.Address) == "" && intent.Label != "" && alias.Label == intent.Label {
+		if remoteID != "" && aliasRemoteID != "" {
+			continue
+		}
+		if intent.Label != "" && alias.Label == intent.Label {
 			found, count = alias, count+1
 		}
 	}
-	return found, count == 1
+	switch count {
+	case 0:
+		return apple.Alias{}, creationIntentMatchMissing
+	case 1:
+		return found, creationIntentMatchFound
+	default:
+		return apple.Alias{}, creationIntentMatchAmbiguous
+	}
+}
+
+func findCreationIntentAlias(list []apple.Alias, intent *store.HMECreationIntent) (apple.Alias, bool) {
+	alias, status := matchCreationIntentAlias(list, intent)
+	return alias, status == creationIntentMatchFound
 }
 
 func creationIntentRemoteContext(ctx context.Context, intent *store.HMECreationIntent) (context.Context, context.CancelFunc) {

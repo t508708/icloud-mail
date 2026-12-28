@@ -24,8 +24,8 @@ func (s *Store) ListPendingAliasAPIKeysByAccount(
 		SELECT `+aliasColumns+`, p.api_key_ciphertext, p.created_at`+aliasJoins+`
 		JOIN pending_alias_api_keys p ON p.alias_id = al.id
 		WHERE al.account_id = ?
-		  AND NOT (al.enabled = FALSE AND al.last_sync_error IN (?, 'APPLE_ALIAS_CONFIRMATION_TIMEOUT'))
-		ORDER BY p.created_at, al.id`, accountID, domain.AppleAliasConfirmationPending)
+		  AND NOT (al.enabled = FALSE AND al.last_sync_error IN (?, ?))
+		ORDER BY p.created_at, al.id`, accountID, domain.AppleAliasConfirmationPending, domain.AppleAliasConfirmationTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("list pending automatic alias keys: %w", err)
 	}
@@ -62,8 +62,8 @@ func (s *Store) CountPendingAliasAPIKeysByAccount(ctx context.Context, accountID
 		FROM pending_alias_api_keys p
 		JOIN aliases al ON al.id = p.alias_id
 		WHERE al.account_id = ?
-		  AND NOT (al.enabled = FALSE AND al.last_sync_error IN (?, 'APPLE_ALIAS_CONFIRMATION_TIMEOUT'))`,
-		accountID, domain.AppleAliasConfirmationPending).Scan(&count); err != nil {
+		  AND NOT (al.enabled = FALSE AND al.last_sync_error IN (?, ?))`,
+		accountID, domain.AppleAliasConfirmationPending, domain.AppleAliasConfirmationTimeout).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count pending automatic alias keys: %w", err)
 	}
 	return count, nil
@@ -87,14 +87,14 @@ func (s *Store) DeletePendingAliasAPIKeys(ctx context.Context, accountID int64, 
 		placeholders[index] = "?"
 		args = append(args, id)
 	}
-	args = append(args, accountID, domain.AppleAliasConfirmationPending)
+	args = append(args, accountID, domain.AppleAliasConfirmationPending, domain.AppleAliasConfirmationTimeout)
 	_, err := s.execContext(ctx, `
 		DELETE FROM pending_alias_api_keys
 		WHERE alias_id IN (`+strings.Join(placeholders, ",")+`)
 		  AND alias_id IN (
 			SELECT id FROM aliases
 			WHERE account_id = ?
-			  AND NOT (enabled = FALSE AND last_sync_error IN (?, 'APPLE_ALIAS_CONFIRMATION_TIMEOUT'))
+			  AND NOT (enabled = FALSE AND last_sync_error IN (?, ?))
 		  )`, args...)
 	if err != nil {
 		return fmt.Errorf("delete pending automatic alias keys: %w", err)
@@ -107,6 +107,14 @@ func (s *Store) DeletePendingAliasAPIKey(ctx context.Context, accountID, aliasID
 }
 
 func scanPendingAliasAPIKey(scanner rowScanner) (domain.PendingAliasAPIKey, error) {
+	return scanPendingAliasAPIKeyRow(scanner, false)
+}
+
+func scanPendingAliasAPIKeyWithProvenance(scanner rowScanner) (domain.PendingAliasAPIKey, error) {
+	return scanPendingAliasAPIKeyRow(scanner, true)
+}
+
+func scanPendingAliasAPIKeyRow(scanner rowScanner, withProvenance bool) (domain.PendingAliasAPIKey, error) {
 	var pending domain.PendingAliasAPIKey
 	var alias domain.Alias
 	var enabled bool
@@ -114,7 +122,7 @@ func scanPendingAliasAPIKey(scanner rowScanner) (domain.PendingAliasAPIKey, erro
 	var mailboxUIDValidity, mailboxUIDNext int64
 	var lastSyncedAt, lastAccessedAt, latestReceivedAt sql.NullInt64
 	var createdAt, updatedAt, pendingCreatedAt int64
-	if err := scanner.Scan(
+	dest := []any{
 		&alias.ID, &alias.AccountID, &alias.AccountEmail, &alias.Address, &alias.Label,
 		&groupID, &alias.GroupName,
 		&alias.APIKeyHash, &alias.APIKeyPrefix, &alias.CredentialMode, &alias.CredentialCiphertext,
@@ -125,7 +133,11 @@ func scanPendingAliasAPIKey(scanner rowScanner) (domain.PendingAliasAPIKey, erro
 		&alias.ReceiveRevision,
 		&alias.AccountReceiveMode, &alias.AccountReceiverID,
 		&pending.APIKeyCiphertext, &pendingCreatedAt,
-	); err != nil {
+	}
+	if withProvenance {
+		dest = append(dest, &alias.CreationChannel, &alias.CreationRemoteID)
+	}
+	if err := scanner.Scan(dest...); err != nil {
 		if err == sql.ErrNoRows {
 			return domain.PendingAliasAPIKey{}, ErrNotFound
 		}

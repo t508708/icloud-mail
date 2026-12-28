@@ -13,6 +13,7 @@ const (
 	SyncStatusError   = "error"
 
 	AppleAliasConfirmationPending = "APPLE_ALIAS_CONFIRMATION_PENDING"
+	AppleAliasConfirmationTimeout = "APPLE_ALIAS_CONFIRMATION_TIMEOUT"
 
 	// Alias credential modes identify which public contract an alias uses.
 	// Legacy aliases retain their original API key and v1 mailbox state, while

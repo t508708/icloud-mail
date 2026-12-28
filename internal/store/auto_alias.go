@@ -492,32 +492,66 @@ func (s *Store) confirmPendingAutoAlias(
 	var enabled bool
 	var marker string
 	var candidateChannel sql.NullString
+	var hasPendingKey bool
+	var credMode string
+	var credCiphertext string
 	if err := s.txQueryRowContext(ctx, tx, `
-		SELECT al.enabled, al.last_sync_error, c.channel
+		SELECT al.enabled, al.last_sync_error, c.channel, p.alias_id IS NOT NULL, al.credential_mode, COALESCE(al.credential_ciphertext, '')
 		FROM aliases al
-		JOIN pending_alias_api_keys p ON p.alias_id = al.id
+		LEFT JOIN pending_alias_api_keys p ON p.alias_id = al.id
 		LEFT JOIN apple_alias_creation_candidates c ON c.alias_id = al.id
-		WHERE al.id = ? AND al.account_id = ?`, aliasID, session.AccountID,
-	).Scan(&enabled, &marker, &candidateChannel); err != nil {
+		WHERE al.id = ? AND al.account_id = ?
+		FOR UPDATE OF al`, aliasID, session.AccountID,
+	).Scan(&enabled, &marker, &candidateChannel, &hasPendingKey, &credMode, &credCiphertext); err != nil {
 		if err == sql.ErrNoRows {
 			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("confirm pending automatic alias: %w", ErrNotFound)
 		}
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("read pending automatic alias confirmation: %w", err)
 	}
-	if enabled || marker != domain.AppleAliasConfirmationPending {
-		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("confirm pending automatic alias: state marker is invalid")
-	}
 	if channel != "" && candidateChannel.Valid && candidateChannel.String != channel {
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("confirm pending automatic alias: channel does not match provenance")
-	}
-	if err := s.requirePendingAutoAliasConfirmationCapacity(ctx, tx, session.AccountID); err != nil {
-		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("confirm pending automatic alias: %w", err)
 	}
 	if native != nil {
 		if err := s.requireNativeCandidateIdentityTx(ctx, tx, *native); err != nil {
 			return domain.Alias{}, domain.AppleWebSession{}, err
 		}
-	} else {
+	}
+	if enabled {
+		if strings.TrimSpace(marker) == "" && (hasPendingKey || (credMode == domain.AliasCredentialModeV2 && strings.TrimSpace(credCiphertext) != "")) {
+			if native == nil {
+				if err := s.saveAppleSessionTx(ctx, tx, sessionTable, session, now); err != nil {
+					return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("save rotated Apple session: %w", err)
+				}
+			}
+			confirmedAlias, err := scanAlias(s.txQueryRowContext(ctx, tx,
+				`SELECT `+aliasColumns+aliasJoins+` WHERE al.id = ?`, aliasID,
+			))
+			if err != nil {
+				return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("read confirmed automatic alias: %w", err)
+			}
+			var savedSession domain.AppleWebSession
+			if native == nil {
+				savedSession, err = scanAppleSessionProjection(s.txQueryRowContext(ctx, tx,
+					`SELECT `+appleSessionProjectionColumns+` FROM `+sessionTable+` WHERE account_id = ?`, session.AccountID,
+				))
+				if err != nil {
+					return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("read rotated Apple session after confirmation: %w", err)
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("commit pending automatic alias confirmation: %w", err)
+			}
+			return confirmedAlias, savedSession, nil
+		}
+		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("confirm pending automatic alias: state marker is invalid")
+	}
+	if marker != domain.AppleAliasConfirmationPending || !hasPendingKey {
+		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("confirm pending automatic alias: state marker is invalid")
+	}
+	if err := s.requirePendingAutoAliasConfirmationCapacity(ctx, tx, session.AccountID); err != nil {
+		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("confirm pending automatic alias: %w", err)
+	}
+	if native == nil {
 		if err := s.saveAppleSessionTx(ctx, tx, sessionTable, session, now); err != nil {
 			return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("save rotated Apple session: %w", err)
 		}

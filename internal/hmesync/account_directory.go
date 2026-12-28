@@ -20,10 +20,13 @@ type accountDirectoryLister interface {
 }
 
 type syncDirectory struct {
-	list        apple.ListResult
-	web         apple.Session
-	fromAccount bool
-	fromNative  bool
+	list                     apple.ListResult
+	web                      apple.Session
+	fromAccount              bool
+	fromNative               bool
+	accountAliasAddresses    map[string]bool
+	accountSelectedForwardTo string
+	snapshotDirectory        *syncDirectory
 }
 
 func (d syncDirectory) filterAliases(accountEmail string) ([]apple.Alias, int, error) {
@@ -104,6 +107,14 @@ func (s *Service) readSyncDirectory(ctx context.Context, account domain.Account)
 		}
 		return syncDirectory{}, mapped
 	}
+	if strings.TrimSpace(validated.AppleID) != "" && !sameEmail(validated.AppleID, record.AppleID) {
+		return syncDirectory{}, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
+	}
+	if strings.TrimSpace(session.DSID) != "" {
+		if err := validateSessionDSID(session.DSID, validated); err != nil {
+			return syncDirectory{}, err
+		}
+	}
 	normalizeSession(&validated, record.AppleID, session.Region, s.now())
 	list, updated, err := s.client.ListAliases(ctx, validated)
 	if err != nil {
@@ -120,6 +131,14 @@ func (s *Service) readSyncDirectory(ctx context.Context, account domain.Account)
 			}
 		}
 		return syncDirectory{}, mapped
+	}
+	if strings.TrimSpace(updated.AppleID) != "" && !sameEmail(updated.AppleID, record.AppleID) {
+		return syncDirectory{}, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
+	}
+	if strings.TrimSpace(validated.DSID) != "" {
+		if err := validateSessionDSID(validated.DSID, updated); err != nil {
+			return syncDirectory{}, err
+		}
 	}
 	normalizeSession(&updated, record.AppleID, validated.Region, s.now())
 	return syncDirectory{list: list, web: updated}, nil
@@ -218,6 +237,9 @@ func (s *Service) saveSyncForwardingSnapshot(ctx context.Context, account domain
 	repo, ok := s.repo.(hmeForwardingSnapshotRepository)
 	if !ok {
 		return nil
+	}
+	if directory.snapshotDirectory != nil {
+		directory = *directory.snapshotDirectory
 	}
 	source, complete := "icloud_web", true
 	if directory.fromNative {

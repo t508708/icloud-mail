@@ -3,6 +3,7 @@ package hmesync
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"icloud-api/internal/apple"
@@ -36,12 +37,36 @@ func (s *Service) directoryForReconciliation(ctx context.Context, account domain
 	}
 	missing := false
 	for _, alias := range local {
-		if alias.CreatedAt.After(startedAt) || (!alias.Enabled && alias.LastSyncError == domain.AppleAliasConfirmationPending && alias.CreatedAt.After(startedAt.Add(-24*time.Hour))) {
+		if alias.CreatedAt.After(startedAt) || alias.UpdatedAt.After(startedAt) ||
+			(!alias.Enabled && alias.LastSyncError == domain.AppleAliasConfirmationPending && alias.CreatedAt.After(startedAt.Add(-24*time.Hour))) {
 			continue
 		}
 		if !addresses[domain.NormalizeEmail(alias.Address)] {
 			missing = true
 			break
+		}
+	}
+	// ListAliasesByAccount excludes APPLE_ALIAS_CONFIRMATION_PENDING rows, so
+	// also inspect aged (>24h) pending drafts that ReconcileAppleDirectory
+	// could otherwise prune without consulting the secondary channel.
+	if !missing {
+		if pendingRepo, ok := s.repo.(directoryPendingConfirmRepository); ok {
+			pending, pendingErr := pendingRepo.ListDirectoryConfirmablePendingAliases(ctx, account.ID)
+			if pendingErr != nil {
+				return directory, false, pendingErr
+			}
+			for _, item := range pending {
+				if item.Alias.Enabled || item.Alias.LastSyncError != domain.AppleAliasConfirmationPending {
+					continue
+				}
+				if item.Alias.CreatedAt.After(startedAt) || item.Alias.UpdatedAt.After(startedAt) || item.Alias.CreatedAt.After(startedAt.Add(-24*time.Hour)) {
+					continue
+				}
+				if !addresses[domain.NormalizeEmail(item.Alias.Address)] {
+					missing = true
+					break
+				}
+			}
 		}
 	}
 	if !missing {
@@ -72,17 +97,70 @@ func (s *Service) directoryForReconciliation(ctx context.Context, account domain
 	if _, _, err := filterAliases(secondary.list, account.Email); err != nil {
 		return directory, false, err
 	}
-	merged := directory
-	merged.list.Aliases = append([]apple.Alias(nil), directory.list.Aliases...)
-	for _, alias := range secondary.list.Aliases {
-		address := domain.NormalizeEmail(alias.HME)
-		if !addresses[address] {
-			merged.list.Aliases = append(merged.list.Aliases, alias)
-			addresses[address] = true
-		}
-	}
+	merged := mergeReconciliationDirectories(directory, secondary, addresses)
 	if _, _, err := filterAliases(merged.list, account.Email); err != nil {
 		return directory, false, err
 	}
 	return merged, true, nil
+}
+
+func mergeReconciliationDirectories(primary, secondary syncDirectory, primaryAddresses map[string]bool) syncDirectory {
+	merged := primary
+	merged.list.Aliases = append([]apple.Alias(nil), primary.list.Aliases...)
+	merged.accountSelectedForwardTo = domain.NormalizeEmail(secondary.list.SelectedForwardTo)
+	merged.accountAliasAddresses = make(map[string]bool, len(secondary.list.Aliases))
+	for _, alias := range secondary.list.Aliases {
+		address := domain.NormalizeEmail(alias.HME)
+		if !primaryAddresses[address] {
+			merged.list.Aliases = append(merged.list.Aliases, alias)
+			merged.accountAliasAddresses[address] = true
+			primaryAddresses[address] = true
+		}
+	}
+
+	primaryHasForwarding := strings.TrimSpace(primary.list.SelectedForwardTo) != "" || len(primary.list.ForwardToEmails) > 0
+	secondaryHasForwarding := strings.TrimSpace(secondary.list.SelectedForwardTo) != "" || len(secondary.list.ForwardToEmails) > 0
+	if !primaryHasForwarding && secondaryHasForwarding {
+		snapshot := secondary
+		snapshot.fromAccount = true
+		merged.snapshotDirectory = &snapshot
+	} else {
+		snapshot := primary
+		merged.snapshotDirectory = &snapshot
+	}
+
+	targets := make([]string, 0, len(primary.list.ForwardToEmails)+len(secondary.list.ForwardToEmails)+2)
+	seen := make(map[string]struct{}, len(primary.list.ForwardToEmails)+len(secondary.list.ForwardToEmails)+2)
+	addTarget := func(raw string) {
+		norm := domain.NormalizeEmail(raw)
+		if norm == "" {
+			return
+		}
+		if _, exists := seen[norm]; exists {
+			return
+		}
+		seen[norm] = struct{}{}
+		targets = append(targets, norm)
+	}
+	for _, target := range primary.list.ForwardToEmails {
+		addTarget(target)
+	}
+	primarySelected := domain.NormalizeEmail(primary.list.SelectedForwardTo)
+	secondarySelected := domain.NormalizeEmail(secondary.list.SelectedForwardTo)
+	if len(secondary.list.ForwardToEmails) > 0 || secondarySelected != "" {
+		// Preserve primarySelected in ForwardToEmails when merging secondary
+		// forwarding targets makes ForwardToEmails non-empty.
+		addTarget(primarySelected)
+	}
+	for _, target := range secondary.list.ForwardToEmails {
+		addTarget(target)
+	}
+	addTarget(secondarySelected)
+	if len(targets) > 0 {
+		merged.list.ForwardToEmails = targets
+	}
+	if strings.TrimSpace(merged.list.SelectedForwardTo) == "" && secondarySelected != "" {
+		merged.list.SelectedForwardTo = secondarySelected
+	}
+	return merged
 }

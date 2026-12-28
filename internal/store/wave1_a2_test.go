@@ -263,8 +263,8 @@ func TestPoolEnrollDirtyWritePathsTriggerDirtyAndWake(t *testing.T) {
 					return &stubRows{cols: []string{"credential_version", "credential_mode", "enabled", "last_sync_error"},
 						data: [][]driver.Value{{int64(1), "v2", true, ""}}}, nil
 				case strings.Contains(q, "SELECT al.enabled, al.last_sync_error, c.channel"):
-					return &stubRows{cols: []string{"enabled", "last_sync_error", "channel"},
-						data: [][]driver.Value{{false, domain.AppleAliasConfirmationPending, "web"}}}, nil
+					return &stubRows{cols: []string{"enabled", "last_sync_error", "channel", "has_pending_key", "credential_mode", "credential_ciphertext"},
+						data: [][]driver.Value{{false, domain.AppleAliasConfirmationPending, "web", true, "v2", "enc-cred"}}}, nil
 				case strings.Contains(q, "SELECT email, apple_login_id FROM accounts"):
 					return &stubRows{cols: []string{"email", "apple_login_id"},
 						data: [][]driver.Value{{"acct@icloud.com", "acct@icloud.com"}}}, nil

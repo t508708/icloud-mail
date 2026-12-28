@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"net/mail"
 	"strings"
 	"time"
 
@@ -976,24 +975,9 @@ func filterNativeAliases(list apple.ListResult, accountEmail string) ([]apple.Al
 	if err != nil {
 		return nil, 0, err
 	}
-	known := map[string]bool{domain.NormalizeEmail(accountEmail): true}
-	validTarget := func(value string) bool {
-		parsed, err := mail.ParseAddress(value)
-		return err == nil && value != "" && domain.NormalizeEmail(parsed.Address) == value
-	}
-	for _, target := range list.ForwardToEmails {
-		target = domain.NormalizeEmail(target)
-		if !validTarget(target) {
-			return nil, 0, wrapError(CodeUpstreamError, ErrUpstream, errors.New("Apple directory has an invalid forwarding target"))
-		}
-		known[target] = true
-	}
-	selected := domain.NormalizeEmail(list.SelectedForwardTo)
-	if selected != "" {
-		if !validTarget(selected) || len(list.ForwardToEmails) > 0 && !known[selected] {
-			return nil, 0, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
-		}
-		known[selected] = true
+	known, _, err := collectKnownForwardingTargets(list, accountEmail)
+	if err != nil {
+		return nil, 0, err
 	}
 	inactive := 0
 	for i := range aliases {

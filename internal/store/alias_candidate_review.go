@@ -197,6 +197,153 @@ func (s *Store) ConfirmReviewedAliasFromDirectory(ctx context.Context, accountID
 	if err := tx.Commit(); err != nil {
 		return domain.Alias{}, err
 	}
+	s.markPoolEnrollDirty()
 	s.PublishOperationalEvent("alias_create", "info", accountID, s.now())
+	return alias, nil
+}
+
+// ListDirectoryConfirmablePendingAliases returns provisional aliases in either
+// confirmation-pending or confirmation-timeout state that still carry usable
+// credentials (either a pending one-time key or established v2 credentials),
+// ordered with PENDING candidates ahead of TIMEOUT candidates.
+func (s *Store) ListDirectoryConfirmablePendingAliases(ctx context.Context, accountID int64) ([]domain.PendingAliasAPIKey, error) {
+	if accountID < 1 {
+		return nil, fmt.Errorf("list directory confirmable pending aliases: account ID must be positive")
+	}
+	rows, err := s.queryContext(ctx, `SELECT `+aliasColumns+`, COALESCE(p.api_key_ciphertext, ''), COALESCE(p.created_at, al.created_at), COALESCE(c.channel, ''), COALESCE(c.remote_id, '')`+aliasJoins+`
+		LEFT JOIN pending_alias_api_keys p ON p.alias_id = al.id
+		LEFT JOIN apple_alias_creation_candidates c ON c.alias_id = al.id
+		WHERE al.account_id = ?
+		  AND al.enabled = FALSE
+		  AND al.last_sync_error IN (?, ?)
+		  AND (p.alias_id IS NOT NULL OR (al.credential_mode = ? AND COALESCE(al.credential_ciphertext, '') <> ''))
+		ORDER BY CASE WHEN al.last_sync_error = ? THEN 0 ELSE 1 END, COALESCE(p.created_at, al.created_at), al.id`,
+		accountID,
+		domain.AppleAliasConfirmationPending,
+		domain.AppleAliasConfirmationTimeout,
+		domain.AliasCredentialModeV2,
+		domain.AppleAliasConfirmationPending,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list directory confirmable pending aliases: %w", err)
+	}
+	result := make([]domain.PendingAliasAPIKey, 0)
+	for rows.Next() {
+		pending, err := scanPendingAliasAPIKeyWithProvenance(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		result = append(result, pending)
+	}
+	iterationErr := rows.Err()
+	closeErr := rows.Close()
+	if iterationErr != nil {
+		return nil, fmt.Errorf("iterate directory confirmable pending aliases: %w", iterationErr)
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return result, nil
+}
+
+// ConfirmPendingAliasFromDirectory publishes a confirmation-pending or
+// confirmation-timeout provisional alias after the caller verified its exact
+// active directory entry and forwarding target.
+func (s *Store) ConfirmPendingAliasFromDirectory(ctx context.Context, accountID int64, address string) (domain.Alias, error) {
+	address = domain.NormalizeEmail(address)
+	if accountID < 1 || address == "" {
+		return domain.Alias{}, fmt.Errorf("confirm pending alias from directory: identity is required")
+	}
+	now := s.now().UTC()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{})
+	if err != nil {
+		return domain.Alias{}, fmt.Errorf("begin pending alias directory confirmation: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	version, err := s.lockAccountVersionForUpdate(ctx, tx, accountID)
+	if err != nil {
+		return domain.Alias{}, err
+	}
+	state, err := s.readAccountMailboxStateTx(ctx, tx, accountID)
+	if err != nil {
+		return domain.Alias{}, err
+	}
+	if !state.Enabled {
+		return domain.Alias{}, ErrAccountDisabled
+	}
+	if state.MailboxType != domain.MailboxTypeICloud {
+		return domain.Alias{}, ErrICloudMailboxRequired
+	}
+	var aliasID int64
+	var marker string
+	err = s.txQueryRowContext(ctx, tx, `SELECT al.id, al.last_sync_error
+		FROM aliases al
+		LEFT JOIN pending_alias_api_keys p ON p.alias_id = al.id
+		WHERE al.account_id = ? AND al.address = ? AND al.enabled = FALSE
+		  AND al.last_sync_error IN (?, ?)
+		  AND (p.alias_id IS NOT NULL OR (al.credential_mode = ? AND COALESCE(al.credential_ciphertext, '') <> ''))
+		  AND NOT EXISTS (
+			SELECT 1 FROM hme_creation_intents i
+			WHERE i.account_id = al.account_id
+			  AND btrim(i.address) <> ''
+			  AND lower(btrim(i.address)) = lower(al.address)
+		  )
+		FOR UPDATE OF al`,
+		accountID, address,
+		domain.AppleAliasConfirmationPending, domain.AppleAliasConfirmationTimeout,
+		domain.AliasCredentialModeV2,
+	).Scan(&aliasID, &marker)
+	if err == sql.ErrNoRows {
+		return domain.Alias{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.Alias{}, fmt.Errorf("read pending alias before directory confirmation: %w", err)
+	}
+	switch marker {
+	case domain.AppleAliasConfirmationPending:
+		if err := s.requirePendingAutoAliasConfirmationCapacity(ctx, tx, accountID); err != nil {
+			return domain.Alias{}, err
+		}
+	case domain.AppleAliasConfirmationTimeout:
+		// Timed-out drafts are not counted in alias creation occupancy, so
+		// enabling one requires strictly fewer than MaxEnabledAliasesPerAccount.
+		if err := s.requireEnabledAliasCapacity(ctx, tx, accountID); err != nil {
+			return domain.Alias{}, err
+		}
+	default:
+		return domain.Alias{}, ErrNotFound
+	}
+	result, err := s.txExecContext(ctx, tx, `UPDATE aliases SET enabled = TRUE,
+		last_sync_status = ?, last_sync_error = '', last_synced_at = NULL, updated_at = ?
+		WHERE id = ? AND account_id = ? AND enabled = FALSE AND last_sync_error = ?`,
+		domain.SyncStatusPending, timestamp(now), aliasID, accountID, marker)
+	if err != nil {
+		return domain.Alias{}, fmt.Errorf("enable pending alias from directory: %w", err)
+	}
+	if err := requireAffected(result, "pending alias"); err != nil {
+		return domain.Alias{}, err
+	}
+	if _, err := s.txExecContext(ctx, tx, `DELETE FROM apple_alias_candidate_reviews WHERE alias_id = ?`, aliasID); err != nil {
+		return domain.Alias{}, err
+	}
+	if _, err := s.bumpAccountVersionTx(ctx, tx, accountID, version); err != nil {
+		return domain.Alias{}, err
+	}
+	if err := s.autoEnrollAliasTx(ctx, tx, accountID, aliasID, true); err != nil {
+		return domain.Alias{}, err
+	}
+	alias, err := scanAlias(s.txQueryRowContext(ctx, tx, `SELECT `+aliasColumns+aliasJoins+` WHERE al.id = ?`, aliasID))
+	if err != nil {
+		return domain.Alias{}, err
+	}
+	if err := s.recordAliasCreationEventTx(ctx, tx, alias); err != nil {
+		return domain.Alias{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return domain.Alias{}, err
+	}
+	s.markPoolEnrollDirty()
+	s.PublishOperationalEvent("alias_create", "info", accountID, now)
 	return alias, nil
 }

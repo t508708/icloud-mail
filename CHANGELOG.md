@@ -2,6 +2,16 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.18 - 2026-12-28
+
+- **彻底修复 `409 APPLE_ALIAS_CONFIRMATION_PENDING`（「Apple 创建结果待目录确认」）长期卡死并打通自动对账自愈闭环**：
+  - **持久化意图检查点并发串行与 `api_key_hash` 严校**：在 `internal/store/hme_creation_intents.go`、`internal/store/pending_alias.go`、`internal/store/auto_alias.go` 与 `internal/domain/models.go` 中补齐创建通道与远端 ID 溯源字段扫描（修复 `scanPendingAliasAPIKeyRow` 覆盖清零），对非空地址的 `Checkpoint` 事务化并先锁 `accounts` 行消除并发覆写，且在核销分支无条件校对 `api_key_hash` 杜绝跨 Key 误核销。
+  - **目录刷新自动确认与三重防误清护栏**：在 `internal/store/apple_directory_reconcile.go`、`internal/store/alias_candidate_review.go`、`internal/store/alias_import.go`、`internal/store/intermediate_state_sweep.go` 与 `internal/hmesync/directory_reconcile.go`、`internal/hmesync/creation_capacity.go` 中完善待确认 `PENDING` / `TIMEOUT` 与在途意图的目录回填自愈；补查覆盖历史 `PENDING`、保护已复核超 24h 的候选记录不被误清理，并仅在完整目录（排除 `apple_account` 单通道残缺回退）下收敛孤儿意图与超时占位，用户刷新列表或继续创建时自动完成确认并恢复产号。
+- **修复目录同步 `filterAliases` 仅死比 `accounts.email` 误丢合法转发邮箱的问题，并补齐全链路防串号与双通道快照隔离**：
+  - **合法转发目标集合全链路对齐**：对照 `native_hme.go` 的 `filterNativeAliases` 策略，在 `internal/hmesync/account_directory.go`、`internal/hmesync/service.go`、`internal/hmesync/alias_candidate_review.go`、`internal/hmesync/alias_delete_batch.go` 与 `internal/hmesync/alias_retirement_reconcile.go` 中统一放行该账号 `SelectedForwardTo` / `ForwardToEmails` 中的合法转发目标（白名单为空时保守回退至账号邮箱），解决登录邮箱与实际转发邮箱不同或配置多转发地址时同步遗漏、待确认无法匹配的问题。
+  - **双通道合并目录与快照隔离**：引入 `mergeReconciliationDirectories` 与按来源通道记录的 `accountAliasAddresses` / `accountSelectedForwardTo`，合并对账时既保留 Web/Account 双方转发目标与旧 `PENDING` 确认能力，又通过独立的 `snapshotDirectory` 避免 Account 回退结果误写成 `icloud_web/complete=true` 快照。
+  - **会话 `DSID` / 账号归属严苛守卫与完整回归单测**：在目录拉取、批量删除（`alias_delete_batch.go`）与退役对账路径全面补齐 `validateSessionDSID` 校验，会话与目标账号失配即刻中止，不落库不误删，彻底堵死放宽转发目标后的串号风险；新增 `internal/hmesync/confirmation_recovery_test.go`、`internal/hmesync/filter_aliases_test.go` 与 `internal/store/confirmation_recovery_test.go` 全套回归单测。
+
 ## v0.3.0-rc.17 - 2026-12-28
 
 - **修复账号列表快速家庭弹窗批量拉人/入组/建组/退组全部返回 `403 CSRF_INVALID`（「请求校验失败，请刷新页面后重试」）**：
