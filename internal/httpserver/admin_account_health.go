@@ -44,6 +44,27 @@ func (s *Server) hasExplicitManagementDemand(accountID int64) bool {
 	return false
 }
 
+func (s *Server) hasSavedPasswordFromCiphertext(account domain.Account, ciphertext string) bool {
+	if s == nil || s.cipher == nil || !account.Enabled {
+		return false
+	}
+	ciphertext = strings.TrimSpace(ciphertext)
+	if ciphertext == "" {
+		return false
+	}
+	loginID := account.LoginID()
+	creds, err := s.cipher.DecryptAccountAutoLoginV2(account.ID, loginID, ciphertext)
+	if err != nil {
+		creds, err = s.cipher.DecryptAccountAutoLogin(loginID, ciphertext)
+		if err != nil {
+			return false
+		}
+	}
+	ok := creds.Password != ""
+	creds = secure.AccountAutoLoginCredentials{}
+	return ok
+}
+
 func (s *Server) isSilentOnDemandAccountWebBase(account domain.Account, signals store.AccountHealthSignals) bool {
 	if s == nil || !account.Enabled || domain.NormalizeMailboxType(account.MailboxType) != domain.MailboxTypeICloud {
 		return false
@@ -568,6 +589,7 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 				dto := s.accountMetadataFromSnapshot(a, domain.FamilySnapshot{})
 				dto.HealthBucket = item.bucket
 				dto.applyRiskSignals(signals[a.ID])
+				dto.HasSavedPassword = s.hasSavedPasswordFromCiphertext(a, signals[a.ID].AutoLoginCredentialsCiphertext)
 				if a.Enabled && item.expiresAt != nil {
 					value := item.expiresAt.UTC().Format(time.RFC3339)
 					dto.CredentialExpiresAt = &value
@@ -640,6 +662,7 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 				dto := s.accountMetadataFromSnapshot(a, domain.FamilySnapshot{})
 				dto.HealthBucket = item.bucket
 				dto.applyRiskSignals(signals[a.ID])
+				dto.HasSavedPassword = s.hasSavedPasswordFromCiphertext(a, signals[a.ID].AutoLoginCredentialsCiphertext)
 				dto.CapabilityFocus = capByAccount[a.ID]
 				if a.Enabled && item.expiresAt != nil {
 					value := item.expiresAt.UTC().Format(time.RFC3339)
@@ -737,6 +760,7 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 			pageIDs = append(pageIDs, a.ID)
 			dto.HealthBucket = item.bucket
 			dto.applyRiskSignals(signals[a.ID])
+			dto.HasSavedPassword = s.hasSavedPasswordFromCiphertext(a, signals[a.ID].AutoLoginCredentialsCiphertext)
 			dto.CapabilityFocus = capByAccount[a.ID]
 			if a.Enabled && item.expiresAt != nil {
 				value := item.expiresAt.UTC().Format(time.RFC3339)

@@ -85,7 +85,7 @@ func (s *Server) writeFamilyMutation(c *gin.Context, id int64, action string, st
 	s.audit(c, &admin.AdminID, admin.Username, action, "account", strconv.FormatInt(id, 10), outcome, meta)
 	if err != nil {
 		if errors.Is(err, applefamily.ErrStoreCredentialsRequired) {
-			writeAdminAPIError(c, http.StatusConflict, "STORE_CREDENTIALS_REQUIRED", "目标子号未保存自动登录凭据，请手动输入一次子号密码")
+			writeAdminAPIError(c, http.StatusConflict, "STORE_CREDENTIALS_REQUIRED", "目标账号未保存 Apple 登录密码，请先在账号编辑中保存密码或手动输入一次密码")
 			return
 		}
 		if s.writeGSAAuthDiagnosticError(c, action, err, "") {

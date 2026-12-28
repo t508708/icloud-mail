@@ -60,6 +60,9 @@ func localizePublicSyncWarning(warning, lang string) string {
 	if lang != "en-US" || warning == "" {
 		return warning
 	}
+	if strings.Contains(warning, "ICLOUD_STORAGE_FULL") {
+		return "[ICLOUD_STORAGE_FULL] Mailbox storage is full and Apple cannot receive new incoming emails. Please contact the administrator to free space or upgrade storage, then resend."
+	}
 	switch warning {
 	case "该隐藏邮箱或所属主号当前已停用，仅展示本地已归档邮件。":
 		return "This alias or its parent account is disabled; showing locally archived messages only."
@@ -69,6 +72,12 @@ func localizePublicSyncWarning(warning, lang string) string {
 		return "The parent account does not have iCloud Mail enabled or an external forwarder configured; showing locally archived messages only."
 	case "主号 IMAP 应用专用密码认证失败，请更新 16 位 Apple 专用密码或切换至免专用密码的原生设备收件模式（已展示本地归档）。":
 		return "IMAP app-specific password authentication failed. Please update the 16-character password or switch to native device sync (showing local archive)."
+	case publicQuarantinedWarningZH:
+		return "The inbox receiving channel is temporarily restricted; showing the latest local archive."
+	case syncTimeoutWarningZH:
+		return "Live sync timed out while waiting for upstream; showing the latest local archive."
+	case syncDeferredWarningZH:
+		return "Live sync is briefly throttled; please try again in a few seconds (showing local archive)."
 	case "实时拉取上游新邮件暂未完成（可能处于冷却或连接受限），当前已展示本地最新归档。":
 		return "Live upstream sync did not complete (possibly rate-limited or restricted); showing the latest local archive."
 	case "触发主号后台同步未成功，当前已展示本地最新归档。":

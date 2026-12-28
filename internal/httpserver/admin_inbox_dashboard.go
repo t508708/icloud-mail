@@ -38,8 +38,12 @@ type inboxAliasDTO struct {
 	MailTransport    string  `json:"mail_transport,omitempty"`
 	LastSyncedAt     *string `json:"last_synced_at"`
 	LatestReceivedAt *string `json:"latest_received_at,omitempty"`
-	OTPURLPath       string  `json:"otp_url_path,omitempty"`
-	InboxSharePath   string  `json:"inbox_share_path,omitempty"`
+	OTPURLPath         string  `json:"otp_url_path,omitempty"`
+	InboxSharePath     string  `json:"inbox_share_path,omitempty"`
+	StorageWarningCode string  `json:"storage_warning_code,omitempty"`
+	StorageUsedBytes   uint64  `json:"storage_used_bytes,omitempty"`
+	StorageTotalBytes  uint64  `json:"storage_total_bytes,omitempty"`
+	StorageOverQuota   bool    `json:"storage_over_quota,omitempty"`
 }
 
 type inboxSuggestItemDTO struct {
@@ -105,7 +109,9 @@ func (s *Server) publicInboxMessages(c *gin.Context) {
 	allowRemoteImages := parseTruthyParam(c.Query("remote_images"))
 	syncWarning := ""
 	if !publicSilentRateLimited(c) && parseTruthyParam(c.DefaultQuery("sync", "1")) {
-		syncWarning = s.triggerOnDemandInboxSync(c.Request.Context(), alias, 8*time.Second)
+		syncWarning = s.triggerOnDemandInboxSync(c.Request.Context(), alias, 8*time.Second, false)
+	} else {
+		syncWarning = s.storageFullSyncWarning(c.Request.Context(), alias.AccountID, false)
 	}
 	alias, ok = s.authenticatePublicInboxToken(c)
 	if !ok {

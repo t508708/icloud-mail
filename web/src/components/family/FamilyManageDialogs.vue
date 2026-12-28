@@ -8,7 +8,7 @@
     class="lg-dialog-surface lg-tier-3 lg-crystal-panel"
     :close-on-click-modal="false"
     destroy-on-close
-    @closed="ctx.resetAddMemberState"
+    @closed="handleAddMemberClosed"
   >
     <RequestAlert v-if="ctx.addMemberError.value" :error="ctx.addMemberError.value" closable @close="ctx.addMemberError.value = null">
       <el-button
@@ -66,13 +66,34 @@
         <el-button v-if="ctx.candidateLiveCheck.value.canAddDirect !== true && liveCheckNeedsMailSetup" type="primary" size="small" plain data-testid="live-check-goto-icloud-mail-setup" @click="navigateToICloudMailSetup(ctx.candidateLiveCheck.value.targetAccountId || ctx.addTargetId.value, () => { ctx.addMemberVisible.value = false; })">{{ tt("去激活 ↗", "Activate ↗") }}</el-button>
       </div>
 
-      <el-form-item :label="tt('目标子号登录密码（已保存凭据时可留空）', 'Member Password (optional if stored)')">
+      <div v-if="selectedAddCandidateHasSavedPassword" class="dialog-inline-row saved-pwd-row lg-crystal-subrow" data-testid="add-member-saved-password">
+        <el-tag type="success" size="small" effect="plain" disable-transitions>{{ tt("已存密码", "Saved Password") }}</el-tag>
+        <span class="field-help" style="margin: 0; flex: 1 1 auto">
+          {{ tt("该子号已保存 Apple 登录密码，将自动免输拉入。", "Saved Apple password ready; will be used automatically.") }}
+        </span>
+        <el-button size="small" link type="primary" @click="toggleAddPasswordOverride">
+          {{ showAddPasswordOverride ? tt("收起覆盖", "Hide Override") : tt("临时覆盖密码", "Override Password") }}
+        </el-button>
+      </div>
+
+      <el-form-item
+        v-if="!selectedAddCandidateHasSavedPassword || showAddPasswordOverride"
+        :label="
+          selectedAddCandidateHasSavedPassword
+            ? tt('临时覆盖密码（可选）', 'Temporary Password Override (Optional)')
+            : tt('目标子号登录密码（该号尚未保存密码）', 'Member Password (Not Saved Yet)')
+        "
+      >
         <el-input
           v-model="ctx.addTargetPassword.value"
           type="password"
           show-password
           autocomplete="off"
-          :placeholder="tt('留空自动使用子号已存密码；未保存时请填写', 'Leave blank to use stored password')"
+          :placeholder="
+            selectedAddCandidateHasSavedPassword
+              ? tt('留空继续使用该子号已保存密码', 'Leave blank to use saved password')
+              : tt('填写本次登录密码，或先在子号编辑页保存密码', 'Enter password or save it in account settings first')
+          "
         />
       </el-form-item>
 
@@ -309,7 +330,7 @@
     :close-on-press-escape="!ctx.joinOrganizerLoading.value"
     :show-close="!ctx.joinOrganizerLoading.value"
     destroy-on-close
-    @closed="ctx.resetJoinOrganizerState"
+    @closed="handleJoinOrganizerClosed"
   >
     <RequestAlert v-if="ctx.joinOrganizerError.value" :error="ctx.joinOrganizerError.value" closable @close="ctx.joinOrganizerError.value = null">
       <el-button
@@ -357,13 +378,34 @@
         style="margin-bottom: 14px"
       />
 
-      <el-form-item :label="tt('当前子号登录密码（已存密码时可留空）', 'Current Account Password (optional if stored)')">
+      <div v-if="selfHasSavedPassword" class="dialog-inline-row saved-pwd-row lg-crystal-subrow" data-testid="join-organizer-saved-password">
+        <el-tag type="success" size="small" effect="plain" disable-transitions>{{ tt("已存密码", "Saved Password") }}</el-tag>
+        <span class="field-help" style="margin: 0; flex: 1 1 auto">
+          {{ tt("当前账号已保存 Apple 登录密码，将自动免输加入。", "Saved Apple password ready; will be used automatically.") }}
+        </span>
+        <el-button size="small" link type="primary" @click="toggleJoinPasswordOverride">
+          {{ showJoinPasswordOverride ? tt("收起覆盖", "Hide Override") : tt("临时覆盖密码", "Override Password") }}
+        </el-button>
+      </div>
+
+      <el-form-item
+        v-if="!selfHasSavedPassword || showJoinPasswordOverride"
+        :label="
+          selfHasSavedPassword
+            ? tt('临时覆盖密码（可选）', 'Temporary Password Override (Optional)')
+            : tt('当前子号登录密码（该号尚未保存密码）', 'Current Account Password (Not Saved Yet)')
+        "
+      >
         <el-input
           v-model="ctx.joinOrganizerPassword.value"
           type="password"
           show-password
           autocomplete="off"
-          :placeholder="tt('留空自动使用已保存密码免输加入', 'Leave blank to use stored password')"
+          :placeholder="
+            selfHasSavedPassword
+              ? tt('留空继续使用已保存密码', 'Leave blank to use saved password')
+              : tt('填写本次登录密码，或先在账号编辑页保存密码', 'Enter password or save it in account settings first')
+          "
         />
       </el-form-item>
 
@@ -465,7 +507,7 @@
 
 <script setup>
 import { ElMessage } from "element-plus";
-import { computed, getCurrentInstance } from "vue";
+import { computed, getCurrentInstance, ref, watch } from "vue";
 import { useFamilyDialogOperations } from "./useFamilyDialogOperations.js";
 import { useRouter } from "vue-router";
 import {
@@ -551,6 +593,43 @@ const selectedAddCandidate = computed(() => {
   return list.find((c) => String(c?.accountId) === String(targetId)) || null;
 });
 
+const selectedAddCandidateHasSavedPassword = computed(() => Boolean(selectedAddCandidate.value?.hasSavedPassword));
+const selfHasSavedPassword = computed(() => Boolean(props.ctx.nativeAuth?.value?.hasSavedPassword));
+const showAddPasswordOverride = ref(false);
+const showJoinPasswordOverride = ref(false);
+
+watch(
+  () => props.ctx.addTargetId?.value,
+  () => {
+    showAddPasswordOverride.value = false;
+    if (props.ctx.addTargetPassword) props.ctx.addTargetPassword.value = "";
+  },
+);
+
+function toggleAddPasswordOverride() {
+  showAddPasswordOverride.value = !showAddPasswordOverride.value;
+  if (!showAddPasswordOverride.value && props.ctx.addTargetPassword) {
+    props.ctx.addTargetPassword.value = "";
+  }
+}
+
+function toggleJoinPasswordOverride() {
+  showJoinPasswordOverride.value = !showJoinPasswordOverride.value;
+  if (!showJoinPasswordOverride.value && props.ctx.joinOrganizerPassword) {
+    props.ctx.joinOrganizerPassword.value = "";
+  }
+}
+
+function handleAddMemberClosed() {
+  showAddPasswordOverride.value = false;
+  props.ctx.resetAddMemberState();
+}
+
+function handleJoinOrganizerClosed() {
+  showJoinPasswordOverride.value = false;
+  props.ctx.resetJoinOrganizerState();
+}
+
 const addMemberFamilyFull = computed(() => {
   if (props.ctx.organizerFamilyFull?.value) return true;
   if (props.ctx.candidateLiveCheck?.value?.checkCode === "family_full") return true;
@@ -583,6 +662,9 @@ function candidateOptionLabel(cand) {
   const parts = [cand.email || `#${cand.accountId}`];
   const area = formatAccountMarketTag(cand);
   if (area) parts.push(area);
+  if (cand.eligibleLocal) {
+    parts.push(cand.hasSavedPassword ? tt("已存密码", "Saved pwd") : tt("未存密码", "No pwd"));
+  }
   const reason = String(cand.ineligibleReason || cand.regionMismatchReason || cand.blockReason || "").trim();
   if (!cand.eligibleLocal && reason) parts.push(reason);
   return parts.join(" · ");
@@ -783,6 +865,10 @@ async function submitManualAccept() {
   align-items: center;
   gap: 8px;
   margin-bottom: 12px;
+}
+.saved-pwd-row {
+  padding: 8px 10px;
+  border-radius: 10px;
 }
 .remove-target-box {
   display: flex;

@@ -516,6 +516,21 @@ func (s *Server) writeGSAAuthDiagnosticError(c *gin.Context, action string, err 
 			"该 Apple ID 需要完成 Apple 官方登录安全审核，请先前往 account.apple.com 完成确认后再试", details)
 		return true
 	}
+	if applenative.IsTwoFactorCodeValidationError(err) {
+		var gsaStatus *applenative.GSAStatusError
+		is27589 := (diagnostic != nil && strings.TrimSpace(diagnostic.AppleErrorCode) == "-27589") ||
+			(errors.As(err, &gsaStatus) && gsaStatus != nil && gsaStatus.Code == -27589)
+		if is27589 {
+			if details == nil {
+				details = gin.H{"apple_error_code": "-27589"}
+			} else if _, exists := details["apple_error_code"]; !exists || details["apple_error_code"] == "" {
+				details["apple_error_code"] = "-27589"
+			}
+			writeAdminAPIErrorDetails(c, http.StatusUnprocessableEntity, "APPLE_NATIVE_UPSTREAM_REJECTED",
+				"Apple 拒绝了当前受信任设备 6 位验证码校验（错误码 -27589），通常是离线验证码与当前会话不匹配或已过期；请重新获取最新 6 位码或切换为短信验证码重试", details)
+			return true
+		}
+	}
 	if errors.Is(err, applenative.ErrVerificationCode) && details != nil {
 		writeAdminAPIErrorDetails(c, http.StatusUnprocessableEntity, "INVALID_VERIFICATION_CODE",
 			"验证码无效或已过期，请确认后重试", details)
@@ -558,7 +573,9 @@ func (s *Server) writeGSAAuthDiagnosticError(c *gin.Context, action string, err 
 		var gsaStatus *applenative.GSAStatusError
 		if diagnostic != nil && (diagnostic.HTTPStatus >= 400 && diagnostic.HTTPStatus < 500 || diagnostic.HTTPStatus == http.StatusOK && diagnostic.AppleErrorCode != "") {
 			status, code = http.StatusUnprocessableEntity, "APPLE_NATIVE_UPSTREAM_REJECTED"
-			if diagnostic.HTTPStatus == http.StatusOK && diagnostic.AppleErrorCode != "" {
+			if strings.TrimSpace(diagnostic.AppleErrorCode) == "-27589" {
+				message = "Apple 拒绝了当前受信任设备 6 位验证码校验（错误码 -27589），通常是离线验证码与当前会话不匹配或已过期；请重新获取最新 6 位码或切换为短信验证码重试"
+			} else if diagnostic.HTTPStatus == http.StatusOK && diagnostic.AppleErrorCode != "" {
 				message = fmt.Sprintf("Apple 原生接口返回协议状态错误（错误码 %s）", diagnostic.AppleErrorCode)
 			} else if diagnostic.AppleErrorCode != "" {
 				message = fmt.Sprintf("Apple 原生认证接口拒绝了本次请求（Apple 错误码 %s，HTTP %d），请检查账号安全状态或代理出口后重试", diagnostic.AppleErrorCode, diagnostic.HTTPStatus)
@@ -572,7 +589,11 @@ func (s *Server) writeGSAAuthDiagnosticError(c *gin.Context, action string, err 
 		} else if errors.As(err, &gsaStatus) && gsaStatus != nil && gsaStatus.Code != 0 {
 			status, code = http.StatusUnprocessableEntity, "APPLE_NATIVE_UPSTREAM_REJECTED"
 			codeStr := strconv.FormatInt(gsaStatus.Code, 10)
-			message = fmt.Sprintf("Apple 原生接口返回协议状态错误（错误码 %s）", codeStr)
+			if gsaStatus.Code == -27589 {
+				message = "Apple 拒绝了当前受信任设备 6 位验证码校验（错误码 -27589），通常是离线验证码与当前会话不匹配或已过期；请重新获取最新 6 位码或切换为短信验证码重试"
+			} else {
+				message = fmt.Sprintf("Apple 原生接口返回协议状态错误（错误码 %s）", codeStr)
+			}
 			if details == nil {
 				details = gin.H{"apple_error_code": codeStr}
 			} else if _, exists := details["apple_error_code"]; !exists || details["apple_error_code"] == "" {

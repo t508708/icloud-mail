@@ -265,6 +265,7 @@ const FAMILY_CANDIDATE_SCHEMA = {
   accountRole: F.fn(normalizeRoleValue),
   nativeStatus: F.nonEmpty("login_required"),
   inFamily: F.bool(false),
+  hasSavedPassword: F.bool(false),
   eligibleLocal: F.bool(false),
   ineligibleReason: F.str(""),
   storeCurrency: F.str(""),

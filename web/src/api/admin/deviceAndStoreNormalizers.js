@@ -67,6 +67,7 @@ const STORAGE_SCHEMA = {
   usedBytes: F.int(0),
   availableBytes: F.int(0),
   paidBytes: F.int(0),
+  overQuota: F.bool(false),
   planEndpointAvailable: F.bool(false),
   error: F.str(""),
 };

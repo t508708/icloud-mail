@@ -70,12 +70,20 @@ var (
 type StorageInfo struct {
 	MemberUsage           []domain.FamilyMemberUsage `json:"member_usage,omitempty"`
 	Available             bool                       `json:"available"`
+	OverQuota             bool                       `json:"over_quota,omitempty"`
 	TotalBytes            uint64                     `json:"total_bytes"`
 	UsedBytes             uint64                     `json:"used_bytes"`
 	AvailableBytes        uint64                     `json:"available_bytes"`
 	PaidBytes             uint64                     `json:"paid_bytes"`
 	PlanEndpointAvailable bool                       `json:"plan_endpoint_available"`
 	Error                 string                     `json:"error,omitempty"`
+}
+
+// IsFull reports whether iCloud storage is full/over-quota.
+// It avoids treating legacy snapshots that omit AvailableBytes as full unless
+// OverQuota is explicitly set or UsedBytes reaches TotalBytes.
+func (s StorageInfo) IsFull() bool {
+	return s.Available && (s.OverQuota || (s.TotalBytes > 0 && s.UsedBytes >= s.TotalBytes))
 }
 
 type StoragePlan struct {
@@ -237,6 +245,79 @@ func plusAmount(value any) (uint64, bool) {
 	default:
 		return 0, false
 	}
+}
+
+func plusBool(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case int:
+		return v != 0
+	case int32:
+		return v != 0
+	case int64:
+		return v != 0
+	case uint:
+		return v != 0
+	case uint32:
+		return v != 0
+	case uint64:
+		return v != 0
+	case float64:
+		return !math.IsNaN(v) && !math.IsInf(v, 0) && v != 0
+	case json.Number:
+		return plusBool(v.String())
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "1", "true", "yes":
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+// plusAvailableAmount parses Apple's total_available byte field. When an account
+// exceeds its storage quota, Apple may return 0 or a negative signed integer;
+// negative values are clamped to 0 and reported via overQuota=true.
+func plusAvailableAmount(value any) (amount uint64, overQuota bool, ok bool) {
+	if v, valid := plusAmount(value); valid {
+		return v, false, true
+	}
+	switch n := value.(type) {
+	case int64:
+		if n < 0 {
+			return 0, true, true
+		}
+	case int:
+		if n < 0 {
+			return 0, true, true
+		}
+	case int32:
+		if n < 0 {
+			return 0, true, true
+		}
+	case float64:
+		if !math.IsNaN(n) && !math.IsInf(n, 0) && n < 0 && math.Trunc(n) == n {
+			return 0, true, true
+		}
+	case json.Number:
+		return plusAvailableAmount(n.String())
+	case string:
+		trimmed := strings.TrimSpace(n)
+		if trimmed == "" {
+			return 0, false, false
+		}
+		if v, err := strconv.ParseInt(trimmed, 10, 64); err == nil && v < 0 {
+			return 0, true, true
+		}
+		if f, err := strconv.ParseFloat(trimmed, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f < 0 && math.Trunc(f) == f {
+			return 0, true, true
+		}
+	}
+	return 0, false, false
 }
 
 func plusDSID(value any) string {
@@ -635,16 +716,18 @@ func (c *StorageClient) FetchStorageInfo(ctx context.Context) (StorageInfo, erro
 	quota := plusMap(storage["quota_info_in_bytes"])
 	total, totalOK := plusAmount(quota["total_quota"])
 	used, usedOK := plusAmount(quota["total_used"])
-	available, availableOK := plusAmount(quota["total_available"])
+	available, availNegative, availableOK := plusAvailableAmount(quota["total_available"])
 	if !(totalOK && usedOK && availableOK) {
 		return StorageInfo{}, ErrStorageUnavailable
 	}
+	quotaStatus := plusMap(doc["quota_status"])
+	overQuota := plusBool(quotaStatus["over_quota"]) || plusBool(quota["over_quota"]) || availNegative || (total > 0 && (available == 0 || used >= total))
 	paid, _ := plusAmount(plusMap(storage["storage_info_in_bytes"])["commerce_storage_in_bytes"])
 	_, hasPlan := c.resolve(c.endpoints["storagePlanURL"])
 	if !hasPlan {
 		_, hasPlan = c.resolve(c.endpoints["quotaUpdateURL"])
 	}
-	return StorageInfo{Available: true, TotalBytes: total, UsedBytes: used, AvailableBytes: available, PaidBytes: paid, PlanEndpointAvailable: hasPlan, MemberUsage: familyQuotaMemberUsage(doc)}, nil
+	return StorageInfo{Available: true, OverQuota: overQuota, TotalBytes: total, UsedBytes: used, AvailableBytes: available, PaidBytes: paid, PlanEndpointAvailable: hasPlan, MemberUsage: familyQuotaMemberUsage(doc)}, nil
 }
 
 var storageStoreMarkets = map[string]struct{ currency, storefront string }{

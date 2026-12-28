@@ -218,6 +218,8 @@ export function createPublicWebmailController(options = {}) {
     });
     refs.liveStrip.setAttribute("data-phase", banner.phase);
     refs.liveStrip.setAttribute("data-tone", banner.tone);
+    refs.liveStrip.setAttribute("role", banner.tone === "err" ? "alert" : "status");
+    refs.liveStrip.setAttribute("aria-live", banner.tone === "err" ? "assertive" : "polite");
     refs.liveDot.hidden = !banner.pulse;
     refs.liveTitle.textContent = banner.title;
     refs.liveDetail.textContent = banner.detail;

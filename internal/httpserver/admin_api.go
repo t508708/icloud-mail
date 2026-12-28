@@ -271,6 +271,7 @@ type adminAPIAccountDTO struct {
 	FamilyMembersCount       int                      `json:"family_members_count,omitempty"`
 	NativeSessionStatus      string                   `json:"native_session_status,omitempty"`
 	NativeAuthenticated      bool                     `json:"native_authenticated"`
+	HasSavedPassword         bool                     `json:"has_saved_password"`
 	WebKeepalive             *webKeepaliveDTO         `json:"web_keepalive,omitempty"`
 	SyncProgress             *adminAPISyncProgressDTO `json:"sync_progress,omitempty"`
 	Proxy                    adminAPIProxyDTO         `json:"proxy"`
@@ -772,6 +773,11 @@ func safeHMESessionInfo(ctx context.Context, raw any, accountID int64) (info hme
 func (s *Server) adminAPIAccountFromDomain(account domain.Account) adminAPIAccountDTO {
 	ctx := context.Background()
 	dto := s.adminAPIAccountMetadata(ctx, account)
+	if s.store != nil && s.cipher != nil && account.Enabled && effectiveMailboxType(account.MailboxType) != domain.MailboxTypeCustom {
+		if cfg, err := s.store.GetAccountAutoLoginConfig(ctx, account.ID); err == nil && cfg.Revision >= 1 {
+			dto.HasSavedPassword = s.hasSavedPasswordFromCiphertext(account, cfg.CredentialsCiphertext)
+		}
+	}
 	if !account.Enabled {
 		v := webKeepaliveDTO{Enabled: false, Status: "disabled"}
 		dto.WebKeepalive = &v

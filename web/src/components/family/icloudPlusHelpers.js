@@ -228,3 +228,87 @@ export function attemptTagType(state) {
   if (state === "failed") return "danger";
   return "info";
 }
+
+export function resolveStorageQuotaAlert(storage, { isPoolSharedCaliber = false } = {}) {
+  if (!storage || !storage.available) return null;
+  const total = Number(storage.totalBytes) || 0;
+  const used = Number(storage.usedBytes) || 0;
+  const overQuota = Boolean(storage.overQuota) || (total > 0 && used >= total);
+  if (overQuota) {
+    return {
+      code: "ICLOUD_STORAGE_FULL",
+      type: "error",
+      title: isPoolSharedCaliber
+        ? tt(
+            "[ICLOUD_STORAGE_FULL] 家庭共享 iCloud 存储空间已满，所有成员可能无法接收新邮件",
+            "[ICLOUD_STORAGE_FULL] Family shared iCloud storage is full; members may not receive new emails",
+          )
+        : tt(
+            "[ICLOUD_STORAGE_FULL] iCloud 存储空间已满，Apple 将拒收新邮件",
+            "[ICLOUD_STORAGE_FULL] iCloud storage is full; Apple will reject incoming emails",
+          ),
+      description: tt(
+        "请先清理 iCloud 云盘/照片/邮件空间或升级 iCloud+ 套餐后，再让发件方重发邮件。",
+        "Free up iCloud Drive/Photos/Mail space or upgrade your iCloud+ plan, then ask senders to resend.",
+      ),
+    };
+  }
+  if (total > 0 && used / total >= 0.95) {
+    const pct = Math.min(100, Math.round((used / total) * 100));
+    return {
+      code: "ICLOUD_STORAGE_NEAR_FULL",
+      type: "warning",
+      title: tt(
+        "iCloud 存储空间即将耗尽（已用 {pct}%），满额后将导致无法接收新邮件",
+        "iCloud storage is almost full ({pct}% used); incoming emails will bounce once full",
+        { pct },
+      ),
+      description: tt(
+        "建议提前清理冗余数据或升级更大容量套餐。",
+        "Consider clearing space or upgrading to a larger storage tier soon.",
+      ),
+    };
+  }
+  return null;
+}
+
+export function resolveManualRefreshFeedback(res) {
+  if (!res || typeof res !== "object") {
+    return { type: "warning", message: tt("未收到有效刷新结果，请稍后重试", "No valid refresh payload received; please retry") };
+  }
+  if (res.cached) {
+    if (!res.storage?.available) {
+      return {
+        type: "warning",
+        message: tt(
+          "Apple 实时容量读取超时或后台仍在同步中，当前仍为本地缓存；请数秒后再次点击刷新",
+          "Live Apple storage refresh timed out or is still running in the background; showing cached data. Please retry in a few seconds.",
+        ),
+      };
+    }
+    return {
+      type: "warning",
+      message: tt(
+        "Apple 实时刷新未在等待窗口内完成，当前展示的是本地缓存快照，后台将继续回写最新数据",
+        "Live refresh did not finish within the wait window; showing cached snapshot while background refresh completes.",
+      ),
+    };
+  }
+  const partialErr = res.subscription?.error || res.storage?.error || res.plans?.error;
+  if (partialErr) {
+    return { type: "warning", message: String(partialErr) };
+  }
+  if (!res.storage?.available && !res.subscription?.checked) {
+    return {
+      type: "info",
+      message: tt(
+        "已发起刷新，但 Apple 暂未返回实时容量数据，请确认设备原生登录有效后重试",
+        "Refresh finished without live quota data; verify native device sign-in and retry.",
+      ),
+    };
+  }
+  return {
+    type: "success",
+    message: tt("套餐与存储状态已实时刷新", "Plan and storage status refreshed live"),
+  };
+}

@@ -88,7 +88,9 @@ func (s *Server) publicInboxViewPage(c *gin.Context) {
 	allowRemoteImages := parseTruthyParam(values.Get("remote_images"))
 	syncWarning := ""
 	if !publicSilentRateLimited(c) && s.tryAcquireHTMLInboxSync(alias.ID) {
-		syncWarning = localizePublicSyncWarning(s.triggerOnDemandInboxSync(c.Request.Context(), alias, 6*time.Second), lang)
+		syncWarning = localizePublicSyncWarning(s.triggerOnDemandInboxSync(c.Request.Context(), alias, 6*time.Second, false), lang)
+	} else {
+		syncWarning = localizePublicSyncWarning(s.storageFullSyncWarning(c.Request.Context(), alias.AccountID, false), lang)
 	}
 	// The page may have waited while the administrator rotated or disabled it.
 	alias, ok := s.authenticatePublicInboxToken(c)
@@ -318,7 +320,15 @@ func renderPublicInboxHTMLForLang(
 	buf.WriteString(`</button></div></header>`)
 
 	if syncWarning != "" {
-		buf.WriteString(`<section id="sync-banner" class="wm-live-strip lg-alert-surface" data-tone="warn" role="status"><div class="wm-live-strip__title">`)
+		tone, role := "warn", "status"
+		if strings.Contains(syncWarning, "ICLOUD_STORAGE_FULL") {
+			tone, role = "err", "alert"
+		}
+		buf.WriteString(`<section id="sync-banner" class="wm-live-strip lg-alert-surface" data-tone="`)
+		buf.WriteString(tone)
+		buf.WriteString(`" role="`)
+		buf.WriteString(role)
+		buf.WriteString(`"><div class="wm-live-strip__title">`)
 		buf.WriteString(html.EscapeString(syncWarning))
 		buf.WriteString(`</div></section>`)
 	} else {

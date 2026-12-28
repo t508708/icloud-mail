@@ -536,6 +536,7 @@ type FamilyCandidate struct {
 	DisabledAliasCount   int    `json:"disabled_alias_count,omitempty"`
 	NativeStatus         string `json:"native_status"`
 	InFamily             bool   `json:"in_family"`
+	HasSavedPassword     bool   `json:"has_saved_password"`
 	EligibleLocal        bool   `json:"eligible_local"`
 	CheckCode            string `json:"check_code,omitempty"`
 	IneligibleReason     string `json:"ineligible_reason"`
@@ -622,6 +623,21 @@ func (s *Service) GetFamilyCandidates(ctx context.Context, organizerID, checkTar
 		if err != nil {
 			return FamilyCandidates{}, err
 		}
+		var savedConfigs map[int64]domain.AccountAutoLoginConfig
+		hasBatchAutoLoginRepo := false
+		if s.cipher != nil && len(ids) > 0 {
+			if batchRepo, ok := s.repo.(interface {
+				ListAccountAutoLoginConfigsByIDs(context.Context, []int64) (map[int64]domain.AccountAutoLoginConfig, error)
+			}); ok {
+				hasBatchAutoLoginRepo = true
+				cfgs, cfgErr := batchRepo.ListAccountAutoLoginConfigsByIDs(ctx, ids)
+				if cfgErr == nil {
+					savedConfigs = cfgs
+				} else {
+					slog.WarnContext(ctx, "batch load account auto-login configs degraded for family candidates", "organizer_id", organizerID, "candidate_count", len(ids), "error", cfgErr)
+				}
+			}
+		}
 		for _, row := range rows {
 			if row.AccountID == organizerID {
 				continue
@@ -633,6 +649,24 @@ func (s *Service) GetFamilyCandidates(ctx context.Context, organizerID, checkTar
 			candMarket := s.resolveMarketFrom(ctx, row.AccountID, &rowCopy, reader)
 			candRegion := verifiedFamilyRegion{Partition: candMarket.Partition}
 			compatible, mismatchSummary := CheckAccountMarketCompatibility(orgMarket, candMarket)
+			hasSavedPassword := false
+			if row.Enabled && s.cipher != nil {
+				candAcc := domain.Account{
+					ID:           row.AccountID,
+					Email:        row.Email,
+					AppleLoginID: row.LoginID,
+					Enabled:      row.Enabled,
+				}
+				if hasBatchAutoLoginRepo {
+					if cfg, ok := savedConfigs[row.AccountID]; ok && cfg.Revision >= 1 && strings.TrimSpace(cfg.CredentialsCiphertext) != "" {
+						pw, valid := s.decryptSavedPasswordForAccount(candAcc, cfg.CredentialsCiphertext)
+						clear(pw)
+						hasSavedPassword = valid
+					}
+				} else {
+					hasSavedPassword = s.hasInteractiveSavedPassword(ctx, candAcc)
+				}
+			}
 			candidate := FamilyCandidate{
 				AccountID:        row.AccountID,
 				Name:             row.Name,
@@ -640,6 +674,7 @@ func (s *Service) GetFamilyCandidates(ctx context.Context, organizerID, checkTar
 				NativeStatus:     row.NativeStatus,
 				AccountRole:      domain.NormalizeAccountRole(row.AccountRole),
 				InFamily:         row.Snapshot != nil && (row.Snapshot.Member || row.Snapshot.Organizer),
+				HasSavedPassword: hasSavedPassword,
 				StoreCurrency:    candMarket.Currency,
 				StoreFrontPrefix: candMarket.StoreFrontPrefix,
 				MarketCode:       candMarket.CountryCode,

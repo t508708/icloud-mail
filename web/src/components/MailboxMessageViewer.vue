@@ -35,7 +35,15 @@
       </div>
     </header>
 
-    <el-alert v-if="syncWarning" class="inbox-warning-strip" type="info" :title="syncWarning" show-icon :closable="false" role="status" />
+    <el-alert
+      v-if="effectiveSyncWarning"
+      class="inbox-warning-strip"
+      :type="syncWarningAlertType"
+      :title="effectiveSyncWarning"
+      show-icon
+      :closable="false"
+      :role="syncWarningRole"
+    />
 
     <div v-if="activeTag" class="inbox-filter-strip" role="status" aria-live="polite">
       <span class="inbox-filter-strip__label">{{ t("inboxSec.viewer.tagFilterLabel", {}, "子地址筛选：") }}<span class="inbox-tag-pill">+{{ activeTag }}</span></span>
@@ -377,6 +385,31 @@ const props = defineProps({
 defineEmits(["sync", "clear-tag", "toggle-remote-images", "copy-share", "copy-otp-link", "open-full-page", "open-account"]);
 
 const resolvedPaneTitle = computed(() => props.paneTitle || t("inboxSec.titles.latestMail", {}, "最新邮件"));
+
+const effectiveSyncWarning = computed(() => {
+  const direct = String(props.syncWarning || "").trim();
+  if (direct) return direct;
+  const code = String(props.alias?.storage_warning_code || props.alias?.storageWarningCode || "").trim();
+  if (code === "ICLOUD_STORAGE_FULL") {
+    return tt(
+      "[ICLOUD_STORAGE_FULL] 所属 iCloud 存储空间已满，Apple 会拒收新入站邮件，请清理空间或扩容后让发件方重发。",
+      "[ICLOUD_STORAGE_FULL] iCloud storage is full and Apple will reject incoming emails. Free space or upgrade storage, then resend.",
+    );
+  }
+  return "";
+});
+
+const syncWarningAlertType = computed(() => {
+  const msg = effectiveSyncWarning.value;
+  if (!msg) return "info";
+  if (msg.includes("ICLOUD_STORAGE_FULL")) return "error";
+  if (/已停用|已过期|认证失败|隔离|受限|未开通|超时|expired|disabled|failed|restricted|timed out/i.test(msg)) {
+    return "warning";
+  }
+  return "info";
+});
+
+const syncWarningRole = computed(() => (syncWarningAlertType.value === "error" ? "alert" : "status"));
 
 const selectedMessageKey = ref("");
 const viewMode = ref("html");

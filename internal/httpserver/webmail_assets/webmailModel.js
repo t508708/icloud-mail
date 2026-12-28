@@ -243,10 +243,14 @@ function isEnLocale(lang) {
 }
 
 const SYNC_WARNING_ZH_TO_EN = Object.freeze({
+  "[ICLOUD_STORAGE_FULL] 邮箱存储空间已满，上游暂时无法接收新邮件，请联系管理员清理空间或扩容后重发。": "[ICLOUD_STORAGE_FULL] Mailbox storage is full and Apple cannot receive new incoming emails. Please contact the administrator to free space or upgrade storage, then resend.",
   "该隐藏邮箱或所属主号当前已停用，仅展示本地已归档邮件。": "This alias or its parent account is disabled; showing locally archived messages only.",
   "主号 iCloud Web 网页收件会话已过期，请前往主号详情一键重连 iCloud Web（已展示本地归档）。": "The parent account's iCloud Web session has expired. Please reconnect iCloud Web in account details (showing local archive).",
   "当前主号尚未开通 iCloud 邮件且未绑定外部转发收件器，仅展示本地已归档邮件。": "The parent account does not have iCloud Mail enabled or an external forwarder configured; showing locally archived messages only.",
   "主号 IMAP 应用专用密码认证失败，请更新 16 位 Apple 专用密码或切换至免专用密码的原生设备收件模式（已展示本地归档）。": "IMAP app-specific password authentication failed. Please update the 16-character password or switch to native device sync (showing local archive).",
+  "邮箱收件通道暂时受限，当前已展示本地最新归档。": "The inbox receiving channel is temporarily restricted; showing the latest local archive.",
+  "实时同步等待超时，上游响应较慢，请稍后再试（当前已展示本地最新归档）。": "Live sync timed out while waiting for upstream; showing the latest local archive.",
+  "上游同步正处于短时冷却窗口，请数秒后再试（当前已展示本地最新归档）。": "Live sync is briefly throttled; please try again in a few seconds (showing local archive).",
   "实时拉取上游新邮件暂未完成（可能处于冷却或连接受限），当前已展示本地最新归档。": "Live upstream sync did not complete (possibly rate-limited or restricted); showing the latest local archive.",
   "触发主号后台同步未成功，当前已展示本地最新归档。": "Failed to trigger background sync for the parent account; showing the latest local archive.",
 });
@@ -256,6 +260,9 @@ export function localizeSyncWarning(warning, lang = "zh-CN") {
   if (!clean || !isEnLocale(lang)) return clean;
   if (Object.prototype.hasOwnProperty.call(SYNC_WARNING_ZH_TO_EN, clean)) {
     return SYNC_WARNING_ZH_TO_EN[clean];
+  }
+  if (clean.includes("ICLOUD_STORAGE_FULL")) {
+    return "[ICLOUD_STORAGE_FULL] Mailbox storage is full and Apple cannot receive new incoming emails. Please contact the administrator to free space or upgrade storage, then resend.";
   }
   if (/[\u4e00-\u9fff]/.test(clean)) {
     return "Live upstream sync did not complete; showing the latest local archive.";
@@ -672,6 +679,15 @@ export function resolveMailboxBannerState({
   const secText = en
     ? (syncing ? "Syncing…" : (remainingSeconds > 0 ? `Next check in ${Math.ceil(remainingSeconds)}s` : "Checking soon"))
     : (syncing ? "正在同步…" : (remainingSeconds > 0 ? `${Math.ceil(remainingSeconds)}s 后检查` : "即将检查"));
+
+  if (safeWarning && safeWarning.includes("ICLOUD_STORAGE_FULL")) {
+    return {
+      phase: "storage_full", tone: "err", pulse: false, stopPolling: false,
+      title: en ? "iCloud storage is full — incoming mail blocked" : "iCloud 存储空间已满，无法接收新邮件",
+      detail: safeWarning,
+      countdownText: secText,
+    };
+  }
 
   if (effectiveState === "picked") {
     return {

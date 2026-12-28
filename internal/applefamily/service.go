@@ -365,7 +365,7 @@ func (s *Service) GetAccountNativeStatus(ctx context.Context, accountID int64) (
 		status.LastErrorCode = "APPLE_ACCOUNT_LOCKED"
 		return status, nil
 	}
-	status.HasSavedPassword = s.hasSavedAccountPassword(ctx, account)
+	status.HasSavedPassword = s.hasInteractiveSavedPassword(ctx, account)
 	if device, err := s.repo.GetNativeDevice(ctx, accountID); err == nil {
 		status.Provider = device.Provider
 		status.DeviceIDHash = device.DeviceIDHash

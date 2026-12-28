@@ -1317,7 +1317,7 @@ func (s *Service) baseICloudMailSetupState(ctx context.Context, account domain.A
 		Status:                    "needs_activation",
 		Transport:                 "native",
 		LocalCodeEligible:         s.localCodeEligible(ctx, account.ID),
-		SavedCredentialsReady:     s.hasSavedAccountPassword(ctx, account),
+		SavedCredentialsReady:     s.hasInteractiveSavedPassword(ctx, account),
 		Suggestions:               []ICloudMailSuggestionDTO{},
 		FamilySharedStorageActive: sharedActive,
 		HMETargets:                []HMEForwardingTargetDTO{},

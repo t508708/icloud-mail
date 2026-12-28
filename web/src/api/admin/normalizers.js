@@ -132,6 +132,7 @@ const ACCOUNT_SCHEMA = {
     const status = String(firstDefined(src, "native_session_status", "nativeSessionStatus") || "").trim().toLowerCase();
     return status ? status === "authenticated" : undefined;
   },
+  hasSavedPassword: F.bool(false),
   mailboxType: F.nonEmpty("icloud", "mailbox_type", "account_type", "provider"),
   receiveMode: F.fn((v, _src, out) => v || (String(out.mailboxType).trim().toLowerCase() === "custom" ? "imap" : "apple_native")),
   receiverId: F.posIntOrNull(),

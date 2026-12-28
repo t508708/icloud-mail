@@ -35,6 +35,8 @@ const (
 	purchaseReconciliationGrace = 2 * time.Minute
 )
 
+type skipStoreJITKey struct{}
+
 type PlusOverview struct {
 	GiftCardHistory        []store.AppleGiftCardSummary       `json:"gift_card_history,omitempty"`
 	AccountRole            string                             `json:"account_role,omitempty"`
@@ -96,8 +98,9 @@ func (s *Service) refreshPlusOverview(ctx context.Context, accountID, adminID in
 			}
 		}
 	}
-	needsStoreJIT := (err != nil && storeMaintenanceTransient(err)) ||
-		(err == nil && result.AccountRole != domain.AccountRoleMember && result.StoreSession.Status != "authenticated")
+	needsStoreJIT := ctx.Value(skipStoreJITKey{}) != accountID &&
+		((err != nil && storeMaintenanceTransient(err)) ||
+			(err == nil && result.AccountRole != domain.AccountRoleMember && result.StoreSession.Status != "authenticated"))
 	if needsStoreJIT && !s.storeAutoCircuitOpen(ctx, accountID) {
 		interactive := adminID > 0 && ctx.Value(storeMaintenanceKey{}) != accountID
 		if !interactive {
@@ -106,10 +109,8 @@ func (s *Service) refreshPlusOverview(ctx context.Context, accountID, adminID in
 			}
 			return result, err
 		}
-		bgBaseCtx, bgCancel := context.WithTimeout(s.backgroundContext(), 105*time.Second)
-		bgCtx, releaseLifecycle, lcErr := s.enterLifecycleContext(bgBaseCtx)
+		lifecycleCtx, releaseLifecycle, lcErr := s.enterLifecycleContext(s.backgroundContext())
 		if lcErr != nil {
-			bgCancel()
 			return result, err
 		}
 		s.challengeMu.Lock()
@@ -117,25 +118,57 @@ func (s *Service) refreshPlusOverview(ctx context.Context, accountID, adminID in
 		s.challengeMu.Unlock()
 		if closed {
 			releaseLifecycle()
-			bgCancel()
 			return result, err
 		}
+		// When live storage quota has already been fetched, never block the interactive
+		// refresh for 15s waiting on Store JIT sign-in (which previously exceeded the
+		// interactive wait timeout and discarded live storage back to an empty cache).
+		alreadyHasLiveStorage := err == nil && result.Storage.Available
 		done := make(chan bool, 1)
 		go func() {
-			defer bgCancel()
-			ok := false
-			func() {
-				defer releaseLifecycle()
-				ok = s.ensureStoreSessionAuto(bgCtx, accountID, adminID, true)
-				if ok {
-					readyCtx, readyCancel := context.WithTimeout(bgCtx, 5*time.Second)
-					_, _ = s.GetAccountReadiness(readyCtx, accountID)
-					readyCancel()
-				}
-			}()
+			defer releaseLifecycle()
+			jitCtx, jitCancel := context.WithTimeout(lifecycleCtx, 105*time.Second)
+			ok := s.ensureStoreSessionAuto(jitCtx, accountID, adminID, true)
+			if ok {
+				readyCtx, readyCancel := context.WithTimeout(jitCtx, 5*time.Second)
+				_, _ = s.GetAccountReadiness(readyCtx, accountID)
+				readyCancel()
+			}
+			jitCancel()
 			done <- ok
+			// Keep the follow-up LoadPlusOverview inside releaseLifecycle(), wait for
+			// the originating refresh flight to exit first, and only then derive an
+			// independent 45s timeout from lifecycleCtx (which holds the re-entrant
+			// lifecyclePermit and cancels only on Service.Close) so slow auto-login or
+			// flight wait time never starves the follow-up refresh budget.
+			if ok && alreadyHasLiveStorage && lifecycleCtx.Err() == nil {
+				waitCtx, waitCancel := context.WithTimeout(lifecycleCtx, 60*time.Second)
+				s.plusRefresh.waitCurrentFlight(waitCtx, accountID)
+				waitCancel()
+				if lifecycleCtx.Err() == nil {
+					followCtx, followCancel := context.WithTimeout(
+						context.WithValue(context.WithValue(lifecycleCtx, storeMaintenanceKey{}, accountID), skipStoreJITKey{}, accountID),
+						45*time.Second,
+					)
+					_, _ = s.LoadPlusOverview(followCtx, accountID, 0, true)
+					followCancel()
+				}
+			}
 		}()
-		timer := time.NewTimer(15 * time.Second)
+		if alreadyHasLiveStorage {
+			return result, nil
+		}
+		waitForJIT := 12 * time.Second
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+			remaining := time.Until(deadline) - 3*time.Second
+			if remaining <= 0 {
+				return result, err
+			}
+			if remaining < waitForJIT {
+				waitForJIT = remaining
+			}
+		}
+		timer := time.NewTimer(waitForJIT)
 		defer timer.Stop()
 		select {
 		case ok := <-done:
@@ -423,6 +456,8 @@ func (result *PlusOverview) deriveEffectiveStorage() {
 		result.BillingStatus, result.BillingStatusEN = "当前有效，已停自动续费", "Active until expiry"
 	case result.Subscription.Present:
 		result.BillingStatus, result.BillingStatusEN = "续费状态待确认", "Renewal status unknown"
+	case result.EffectiveSource == "quota_entitlement" && !result.Subscription.Checked:
+		result.BillingStatus, result.BillingStatusEN = "配额已生效，续费待同步", "Active quota (billing sync pending)"
 	}
 	result.NextBillingAt = strings.TrimSpace(result.Subscription.ExpirationDate)
 	if result.Subscription.Present && !result.Subscription.AutoRenewEnabled {

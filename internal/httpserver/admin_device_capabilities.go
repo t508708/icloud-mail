@@ -223,8 +223,12 @@ func (s *Server) adminDevicePosture(c *gin.Context) {
 				if !plus.Storage.Available && cached.Storage.Available {
 					plus.Storage = cached.Storage
 				}
-				if !plus.Subscription.Checked && cached.Subscription.Checked {
-					plus.Subscription = cached.Subscription
+				if !plus.Subscription.Checked && cached.Subscription.Checked && snap.StoreVersion != "" {
+					if commerce, storeErr := s.store.GetAppleStoreSession(c.Request.Context(), id); storeErr == nil &&
+						strings.EqualFold(strings.TrimSpace(commerce.AppleID), account.LoginID()) &&
+						snap.StoreVersion == applefamily.PlusSessionVersion(commerce.Ciphertext, commerce.Status) {
+						plus.Subscription = cached.Subscription
+					}
 				}
 			}
 		}

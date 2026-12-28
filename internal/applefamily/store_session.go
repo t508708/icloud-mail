@@ -52,6 +52,7 @@ type storeChallenge struct {
 	client                   *applenative.StoreClient
 	expires                  time.Time
 	savedCredentialsRevision int64
+	requireAutoLoginEnabled  bool
 	expectedCiphertext       string
 	deviceSource             *authDeviceSource
 	verification             *storeVerification
@@ -228,7 +229,7 @@ func (s *Service) checkStoreCredentials(ctx context.Context, ch *storeChallenge)
 	if err != nil {
 		return err
 	}
-	if !config.Enabled || !ch.account.Enabled || config.Revision != ch.savedCredentialsRevision {
+	if (ch.requireAutoLoginEnabled && !config.Enabled) || !ch.account.Enabled || config.Revision != ch.savedCredentialsRevision {
 		return ErrChallengeExpired
 	}
 	return nil
@@ -409,29 +410,18 @@ func (s *Service) startStoreSession(ctx context.Context, accountID, adminID int6
 			return ErrAccountUnavailable
 		}
 		var savedRevision int64
+		requireAutoLoginEnabled := isAutomaticCredentialContext(ctx, adminID)
 		if options.UseSavedCredentials && len(password) == 0 {
-			repo, ok := s.repo.(storeCredentialsRepository)
-			if !ok {
-				return ErrStoreCredentialsRequired
-			}
-			config, err := repo.GetAccountAutoLoginConfig(ctx, accountID)
-			if err != nil {
-				if errors.Is(err, store.ErrNotFound) {
+			loaded, revision, loadErr := s.loadInteractiveSavedPassword(ctx, accountID, adminID)
+			if loadErr != nil {
+				if errors.Is(loadErr, ErrSavedPasswordUnavailable) {
 					return ErrStoreCredentialsRequired
 				}
-				return err
+				return loadErr
 			}
-			if !config.Enabled || !account.Enabled || config.Revision < 1 {
-				return ErrStoreCredentialsRequired
-			}
-			credentials, err := s.cipher.DecryptAccountAutoLoginV2(account.ID, accountAppleLoginID(account), config.CredentialsCiphertext)
-			if err != nil || credentials.Password == "" {
-				return ErrStoreCredentialsRequired
-			}
-			password = []byte(credentials.Password)
-			credentials.Password, credentials.CodeURL, credentials.FallbackCodeURL = "", "", ""
+			password = loaded
 			defer clear(password)
-			savedRevision = config.Revision
+			savedRevision = revision
 		}
 		if len(password) == 0 || len(password) > 1024 {
 			return ErrStoreCredentialsRequired
@@ -463,7 +453,7 @@ func (s *Service) startStoreSession(ctx context.Context, accountID, adminID int6
 			_ = client.RestoreFrameworkStateJSON(prior.FrameworkState)
 		}
 		guid := s.storeLoginGUID(ctx, account)
-		binding := &storeChallenge{account: account, savedCredentialsRevision: savedRevision}
+		binding := &storeChallenge{account: account, savedCredentialsRevision: savedRevision, requireAutoLoginEnabled: requireAutoLoginEnabled}
 		if checkErr := s.checkStoreCredentials(ctx, binding); checkErr != nil {
 			return checkErr
 		}
@@ -491,6 +481,7 @@ func (s *Service) startStoreSession(ctx context.Context, accountID, adminID int6
 			}
 			ch := &storeChallenge{id: challengeID, account: account, adminID: adminID, guid: guid,
 				client: client, expires: challengeExpires, savedCredentialsRevision: savedRevision,
+				requireAutoLoginEnabled: requireAutoLoginEnabled,
 				expectedCiphertext: expected, authAttempts: identity.Attempts}
 			box, err := s.cipher.EncryptNativeChallengePassword(ch.binding(), password)
 			if err != nil {

@@ -234,6 +234,15 @@
                 </div>
                 <div class="fq-row__badges tabular-nums">
                   <el-tag
+                    v-if="cand.eligibleLocal"
+                    size="small"
+                    :type="cand.hasSavedPassword ? 'success' : 'warning'"
+                    effect="plain"
+                    disable-transitions
+                  >
+                    {{ cand.hasSavedPassword ? tt("已存密码", "Saved pwd") : tt("未存密码", "No pwd") }}
+                  </el-tag>
+                  <el-tag
                     size="small"
                     :type="cand.isFull740 ? 'warning' : cand.aliasCount === 0 ? 'success' : 'info'"
                     effect="plain"
@@ -262,8 +271,45 @@
             <el-checkbox v-model="autoJoinStorage" size="small" :disabled="isChallengeFrozen">
               {{ tt("入组后自动启用家庭共享空间", "Switch to family shared storage automatically") }}
             </el-checkbox>
+            <div class="fq-options-bar__pwd-status">
+              <template v-if="selectedCandidateIds.length === 0">
+                <span class="fq-hint">
+                  {{ tt("已存密码的账号将自动免输；勾选未存密码账号时可原地补填", "Saved passwords auto-fill; missing ones can be entered inline") }}
+                </span>
+              </template>
+              <template v-else-if="selectedMissingPasswordCandidates.length === 0">
+                <el-tag size="small" type="success" effect="plain" disable-transitions>
+                  {{ tt("已存密码 · 免输", "Saved · Auto") }}
+                </el-tag>
+                <span class="fq-hint">
+                  {{
+                    selectedCandidateIds.length === 1
+                      ? tt("将自动使用该账号已保存的 Apple 密码", "Will use this account's saved Apple password")
+                      : tt("已选 {n} 个账号均已保存密码，将自动免输串行拉入", "All {n} selected accounts have saved passwords", { n: selectedCandidateIds.length })
+                  }}
+                </span>
+                <el-button
+                  v-if="selectedCandidateIds.length === 1"
+                  size="small"
+                  link
+                  type="primary"
+                  :disabled="isChallengeFrozen"
+                  @click="toggleSinglePasswordOverride"
+                >
+                  {{ showSinglePasswordOverride ? tt("收起覆盖", "Hide") : tt("临时覆盖密码", "Override") }}
+                </el-button>
+              </template>
+              <template v-else>
+                <el-tag size="small" type="warning" effect="plain" disable-transitions>
+                  {{ tt("需补填 {n} 个密码", "{n} password(s) needed", { n: selectedMissingPasswordCandidates.length }) }}
+                </el-tag>
+                <span class="fq-hint">
+                  {{ tt("请在下方填写未存密码账号的临时登录密码", "Enter temporary passwords below for accounts without saved credentials") }}
+                </span>
+              </template>
+            </div>
             <el-input
-              v-if="selectedCandidateIds.length <= 1"
+              v-if="selectedCandidateIds.length === 1 && selectedMissingPasswordCandidates.length === 0 && showSinglePasswordOverride"
               v-model="targetPasswordOverride"
               size="small"
               type="password"
@@ -271,11 +317,29 @@
               autocomplete="off"
               class="fq-options-bar__pwd"
               :disabled="isChallengeFrozen"
-              :placeholder="tt('目标密码（仅单选可用，留空用已存凭据）', 'Target password (single select only; optional if stored)')"
+              :placeholder="tt('临时覆盖密码（留空继续使用已存密码）', 'Temporary password override (leave blank for saved)')"
             />
-            <span v-else class="fq-hint">
-              {{ tt("已勾选多个账号：将分别使用各账号已保存的 Apple 登录凭据", "Multiple selected: each account uses its own saved Apple credentials") }}
-            </span>
+          </div>
+
+          <div v-if="selectedMissingPasswordCandidates.length > 0" class="fq-missing-pwd-box lg-crystal-subrow">
+            <div class="fq-missing-pwd-box__head">
+              <strong>{{ tt("待补填临时密码（仅未保存密码的已选账号）", "Temporary Passwords (Selected Accounts Without Saved Password)") }}</strong>
+              <small class="fq-hint">{{ tt("仅用于本次拉入，不修改账号配置；如需永久免输请在账号编辑页保存密码", "Used for this join only; save in account settings to skip next time") }}</small>
+            </div>
+            <div v-for="cand in selectedMissingPasswordCandidates" :key="`mpwd-${cand.accountId}`" class="fq-missing-pwd-row">
+              <strong class="fq-email">{{ cand.email }}</strong>
+              <el-input
+                :model-value="rowPasswords[Number(cand.accountId)] || ''"
+                size="small"
+                type="password"
+                show-password
+                autocomplete="off"
+                class="fq-missing-pwd-row__input"
+                :disabled="isChallengeFrozen"
+                :placeholder="tt('填写该账号 Apple 登录密码', 'Enter Apple password for this account')"
+                @update:model-value="setRowPassword(cand.accountId, $event)"
+              />
+            </div>
           </div>
         </template>
 
@@ -484,7 +548,23 @@
           <el-checkbox v-model="autoJoinStorage" size="small" :disabled="isOperationLocked || isChallengeFrozen">
             {{ tt("入组后自动启用家庭共享空间", "Switch to family shared storage automatically") }}
           </el-checkbox>
+          <div v-if="activeAccount.hasSavedPassword" class="fq-options-bar__pwd-status">
+            <el-tag size="small" type="success" effect="plain" disable-transitions>
+              {{ tt("已存密码 · 免输", "Saved · Auto") }}
+            </el-tag>
+            <span class="fq-hint">{{ tt("已保存 Apple 密码，入组自动免输", "Saved Apple password ready") }}</span>
+            <el-button
+              size="small"
+              link
+              type="primary"
+              :disabled="isOperationLocked || isChallengeFrozen"
+              @click="toggleSinglePasswordOverride"
+            >
+              {{ showSinglePasswordOverride ? tt("收起覆盖", "Hide") : tt("临时覆盖密码", "Override") }}
+            </el-button>
+          </div>
           <el-input
+            v-if="!activeAccount.hasSavedPassword || showSinglePasswordOverride"
             v-model="targetPasswordOverride"
             size="small"
             type="password"
@@ -492,7 +572,11 @@
             autocomplete="off"
             class="fq-options-bar__pwd"
             :disabled="isOperationLocked || isChallengeFrozen"
-            :placeholder="tt('本账号密码（留空自动用已存凭据）', 'Account password (optional if stored)')"
+            :placeholder="
+              activeAccount.hasSavedPassword
+                ? tt('临时覆盖密码（留空继续用已存密码）', 'Temporary override (leave blank for saved)')
+                : tt('本账号尚未保存密码，请填写本次密码', 'No saved password; enter password for this join')
+            "
           />
         </div>
       </template>
@@ -610,12 +694,12 @@
             v-for="org in targetOrganizers"
             :key="`borg-${org.id}`"
             class="fq-org-card lg-crystal-subrow"
-            :class="{ 'is-selected': Number(selectedOrganizerId) === Number(org.id), 'is-disabled': isChallengeFrozen }"
+            :class="{ 'is-selected': Number(selectedOrganizerId) === Number(org.id), 'is-disabled': isOperationLocked || isChallengeFrozen }"
           >
             <el-radio
               :model-value="selectedOrganizerId"
               :value="Number(org.id)"
-              :disabled="isChallengeFrozen"
+              :disabled="isOperationLocked || isChallengeFrozen"
               @update:model-value="selectedOrganizerId = Number($event)"
             >
               <span class="sr-only">{{ org.email }}</span>
@@ -701,6 +785,15 @@
               </div>
             </div>
             <div class="fq-row__badges tabular-nums">
+              <el-tag
+                v-if="item.canJoin"
+                size="small"
+                :type="item.account.hasSavedPassword ? 'success' : 'warning'"
+                effect="plain"
+                disable-transitions
+              >
+                {{ item.account.hasSavedPassword ? tt("已存密码", "Saved pwd") : tt("未存密码", "No pwd") }}
+              </el-tag>
               <el-tag size="small" :type="item.isFull740 ? 'warning' : item.aliasCount === 0 ? 'success' : 'info'" effect="plain" disable-transitions>
                 {{ item.isFull740 ? tt("{n} · 已满", "{n} · Full", { n: formatNum(item.aliasCount) }) : tt("{n} 邮箱", "{n} aliases", { n: formatNum(item.aliasCount) }) }}
               </el-tag>
@@ -717,6 +810,18 @@
                 {{ tt("移除", "Drop") }}
               </el-button>
             </div>
+            <div v-if="item.canJoin && !item.account.hasSavedPassword" class="fq-row__inline-pwd">
+              <el-input
+                :model-value="rowPasswords[item.accountId] || ''"
+                size="small"
+                type="password"
+                show-password
+                autocomplete="off"
+                :disabled="isChallengeFrozen"
+                :placeholder="tt('该号未保存密码，填写本次临时 Apple 密码', 'No saved password; enter temporary Apple password')"
+                @update:model-value="setRowPassword(item.accountId, $event)"
+              />
+            </div>
           </div>
         </div>
 
@@ -724,7 +829,13 @@
           <el-checkbox v-model="autoJoinStorage" size="small" :disabled="isChallengeFrozen">
             {{ tt("入组后自动启用家庭共享空间", "Switch to family shared storage automatically") }}
           </el-checkbox>
-          <span class="fq-hint">{{ tt("将使用各账号已保存凭据串行拉入；遇 2FA 时自动暂停并在本弹窗原地校验。", "Runs sequentially using stored credentials; pauses inline for 2FA if required.") }}</span>
+          <span class="fq-hint">
+            {{
+              batchMissingPasswordCount > 0
+                ? tt("有 {n} 个可执行账号未保存密码，请在上方对应行填写临时密码；遇 2FA 自动暂停原地校验。", "{n} ready account(s) have no saved password; fill them inline above.", { n: batchMissingPasswordCount })
+                : tt("可执行账号均已保存密码，将自动免输串行拉入；遇 2FA 自动暂停原地校验。", "All ready accounts have saved passwords; runs sequentially and pauses inline for 2FA.")
+            }}
+          </span>
         </div>
       </template>
 
@@ -822,15 +933,48 @@
               })
             }}
           </strong>
+          <el-button
+            v-if="!queueRunning && !active2FA && retryableFailedEntries.length > 0"
+            size="small"
+            type="warning"
+            plain
+            :disabled="isOperationLocked || (activeMode === 'batch-join' && (!selectedOrganizerLiveObj || selectedOrganizerLiveObj.seats.isFull)) || (activeMode === 'invite' && organizerSeats.isFull)"
+            @click="retryFailedQueueEntries"
+          >
+            {{ tt("仅重试失败项 ({n})", "Retry Failed ({n})", { n: retryableFailedEntries.length }) }}
+          </el-button>
         </div>
         <div class="fq-queue-list">
           <div v-for="entry in queueEntries" :key="`q-${entry.targetAccountId}`" class="fq-queue-row lg-crystal-subrow">
-            <strong class="fq-email">{{ entry.email }}</strong>
-            <div class="fq-queue-row__status">
-              <el-tag size="small" :type="queueEntryTone(entry.status)" effect="plain" disable-transitions>
-                {{ queueEntryLabel(entry.status) }}
-              </el-tag>
-              <small v-if="entry.message" class="fq-queue-row__msg">{{ entry.message }}</small>
+            <div class="fq-queue-row__top">
+              <strong class="fq-email">{{ entry.email }}</strong>
+              <div class="fq-queue-row__status">
+                <el-tag size="small" :type="queueEntryTone(entry.status)" effect="plain" disable-transitions>
+                  {{ queueEntryLabel(entry.status) }}
+                </el-tag>
+                <el-button
+                  v-if="entry.status === 'failed' && entry.needsMailSetup"
+                  size="small"
+                  link
+                  type="primary"
+                  :disabled="isOperationLocked"
+                  @click="goToAccountMailSetup(entry.targetAccountId)"
+                >
+                  {{ tt("去激活 iCloud ↗", "Activate iCloud ↗") }}
+                </el-button>
+                <small v-if="entry.message" class="fq-queue-row__msg" :class="{ 'is-error': entry.status === 'failed' }">{{ entry.message }}</small>
+              </div>
+            </div>
+            <div v-if="entry.status === 'failed' && entry.needsPassword && !queueRunning && !active2FA" class="fq-queue-row__fix">
+              <el-input
+                :model-value="rowPasswords[entry.targetAccountId] || ''"
+                size="small"
+                type="password"
+                show-password
+                autocomplete="off"
+                :placeholder="tt('原地补填该账号 Apple 密码，然后点击「仅重试失败项」', 'Enter Apple password here, then click Retry Failed')"
+                @update:model-value="setRowPassword(entry.targetAccountId, $event)"
+              />
             </div>
           </div>
         </div>
@@ -860,8 +1004,8 @@
         <el-button
           v-else-if="activeMode === 'join'"
           type="primary"
-          :loading="actionBusy && !creatingFamily"
-          :disabled="isOperationLocked || isChallengeFrozen || !selectedOrganizerObj || selectedOrganizerObj.seats.isFull || !isNativeAuthenticated(activeAccount)"
+          :loading="(actionBusy && !creatingFamily) || seatConfirming"
+          :disabled="isOperationLocked || isChallengeFrozen || !selectedOrganizerLiveObj || selectedOrganizerLiveObj.seats.isFull || !isNativeAuthenticated(activeAccount)"
           @click="handleJoinSelectedOrganizer"
         >
           {{ tt("立即加入此家庭组", "Join Selected Family") }}
@@ -870,8 +1014,8 @@
         <el-button
           v-else-if="activeMode === 'batch-join'"
           type="primary"
-          :loading="queueRunning"
-          :disabled="isOperationLocked || isChallengeFrozen || !selectedOrganizerObj || selectedOrganizerObj.seats.isFull || batchEvaluation.readyCount === 0"
+          :loading="queueRunning || seatConfirming"
+          :disabled="isOperationLocked || isChallengeFrozen || !selectedOrganizerLiveObj || selectedOrganizerLiveObj.seats.isFull || batchEvaluation.readyCount === 0"
           @click="startBatchJoinQueue"
         >
           {{
@@ -901,6 +1045,7 @@ import {
   joinAccountFamilyStorage,
   joinOrganizerFamily,
   leaveAccountFamily,
+  refreshAccountFamilyStatus,
   removeAccountFamilyMember,
   requestAddAccountFamilyMemberCode,
   verifyAddAccountFamilyMember,
@@ -920,6 +1065,7 @@ import {
 import { formatAccountRegionBadge } from "../../utils/accountFamilyTree.js";
 import { successMessage } from "../../utils/feedback.js";
 import { formatNumber as formatNum } from "../../utils/format.js";
+import { resolveFamilyPreconditionSetupTarget } from "../../utils/twoFactorCopy.js";
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -959,6 +1105,7 @@ const allOrganizerRows = ref([]);
 const organizerSearch = ref("");
 const showFullOrganizers = ref(false);
 const selectedOrganizerId = ref(null);
+const selectedOrganizerLiveStatus = ref(null);
 const creatingFamily = ref(false);
 const batchTargetRows = ref([]);
 
@@ -972,7 +1119,10 @@ const memberLeftDone = ref(false);
 // 共享选项与串行队列 / 2FA 状态
 const autoJoinStorage = ref(true);
 const targetPasswordOverride = ref("");
+const showSinglePasswordOverride = ref(false);
+const rowPasswords = ref({});
 const actionBusy = ref(false);
+const seatConfirming = ref(false);
 const queueRunning = ref(false);
 const queueEntries = ref([]);
 const active2FA = ref(null);
@@ -981,11 +1131,15 @@ const fetchingLocalCode = ref(false);
 const requesting2FACode = ref(false);
 
 let pendingQueueContext = null;
+let lastQueueContext = null;
 let dialogEpoch = 0;
 let loadSeq = 0;
+let liveOrganizerSeq = 0;
+let liveOrganizerInflight = { accountId: 0, forceLive: false, promise: null };
+const BATCH_JOIN_PACE_MS = 900;
 
 const is2FABusy = computed(() => verifying2FA.value || fetchingLocalCode.value || requesting2FACode.value);
-const isOperationLocked = computed(() => queueRunning.value || actionBusy.value || is2FABusy.value);
+const isOperationLocked = computed(() => queueRunning.value || actionBusy.value || seatConfirming.value || is2FABusy.value);
 const isChallengeFrozen = computed(() => queueRunning.value || Boolean(active2FA.value));
 
 const dialogTitle = computed(() => {
@@ -1093,6 +1247,26 @@ const selectedOrganizerObj = computed(
   () => targetOrganizers.value.find((row) => Number(row.id) === Number(selectedOrganizerId.value)) || null,
 );
 
+const selectedOrganizerLiveObj = computed(() => {
+  const base = selectedOrganizerObj.value;
+  if (!base) return null;
+  const live = selectedOrganizerLiveStatus.value;
+  if (live && Number(live.accountId) === Number(base.id) && live.snapshot) {
+    const snap = live.snapshot;
+    if (snap.organizer === false) {
+      return null;
+    }
+    const cur = Math.max(1, Number(snap.membersCount) || (Array.isArray(snap.members) ? snap.members.length : base.seats.current));
+    const rem = Math.max(0, 6 - cur);
+    return {
+      ...base,
+      familyMembersCount: cur,
+      seats: { status: "organizer", current: cur, max: 6, remaining: rem, isFull: rem <= 0 },
+    };
+  }
+  return base;
+});
+
 watch(targetOrganizers, (list) => {
   if (isChallengeFrozen.value || !selectedOrganizerId.value) return;
   const visibleMatch = list.find((row) => Number(row.id) === Number(selectedOrganizerId.value));
@@ -1101,15 +1275,58 @@ watch(targetOrganizers, (list) => {
   }
 });
 
-watch(selectedCandidateIds, (ids) => {
-  if (ids.length > 1 && targetPasswordOverride.value) {
-    targetPasswordOverride.value = "";
+watch(selectedOrganizerId, (nextId) => {
+  selectedOrganizerLiveStatus.value = null;
+  if (!nextId || (activeMode.value !== "join" && activeMode.value !== "batch-join")) return;
+  void refreshSelectedOrganizerSeats(Number(nextId));
+});
+
+watch(
+  selectedCandidateIds,
+  (ids, prevIds = []) => {
+    const prevSingle = prevIds.length === 1 ? Number(prevIds[0]) : 0;
+    const nextSingle = ids.length === 1 ? Number(ids[0]) : 0;
+    if (ids.length !== 1 || nextSingle !== prevSingle) {
+      showSinglePasswordOverride.value = false;
+      if (targetPasswordOverride.value) targetPasswordOverride.value = "";
+    }
+  },
+);
+
+const selectedMissingPasswordCandidates = computed(() => {
+  if (selectedCandidateIds.value.length === 0) return [];
+  const candMap = new Map(candidates.value.map((c) => [Number(c.accountId), c]));
+  const missing = [];
+  for (const id of selectedCandidateIds.value) {
+    const c = candMap.get(Number(id));
+    if (c && !c.hasSavedPassword) missing.push(c);
   }
+  return missing;
 });
 
 const batchEvaluation = computed(() =>
-  evaluateBatchJoinTargets(batchTargetRows.value, selectedOrganizerObj.value),
+  evaluateBatchJoinTargets(batchTargetRows.value, selectedOrganizerLiveObj.value),
 );
+
+const batchMissingPasswordCount = computed(
+  () => batchEvaluation.value.items.filter((item) => item.canJoin && !item.account?.hasSavedPassword).length,
+);
+
+const retryableFailedEntries = computed(() => {
+  const failed = queueEntries.value.filter((entry) => entry.status === "failed" || entry.status === "skipped");
+  if (!failed.length) return [];
+  if (lastQueueContext?.refreshAfter === "invite" || activeMode.value === "invite") {
+    const selectedSet = selectedCandidateIdSet.value;
+    return failed.filter((entry) => selectedSet.has(Number(entry.targetAccountId)));
+  }
+  if (lastQueueContext?.refreshAfter === "batch" || activeMode.value === "batch-join") {
+    const allowedSet = new Set(
+      batchEvaluation.value.items.filter((item) => item.canJoin).map((item) => Number(item.accountId)),
+    );
+    return failed.filter((entry) => allowedSet.has(Number(entry.targetAccountId)));
+  }
+  return failed;
+});
 
 const queueSummary = computed(() => {
   let done = 0;
@@ -1202,17 +1419,37 @@ function resetCandidateFilters() {
   candidateOnlyEligible.value = false;
 }
 
+function pruneRemovedBatchTargetState(remainingRows) {
+  const keepIds = new Set(remainingRows.map((row) => Number(row.id)));
+  const nextPwds = {};
+  for (const [key, value] of Object.entries(rowPasswords.value)) {
+    if (keepIds.has(Number(key))) nextPwds[key] = value;
+  }
+  rowPasswords.value = nextPwds;
+  if (!queueRunning.value && !active2FA.value && queueEntries.value.length > 0) {
+    queueEntries.value = queueEntries.value.filter(
+      (entry) => entry.status === "done" || keepIds.has(Number(entry.targetAccountId)),
+    );
+  }
+}
+
 function removeBatchTarget(accountId) {
-  batchTargetRows.value = batchTargetRows.value.filter((row) => Number(row.id) !== Number(accountId));
+  const next = batchTargetRows.value.filter((row) => Number(row.id) !== Number(accountId));
+  batchTargetRows.value = next;
+  pruneRemovedBatchTargetState(next);
 }
 
 function pruneBatchBlockers() {
   const validIds = new Set(batchEvaluation.value.items.filter((i) => i.canJoin).map((i) => i.accountId));
-  batchTargetRows.value = batchTargetRows.value.filter((row) => validIds.has(Number(row.id)));
+  const next = batchTargetRows.value.filter((row) => validIds.has(Number(row.id)));
+  batchTargetRows.value = next;
+  pruneRemovedBatchTargetState(next);
 }
 
 function pruneBatchFull740() {
-  batchTargetRows.value = batchTargetRows.value.filter((row) => !isAliasCountFull(row));
+  const next = batchTargetRows.value.filter((row) => !isAliasCountFull(row));
+  batchTargetRows.value = next;
+  pruneRemovedBatchTargetState(next);
 }
 
 function queueEntryTone(status) {
@@ -1234,10 +1471,41 @@ function queueEntryLabel(status) {
   return map[status] || status;
 }
 
+function setRowPassword(accountId, value) {
+  const id = Number(accountId);
+  if (!id) return;
+  const next = { ...rowPasswords.value };
+  const text = String(value ?? "");
+  if (text) next[id] = text;
+  else delete next[id];
+  rowPasswords.value = next;
+}
+
+function clearRowPassword(accountId) {
+  const id = Number(accountId);
+  if (!id || !(id in rowPasswords.value)) return;
+  const next = { ...rowPasswords.value };
+  delete next[id];
+  rowPasswords.value = next;
+}
+
+function toggleSinglePasswordOverride() {
+  showSinglePasswordOverride.value = !showSinglePasswordOverride.value;
+  if (!showSinglePasswordOverride.value) {
+    targetPasswordOverride.value = "";
+  }
+}
+
 function goToAccountFamilyTab(accountId) {
   if (isOperationLocked.value) return;
   handleVisibleChange(false);
   void router.push({ name: "account-detail", params: { id: accountId }, query: { tab: "family" } });
+}
+
+function goToAccountMailSetup(accountId) {
+  if (isOperationLocked.value) return;
+  handleVisibleChange(false);
+  void router.push({ name: "account-detail", params: { id: String(accountId) }, query: { section: "mail", focus: "icloud-mail-setup" } });
 }
 
 function resetDialogState() {
@@ -1259,6 +1527,7 @@ function resetDialogState() {
   organizerSearch.value = "";
   showFullOrganizers.value = false;
   selectedOrganizerId.value = null;
+  selectedOrganizerLiveStatus.value = null;
   creatingFamily.value = false;
   batchTargetRows.value = [];
   memberStatusLoading.value = false;
@@ -1268,7 +1537,10 @@ function resetDialogState() {
   memberLeftDone.value = false;
   autoJoinStorage.value = true;
   targetPasswordOverride.value = "";
+  showSinglePasswordOverride.value = false;
+  rowPasswords.value = {};
   actionBusy.value = false;
+  seatConfirming.value = false;
   queueRunning.value = false;
   queueEntries.value = [];
   active2FA.value = null;
@@ -1276,6 +1548,86 @@ function resetDialogState() {
   fetchingLocalCode.value = false;
   requesting2FACode.value = false;
   pendingQueueContext = null;
+  lastQueueContext = null;
+  liveOrganizerInflight = { accountId: 0, forceLive: false, promise: null };
+}
+
+function syncOrganizerRowFromSnapshot(organizerId, snapshot) {
+  if (!snapshot) return true;
+  const id = Number(organizerId);
+  if (snapshot.organizer === false) {
+    allOrganizerRows.value = allOrganizerRows.value.filter((row) => Number(row.id) !== id);
+    if (Number(selectedOrganizerId.value) === id) {
+      selectedOrganizerId.value = null;
+      selectedOrganizerLiveStatus.value = null;
+    }
+    return false;
+  }
+  const count = Number(snapshot.membersCount) || (Array.isArray(snapshot.members) ? snapshot.members.length : 0);
+  if (count <= 0) return true;
+  const idx = allOrganizerRows.value.findIndex((row) => Number(row.id) === id);
+  if (idx >= 0) {
+    const prev = allOrganizerRows.value[idx];
+    if (Number(prev.familyMembersCount) !== count) {
+      const next = allOrganizerRows.value.slice();
+      next[idx] = { ...prev, familyMembersCount: count };
+      allOrganizerRows.value = next;
+    }
+  }
+  return true;
+}
+
+async function refreshSelectedOrganizerSeats(organizerId, options = {}) {
+  const id = Number(organizerId);
+  if (!id) return null;
+  const forceLive = Boolean(options?.forceLive);
+  if (
+    liveOrganizerInflight.promise &&
+    liveOrganizerInflight.accountId === id &&
+    (!forceLive || liveOrganizerInflight.forceLive)
+  ) {
+    return liveOrganizerInflight.promise;
+  }
+  const epoch = dialogEpoch;
+  const seq = ++liveOrganizerSeq;
+  const task = (async () => {
+    try {
+      let statusRes = null;
+      if (forceLive) {
+        try {
+          statusRes = await refreshAccountFamilyStatus(id, auth.state.csrfToken);
+        } catch {
+          statusRes = await getAccountFamilyStatus(id, { bypassCache: true });
+        }
+      } else {
+        statusRes = await getAccountFamilyStatus(id, { bypassCache: true });
+      }
+      if (epoch !== dialogEpoch || seq !== liveOrganizerSeq || Number(selectedOrganizerId.value) !== id) {
+        return null;
+      }
+      const snapshot = statusRes?.snapshot || null;
+      const stillOrganizer = syncOrganizerRowFromSnapshot(id, snapshot);
+      if (!stillOrganizer) {
+        if (forceLive) {
+          ElMessage.warning(
+            tt("所选账号已不再是家庭组织者（可能已解散或转为成员），已从可选列表中移除", "Selected account is no longer a family organizer and was removed from the list"),
+          );
+        }
+        return null;
+      }
+      selectedOrganizerLiveStatus.value = { accountId: id, snapshot, live: forceLive };
+      return snapshot;
+    } catch {
+      // 实时校准失败时不阻断弹窗操作，回退使用列表估算值
+      return null;
+    } finally {
+      if (liveOrganizerInflight.promise === task) {
+        liveOrganizerInflight = { accountId: 0, forceLive: false, promise: null };
+      }
+    }
+  })();
+  liveOrganizerInflight = { accountId: id, forceLive, promise: task };
+  return task;
 }
 
 async function loadOrganizerWorkspace() {
@@ -1445,6 +1797,8 @@ async function handleCreateFamilyInPlace() {
       familyMembersCount: status?.snapshot?.membersCount || 1,
     };
     successMessage(tt("家庭组已创建，已直接切至拉人视图", "Family group created; switched to invite view"));
+    targetPasswordOverride.value = "";
+    showSinglePasswordOverride.value = false;
     activeMode.value = "invite";
     inviteSubTab.value = "invite";
     await loadOrganizerWorkspace();
@@ -1514,6 +1868,8 @@ async function handleLeaveFamily() {
 
 async function switchLeftMemberToJoin() {
   if (isOperationLocked.value) return;
+  targetPasswordOverride.value = "";
+  showSinglePasswordOverride.value = false;
   activeMode.value = "join";
   memberLeftDone.value = false;
   await loadOrganizersList();
@@ -1590,8 +1946,22 @@ async function handleResend2FACode() {
     );
     if (epoch !== dialogEpoch || !active2FA.value || active2FA.value.challengeId !== snap.challengeId) return;
     if (res?.challengeId) active2FA.value.challengeId = res.challengeId;
-    if (Array.isArray(res?.trustedPhones) && res.trustedPhones.length > 0) {
+    if (Array.isArray(res?.trustedPhones)) {
       active2FA.value.trustedPhones = res.trustedPhones;
+    }
+    if (typeof res?.noTrustedDevices === "boolean") {
+      active2FA.value.noTrustedDevices = res.noTrustedDevices;
+    }
+    if (typeof res?.localCodeEligible === "boolean") {
+      active2FA.value.localCodeEligible = res.localCodeEligible;
+    }
+    if (res?.method === "sms" || (active2FA.value.noTrustedDevices && active2FA.value.trustedPhones.length > 0)) {
+      active2FA.value.method = "sms";
+    }
+    if (res?.selectedPhoneId) {
+      active2FA.value.selectedPhoneId = res.selectedPhoneId;
+    } else if (active2FA.value.trustedPhones.length > 0 && !active2FA.value.trustedPhones.some((p) => p.id === active2FA.value.selectedPhoneId)) {
+      active2FA.value.selectedPhoneId = active2FA.value.trustedPhones[0]?.id ?? null;
     }
     successMessage(tt("已重新发送验证码", "Verification code sent"));
   } catch (err) {
@@ -1642,9 +2012,12 @@ async function handleSubmit2FA() {
     active2FA.value = null;
     if (snap.queueIndex >= 0 && queueEntries.value[snap.queueIndex]) {
       queueEntries.value[snap.queueIndex].status = "done";
+      queueEntries.value[snap.queueIndex].needsPassword = false;
+      queueEntries.value[snap.queueIndex].needsMailSetup = false;
       queueEntries.value[snap.queueIndex].message = res?.targetStorageError
         ? tt("已入组（共享空间提示：{e}）", "Joined (storage note: {e})", { e: res.targetStorageError })
         : tt("已入组", "Joined");
+      clearRowPassword(snap.targetAccountId);
       markBatchTargetSucceeded(snap.targetAccountId);
       resumeNextIdx = snap.queueIndex + 1;
     } else {
@@ -1653,6 +2026,27 @@ async function handleSubmit2FA() {
     }
   } catch (err) {
     if (epoch !== dialogEpoch) return;
+    const info = classifyQueueError(err, snap.targetAccountId);
+    if (snap.queueIndex >= 0 && queueEntries.value[snap.queueIndex] && info.isFamilyFull) {
+      queueEntries.value[snap.queueIndex].status = "failed";
+      queueEntries.value[snap.queueIndex].errorCode = info.code;
+      queueEntries.value[snap.queueIndex].message = info.message;
+      markRemainingQueueFamilyFull(snap.queueIndex + 1);
+      const succeededIds = new Set(
+        queueEntries.value.filter((entry) => entry.status === "done").map((entry) => Number(entry.targetAccountId)),
+      );
+      if (succeededIds.size > 0) {
+        selectedCandidateIds.value = selectedCandidateIds.value.filter((id) => !succeededIds.has(Number(id)));
+      }
+      const refreshAfter = pendingQueueContext?.refreshAfter || lastQueueContext?.refreshAfter || "";
+      active2FA.value = null;
+      pendingQueueContext = null;
+      queueRunning.value = false;
+      ElMessage.error(info.message);
+      // 在 verifying2FA=true（isOperationLocked=true）保护内等待收尾刷新完成，防止旧席位期间被重复重试
+      await runQueuePostRefresh(refreshAfter, epoch);
+      return;
+    }
     globalError.value = err;
   } finally {
     if (epoch === dialogEpoch) {
@@ -1692,19 +2086,42 @@ async function handleSkip2FAAndContinue() {
 
 // ==================== 单号原地入组 ====================
 async function handleJoinSelectedOrganizer() {
+  if (!activeAccount.value?.id || isOperationLocked.value || isChallengeFrozen.value) {
+    return;
+  }
+  const lockedOrgId = Number(selectedOrganizerId.value || 0);
+  if (!lockedOrgId) return;
+  const epoch = dialogEpoch;
+  seatConfirming.value = true;
+  let organizer = null;
+  try {
+    organizer = await ensureLiveSelectedOrganizer(epoch, lockedOrgId);
+  } finally {
+    if (epoch === dialogEpoch) {
+      seatConfirming.value = false;
+    }
+  }
   if (
-    !activeAccount.value?.id ||
-    !selectedOrganizerObj.value ||
-    selectedOrganizerObj.value.seats.isFull ||
+    epoch !== dialogEpoch ||
+    !organizer ||
+    Number(organizer.id) !== lockedOrgId ||
+    Number(selectedOrganizerId.value || 0) !== lockedOrgId ||
     isOperationLocked.value ||
     isChallengeFrozen.value
   ) {
     return;
   }
-  const epoch = dialogEpoch;
-  const organizerId = Number(selectedOrganizerObj.value.id);
+  if (organizer.seats.isFull) {
+    ElMessage.warning(tt("当前所选家庭组已满 6/6，请换选其他组织者", "Selected family group is full (6/6)"));
+    return;
+  }
+  const organizerId = Number(organizer.id);
   const targetAccountId = Number(activeAccount.value.id);
   const targetEmail = activeAccount.value.email;
+  const pwdOverride =
+    !activeAccount.value.hasSavedPassword || showSinglePasswordOverride.value
+      ? (targetPasswordOverride.value || "").trim()
+      : "";
   actionBusy.value = true;
   globalError.value = null;
   let shouldClose = false;
@@ -1713,9 +2130,9 @@ async function handleJoinSelectedOrganizer() {
       targetAccountId,
       {
         organizer_account_id: organizerId,
-        target_password: targetPasswordOverride.value,
+        target_password: pwdOverride,
         auto_join_storage: autoJoinStorage.value,
-        use_saved_credentials: !targetPasswordOverride.value.trim(),
+        use_saved_credentials: !pwdOverride,
         use_local_device_code: true,
       },
       auth.state.csrfToken,
@@ -1747,119 +2164,387 @@ async function handleJoinSelectedOrganizer() {
 }
 
 // ==================== 串行队列拉入引擎（组织者多选 + 批量入组共用） ====================
+function sleepWithEpoch(ms, expectedEpoch) {
+  return new Promise((resolve) => {
+    setTimeout(() => resolve(expectedEpoch === dialogEpoch), ms);
+  });
+}
+
+function classifyQueueError(err, targetAccountId) {
+  const code = String(err?.code || "").trim().toUpperCase();
+  const details = err?.details && typeof err.details === "object" ? err.details : {};
+  const checkCode = String(details.check_code || details.checkCode || "").trim().toLowerCase();
+  const preconditionCheck = String(details.precondition_check || details.preconditionCheck || "").trim().toLowerCase();
+  const reasonClass = String(details.reason_class || details.reasonClass || "").trim().toLowerCase();
+  const message = String(err?.message || "").trim();
+  const needsPassword =
+    code === "STORE_CREDENTIALS_REQUIRED" ||
+    message.includes("未保存 Apple 登录密码") ||
+    message.includes("未保存可用于自动登录");
+  const precond = resolveFamilyPreconditionSetupTarget(err, targetAccountId);
+  const isFamilyFull =
+    code === "FAMILY_FULL" ||
+    checkCode === "family_full" ||
+    preconditionCheck === "family_full" ||
+    reasonClass === "family_full";
+  return {
+    code,
+    needsPassword,
+    needsMailSetup: Boolean(precond.matched),
+    isFamilyFull,
+    message: message || tt("拉入失败", "Failed"),
+  };
+}
+
+function markRemainingQueueFamilyFull(startIndex) {
+  for (let rest = startIndex; rest < queueEntries.value.length; rest += 1) {
+    queueEntries.value[rest].status = "skipped";
+    queueEntries.value[rest].message = tt("家庭组已满 6/6，已停止后续拉入", "Family full (6/6); remaining targets skipped");
+  }
+}
+
+function resolveEntryPassword(targetAccountId, fallbackOverride = "") {
+  const specific = String(rowPasswords.value[Number(targetAccountId)] || "");
+  if (specific) return specific;
+  return String(fallbackOverride || "");
+}
+
+function createQueueEntry(targetAccountId, email) {
+  return {
+    targetAccountId: Number(targetAccountId),
+    email: String(email || `#${targetAccountId}`),
+    status: "pending",
+    message: "",
+    errorCode: "",
+    needsPassword: false,
+    needsMailSetup: false,
+  };
+}
+
 function startInviteQueue() {
   if (!activeAccount.value?.id || selectedCandidateIds.value.length === 0 || isOperationLocked.value || isChallengeFrozen.value) return;
+  const remaining = Math.max(0, Number(organizerSeats.value.remaining) || 0);
+  if (remaining <= 0) {
+    ElMessage.warning(tt("当前家庭组已满 6/6，无法继续拉入", "Family group is already full (6/6)"));
+    return;
+  }
   const candMap = new Map(candidates.value.map((c) => [Number(c.accountId), c]));
+  if (selectedCandidateIds.value.length > remaining) {
+    ElMessage.warning(
+      tt("当前家庭组仅剩 {n} 个空位，本次将先拉入前 {n} 个勾选账号", "Family has {n} seat(s) left; inviting the first {n} selected account(s)", {
+        n: remaining,
+      }),
+    );
+  }
   const targets = selectedCandidateIds.value
-    .slice(0, Math.max(0, organizerSeats.value.remaining))
+    .slice(0, remaining)
     .map((id) => {
       const c = candMap.get(Number(id));
-      return {
-        targetAccountId: Number(id),
-        email: c?.email || `#${id}`,
-        status: "pending",
-        message: "",
-      };
+      return createQueueEntry(id, c?.email || `#${id}`);
     });
   if (!targets.length) return;
+  const singleOverride =
+    targets.length === 1 && showSinglePasswordOverride.value ? (targetPasswordOverride.value || "").trim() : "";
   queueEntries.value = targets;
   pendingQueueContext = {
     organizerId: Number(activeAccount.value.id),
-    // 手填目标密码仅限单选；多选强制各自使用已保存凭据
-    passwordOverride: targets.length === 1 ? targetPasswordOverride.value : "",
+    passwordOverride: singleOverride,
     refreshAfter: "invite",
   };
+  lastQueueContext = { ...pendingQueueContext };
   void continueQueueFrom(0, dialogEpoch);
 }
 
-function startBatchJoinQueue() {
-  if (!selectedOrganizerObj.value || selectedOrganizerObj.value.seats.isFull || isOperationLocked.value || isChallengeFrozen.value) return;
+async function ensureLiveSelectedOrganizer(expectedEpoch, expectedOrgId) {
+  const curId = Number(expectedOrgId || selectedOrganizerId.value || 0);
+  if (!curId) return null;
+  await refreshSelectedOrganizerSeats(curId, { forceLive: true });
+  if (expectedEpoch !== dialogEpoch || Number(selectedOrganizerId.value || 0) !== curId) {
+    return null;
+  }
+  const liveObj = selectedOrganizerLiveObj.value;
+  if (!liveObj || Number(liveObj.id) !== curId) return null;
+  return liveObj;
+}
+
+async function startBatchJoinQueue() {
+  if (isOperationLocked.value || isChallengeFrozen.value) return;
+  const lockedOrgId = Number(selectedOrganizerId.value || 0);
+  if (!lockedOrgId) return;
+  const epoch = dialogEpoch;
+  seatConfirming.value = true;
+  let organizer = null;
+  try {
+    organizer = await ensureLiveSelectedOrganizer(epoch, lockedOrgId);
+  } finally {
+    if (epoch === dialogEpoch) {
+      seatConfirming.value = false;
+    }
+  }
+  if (
+    epoch !== dialogEpoch ||
+    !organizer ||
+    Number(organizer.id) !== lockedOrgId ||
+    Number(selectedOrganizerId.value || 0) !== lockedOrgId ||
+    isOperationLocked.value ||
+    isChallengeFrozen.value
+  ) {
+    return;
+  }
+  if (organizer.seats.isFull) {
+    ElMessage.warning(tt("当前所选家庭组已满 6/6，请换选其他组织者", "Selected family group is full (6/6)"));
+    return;
+  }
   const limit = Math.max(0, batchEvaluation.value.remainingSeats);
   const targets = batchEvaluation.value.items
     .filter((item) => item.canJoin)
     .slice(0, limit)
-    .map((item) => ({
-      targetAccountId: item.accountId,
-      email: item.account.email || `#${item.accountId}`,
-      status: "pending",
-      message: "",
-    }));
+    .map((item) => createQueueEntry(item.accountId, item.account.email || `#${item.accountId}`));
   if (!targets.length) return;
   queueEntries.value = targets;
   pendingQueueContext = {
-    organizerId: Number(selectedOrganizerObj.value.id),
+    organizerId: Number(organizer.id),
     passwordOverride: "",
     refreshAfter: "batch",
+    runLimit: targets.length,
   };
-  void continueQueueFrom(0, dialogEpoch);
+  lastQueueContext = { ...pendingQueueContext };
+  void continueQueueFrom(0, epoch);
+}
+
+async function retryFailedQueueEntries() {
+  if (isOperationLocked.value || isChallengeFrozen.value || !lastQueueContext) return;
+  const epoch = dialogEpoch;
+  let failed = retryableFailedEntries.value;
+  if (!failed.length) return;
+
+  let organizerId = lastQueueContext.organizerId;
+  let passwordOverride = "";
+  let toRun = failed;
+  let deferred = [];
+
+  if (lastQueueContext.refreshAfter === "batch") {
+    const lockedOrgId = Number(selectedOrganizerId.value || 0);
+    if (!lockedOrgId) {
+      ElMessage.warning(
+        tt("请先在上方选择一个仍有空位的家庭组织者后再重试失败项", "Please select a family organizer with available seats above before retrying"),
+      );
+      return;
+    }
+    seatConfirming.value = true;
+    let organizer = null;
+    try {
+      organizer = await ensureLiveSelectedOrganizer(epoch, lockedOrgId);
+    } finally {
+      if (epoch === dialogEpoch) {
+        seatConfirming.value = false;
+      }
+    }
+    if (
+      epoch !== dialogEpoch ||
+      Number(selectedOrganizerId.value || 0) !== lockedOrgId ||
+      isOperationLocked.value ||
+      isChallengeFrozen.value
+    ) {
+      return;
+    }
+    if (!organizer || organizer.seats.isFull) {
+      ElMessage.warning(
+        tt("请先在上方选择一个仍有空位的家庭组织者后再重试失败项", "Please select a family organizer with available seats above before retrying"),
+      );
+      return;
+    }
+    organizerId = Number(organizer.id);
+    // 重新核对最新批量评估交集，防止状态刚刷新后混入已不可入组项
+    const allowedSet = new Set(
+      batchEvaluation.value.items.filter((item) => item.canJoin).map((item) => Number(item.accountId)),
+    );
+    failed = retryableFailedEntries.value.filter((entry) => allowedSet.has(Number(entry.targetAccountId)));
+    if (!failed.length) return;
+    const remaining = Math.max(0, Number(organizer.seats.remaining) || 0);
+    if (remaining <= 0) {
+      ElMessage.warning(tt("当前所选家庭组已满，请换选其他组织者后重试", "Selected family group is full; choose another organizer to retry"));
+      return;
+    }
+    if (failed.length > remaining) {
+      ElMessage.warning(
+        tt("当前所选家庭组仅剩 {n} 个空位，本次将优先重试前 {n} 个失败账号，其余保留待后续换组重试", "Selected family has {n} seat(s) left; retrying the first {n} failed account(s) and keeping the rest for later", {
+          n: remaining,
+        }),
+      );
+      toRun = failed.slice(0, remaining);
+      deferred = failed.slice(remaining);
+    } else {
+      toRun = failed;
+    }
+  } else if (lastQueueContext.refreshAfter === "invite") {
+    const remaining = Math.max(0, Number(organizerSeats.value.remaining) || 0);
+    if (organizerSeats.value.isFull || remaining <= 0) {
+      ElMessage.warning(tt("当前家庭组已满，无法继续重试拉入", "Family group is already full"));
+      return;
+    }
+    if (failed.length > remaining) {
+      ElMessage.warning(
+        tt("当前家庭组仅剩 {n} 个空位，本次将优先重试前 {n} 个失败账号，其余保留待腾出空位后继续重试", "Family has {n} seat(s) left; retrying the first {n} failed account(s) and keeping the rest for later", {
+          n: remaining,
+        }),
+      );
+      toRun = failed.slice(0, remaining);
+      deferred = failed.slice(remaining);
+    } else {
+      toRun = failed;
+    }
+    if (toRun.length === 1) {
+      const onlyId = Number(toRun[0].targetAccountId);
+      const hasRowPwd = Boolean((rowPasswords.value[onlyId] || "").trim());
+      const matchesSingleSelection =
+        selectedCandidateIds.value.length === 1 && Number(selectedCandidateIds.value[0]) === onlyId;
+      if (!hasRowPwd && matchesSingleSelection && showSinglePasswordOverride.value) {
+        passwordOverride = (targetPasswordOverride.value || "").trim();
+      }
+    }
+  }
+
+  const deferredEntries = deferred.map((entry) => ({
+    ...createQueueEntry(entry.targetAccountId, entry.email),
+    status: "skipped",
+    message: tt("当前家庭组空位不足，待换组或腾出空位后继续重试", "Deferred due to seat limit; retry after switching organizer or freeing seats"),
+  }));
+  queueEntries.value = [
+    ...toRun.map((entry) => createQueueEntry(entry.targetAccountId, entry.email)),
+    ...deferredEntries,
+  ];
+  pendingQueueContext = {
+    organizerId,
+    passwordOverride,
+    refreshAfter: lastQueueContext.refreshAfter,
+    runLimit: toRun.length,
+  };
+  lastQueueContext = { ...pendingQueueContext };
+  void continueQueueFrom(0, epoch);
+}
+
+async function runQueuePostRefresh(refreshAfter, expectedEpoch) {
+  if (expectedEpoch !== dialogEpoch) return;
+  if (refreshAfter === "invite") {
+    await loadOrganizerWorkspace();
+  } else if (refreshAfter === "batch") {
+    await loadOrganizersList();
+    if (expectedEpoch === dialogEpoch && selectedOrganizerId.value) {
+      await refreshSelectedOrganizerSeats(Number(selectedOrganizerId.value), { forceLive: true });
+    }
+  }
 }
 
 async function continueQueueFrom(startIdx, expectedEpoch = dialogEpoch) {
   if (!pendingQueueContext || expectedEpoch !== dialogEpoch) return;
   queueRunning.value = true;
   globalError.value = null;
-  const { organizerId, passwordOverride, refreshAfter } = pendingQueueContext;
+  const { organizerId, passwordOverride, refreshAfter, runLimit } = pendingQueueContext;
+  const maxIdx = Number.isFinite(runLimit)
+    ? Math.min(queueEntries.value.length, Math.max(0, runLimit))
+    : queueEntries.value.length;
+  let dispatchedCount = 0;
+  let pausedFor2FA = false;
 
-  for (let idx = startIdx; idx < queueEntries.value.length; idx += 1) {
-    if (expectedEpoch !== dialogEpoch) return;
-    const entry = queueEntries.value[idx];
-    entry.status = "running";
-    entry.message = "";
-    try {
-      const res = await addAccountFamilyMember(
-        organizerId,
-        {
-          target_account_id: entry.targetAccountId,
-          target_password: passwordOverride || "",
-          auto_join_storage: autoJoinStorage.value,
-          use_saved_credentials: !String(passwordOverride || "").trim(),
-          use_local_device_code: true,
-        },
-        auth.state.csrfToken,
-      );
+  try {
+    for (let idx = startIdx; idx < maxIdx; idx += 1) {
       if (expectedEpoch !== dialogEpoch) return;
-      if (res?.status === "two_factor_required" && res?.challengeId) {
-        entry.status = "two_factor";
-        entry.message = tt("等待原地输入 6 位验证码", "Waiting inline 2FA code");
-        active2FA.value = build2FAState(res, {
-          organizerId,
-          targetAccountId: entry.targetAccountId,
-          targetEmail: entry.email,
-          queueIndex: idx,
-        });
-        queueRunning.value = false;
-        return;
+      if (dispatchedCount > 0) {
+        const stillValid = await sleepWithEpoch(BATCH_JOIN_PACE_MS, expectedEpoch);
+        if (!stillValid) return;
       }
-      hasMutated.value = true;
-      entry.status = "done";
-      entry.message = res?.targetStorageError
-        ? tt("已入组（共享空间提示：{e}）", "Joined (storage note: {e})", { e: res.targetStorageError })
-        : tt("已入组", "Joined");
-      markBatchTargetSucceeded(entry.targetAccountId);
-    } catch (err) {
-      if (expectedEpoch !== dialogEpoch) return;
-      entry.status = "failed";
-      entry.message = err?.message || tt("拉入失败", "Failed");
+      const entry = queueEntries.value[idx];
+      entry.status = "running";
+      entry.message = "";
+      entry.errorCode = "";
+      entry.needsPassword = false;
+      entry.needsMailSetup = false;
+      dispatchedCount += 1;
+      const pwd = resolveEntryPassword(entry.targetAccountId, passwordOverride);
+      try {
+        const res = await addAccountFamilyMember(
+          organizerId,
+          {
+            target_account_id: entry.targetAccountId,
+            target_password: pwd,
+            auto_join_storage: autoJoinStorage.value,
+            use_saved_credentials: !pwd.trim(),
+            use_local_device_code: true,
+          },
+          auth.state.csrfToken,
+        );
+        if (expectedEpoch !== dialogEpoch) return;
+        if (res?.status === "two_factor_required" && res?.challengeId) {
+          entry.status = "two_factor";
+          entry.message = tt("等待原地输入 6 位验证码", "Waiting inline 2FA code");
+          active2FA.value = build2FAState(res, {
+            organizerId,
+            targetAccountId: entry.targetAccountId,
+            targetEmail: entry.email,
+            queueIndex: idx,
+          });
+          pausedFor2FA = true;
+          queueRunning.value = false;
+          return;
+        }
+        hasMutated.value = true;
+        entry.status = "done";
+        entry.message = res?.targetStorageError
+          ? tt("已入组（共享空间提示：{e}）", "Joined (storage note: {e})", { e: res.targetStorageError })
+          : tt("已入组", "Joined");
+        clearRowPassword(entry.targetAccountId);
+        markBatchTargetSucceeded(entry.targetAccountId);
+      } catch (err) {
+        if (expectedEpoch !== dialogEpoch) return;
+        const info = classifyQueueError(err, entry.targetAccountId);
+        entry.status = "failed";
+        entry.errorCode = info.code;
+        entry.needsPassword = info.needsPassword;
+        entry.needsMailSetup = info.needsMailSetup;
+        entry.message = info.message;
+        if (info.isFamilyFull) {
+          markRemainingQueueFamilyFull(idx + 1);
+          break;
+        }
+      }
     }
-  }
 
-  if (expectedEpoch !== dialogEpoch) return;
-  queueRunning.value = false;
-  pendingQueueContext = null;
-  selectedCandidateIds.value = [];
+    if (expectedEpoch !== dialogEpoch) return;
+    pendingQueueContext = null;
 
-  if (queueSummary.value.done > 0) {
-    successMessage(
-      tt("本轮入组完成：成功 {ok} 个，失败 {fail} 个", "Finished: {ok} joined, {fail} failed", {
-        ok: queueSummary.value.done,
-        fail: queueSummary.value.failed,
-      }),
+    // 仅从勾选集中移除已成功项，保留失败项方便用户原地补填或一键重试
+    const succeededIds = new Set(
+      queueEntries.value.filter((entry) => entry.status === "done").map((entry) => Number(entry.targetAccountId)),
     );
-  }
-  if (refreshAfter === "invite") {
-    await loadOrganizerWorkspace();
-  } else if (refreshAfter === "batch") {
-    await loadOrganizersList();
+    if (succeededIds.size > 0) {
+      selectedCandidateIds.value = selectedCandidateIds.value.filter((id) => !succeededIds.has(Number(id)));
+    }
+
+    const { done, failed } = queueSummary.value;
+    if (done > 0 && failed === 0) {
+      successMessage(tt("本轮入组完成：成功 {ok} 个", "Finished: {ok} joined", { ok: done }));
+    } else if (done > 0 && failed > 0) {
+      ElMessage.warning(
+        tt("本轮部分完成：成功 {ok} 个，失败 {fail} 个，可在下方查看原因或仅重试失败项", "Partially completed: {ok} joined, {fail} failed. Review details or retry failed below.", {
+          ok: done,
+          fail: failed,
+        }),
+      );
+    } else if (failed > 0) {
+      const firstErr = queueEntries.value.find((entry) => entry.status === "failed")?.message || "";
+      ElMessage.error(
+        failed === 1 && firstErr
+          ? firstErr
+          : tt("本轮 {fail} 个账号均拉入失败：{msg}", "All {fail} account(s) failed: {msg}", { fail: failed, msg: firstErr }),
+      );
+    }
+
+    await runQueuePostRefresh(refreshAfter, expectedEpoch);
+  } finally {
+    if (expectedEpoch === dialogEpoch && !pausedFor2FA) {
+      queueRunning.value = false;
+    }
   }
 }
 </script>
@@ -2101,6 +2786,41 @@ async function continueQueueFrom(startIdx, expectedEpoch = dialogEpoch) {
   flex: 1 1 210px;
   max-width: 280px;
 }
+.fq-options-bar__pwd-status {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.fq-missing-pwd-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--el-color-warning) 35%, transparent);
+}
+.fq-missing-pwd-box__head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+}
+.fq-missing-pwd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.fq-missing-pwd-row__input {
+  flex: 1 1 210px;
+  max-width: 260px;
+}
+.fq-row__inline-pwd {
+  flex: 1 0 100%;
+  margin-top: 6px;
+}
 .fq-hint {
   font-size: 12px;
   color: var(--text-secondary);
@@ -2239,6 +2959,11 @@ async function continueQueueFrom(startIdx, expectedEpoch = dialogEpoch) {
   gap: 8px;
 }
 .fq-queue-panel__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
   font-size: 12px;
   color: var(--text-secondary);
 }
@@ -2246,17 +2971,25 @@ async function continueQueueFrom(startIdx, expectedEpoch = dialogEpoch) {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 180px;
+  max-height: 210px;
   overflow-y: auto;
 }
 .fq-queue-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+}
+.fq-queue-row__top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
-  padding: 8px 10px;
-  border-radius: 10px;
+}
+.fq-queue-row__fix {
+  width: 100%;
 }
 .fq-queue-row__status {
   display: inline-flex;
@@ -2267,6 +3000,9 @@ async function continueQueueFrom(startIdx, expectedEpoch = dialogEpoch) {
 .fq-queue-row__msg {
   font-size: 12px;
   color: var(--text-secondary);
+}
+.fq-queue-row__msg.is-error {
+  color: var(--el-color-danger);
 }
 .fq-footer {
   display: flex;

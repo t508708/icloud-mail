@@ -37,6 +37,59 @@ func (s *Store) GetAccountAutoLoginConfig(ctx context.Context, accountID int64) 
 	return scanAutoLoginConfig(s.queryRowContext(ctx, `SELECT `+autoLoginConfigColumns+` FROM account_auto_login_configs WHERE account_id = ?`, accountID))
 }
 
+// ListAccountAutoLoginConfigsByIDs fetches auto-login configs for a batch of
+// accounts in chunked IN queries to avoid N+1 lookups on candidate/list views.
+func (s *Store) ListAccountAutoLoginConfigsByIDs(ctx context.Context, accountIDs []int64) (map[int64]domain.AccountAutoLoginConfig, error) {
+	result := make(map[int64]domain.AccountAutoLoginConfig, len(accountIDs))
+	if len(accountIDs) == 0 {
+		return result, nil
+	}
+	seen := make(map[int64]struct{}, len(accountIDs))
+	unique := make([]int64, 0, len(accountIDs))
+	for _, id := range accountIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return result, nil
+	}
+	const chunkSize = 400
+	for start := 0; start < len(unique); start += chunkSize {
+		end := min(start+chunkSize, len(unique))
+		chunk := unique[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		rows, err := s.queryContext(ctx, `SELECT `+autoLoginConfigColumns+` FROM account_auto_login_configs WHERE account_id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			cfg, scanErr := scanAutoLoginConfig(rows)
+			if scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
+			}
+			result[cfg.AccountID] = cfg
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return result, nil
+}
+
 // UpdateAccountAutoLoginConfig changes only automatic login settings, preserving
 // mailbox cursors, sessions and account revisions. Revision prevents stale edits.
 func (s *Store) UpdateAccountAutoLoginConfig(ctx context.Context, config domain.AccountAutoLoginConfig) error {

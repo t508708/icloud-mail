@@ -216,7 +216,7 @@ func (s *Server) adminAPIAliasMessages(c *gin.Context) {
 		"alias":          s.buildInboxAliasDTO(c.Request.Context(), alias, true, grants.allows(alias.AccountID, adminPermissionManageKeys)),
 		"messages":       messages,
 		"total_archived": totalArchived,
-		"sync_warning":   "",
+		"sync_warning":   s.storageFullSyncWarning(c.Request.Context(), alias.AccountID, true),
 	})
 }
 
@@ -258,7 +258,7 @@ func (s *Server) adminAPISyncAliasMessages(c *gin.Context) {
 		return
 	}
 
-	syncWarning := s.triggerOnDemandInboxSync(c.Request.Context(), alias, 35*time.Second)
+	syncWarning := s.triggerOnDemandInboxSync(c.Request.Context(), alias, 35*time.Second, true)
 	if refreshed, refreshErr := s.store.GetAlias(c.Request.Context(), id); refreshErr == nil {
 		alias = refreshed
 	}
@@ -302,6 +302,14 @@ func (s *Server) buildInboxAliasDTO(ctx context.Context, alias domain.Alias, inc
 		if transport, err := s.store.GetAccountMailTransport(ctx, alias.AccountID); err == nil {
 			dto.MailTransport = transport
 		}
+		if health, err := s.store.GetAccountStorageHealth(ctx, alias.AccountID); err == nil && health.Known {
+			dto.StorageUsedBytes = health.UsedBytes
+			dto.StorageTotalBytes = health.TotalBytes
+			dto.StorageOverQuota = health.OverQuota
+			if health.Full {
+				dto.StorageWarningCode = "ICLOUD_STORAGE_FULL"
+			}
+		}
 		showDerived := len(includeDerived) == 0 || includeDerived[0]
 		if showDerived && alias.CredentialMode == domain.AliasCredentialModeV2 && !adminAPIAliasConfirmationPending(alias) {
 			if otpToken, err := s.cipher.OTPToken(alias.ID, alias.APIKeyHash); err == nil {
@@ -315,12 +323,64 @@ func (s *Server) buildInboxAliasDTO(ctx context.Context, alias domain.Alias, inc
 	return dto
 }
 
-func (s *Server) triggerOnDemandInboxSync(ctx context.Context, alias domain.Alias, timeout time.Duration) string {
+const (
+	publicStorageFullWarningZH = "[ICLOUD_STORAGE_FULL] 邮箱存储空间已满，上游暂时无法接收新邮件，请联系管理员清理空间或扩容后重发。"
+	adminQuarantinedWarningZH  = "主号当前处于风险隔离/暂停状态，暂无法实时拉取新邮件，请先检查账号风险状态（已展示本地归档）。"
+	publicQuarantinedWarningZH = "邮箱收件通道暂时受限，当前已展示本地最新归档。"
+	syncTimeoutWarningZH       = "实时同步等待超时，上游响应较慢，请稍后再试（当前已展示本地最新归档）。"
+	syncDeferredWarningZH      = "上游同步正处于短时冷却窗口，请数秒后再试（当前已展示本地最新归档）。"
+)
+
+func formatStorageUsageBytes(used, total uint64) string {
+	const gib = 1024 * 1024 * 1024
+	if total >= gib {
+		return fmt.Sprintf("%.1f GB / %.1f GB", float64(used)/float64(gib), float64(total)/float64(gib))
+	}
+	const mib = 1024 * 1024
+	if total >= mib {
+		return fmt.Sprintf("%.0f MB / %.0f MB", float64(used)/float64(mib), float64(total)/float64(mib))
+	}
+	return fmt.Sprintf("%d B / %d B", used, total)
+}
+
+func formatStorageFullSyncWarning(health store.AccountStorageHealth, isAdmin bool) string {
+	if !health.Known || !health.Full {
+		return ""
+	}
+	if !isAdmin {
+		return publicStorageFullWarningZH
+	}
+	scope := "所属 iCloud 存储空间"
+	if health.SharedPool {
+		scope = "所属家庭共享 iCloud 存储空间"
+	}
+	if health.TotalBytes > 0 {
+		return fmt.Sprintf("[ICLOUD_STORAGE_FULL] %s已满（已用 %s），Apple 会拒收新入站邮件，请清理空间或扩容后让发件方重发。", scope, formatStorageUsageBytes(health.UsedBytes, health.TotalBytes))
+	}
+	return fmt.Sprintf("[ICLOUD_STORAGE_FULL] %s已满，Apple 会拒收新入站邮件，请清理空间或扩容后让发件方重发。", scope)
+}
+
+func (s *Server) storageFullSyncWarning(ctx context.Context, accountID int64, isAdmin bool) string {
+	if s == nil || s.store == nil || accountID <= 0 {
+		return ""
+	}
+	health, err := s.store.GetAccountStorageHealth(ctx, accountID)
+	if err != nil {
+		return ""
+	}
+	return formatStorageFullSyncWarning(health, isAdmin)
+}
+
+func (s *Server) triggerOnDemandInboxSync(ctx context.Context, alias domain.Alias, timeout time.Duration, isAdmin bool) string {
 	if !alias.Enabled || alias.AccountDisabled {
 		return "该隐藏邮箱或所属主号当前已停用，仅展示本地已归档邮件。"
 	}
 	if s.demandAliasSync != nil {
-		syncCtx, cancel := context.WithTimeout(ctx, timeout)
+		baseCtx := ctx
+		if isAdmin {
+			baseCtx = syncer.WithManualDemandSync(baseCtx)
+		}
+		syncCtx, cancel := context.WithTimeout(baseCtx, timeout)
 		defer cancel()
 		if err := s.demandAliasSync(syncCtx, alias.ID); err != nil {
 			if ctx.Err() != nil {
@@ -335,9 +395,30 @@ func (s *Server) triggerOnDemandInboxSync(ctx context.Context, alias domain.Alia
 			if errors.Is(err, domain.ErrIMAPAuthenticationPaused) || domain.IsIMAPAuthenticationFailure(err.Error()) {
 				return "主号 IMAP 应用专用密码认证失败，请更新 16 位 Apple 专用密码或切换至免专用密码的原生设备收件模式（已展示本地归档）。"
 			}
+			if errors.Is(err, syncer.ErrAccountQuarantined) {
+				if isAdmin {
+					return adminQuarantinedWarningZH
+				}
+				return publicQuarantinedWarningZH
+			}
+			if errors.Is(err, syncer.ErrSyncDeferred) {
+				if storageWarn := s.storageFullSyncWarning(ctx, alias.AccountID, isAdmin); storageWarn != "" {
+					return storageWarn
+				}
+				return syncDeferredWarningZH
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				if storageWarn := s.storageFullSyncWarning(ctx, alias.AccountID, isAdmin); storageWarn != "" {
+					return storageWarn
+				}
+				return syncTimeoutWarningZH
+			}
+			if storageWarn := s.storageFullSyncWarning(ctx, alias.AccountID, isAdmin); storageWarn != "" {
+				return storageWarn
+			}
 			return "实时拉取上游新邮件暂未完成（可能处于冷却或连接受限），当前已展示本地最新归档。"
 		}
-		return ""
+		return s.storageFullSyncWarning(ctx, alias.AccountID, isAdmin)
 	}
 	if s.sync != nil {
 		err := s.sync(alias.AccountID)
@@ -345,10 +426,13 @@ func (s *Server) triggerOnDemandInboxSync(ctx context.Context, alias domain.Alia
 			return "当前主号尚未开通 iCloud 邮件且未绑定外部转发收件器，仅展示本地已归档邮件。"
 		}
 		if err != nil && !errors.Is(err, syncer.ErrSyncPending) && !errors.Is(err, syncer.ErrSyncQueued) {
+			if storageWarn := s.storageFullSyncWarning(ctx, alias.AccountID, isAdmin); storageWarn != "" {
+				return storageWarn
+			}
 			return "触发主号后台同步未成功，当前已展示本地最新归档。"
 		}
 	}
-	return ""
+	return s.storageFullSyncWarning(ctx, alias.AccountID, isAdmin)
 }
 
 func (s *Server) loadInboxPreviewMessages(

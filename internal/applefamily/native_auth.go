@@ -203,7 +203,7 @@ func (s *Service) StartNativeLoginWithOptions(ctx context.Context, accountID, ad
 		if !options.UseSavedCredentials {
 			return NativeAuthResult{}, ErrSavedPasswordUnavailable
 		}
-		loaded, loadErr := s.loadSavedAccountPassword(ctx, accountID)
+		loaded, _, loadErr := s.loadInteractiveSavedPassword(ctx, accountID, adminID)
 		if loadErr != nil {
 			return NativeAuthResult{}, loadErr
 		}
@@ -276,8 +276,41 @@ func (s *Service) StartNativeLoginWithOptions(ctx context.Context, accountID, ad
 		defer func() { code = "" }()
 		continued, verifyErr := s.verifyNativeCode(ctx, accountID, adminID, row.ChallengeID, code, nil, nil)
 		if verifyErr != nil {
-			if errors.Is(verifyErr, applenative.ErrVerificationCode) {
+			if applenative.IsTwoFactorCodeValidationError(verifyErr) {
 				if ch, checkErr := s.checkedChallenge(ctx, accountID, adminID, row.ChallengeID); checkErr == nil {
+					if ch.state != nil && ch.client != nil && (!ch.state.HasWebVerificationSession() || len(ch.phones) == 0) {
+						discCtx, discCancel := context.WithTimeout(ctx, 20*time.Second)
+						var stopLifetime func() bool
+						if ch.lifetime != nil {
+							stopLifetime = context.AfterFunc(ch.lifetime, discCancel)
+						}
+						if discovery, discErr := ch.client.DiscoverPhones(discCtx, ch.state); discErr == nil {
+							ch.phones, ch.trustedDeviceCount = discovery.Phones, discovery.TrustedDeviceCount
+							ch.noTrustedDevices, ch.trustedDeviceNames = discovery.NoTrustedDevices, discovery.TrustedDeviceNames
+							ch.localCodeEligible = ch.localCodeEligible && !discovery.NoTrustedDevices && ch.state.Continuation == "trustedDeviceSecondaryAuth"
+							if discovery.AutoSent {
+								ch.method, ch.phoneID = applenative.MethodSMS, discovery.DefaultID
+								ch.requestAfter = s.now().Add(codeCooldown)
+							} else if discovery.NoTrustedDevices {
+								ch.method = applenative.MethodSMS
+								if len(discovery.Phones) == 1 {
+									ch.phoneID = discovery.Phones[0].ID
+								}
+							}
+							refreshed := ch.result()
+							if _, ok := s.repo.(challengeRepository); ok {
+								_ = s.UpdateChallengeVerification(ctx, row.ChallengeID, adminID, refreshed)
+							}
+							result = refreshed
+						} else {
+							ch.phoneDiscoveryDegraded = true
+							logGSAAuthFailure(discCtx, "native_login_phone_discovery_fallback", accountID, discErr)
+						}
+						if stopLifetime != nil {
+							stopLifetime()
+						}
+						discCancel()
+					}
 					s.releaseNativeChallenge(ch)
 					return nil
 				}
@@ -1146,7 +1179,7 @@ func (s *Service) verifyNativeCode(ctx context.Context, accountID, adminID int64
 				}
 				logGSAAuthFailure(ctx, "apple_native_code_verify", accountID, err)
 				switch {
-				case errors.Is(err, applenative.ErrVerificationCode):
+				case applenative.IsTwoFactorCodeValidationError(err):
 					ch.invalidCodes++
 					if ch.invalidCodes >= maxInvalidCodes {
 						s.removeChallenge(accountID)

@@ -297,10 +297,13 @@ func (s *Service) savedCapabilityPlus(ctx context.Context, account domain.Accoun
 			if nativeErr != nil && !readinessMissing(nativeErr) {
 				return result, nativeErr
 			}
-			if row.NativeVersion == plusVersion(native.SessionCiphertext, native.Status) && row.StoreVersion == plusVersion(commerce.Ciphertext, commerce.Status) {
+			if row.NativeVersion == plusVersion(native.SessionCiphertext, native.Status) {
 				var compact compactPlusSnapshot
 				if json.Unmarshal([]byte(row.JSON), &compact) == nil {
-					result.Storage, result.Subscription = compact.Storage, compact.Subscription
+					result.Storage, result.Plans = compact.Storage, compact.Plans
+					if row.StoreVersion != "" && row.StoreVersion == plusVersion(commerce.Ciphertext, commerce.Status) {
+						result.Subscription = compact.Subscription
+					}
 				}
 			}
 		}

@@ -38,7 +38,7 @@ test("AccountFamilyQuickDialog passes auth.state.csrfToken on all family mutatio
   const content = fs.readFileSync(dialogPath, "utf8");
   assert.equal(/\bauth\.csrfToken\b/.test(content), false);
   const matches = content.match(/\bauth\.state\.csrfToken\b/g) || [];
-  assert.equal(matches.length, 9);
+  assert.equal(matches.length, 10);
 });
 
 test("apiRequest automatically falls back to csrfTokenProvider on authenticated mutations only", async () => {

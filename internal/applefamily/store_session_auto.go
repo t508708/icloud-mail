@@ -228,6 +228,106 @@ func (s *Service) MaintainStoreSession(ctx context.Context, accountID int64) err
 	return nil
 }
 
+// isAutomaticCredentialContext reports whether the current operation is a
+// background/system-initiated credential flow (no explicit administrator
+// session, or tagged with storeAutoContextKey / storeMaintenanceKey).
+// Background flows strictly require account_auto_login_configs.enabled == true.
+func isAutomaticCredentialContext(ctx context.Context, adminID int64) bool {
+	if adminID < 1 {
+		return true
+	}
+	if ctx == nil {
+		return false
+	}
+	return ctx.Value(storeAutoContextKey{}) != nil || ctx.Value(storeMaintenanceKey{}) != nil
+}
+
+func (s *Service) decryptSavedPasswordForAccount(account domain.Account, ciphertext string) ([]byte, bool) {
+	if s == nil || s.cipher == nil || !account.Enabled {
+		return nil, false
+	}
+	ciphertext = strings.TrimSpace(ciphertext)
+	if ciphertext == "" {
+		return nil, false
+	}
+	loginID := accountAppleLoginID(account)
+	credentials, err := s.cipher.DecryptAccountAutoLoginV2(account.ID, loginID, ciphertext)
+	if err != nil {
+		credentials, err = s.cipher.DecryptAccountAutoLogin(loginID, ciphertext)
+		if err != nil {
+			return nil, false
+		}
+	}
+	pw := credentials.Password
+	credentials.Password, credentials.CodeURL, credentials.FallbackCodeURL = "", "", ""
+	if pw == "" {
+		return nil, false
+	}
+	return []byte(pw), true
+}
+
+// hasInteractiveSavedPassword checks whether an enabled account has a stored,
+// decryptable Apple password usable for explicit administrator-triggered flows
+// (family add, manual Store/Native login, iCloud Mail setup) even when
+// background auto-login renewal (config.Enabled) is turned off.
+// If ctx carries automatic/maintenance markers, config.Enabled == true is still
+// strictly enforced.
+func (s *Service) hasInteractiveSavedPassword(ctx context.Context, account domain.Account) bool {
+	if !account.Enabled {
+		return false
+	}
+	repo, ok := s.repo.(storeCredentialsRepository)
+	if !ok || s.cipher == nil {
+		return false
+	}
+	config, err := repo.GetAccountAutoLoginConfig(ctx, account.ID)
+	if err != nil || config.Revision < 1 || strings.TrimSpace(config.CredentialsCiphertext) == "" {
+		return false
+	}
+	if isAutomaticCredentialContext(ctx, 1) && !config.Enabled {
+		return false
+	}
+	pw, ok := s.decryptSavedPasswordForAccount(account, config.CredentialsCiphertext)
+	clear(pw)
+	return ok
+}
+
+// loadInteractiveSavedPassword loads a stored Apple password for the given
+// account and caller context. Background/automatic callers (adminID < 1 or
+// storeAutoContextKey/storeMaintenanceKey) strictly require config.Enabled == true;
+// explicit administrator-triggered interactions allow saved credentials as long
+// as the account is enabled and config.Revision >= 1 with decryptable password.
+func (s *Service) loadInteractiveSavedPassword(ctx context.Context, accountID, adminID int64) ([]byte, int64, error) {
+	repo, ok := s.repo.(storeCredentialsRepository)
+	if !ok || s.cipher == nil {
+		return nil, 0, ErrSavedPasswordUnavailable
+	}
+	account, err := s.repo.GetAccount(ctx, accountID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !account.Enabled {
+		return nil, 0, ErrSavedPasswordUnavailable
+	}
+	config, err := repo.GetAccountAutoLoginConfig(ctx, accountID)
+	if readinessMissing(err) {
+		return nil, 0, ErrSavedPasswordUnavailable
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	requireEnabled := isAutomaticCredentialContext(ctx, adminID)
+	if (requireEnabled && !config.Enabled) || config.Revision < 1 || strings.TrimSpace(config.CredentialsCiphertext) == "" {
+		return nil, 0, ErrSavedPasswordUnavailable
+	}
+	pw, valid := s.decryptSavedPasswordForAccount(account, config.CredentialsCiphertext)
+	if !valid {
+		clear(pw)
+		return nil, 0, ErrSavedPasswordUnavailable
+	}
+	return pw, config.Revision, nil
+}
+
 func (s *Service) hasSavedStorePassword(ctx context.Context, account domain.Account) bool {
 	if !account.Enabled {
 		return false

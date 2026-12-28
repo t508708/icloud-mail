@@ -70,6 +70,16 @@
             <span v-if="overview.storage.available" class="field-help" style="margin: 0">{{ storageUsagePercent }}%</span>
           </div>
           <template v-if="overview.storage.available">
+            <el-alert
+              v-if="storageQuotaAlert"
+              class="icloud-plus-panel__quota-alert"
+              :type="storageQuotaAlert.type"
+              :title="storageQuotaAlert.title"
+              :description="storageQuotaAlert.description"
+              :closable="false"
+              show-icon
+              :role="storageQuotaAlert.type === 'error' ? 'alert' : 'status'"
+            />
             <LiquidCapacityMeter
               :percentage="storageUsagePercent"
               tall
@@ -302,7 +312,8 @@ import ICloudPlusStoreDialogs from "./family/ICloudPlusStoreDialogs.vue";
 import ICloudPlusOffers from "./family/ICloudPlusOffers.vue";
 import {
   BYTES_50GB, formatBytes,
-  resolveBillingStatusDisplay, resolveFriendlyStoreRegion, resolveStoreBalancePresentation,
+  resolveBillingStatusDisplay, resolveFriendlyStoreRegion, resolveManualRefreshFeedback,
+  resolveStorageQuotaAlert, resolveStoreBalancePresentation,
 } from "./family/icloudPlusHelpers.js";
 import RequestAlert from "./RequestAlert.vue";
 const props = defineProps({
@@ -362,6 +373,9 @@ const storageUsagePercent = computed(() => {
   const s = overview.value?.storage;
   return !s || !s.totalBytes ? 0 : Math.min(100, Math.round((s.usedBytes / s.totalBytes) * 100));
 });
+const storageQuotaAlert = computed(() =>
+  resolveStorageQuotaAlert(overview.value?.storage, { isPoolSharedCaliber: isPoolSharedCaliber.value }),
+);
 const effectiveFamilySnapshot = computed(() => props.familySnapshot || overview.value?.familySnapshot || null);
 const savedRole = computed(() => normalizeSavedRole(props.accountRole || overview.value?.accountRole));
 const isMemberRole = computed(() => savedRole.value === "member");
@@ -625,9 +639,11 @@ async function loadOverview(refresh = false, manual = false, notifyChanged = fal
     retireFinishedIdempotencyKeys(res.recentAttempts);
     if ((refresh && (res.storage?.available || res.subscription?.checked || res.observedAt) && (manual || notifyChanged || (prevOv && paidStateSig(prevOv) !== paidStateSig(res)))) || (res.familySnapshot && props.familySnapshot && (res.familySnapshot.member !== props.familySnapshot.member || res.familySnapshot.storageAvailable !== props.familySnapshot.storageAvailable || res.familySnapshot.storageParticipating !== props.familySnapshot.storageParticipating))) pendingRefresh = true;
     if (manual) {
-      const partialErr = res.subscription?.error || res.storage?.error || res.plans?.error;
-      if (partialErr) ElMessage.warning(partialErr);
-      else ElMessage.success(tt("套餐与存储状态已刷新", "Plan and storage status refreshed"));
+      const fb = resolveManualRefreshFeedback(res);
+      if (fb.type === "error") ElMessage.error(fb.message);
+      else if (fb.type === "warning") ElMessage.warning(fb.message);
+      else if (fb.type === "info") ElMessage.info(fb.message);
+      else ElMessage.success(fb.message);
     }
   } catch (err) {
     if (alive && currentSeq === seq) {

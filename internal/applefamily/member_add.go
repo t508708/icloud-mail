@@ -53,6 +53,7 @@ type memberAddChallenge struct {
 	codeSent                 bool
 	invalidCodes             int
 	savedCredentialsRevision int64
+	requireAutoLoginEnabled  bool
 	webRepairChallengeID     string
 	webRepairTermsPending    bool
 }
@@ -234,7 +235,10 @@ func (s *Service) StartFamilyMemberAddWithOptions(ctx context.Context, organizer
 			}
 			defer func() { code = "" }()
 			continued, err := s.VerifyFamilyMemberAdd(ctx, organizerID, adminID, row.ChallengeID, code)
-			if errors.Is(err, applenative.ErrVerificationCode) && s.validateMemberAddChallenge(ctx, targetID, adminID, row.ChallengeID) == nil {
+			if applenative.IsTwoFactorCodeValidationError(err) && s.validateMemberAddChallenge(ctx, targetID, adminID, row.ChallengeID) == nil {
+				if refreshed, ok := s.refreshMemberAddFallbackVerification(ctx, organizerID, adminID, row.ChallengeID); ok {
+					result = refreshed
+				}
 				return nil
 			}
 			result = continued
@@ -268,29 +272,18 @@ func (s *Service) startFamilyMemberAdd(ctx context.Context, organizerID, targetI
 			return ErrFamilyTargetInvalid
 		}
 		var savedRevision int64
+		requireAutoLoginEnabled := isAutomaticCredentialContext(ctx, adminID)
 		if options.UseSavedCredentials && len(password) == 0 {
-			repo, ok := s.repo.(storeCredentialsRepository)
-			if !ok {
-				return ErrStoreCredentialsRequired
-			}
-			config, err := repo.GetAccountAutoLoginConfig(ctx, targetID)
-			if err != nil {
-				if errors.Is(err, store.ErrNotFound) {
+			loaded, revision, loadErr := s.loadInteractiveSavedPassword(ctx, targetID, adminID)
+			if loadErr != nil {
+				if errors.Is(loadErr, ErrSavedPasswordUnavailable) {
 					return ErrStoreCredentialsRequired
 				}
-				return err
+				return loadErr
 			}
-			if !config.Enabled || config.Revision < 1 {
-				return ErrStoreCredentialsRequired
-			}
-			credentials, err := s.cipher.DecryptAccountAutoLoginV2(target.ID, accountAppleLoginID(target), config.CredentialsCiphertext)
-			if err != nil || credentials.Password == "" {
-				return ErrStoreCredentialsRequired
-			}
-			password = []byte(credentials.Password)
-			credentials.Password, credentials.CodeURL, credentials.FallbackCodeURL = "", "", ""
+			password = loaded
 			defer clear(password)
-			savedRevision = config.Revision
+			savedRevision = revision
 		}
 		if len(password) == 0 || len(password) > 1024 {
 			return ErrStoreCredentialsRequired
@@ -421,6 +414,7 @@ func (s *Service) startFamilyMemberAdd(ctx context.Context, organizerID, targetI
 			id: challengeID, adminID: adminID, organizer: organizer.account, target: target, autoJoin: options.AutoJoinStorage,
 			client:                   s.newMemberGSA(organizer.transport, headers, organizer.creds.APSToken),
 			savedCredentialsRevision: savedRevision,
+			requireAutoLoginEnabled:  requireAutoLoginEnabled,
 			targetSession:            targetSession,
 		}
 		ch.organizerSession = organizer.session
@@ -565,7 +559,11 @@ func (s *Service) checkMemberAddAccounts(ctx context.Context, ch *memberAddChall
 	if err := s.checkFamilyAccount(ctx, ch.organizer); err != nil {
 		return err
 	}
-	if err := s.checkStoreCredentials(ctx, &storeChallenge{account: ch.target, savedCredentialsRevision: ch.savedCredentialsRevision}); err != nil {
+	if err := s.checkStoreCredentials(ctx, &storeChallenge{
+		account:                  ch.target,
+		savedCredentialsRevision: ch.savedCredentialsRevision,
+		requireAutoLoginEnabled:  ch.requireAutoLoginEnabled,
+	}); err != nil {
 		return err
 	}
 	if err := s.checkFamilyAccount(ctx, ch.target); err != nil {
@@ -764,7 +762,7 @@ func (s *Service) verifyFamilyMemberAddSelected(ctx context.Context, organizerID
 			}
 			logGSAAuthFailure(verifyCtx, "family_member_code_verify", targetID, err)
 			switch {
-			case errors.Is(err, applenative.ErrVerificationCode):
+			case applenative.IsTwoFactorCodeValidationError(err):
 				ch.invalidCodes++
 				if ch.invalidCodes >= maxInvalidCodes {
 					s.removeMemberAdd(organizerID, id)

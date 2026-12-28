@@ -30,7 +30,7 @@ type plusRefreshGroup struct {
 
 const (
 	plusRefreshMaxFlights          = 12
-	plusInteractiveWaitTimeout     = 18 * time.Second
+	plusInteractiveWaitTimeout     = 30 * time.Second
 	plusFamilyFreshWindow          = 10 * time.Minute
 	plusFamilyMinRemainingDeadline = 8 * time.Second
 )
@@ -111,6 +111,22 @@ func (g *plusRefreshGroup) doBounded(waitCtx context.Context, id int64, fn func(
 	}
 }
 
+// waitCurrentFlight waits for any currently active refresh flight for id to
+// exit and clear its entry before a follow-up refresh starts, so the follow-up
+// is not coalesced into the stale flight that spawned it.
+func (g *plusRefreshGroup) waitCurrentFlight(ctx context.Context, id int64) {
+	g.mu.Lock()
+	f := g.flights[id]
+	g.mu.Unlock()
+	if f == nil {
+		return
+	}
+	select {
+	case <-ctx.Done():
+	case <-f.done:
+	}
+}
+
 type plusSnapshotRepository interface {
 	GetApplePlusSnapshot(context.Context, int64) (store.ApplePlusSnapshot, error)
 	GetApplePlusSnapshotGeneration(context.Context, int64) (int64, error)
@@ -125,6 +141,12 @@ type compactPlusSnapshot struct {
 func plusVersion(cipher, status string) string {
 	sum := sha256.Sum256([]byte(status + "\x00" + cipher))
 	return hex.EncodeToString(sum[:])
+}
+
+// PlusSessionVersion returns the opaque version hash used to bind cached
+// iCloud+ snapshot fields to a specific native or store session revision.
+func PlusSessionVersion(cipher, status string) string {
+	return plusVersion(cipher, status)
 }
 
 func (s *Service) LoadPlusOverview(ctx context.Context, id, adminID int64, refresh bool) (PlusOverview, error) {
@@ -203,7 +225,7 @@ func (s *Service) loadPlusOverview(ctx context.Context, id, adminID int64, refre
 	}
 	interactive := adminID > 0 && ctx.Value(storeMaintenanceKey{}) != id
 	runRefresh := func(workCtx context.Context) (PlusOverview, error) {
-		workCtx, cancel := context.WithTimeout(workCtx, 45*time.Second)
+		workCtx, cancel := context.WithTimeout(workCtx, 55*time.Second)
 		defer cancel()
 		account, err := s.repo.GetAccount(workCtx, id)
 		if err != nil {
@@ -223,6 +245,7 @@ func (s *Service) loadPlusOverview(ctx context.Context, id, adminID int64, refre
 		var native domain.NativeSession
 		var commerce store.AppleStoreSession
 		reconciled := false
+		storeVersionValid := true
 		for attempt := 0; attempt < 2; attempt++ {
 			result, err = s.refreshPlusOverview(workCtx, id, adminID, true)
 			if err != nil {
@@ -248,16 +271,27 @@ func (s *Service) loadPlusOverview(ctx context.Context, id, adminID int64, refre
 				return PlusOverview{}, store.ErrNativeAccountChanged
 			}
 			if commerce.Ciphertext == result.sourceStore.Ciphertext && commerce.Status == result.sourceStore.Status {
+				storeVersionValid = true
 				break
 			}
-			if attempt == 0 && commerce.Status == "authenticated" && strings.EqualFold(commerce.AppleID, accountAppleLoginID(account)) {
+			if attempt == 0 && !result.Storage.Available && commerce.Status == "authenticated" && strings.EqualFold(commerce.AppleID, accountAppleLoginID(account)) {
 				continue
+			}
+			if result.Storage.Available {
+				// Store session changed concurrently (e.g. STORE_AUTO_RENEWAL), while
+				// Native session is unchanged and live Storage quota succeeded. Drop the
+				// stale Subscription reading and persist live Storage/Plans safely without
+				// binding an outdated StoreVersion.
+				result.Subscription = applenative.ICloudSubscriptionInfo{}
+				result.deriveEffectiveStorage()
+				storeVersionValid = false
+				break
 			}
 			return PlusOverview{}, store.ErrNativeAccountChanged
 		}
 		at := s.now().UTC()
 		result.ObservedAt = &at
-		if repo, ok := s.repo.(plusSnapshotRepository); ok && (result.Storage.Available || result.Subscription.Checked) {
+		if repo, ok := s.repo.(plusSnapshotRepository); ok && (result.Storage.Available || (storeVersionValid && result.Subscription.Checked)) {
 			saveGeneration := generation
 			shouldSave := true
 			if reconciled {
@@ -276,7 +310,14 @@ func (s *Service) loadPlusOverview(ctx context.Context, id, adminID int64, refre
 				}
 			}
 			if shouldSave {
-				compact := compactPlusSnapshot{Storage: result.Storage, Plans: result.Plans, Subscription: result.Subscription}
+				compact := compactPlusSnapshot{Storage: result.Storage, Plans: result.Plans}
+				saveStoreVersion := ""
+				saveStoreCipher := ""
+				if storeVersionValid {
+					compact.Subscription = result.Subscription
+					saveStoreVersion = plusVersion(commerce.Ciphertext, commerce.Status)
+					saveStoreCipher = commerce.Ciphertext
+				}
 				body, err := json.Marshal(compact)
 				if err != nil {
 					return result, err
@@ -285,8 +326,8 @@ func (s *Service) loadPlusOverview(ctx context.Context, id, adminID int64, refre
 				if len(body) >= 4096 {
 					return result, errors.New("compact subscription snapshot exceeds limit")
 				}
-				row := store.ApplePlusSnapshot{AccountID: id, Generation: saveGeneration, AppleID: accountAppleLoginID(account), ProxyRevision: proxyRevision(account), NativeVersion: plusVersion(native.SessionCiphertext, native.Status), StoreVersion: plusVersion(commerce.Ciphertext, commerce.Status), JSON: string(body), ObservedAt: at}
-				if err := repo.SaveApplePlusSnapshot(workCtx, row, native.SessionCiphertext, commerce.Ciphertext); err != nil {
+				row := store.ApplePlusSnapshot{AccountID: id, Generation: saveGeneration, AppleID: accountAppleLoginID(account), ProxyRevision: proxyRevision(account), NativeVersion: plusVersion(native.SessionCiphertext, native.Status), StoreVersion: saveStoreVersion, JSON: string(body), ObservedAt: at}
+				if err := repo.SaveApplePlusSnapshot(workCtx, row, native.SessionCiphertext, saveStoreCipher); err != nil {
 					return result, err
 				}
 				s.notifyRuntimePlanChanged(id)
@@ -341,7 +382,9 @@ func (s *Service) cachedPlusOverview(ctx context.Context, id, adminID int64) (Pl
 	}
 	if strings.EqualFold(commerce.AppleID, accountAppleLoginID(account)) {
 		result.StoreSession = storeSessionDTO(commerce)
+		result.sourceStore = commerce
 	}
+	result.sourceNative = native
 	result.NativeAuthenticated = native.Status == "authenticated" && strings.EqualFold(native.AppleID, accountAppleLoginID(account))
 	result.RecentAttempts, err = s.repo.ListApplePurchases(ctx, id, adminID, accountAppleLoginID(account))
 	if err != nil {
@@ -352,12 +395,19 @@ func (s *Service) cachedPlusOverview(ctx context.Context, id, adminID int64) (Pl
 		if err != nil && !readinessMissing(err) {
 			return result, err
 		}
-		if err == nil && strings.EqualFold(row.AppleID, accountAppleLoginID(account)) && row.ProxyRevision == proxyRevision(account) && row.NativeVersion == plusVersion(native.SessionCiphertext, native.Status) && row.StoreVersion == plusVersion(commerce.Ciphertext, commerce.Status) && len(row.JSON) < 4096 {
+		if err == nil && strings.EqualFold(row.AppleID, accountAppleLoginID(account)) && row.ProxyRevision == proxyRevision(account) && row.NativeVersion == plusVersion(native.SessionCiphertext, native.Status) && len(row.JSON) < 4096 {
 			var compact compactPlusSnapshot
 			if json.Unmarshal([]byte(row.JSON), &compact) == nil {
-				result.Storage, result.Plans, result.Subscription = compact.Storage, compact.Plans, compact.Subscription
-				at := row.ObservedAt
-				result.ObservedAt = &at
+				// Decouple Native quota/plans from Store subscription version so Store
+				// auto-renewals never wipe out live storage capacity readings.
+				result.Storage, result.Plans = compact.Storage, compact.Plans
+				if row.StoreVersion != "" && row.StoreVersion == plusVersion(commerce.Ciphertext, commerce.Status) {
+					result.Subscription = compact.Subscription
+				}
+				if result.Storage.Available || result.Subscription.Checked {
+					at := row.ObservedAt
+					result.ObservedAt = &at
+				}
 			}
 		}
 	}
@@ -404,6 +454,20 @@ func (s *Service) refreshLatestStoreSession(ctx context.Context, accountID int64
 	if s == nil || s.repo == nil || result == nil {
 		return
 	}
+	prevStoreVersion := plusVersion(result.sourceStore.Ciphertext, result.sourceStore.Status)
+	recompute := func(account domain.Account) {
+		s.fillPlusMarket(result)
+		if capErr := s.applyPlusCapabilities(ctx, accountID, result); capErr != nil {
+			slog.WarnContext(ctx, "recompute plus capabilities after store refresh failed", "account_id", accountID, "error", capErr)
+			native := "login_required"
+			if result.NativeAuthenticated {
+				native = "authenticated"
+			}
+			result.AccountRole = savedFamilyRole(account.AccountRole)
+			result.Capabilities = calculateFamilyCapabilitiesWithCapacity(account, native, result.FamilySnapshot, *result, organizerCapacitySummary{})
+			result.updateAvailableActions()
+		}
+	}
 	account, err := s.repo.GetAccount(ctx, accountID)
 	if err != nil {
 		slog.WarnContext(ctx, "refresh latest Apple Store session skipped: get account failed", "account_id", accountID, "error", err)
@@ -413,8 +477,9 @@ func (s *Service) refreshLatestStoreSession(ctx context.Context, accountID int64
 	if errors.Is(err, store.ErrNotFound) {
 		result.StoreSession = storeSessionDTO(store.AppleStoreSession{})
 		result.sourceStore = store.AppleStoreSession{}
-		s.fillPlusMarket(result)
-		result.updateAvailableActions()
+		result.Subscription = applenative.ICloudSubscriptionInfo{}
+		result.deriveEffectiveStorage()
+		recompute(account)
 		return
 	}
 	if err != nil {
@@ -424,9 +489,17 @@ func (s *Service) refreshLatestStoreSession(ctx context.Context, accountID int64
 	if !strings.EqualFold(latest.AppleID, accountAppleLoginID(account)) {
 		result.StoreSession = storeSessionDTO(store.AppleStoreSession{})
 		result.sourceStore = store.AppleStoreSession{}
-		s.fillPlusMarket(result)
-		result.updateAvailableActions()
+		result.Subscription = applenative.ICloudSubscriptionInfo{}
+		result.deriveEffectiveStorage()
+		recompute(account)
 		return
+	}
+	if plusVersion(latest.Ciphertext, latest.Status) != prevStoreVersion {
+		// Store session rotated or changed status after subscription was fetched
+		// (e.g. concurrent renewal or expiry stripped stale subscription in DB).
+		// Drop the stale in-memory subscription so this response matches DB truth.
+		result.Subscription = applenative.ICloudSubscriptionInfo{}
+		result.deriveEffectiveStorage()
 	}
 	prevExpiredCode := ""
 	if result.StoreSession.Status == "expired" {
@@ -438,8 +511,7 @@ func (s *Service) refreshLatestStoreSession(ctx context.Context, accountID int64
 	}
 	result.StoreSession = dto
 	result.sourceStore = latest
-	s.fillPlusMarket(result)
-	result.updateAvailableActions()
+	recompute(account)
 }
 
 func (result *PlusOverview) updateAvailableActions() {

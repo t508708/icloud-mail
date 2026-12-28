@@ -2,6 +2,22 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.19 - 2026-12-28
+
+- **新增 iCloud 空间满（`ICLOUD_STORAGE_FULL`）全链路检测、精准告警与长连接稳态加固**：
+  - **个人容量与家庭共享池联动检测**：在 `internal/store/apple_plus_snapshot.go` 与 `internal/httpserver/admin_account_health.go` 中打通个人 iCloud 配额与家庭组织者共享池实时满容识别，统一映射为 `ICLOUD_STORAGE_FULL` 错误码。
+  - **管理端详尽告警与公开端严格脱敏**：管理端收件箱与仪表盘直出清晰的空间满收信受阻告警及来源提示（`admin_inbox_dashboard.go`、`admin_inbox_handlers.go`、`MailboxMessageViewer.vue`），公开查信接口与网页严格脱敏仅返回通用状态引导（`public_webmail_api.go`、`public_webmail_view.go`、`webmail.js`、`webmailModel.js`）。
+  - **收信链路稳态补强**：在 `internal/mail/idle_watcher.go` 补齐 IMAP IDLE 29 分钟 read deadline 续期，在 `internal/syncer/active_receiver.go` 完善手动同步标记与安全断开枚举。
+- **彻底修复「尚未读取实时容量，请点击右上角刷新」且刷新无效的问题**：
+  - **版本解耦与单生命周期无锁回刷**：在 `internal/applefamily/icloud_plus.go` 与 `internal/applefamily/service.go` 中彻底解耦 `NativeVersion` 与 `StoreVersion`，避开 Store JIT 阻塞实时容量读取，并以单 `lifecycleCtx` 三阶段独立超时安全回刷订阅，消除潜在 `RWMutex` 自死锁风险。
+  - **事务原子合并、独立容量时间戳与能力重算**：在 `internal/store/apple_plus_snapshot.go` 中引入独立 `storage_observed_at` 字段，在事务内按 `sameNativeScope` 原子合并已有实时容量、独立保留非空报价（`Plans.Items`）及有效订阅，杜绝订阅刷新推进旧容量时间压过家庭组织者更新的共享容量；在 `internal/applefamily/plus_cache.go` 的 `refreshLatestStoreSession` 中，Store 会话轮换或失配清空旧订阅时同步重算 `Capabilities`（含读库失败降级重算，杜绝 `personal_paid` / `subscribe_50gb=completed` 滞留）；前端区分 `cached: true` 与实时刷新结果（`AppleICloudPlusPanel.vue`、`icloudPlusHelpers.js`）。
+- **修复 Apple 原生接口协议状态错误 `-27589` 导致添加家庭成员中断**：
+  - 在 `internal/applenative/gsa.go` 中优先识别 `-27589`（兼容裸 `*GSAStatusError` 与 `*GSAAuthError`）；在 `internal/applefamily/member_add.go`、`member_verification.go` 与 `native_auth.go` 中实现自动本地信任码触发 `-27589` 后按需补调 `DiscoverPhones` 建 web auth 会话并补全受信任手机列表返回 `202` 继续引导，手填码保持正常限次，兜底稳定输出 422 中文指引。
+- **修复家庭组操作已保存密码仍提示手填，并全面加固批量家庭组操作全链路**：
+  - **交互式已存密码免填与后台自动路径严格隔离**：在 `internal/applefamily/store_session.go`、`store_session_auto.go`、`mutations.go` 与 `internal/store/auto_login.go` 中新增显式管理员交互路径 `loadInteractiveSavedPassword` / `hasInteractiveSavedPassword`，允许复用库内已保存密码而不受 `auto_login_configs.enabled` 阻拦；所有后台自动路径严格维持 `enabled == true` 门禁；批量查询透出 `has_saved_password` 且查询异常整批降级不退化为 N+1（`admin_api.go`、`admin_family.go`、`admin_family_mutations.go`）。
+  - **快速家庭弹窗全链路边界收敛**：在 `web/src/components/accounts/AccountFamilyQuickDialog.vue` 与 `FamilyManageDialogs.vue` 中统一修复单选/多选拉人、单号入组、批量入组与原地建组切换，隔离跨账号/跨模式密码覆盖，补齐未存密码行内补填；提交前实时刷新上游席位（在途去重 + `seatConfirming` 占位锁 + 二次锁定校验 + 非组织者 `organizer === false` 即时剔除拦截），统一 2FA 验证与满员（`family_full`）止损后的 `runQueuePostRefresh` 操作锁保护，按实时席位截断派发保留未派发项为 `skipped`，失败保留勾选并支持「仅重试失败项」。
+- **完整回归单测覆盖**：新增 `internal/store/rc19_regression_test.go`、`internal/applefamily/rc19_regression_test.go`、`internal/applenative/rc19_regression_test.go`、`internal/httpserver/rc19_regression_test.go`、`internal/syncer/rc19_regression_test.go` 与 `web/src/utils/rc19Regression.test.js`，同步更新 `web/src/utils/familyQuickDialogCsrf.test.js`。
+
 ## v0.3.0-rc.18 - 2026-12-28
 
 - **彻底修复 `409 APPLE_ALIAS_CONFIRMATION_PENDING`（「Apple 创建结果待目录确认」）长期卡死并打通自动对账自愈闭环**：

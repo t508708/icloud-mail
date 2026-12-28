@@ -344,8 +344,8 @@ func (s *Service) sendReachableCode(ctx context.Context, repo forwardingReposito
 	return result, err
 }
 
-func (s *Service) loadSavedAutoLoginPassword(ctx context.Context, accountID int64) ([]byte, error) {
-	password, err := s.loadSavedAccountPassword(ctx, accountID)
+func (s *Service) loadSavedAutoLoginPassword(ctx context.Context, accountID, adminID int64) ([]byte, error) {
+	password, _, err := s.loadInteractiveSavedPassword(ctx, accountID, adminID)
 	if errors.Is(err, ErrSavedPasswordUnavailable) || (err == nil && len(password) == 0) {
 		return nil, ErrForwardPasswordRequired
 	}
@@ -379,7 +379,7 @@ func (s *Service) BeginReachableEmail(ctx context.Context, accountID, adminID in
 				return err
 			}
 			if len(input.Password) == 0 {
-				input.Password, err = s.loadSavedAutoLoginPassword(ctx, accountID)
+				input.Password, err = s.loadSavedAutoLoginPassword(ctx, accountID, adminID)
 				if err != nil {
 					return err
 				}

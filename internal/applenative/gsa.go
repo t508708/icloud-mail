@@ -833,6 +833,29 @@ func gsaLoginStatus(doc map[string]any) (map[string]any, error) {
 	return status, err
 }
 
+// IsTwoFactorCodeValidationError reports whether err indicates Apple rejected
+// a submitted 2FA security code — either via the canonical wrong-code error
+// (-21669 / HTTP 400-412 invalid code) or via the native /validate plist
+// protocol rejection (-27589, commonly returned when Apple rejects an offline
+// trusted-device code on /grandslam/GsService2/validate).
+func IsTwoFactorCodeValidationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrVerificationCode) {
+		return true
+	}
+	var statusErr *GSAStatusError
+	if errors.As(err, &statusErr) && statusErr != nil && statusErr.Code == -27589 {
+		return true
+	}
+	var diagnostic *GSAAuthError
+	if errors.As(err, &diagnostic) && diagnostic != nil && strings.TrimSpace(diagnostic.AppleErrorCode) == "-27589" {
+		return true
+	}
+	return false
+}
+
 // gsaErrorKind is the single mapping point from Apple GSA status
 // codes to local error kinds. Codes without an established meaning
 // stay ErrUpstreamService but keep their numeric code on the error.

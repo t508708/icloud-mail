@@ -482,9 +482,11 @@ func (q familyQuotaState) isCurrent() bool {
 	version := func(cipher, status string) string {
 		return fmt.Sprintf("%x", sha256.Sum256([]byte(status+"\x00"+cipher)))
 	}
+	// Storage quota and member breakdown originate from Apple's native quota service,
+	// so they stay valid across Store session auto-renewals as long as proxy and
+	// native session versions match.
 	return q.storedRevision == q.currentRevision &&
-		q.nativeVersion == version(q.nativeCipher, q.nativeStatus) &&
-		q.storeVersion == version(q.storeCipher, q.storeStatus)
+		q.nativeVersion == version(q.nativeCipher, q.nativeStatus)
 }
 
 func (q familyQuotaState) apply(snapshot *domain.FamilySnapshot) {

@@ -383,10 +383,13 @@ func (c *idleDeadlineConn) Write(p []byte) (int, error) {
 func (c *idleDeadlineConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.idling && !t.IsZero() {
-		// go-imap/v2 beta.8 sets a 30s respReadTimeout at the top of readResponse()
-		// before blocking for unilateral IDLE pushes. Stretch short read deadlines
-		// while idling to 29m (above go-imap's 28m IDLE restart cycle).
+	if c.idling {
+		// go-imap/v2 sets a short 30s respReadTimeout at the top of readResponse()
+		// and clears read deadlines on exit. Keep the 29m keepalive horizon intact
+		// throughout IDLE so neither short deadlines nor zero resets drop the guard.
+		if t.IsZero() {
+			return c.Conn.SetReadDeadline(time.Now().Add(idleKeepaliveReadHorizon))
+		}
 		if until := time.Until(t); until > 0 && until <= time.Minute {
 			return c.Conn.SetReadDeadline(time.Now().Add(idleKeepaliveReadHorizon))
 		}
