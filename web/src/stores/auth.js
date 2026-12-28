@@ -6,7 +6,7 @@ import {
   login as loginRequest,
   logout as logoutRequest,
 } from "../api/admin.js";
-import { clearApiCache, setApiCachePrincipal } from "../api/client.js";
+import { clearApiCache, setApiCachePrincipal, setCsrfTokenProvider } from "../api/client.js";
 import { clearObservedAccountDevices } from "../components/aps/apsDeviceHelpers.js";
 import { consumeSessionBootstrap } from "../utils/sessionBootstrap.js";
 import { clearRecentCommandItems } from "../utils/glossaryCommandIndex.js";
@@ -30,6 +30,8 @@ const state = reactive({
   sessionChecked: false,
   lastSessionErrorCode: "",
 });
+
+setCsrfTokenProvider(() => (state.username && state.csrfToken ? state.csrfToken : ""));
 
 let sessionPromise = null;
 let bootstrapAvailable = true;

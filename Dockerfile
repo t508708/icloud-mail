@@ -22,7 +22,7 @@ RUN sed -i 's/\r$//' \
 ENTRYPOINT ["/usr/local/bin/icloud-api-postgres-entrypoint"]
 CMD ["postgres"]
 
-FROM ${DOCKER_HUB_MIRROR}/library/node:22-alpine AS web-builder
+FROM --platform=$BUILDPLATFORM ${DOCKER_HUB_MIRROR}/library/node:22-alpine AS web-builder
 
 ARG NPM_REGISTRY=https://registry.npmjs.org
 
@@ -38,8 +38,10 @@ RUN NODE_OPTIONS=--max-old-space-size=${WEB_BUILD_MAX_OLD_SPACE_SIZE} npm run bu
 COPY scripts/collect-npm-notices.mjs /tmp/collect-npm-notices.mjs
 RUN node /tmp/collect-npm-notices.mjs /out/licenses/npm
 
-FROM ${DOCKER_HUB_MIRROR}/library/golang:1.26-alpine AS go-builder
+FROM --platform=$BUILDPLATFORM ${DOCKER_HUB_MIRROR}/library/golang:1.26-alpine AS go-builder
 
+ARG TARGETOS
+ARG TARGETARCH
 ARG GOPROXY=https://proxy.golang.org,direct
 ENV GOPROXY=${GOPROXY} \
     GOTOOLCHAIN=local
@@ -62,12 +64,16 @@ RUN pkg=icloud-api/internal/systemupdate \
     && printf '%s\n' "$version" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$' \
     && { [ -z "$BUILD_COMMIT" ] || printf '%s\n' "$BUILD_COMMIT" | grep -Eq '^[0-9a-fA-F]{7,64}$'; } \
     && built="${BUILD_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" \
-    && GOMAXPROCS=2 GOMEMLIMIT=512MiB CGO_ENABLED=0 GOOS=linux go build -p 1 \
+    && target_os="${TARGETOS:-linux}" \
+    && target_arch="${TARGETARCH:-$(go env GOARCH)}" \
+    && GOMAXPROCS=2 GOMEMLIMIT=512MiB CGO_ENABLED=0 GOOS="$target_os" GOARCH="$target_arch" go build -p 1 \
     -trimpath \
     -ldflags="-s -w -X $pkg.Version=$version -X $pkg.Commit=$BUILD_COMMIT -X $pkg.BuildTime=$built -X $pkg.BuildMode=$BUILD_MODE" \
     -o /out/icloud-api \
     ./cmd/icloud-api
-RUN GOMAXPROCS=2 GOMEMLIMIT=512MiB sh scripts/collect-go-notices.sh /out/licenses/go
+RUN target_os="${TARGETOS:-linux}" \
+    && target_arch="${TARGETARCH:-$(go env GOARCH)}" \
+    && GOMAXPROCS=2 GOMEMLIMIT=512MiB CGO_ENABLED=0 GOOS="$target_os" GOARCH="$target_arch" sh scripts/collect-go-notices.sh /out/licenses/go
 
 FROM ${DOCKER_HUB_MIRROR}/library/alpine:3.22 AS runtime
 

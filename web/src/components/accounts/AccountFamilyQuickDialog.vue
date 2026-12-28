@@ -1411,7 +1411,7 @@ async function handleRemoveMember(mem) {
     if (mem.memberKey) payload.member_key = mem.memberKey;
     else if (mem.appleId) payload.member_apple_id = mem.appleId;
     if (mem.localAccountId) payload.target_account_id = mem.localAccountId;
-    await removeAccountFamilyMember(activeAccount.value.id, payload, auth.csrfToken);
+    await removeAccountFamilyMember(activeAccount.value.id, payload, auth.state.csrfToken);
     if (epoch !== dialogEpoch) return;
     hasMutated.value = true;
     successMessage(tt("已移出家庭成员并腾出空位", "Member removed; seat freed"));
@@ -1435,7 +1435,7 @@ async function handleCreateFamilyInPlace() {
   actionBusy.value = true;
   globalError.value = null;
   try {
-    const status = await createAccountFamily(activeAccount.value.id, auth.csrfToken);
+    const status = await createAccountFamily(activeAccount.value.id, auth.state.csrfToken);
     if (epoch !== dialogEpoch) return;
     hasMutated.value = true;
     organizerFamilyStatus.value = status;
@@ -1467,7 +1467,7 @@ async function handleJoinMemberStorage() {
   actionBusy.value = true;
   globalError.value = null;
   try {
-    const res = await joinAccountFamilyStorage(activeAccount.value.id, auth.csrfToken);
+    const res = await joinAccountFamilyStorage(activeAccount.value.id, auth.state.csrfToken);
     if (epoch !== dialogEpoch) return;
     memberFamilyStatus.value = res;
     hasMutated.value = true;
@@ -1490,7 +1490,7 @@ async function handleLeaveFamily() {
   actionBusy.value = true;
   globalError.value = null;
   try {
-    await leaveAccountFamily(activeAccount.value.id, auth.csrfToken);
+    await leaveAccountFamily(activeAccount.value.id, auth.state.csrfToken);
     if (epoch !== dialogEpoch) return;
     hasMutated.value = true;
     memberLeftDone.value = true;
@@ -1554,7 +1554,7 @@ async function handleFillLocal2FACode() {
   fetchingLocalCode.value = true;
   globalError.value = null;
   try {
-    const res = await generateAccountDeviceCode(targetAccountId, auth.csrfToken);
+    const res = await generateAccountDeviceCode(targetAccountId, auth.state.csrfToken);
     if (epoch !== dialogEpoch || !active2FA.value || active2FA.value.challengeId !== challengeId) return;
     if (res?.code) {
       active2FA.value.code = String(res.code).trim();
@@ -1586,7 +1586,7 @@ async function handleResend2FACode() {
         method: snap.method,
         phone_id: snap.method === "sms" ? snap.selectedPhoneId : 0,
       },
-      auth.csrfToken,
+      auth.state.csrfToken,
     );
     if (epoch !== dialogEpoch || !active2FA.value || active2FA.value.challengeId !== snap.challengeId) return;
     if (res?.challengeId) active2FA.value.challengeId = res.challengeId;
@@ -1623,7 +1623,7 @@ async function handleSubmit2FA() {
         method: snap.method,
         phone_id: snap.method === "sms" ? snap.selectedPhoneId : 0,
       },
-      auth.csrfToken,
+      auth.state.csrfToken,
     );
     if (epoch !== dialogEpoch || !active2FA.value || active2FA.value.challengeId !== snap.challengeId) return;
     if (res?.status === "two_factor_required" && res?.challengeId) {
@@ -1718,7 +1718,7 @@ async function handleJoinSelectedOrganizer() {
         use_saved_credentials: !targetPasswordOverride.value.trim(),
         use_local_device_code: true,
       },
-      auth.csrfToken,
+      auth.state.csrfToken,
     );
     if (epoch !== dialogEpoch) return;
     if (res?.status === "two_factor_required" && res?.challengeId) {
@@ -1815,7 +1815,7 @@ async function continueQueueFrom(startIdx, expectedEpoch = dialogEpoch) {
           use_saved_credentials: !String(passwordOverride || "").trim(),
           use_local_device_code: true,
         },
-        auth.csrfToken,
+        auth.state.csrfToken,
       );
       if (expectedEpoch !== dialogEpoch) return;
       if (res?.status === "two_factor_required" && res?.challengeId) {

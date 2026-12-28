@@ -14,6 +14,7 @@ export {
 };
 
 let unauthorizedHandler = null;
+let csrfTokenProvider = null;
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("icloud:locale-change", () => clearApiCache("locale-change"));
 }
@@ -51,6 +52,10 @@ function parseRetryAfterSeconds(rawValue) {
 
 export function setUnauthorizedHandler(handler) {
   unauthorizedHandler = typeof handler === "function" ? handler : null;
+}
+
+export function setCsrfTokenProvider(provider) {
+  csrfTokenProvider = typeof provider === "function" ? provider : null;
 }
 
 const NON_SESSION_AUTH_ERRORS = new Set([
@@ -196,7 +201,14 @@ async function requestWithSignal(path, options = {}) {
     "X-UI-Locale": activeLocale,
   });
   if (body !== undefined) headers.set("Content-Type", "application/json");
-  if (csrfToken) headers.set("X-CSRF-Token", csrfToken);
+  const normalizedMethod = String(method || "GET").toUpperCase();
+  const normalizedPath = String(path || "").split(/[?#]/)[0].replace(/\/+$/, "");
+  const resolvedCsrfToken =
+    csrfToken ||
+    (isSwrMutationMethod(normalizedMethod) && normalizedPath !== "/auth/login" && csrfTokenProvider
+      ? String(csrfTokenProvider() || "")
+      : "");
+  if (resolvedCsrfToken) headers.set("X-CSRF-Token", resolvedCsrfToken);
 
   let response;
   try {

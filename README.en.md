@@ -6,7 +6,7 @@
 
 **Self-hosted multi-account Apple Hide My Email manager, auto OTP receiver, and Family Sharing platform**
 
-[简体中文](README.md) · English · **v0.3.0-rc.16**
+[简体中文](README.md) · English · **v0.3.0-rc.17**
 
 [Quick Start](#quick-start) · [Virtual Device Sidecar](#optional-virtual-device-sidecar) · [API Examples](#quick-api-examples) · [Docs](#documentation) · [Changelog](CHANGELOG.md)
 

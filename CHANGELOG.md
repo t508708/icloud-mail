@@ -2,6 +2,14 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.17 - 2026-12-28
+
+- **修复账号列表快速家庭弹窗批量拉人/入组/建组/退组全部返回 `403 CSRF_INVALID`（「请求校验失败，请刷新页面后重试」）**：
+  - 根因定位：`web/src/components/accounts/AccountFamilyQuickDialog.vue` 中全部 9 处写操作（移出成员、原地建组、加入家庭共享空间、退组、生成本机 2FA 码、重发 2FA 码、提交 2FA 校验、单号入组、队列批量拉人）误读了 `auth.csrfToken`（实际应为 `auth.state.csrfToken`），导致请求未携带 `X-CSRF-Token` 请求头而被后端拒绝；账号详情页因使用 `props.csrfToken` 故单个操作未受影响。
+  - 双保险根治：修正 `AccountFamilyQuickDialog.vue` 全部 9 处绑定为 `auth.state.csrfToken`，并在 `web/src/api/client.js` 与 `web/src/stores/auth.js` 新增 `setCsrfTokenProvider` 会话写请求自动兜底防线（仅对已登录态的 `POST`/`PUT`/`PATCH`/`DELETE` 且非 `/auth/login` 在缺省时回退注入，显式传参保持最高优先级），同步补充 `web/src/utils/familyQuickDialogCsrf.test.js` 全仓静态防回归与运行时单测。
+- **Dockerfile 多架构构建升级为 `--platform=$BUILDPLATFORM` 原生交叉编译（提速 ~10 倍并根治 `qemu-aarch64` 偶发 `SIGILL`）**：
+  - 将 `web-builder`（平台无关静态产物）与 `go-builder`（`CGO_ENABLED=0` 原生交叉编译，结合 `TARGETOS`/`TARGETARCH` 并同步传递至 `scripts/collect-go-notices.sh`）迁移至 `$BUILDPLATFORM` 原生执行，彻底消除多架构镜像构建时在 QEMU 模拟 `linux/arm64` 下执行 `npm ci`/Go 编译引发的 20+ 分钟慢构建与偶发 `SIGILL (exit 132)` 崩溃，同时完全兼容单平台常规构建。
+
 ## v0.3.0-rc.16 - 2026-12-28
 
 - **Apple 账号永久封禁 (`frozen_locked`) 全链路状态收敛、防复活与前端彻底去诱导止损**：
