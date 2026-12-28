@@ -228,6 +228,7 @@ type StoreClient struct {
 	Persona                   domain.DevicePersona
 	http                      *http.Client
 	BeforeWrite               func(context.Context) error
+	BeforeTransmit            func(context.Context) error
 	AnisetteHeaders           func(context.Context) (map[string]string, error)
 	SAPSigner                 func(context.Context, string, StoreSAPBag, []byte) (string, error)
 	MaxRetryAttempts          int // Nonpositive defaults to 1 (no auto-retry). Capped at 2 for pre-send dial errors on password auth only; 6-digit 2FA submissions never retry to avoid account lockout.

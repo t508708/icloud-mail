@@ -64,18 +64,29 @@ func (s *Service) CleanupDeletedAccount(ctx context.Context, snap DeletedAccount
 	}
 	s.EvictAccountTransport(snap.AccountID)
 	s.clearAccountCircles(snap.AccountID)
-	run := func(step string, fn func(context.Context) error) {
-		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	run := func(step string, timeout time.Duration, fn func(context.Context) error) {
+		cctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		if err := fn(cctx); err != nil {
-			slog.WarnContext(ctx, "deleted_account_cleanup_failed", "step", step, "account_id", snap.AccountID)
+			slog.WarnContext(ctx, "deleted_account_cleanup_failed", "step", step, "account_id", snap.AccountID, "error", err)
 		}
 	}
-	run("runtime", func(cctx context.Context) error {
+	run("runtime", 5*time.Second, func(cctx context.Context) error {
 		return s.EvictRuntimeAccount(cctx, snap.AccountID)
 	})
+	s.clearDeletedAccountState(snap.AccountID)
+	s.breaker.ClearAccount(snap.AccountID)
+	if repo, ok := s.repo.(interface {
+		DeleteAccountEgressBreakerStates(context.Context, int64) (int64, error)
+	}); ok {
+		run("breaker", 2*time.Second, func(cctx context.Context) error {
+			_, err := repo.DeleteAccountEgressBreakerStates(cctx, snap.AccountID)
+			return err
+		})
+	}
+	s.invalidateAntiBanReads()
 	if snap.HasAccount && snap.Account.ID == snap.AccountID && len(snap.RawDeviceID) == 16 && (snap.SidecarClient != nil || s.sidecar != nil) {
-		run("sidecar", func(cctx context.Context) error {
+		run("sidecar", 2*time.Second, func(cctx context.Context) error {
 			client := snap.SidecarClient
 			if client == nil {
 				var err error
@@ -87,7 +98,35 @@ func (s *Service) CleanupDeletedAccount(ctx context.Context, snap DeletedAccount
 			return client.DeleteProfile(cctx, snap.RawDeviceID)
 		})
 	}
-	run("proxy", func(cctx context.Context) error {
+	run("proxy", 2*time.Second, func(cctx context.Context) error {
 		return s.DeleteAccountProxyEgressProfile(cctx, snap.AccountID)
 	})
+}
+
+func (s *Service) clearDeletedAccountState(id int64) {
+	s.antiBan.mu.Lock()
+	delete(s.antiBan.lastSensitiveOp, id)
+	s.antiBan.mu.Unlock()
+	s.antiBan.familyObservationMu.Lock()
+	delete(s.antiBan.familyObservations, id)
+	s.antiBan.familyObservationMu.Unlock()
+	s.antiBan.reprovisionMu.Lock()
+	delete(s.antiBan.reprovisionInFlight, id)
+	delete(s.antiBan.reprovisionFallbackLog, id)
+	s.antiBan.reprovisionMu.Unlock()
+	s.nativeRecoveryMu.Lock()
+	delete(s.nativeRecovery, id)
+	s.nativeRecoveryMu.Unlock()
+	s.storeAutoMu.Lock()
+	delete(s.storeAuto, id)
+	s.storeAutoMu.Unlock()
+	s.deviceCodeMu.Lock()
+	delete(s.deviceCodeReservations, id)
+	s.deviceCodeMu.Unlock()
+	// Live locks must remain unique until their last holder or waiter releases.
+	s.lockMu.Lock()
+	if lock := s.locks[id]; lock == nil || lock.users == 0 {
+		delete(s.locks, id)
+	}
+	s.lockMu.Unlock()
 }

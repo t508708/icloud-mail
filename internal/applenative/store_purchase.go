@@ -715,7 +715,7 @@ func (c *StoreClient) buyProduct(ctx context.Context, identity StoreIdentity, va
 		return nil, ErrStoreExpired
 	}
 	host := "buy.itunes.apple.com"
-	if identity.Pod != "" && !cancellation {
+	if identity.Pod != "" {
 		host = "p" + identity.Pod + "-buy.itunes.apple.com"
 	}
 	endpoint := (&url.URL{Scheme: "https", Host: host, Path: storeBuyPath, RawQuery: url.Values{"guid": {identity.GUID}}.Encode()}).String()
@@ -766,6 +766,11 @@ func (c *StoreClient) buyProduct(ctx context.Context, identity StoreIdentity, va
 		}
 		extraHeaders.Set("X-Apple-ActionSignature", signature)
 	}
+	if c.BeforeTransmit != nil {
+		if err := c.BeforeTransmit(ctx); err != nil {
+			return nil, err
+		}
+	}
 	raw, err := c.commerceRequestWithHeaders(ctx, identity, http.MethodPost, endpoint, contentType, body, extraHeaders)
 	defer clear(raw)
 	if err != nil {
@@ -792,6 +797,15 @@ func (c *StoreClient) buyProduct(ctx context.Context, identity StoreIdentity, va
 	}
 	if !subscriptionDocumentOK(doc) {
 		return nil, ErrPurchaseUnconfirmed
+	}
+	if rawBalance, keyPresent := extractStoreAuthCreditDisplay(doc); keyPresent && strings.TrimSpace(rawBalance) != "" {
+		currency := strings.ToUpper(strings.TrimSpace(identity.Currency))
+		if currency == "" {
+			currency = storeFrontCurrency(identity.StoreFront)
+		}
+		if bal, ok := sanitizeStoreCreditDisplay(rawBalance, currency); ok {
+			c.SetBalanceSnapshot(bal, true, time.Now().UTC())
+		}
 	}
 	return doc, nil
 }
@@ -1090,6 +1104,11 @@ func (c *StoreClient) acceptStoreTerms(ctx context.Context, identity StoreIdenti
 	}
 	encoded := []byte(fields.Encode())
 	defer clear(encoded)
+	if c.BeforeTransmit != nil {
+		if err := c.BeforeTransmit(ctx); err != nil {
+			return err
+		}
+	}
 	ack, err := c.commerceRequest(ctx, identity, http.MethodPost, action.String(), "application/x-www-form-urlencoded", encoded)
 	defer clear(ack)
 	if err != nil {

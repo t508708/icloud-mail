@@ -318,7 +318,7 @@ func TestBatch2_A2_RuntimeBudgetsReserveCommitCancelAndEgressLimit(t *testing.T)
 	// Egress limit branch: fill 1024 active buckets, new group is rejected with 1s delay until idle TTL expires.
 	b2 := newRuntimeBudgets()
 	for i := 0; i < runtimeEgressLimit; i++ {
-		b2.egress[uuid.NewString()] = &runtimeBucket{tokens: 1, last: now, rate: 1, burst: 1}
+		b2.egress[uuid.NewString()] = &runtimeBucket{tokens: 1, last: now, rate: runtimeEgressRate, burst: 1}
 	}
 	if delay, ok := b2.tryReserve(now, "overflow-group"); ok || delay != time.Second {
 		t.Fatalf("tryReserve at runtimeEgressLimit = (%v, %v), want (1s, false)", delay, ok)
@@ -329,7 +329,7 @@ func TestBatch2_A2_RuntimeBudgetsReserveCommitCancelAndEgressLimit(t *testing.T)
 	}
 }
 
-func TestBatch2_A2_DispatchJobsPrecheckNoClaimAndEarlyExitRelease(t *testing.T) {
+func TestRemediationBatch2_A2_DispatchJobsPrecheckNoClaimAndEarlyExitRelease(t *testing.T) {
 	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
 	lease := store.AccountRuntimeLease{AccountID: 201, OwnerID: "node-a2", OwnerEpoch: 3, LeaseUntil: now.Add(time.Hour)}
 	base := &stubRuntimeGovRepo{
@@ -385,8 +385,12 @@ func TestBatch2_A2_DispatchJobsPrecheckNoClaimAndEarlyExitRelease(t *testing.T) 
 		t.Fatalf("ClaimAccountJob must not be called when budget reservation fails, got %d calls", repo.claimCalls.Load())
 	}
 
-	// Refill time so reservation succeeds, then force early exit via PanicStop -> reservation must be cancelled and jobWake signalled.
-	now = now.Add(2 * time.Second)
+	now = now.Add(9 * time.Second)
+	if launched, delay := rt.dispatchJobs(); launched != 0 || delay <= 0 || repo.claimCalls.Load() != 0 {
+		t.Fatalf("egress budget refilled before 10s: launched=%d delay=%v claims=%d", launched, delay, repo.claimCalls.Load())
+	}
+	// At 10s the reservation succeeds; PanicStop must release it and signal jobWake.
+	now = now.Add(time.Second)
 	base.policy = domain.AntiBanPolicy{PanicStop: true}
 	base.hasPolicy = true
 	repo.claimJob = store.AccountJob{

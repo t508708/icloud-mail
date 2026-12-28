@@ -237,6 +237,54 @@ func (s *Store) DeleteEgressBreakerState(ctx context.Context, egressKey string) 
 	return err
 }
 
+func (s *Store) DeleteAccountEgressBreakerStates(ctx context.Context, accountID int64) (int64, error) {
+	if accountID <= 0 {
+		return 0, nil
+	}
+	suffix := fmt.Sprintf("|acct:%d", accountID)
+	res, err := s.execContext(ctx, `DELETE FROM egress_breaker_states WHERE RIGHT(egress_key, LENGTH(?)) = ?`, suffix, suffix)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func (s *Store) DeleteOrphanAccountEgressBreakerStates(ctx context.Context, now time.Time, riskRetention time.Duration) (int64, error) {
+	if now.IsZero() {
+		now = s.nowUTC()
+	} else {
+		now = now.UTC()
+	}
+	if riskRetention <= 0 {
+		riskRetention = 7 * 24 * time.Hour
+	}
+	riskCutoff := now.Add(-riskRetention)
+	res, err := s.execContext(ctx, `DELETE FROM egress_breaker_states
+		WHERE (
+			egress_key ~ '\|acct:[0-9]{1,18}$'
+			AND NOT EXISTS (
+				SELECT 1 FROM accounts a
+				WHERE a.id::text = substring(egress_key FROM '\|acct:([0-9]{1,18})$')
+			)
+		) OR (
+			open_until IS NOT NULL
+			AND open_until < ?
+			AND (tripped_by_risk = FALSE OR updated_at < ?)
+		)`, now, riskCutoff)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 func (s *Store) ListEgressBreakerStates(ctx context.Context) ([]domain.EgressBreakerPersistedState, error) {
 	items := []domain.EgressBreakerPersistedState{}
 	rows, err := s.queryContext(ctx, `SELECT egress_key, state_json, open_until, tripped_by_risk, affected_account_count, updated_at

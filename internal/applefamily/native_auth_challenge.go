@@ -123,14 +123,39 @@ func (s *Service) keepChallenge(ch *nativeChallenge, borrow ...bool) (err error)
 	return err
 }
 
+func (s *Service) backgroundContext() context.Context {
+	s.challengeMu.Lock()
+	defer s.challengeMu.Unlock()
+	if s.bgCtx == nil {
+		s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
+		if s.closed {
+			s.bgCancel()
+		}
+	}
+	return s.bgCtx
+}
+
+func (s *Service) cancelBackgroundWork() {
+	s.challengeMu.Lock()
+	if s.bgCtx == nil {
+		s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
+	}
+	cancel := s.bgCancel
+	s.challengeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (s *Service) Close() {
 	s.closeMu.Lock()
 	defer s.closeMu.Unlock()
 	s.stopRuntime()
 	s.stopKeyRotation()
 	s.closeCodeCoordinator()
-	// 在请求 lifecycle 写锁之前先取消所有在途 APS worker，防止 worker 内部任务与 Close 互卡。
+	// 在请求 lifecycle 写锁之前先取消所有在途 APS worker 与脱离请求的后台任务，防止与 Close 互卡。
 	s.cancelAllAPSWorkers()
+	s.cancelBackgroundWork()
 	s.challengeMu.Lock()
 	s.challenges.cancelAllLocked()
 	s.addChallenges.cancelAllLocked()

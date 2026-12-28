@@ -99,6 +99,8 @@ type Service struct {
 	closeMu                 closeMutex
 	closed                  bool
 	challengeMu             sync.Mutex
+	bgCtx                   context.Context
+	bgCancel                context.CancelFunc
 	challenges              challengeRegistry[*nativeChallenge]
 	addChallenges           challengeRegistry[*memberAddChallenge]
 	storeChallenges         challengeRegistry[*storeChallenge]

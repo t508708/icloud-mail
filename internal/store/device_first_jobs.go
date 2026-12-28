@@ -121,7 +121,7 @@ func (s *Store) SubscribeAccountJobs(wake chan struct{}) func() {
 
 const runtimeDueJobsSQL = ` FROM account_jobs j JOIN account_runtime_leases l ON l.account_id=j.account_id
 	JOIN accounts a ON a.id=j.account_id
-	WHERE j.account_id=ANY($1::bigint[]) AND j.status IN ('pending','running')
+	WHERE j.account_id=ANY($1::bigint[]) AND (j.status IN ('pending','running') OR (j.status='failed' AND j.job_type='device_registration'))
 	AND (j.attempts<j.max_attempts OR j.status='running' OR j.dedupe_key LIKE 'runtime:%' OR j.dedupe_key LIKE 'runtime-restore:%')
 	AND j.owner_epoch IN (0,l.owner_epoch) AND NOT l.draining AND l.closed_ack_at IS NULL AND l.lease_until>$2
 	AND (a.enabled OR (j.job_type='aps_heartbeat' AND ` + runtimeAPSAccountSQL + ` AND d.cert_not_after>$3)))`
@@ -140,7 +140,7 @@ func (s *Store) NextAccountJobAt(ctx context.Context, ids []int64) (time.Time, e
 func (s *Store) DueAccountJobIDs(ctx context.Context, ids []int64) ([]int64, error) {
 	now := s.now()
 	rows, err := s.queryContext(ctx, `SELECT DISTINCT j.account_id`+runtimeDueJobsSQL+`
-		AND j.next_run_at<=$2 AND (j.status='pending' OR COALESCE(j.locked_until,0)<=$2)`, ids, deviceFirstMillis(now), timestamp(now))
+		AND j.next_run_at<=$2 AND (j.status='pending' OR (j.status='failed' AND j.job_type='device_registration') OR COALESCE(j.locked_until,0)<=$2)`, ids, deviceFirstMillis(now), timestamp(now))
 	if err != nil {
 		return nil, err
 	}
@@ -279,19 +279,30 @@ func (s *Store) ClaimAccountJob(ctx context.Context, lease AccountRuntimeLease, 
 		return AccountJob{}, err
 	}
 	now := s.now()
+	nowMs := deviceFirstMillis(now)
+	// Revive cooled-down device_registration jobs immediately when their cooldown elapses
+	// (covering both terminal failures with attempts < max_attempts and exhausted retries).
+	if _, err := s.txExecContext(ctx, tx, `UPDATE account_jobs SET status='pending',attempts=0,locked_by='',locked_until=NULL,
+		next_run_at=?,updated_at=? WHERE account_id=? AND job_type='device_registration'
+		AND (dedupe_key LIKE 'runtime:%' OR dedupe_key LIKE 'runtime-restore:%')
+		AND status='failed' AND next_run_at<=?`,
+		nowMs, nowMs, lease.AccountID, nowMs); err != nil {
+		return AccountJob{}, err
+	}
 	// A crashed periodic job receives a new retry budget after cooling down.
+	// Strictly exclude failed jobs whose cooldown (next_run_at > now) has not expired.
 	if _, err := s.txExecContext(ctx, tx, `UPDATE account_jobs SET status='pending',attempts=0,locked_by='',locked_until=NULL,
 		last_error_code='attempts_exhausted',next_run_at=?,updated_at=? WHERE account_id=?
 		AND (dedupe_key LIKE 'runtime:%' OR dedupe_key LIKE 'runtime-restore:%')
-		AND attempts>=max_attempts AND (status='failed' OR (status IN ('pending','running') AND COALESCE(locked_until,0)<=?))`,
-		deviceFirstMillis(now.Add(15*time.Minute)), deviceFirstMillis(now), lease.AccountID, deviceFirstMillis(now)); err != nil {
+		AND attempts>=max_attempts AND ((status='failed' AND next_run_at<=?) OR (status IN ('pending','running') AND COALESCE(locked_until,0)<=?))`,
+		deviceFirstMillis(now.Add(15*time.Minute)), nowMs, lease.AccountID, nowMs, nowMs); err != nil {
 		return AccountJob{}, err
 	}
 	if _, err := s.txExecContext(ctx, tx, `UPDATE account_jobs SET status='failed',locked_by='',locked_until=NULL,last_error_code='attempts_exhausted',updated_at=?
-		WHERE account_id=? AND status='running' AND COALESCE(locked_until,0)<=? AND attempts>=max_attempts`, deviceFirstMillis(now), lease.AccountID, deviceFirstMillis(now)); err != nil {
+		WHERE account_id=? AND status='running' AND COALESCE(locked_until,0)<=? AND attempts>=max_attempts`, nowMs, lease.AccountID, nowMs); err != nil {
 		return AccountJob{}, err
 	}
-	j, err := scanAccountJob(s.txQueryRowContext(ctx, tx, s.accountJobClaimQuery(), lease.AccountID, deviceFirstMillis(now), timestamp(now), lease.OwnerEpoch, deviceFirstMillis(now)))
+	j, err := scanAccountJob(s.txQueryRowContext(ctx, tx, s.accountJobClaimQuery(), lease.AccountID, nowMs, timestamp(now), lease.OwnerEpoch, nowMs))
 	if errors.Is(err, ErrNotFound) {
 		if err := tx.Commit(); err != nil {
 			return AccountJob{}, err
@@ -306,11 +317,15 @@ func (s *Store) ClaimAccountJob(ctx context.Context, lease AccountRuntimeLease, 
 		return AccountJob{}, err
 	}
 	until := now.Add(ttl)
-	// aps_certificate_rotation needs the full independent claim TTL (e.g. 3m) rather than being
-	// truncated to the 60s account lease; loss of lease still cancels execution via account ctx
-	// and CommitAPSCertificateRotation enforces owner_epoch fencing.
-	if j.JobType != "aps_certificate_rotation" && until.After(current.LeaseUntil) {
-		until = current.LeaseUntil
+	// Long-running upstream/crypto jobs keep their full independent claim TTL
+	// rather than being truncated to the 60s account lease; loss of lease still
+	// cancels execution via account ctx and persistence enforces owner_epoch fencing.
+	switch j.JobType {
+	case "aps_certificate_rotation", "device_registration", "native_session_renewal":
+	default:
+		if until.After(current.LeaseUntil) {
+			until = current.LeaseUntil
+		}
 	}
 	result, err := s.txExecContext(ctx, tx, `UPDATE account_jobs SET status='running',owner_epoch=?,locked_by=?,locked_until=?,attempts=attempts+1,updated_at=?
 		WHERE id=? AND account_id=? AND attempts=? AND (status='pending' OR (status='running' AND COALESCE(locked_until,0)<=?))`, lease.OwnerEpoch, lockOwner, deviceFirstMillis(until), deviceFirstMillis(now), j.ID, lease.AccountID, j.Attempts, deviceFirstMillis(now))
@@ -483,6 +498,52 @@ func (s *Store) rescheduleRuntimeJob(ctx context.Context, lease AccountRuntimeLe
 		attempts=CASE WHEN ? AND attempts>0 THEN attempts-1 WHEN ?='' OR attempts>=max_attempts THEN 0 ELSE attempts END,result_json=?,locked_by='',locked_until=NULL,updated_at=?
 		WHERE id=? AND account_id=? AND status='running' AND owner_epoch=? AND locked_by=? AND attempts=? AND locked_until=? AND locked_until>?`,
 		deviceFirstMillis(next), code, message, skipped, code, resultJSON, now, j.ID, j.AccountID, j.OwnerEpoch, j.LockOwner, j.Attempts, deviceFirstMillis(j.LockUntil), now)
+	if err := deviceFirstAffected(result, err, ErrNotFound); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// FailRuntimeJobCooldown persists a failed runtime job with an explicit cooldown
+// next_run_at under lease fencing, preventing immediate resurrection.
+func (s *Store) FailRuntimeJobCooldown(ctx context.Context, lease AccountRuntimeLease, job AccountJob, nextRunAt time.Time, errCode, errMsg string) error {
+	if job.LockOwner == "" {
+		job.LockOwner = job.LockedBy
+	}
+	if job.LockUntil.IsZero() {
+		job.LockUntil = job.LockedUntil
+	}
+	if job.AccountID != lease.AccountID || job.OwnerEpoch != lease.OwnerEpoch || job.ID == "" {
+		return ErrAccountLeaseLost
+	}
+	if nextRunAt.IsZero() {
+		return ErrDeviceFirstInput
+	}
+	tx, err := s.beginDeviceFirstTx(ctx, lease.AccountID)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.fenceAccountLeaseTx(ctx, tx, lease); err != nil {
+		return err
+	}
+	now := deviceFirstMillis(s.now())
+	query := `UPDATE account_jobs SET status='failed',locked_by='',locked_until=NULL,next_run_at=?,last_error_code=?,last_error_message=?,updated_at=?
+		WHERE id=? AND account_id=? AND owner_epoch=? AND status='running'`
+	args := []any{deviceFirstMillis(nextRunAt), errCode, errMsg, now, job.ID, lease.AccountID, lease.OwnerEpoch}
+	if job.LockOwner != "" {
+		query += ` AND locked_by=?`
+		args = append(args, job.LockOwner)
+	}
+	if !job.LockUntil.IsZero() {
+		query += ` AND locked_until=?`
+		args = append(args, deviceFirstMillis(job.LockUntil))
+	}
+	if job.Attempts > 0 {
+		query += ` AND attempts=?`
+		args = append(args, job.Attempts)
+	}
+	result, err := s.txExecContext(ctx, tx, query, args...)
 	if err := deviceFirstAffected(result, err, ErrNotFound); err != nil {
 		return err
 	}

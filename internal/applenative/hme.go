@@ -25,6 +25,14 @@ func NewHMEClient(transport http.RoundTripper, timeout time.Duration, session do
 	return &HMEClient{settings: newNativeAccountSettings(transport, timeout, session, headers)}
 }
 
+// SetHeaderSource configures an optional per-hop Anisette header source so each
+// HME request and discovery hop uses fresh one-time Anisette headers.
+func (c *HMEClient) SetHeaderSource(source func(context.Context) (map[string]string, error)) {
+	if c != nil && c.settings != nil {
+		c.settings.headerSource = source
+	}
+}
+
 func (c *HMEClient) Close() { c.settings.http.CloseIdleConnections() }
 
 func (c *HMEClient) ServiceDataURLs() map[string]string { return c.settings.snapshot() }

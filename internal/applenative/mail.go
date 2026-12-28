@@ -3,6 +3,8 @@ package applenative
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,6 +18,74 @@ import (
 )
 
 var ErrNativeMailUnavailable = domain.ErrNativeMailUnavailable
+
+type nativeHTTPAuthError struct {
+	statusCode int
+}
+
+func (e *nativeHTTPAuthError) Error() string { return ErrNativeSessionExpired.Error() }
+func (e *nativeHTTPAuthError) Unwrap() error { return ErrNativeSessionExpired }
+
+// NativeAuthRejectedHTTPStatus returns the upstream HTTP status code when a
+// native request was explicitly rejected with an authentication status
+// (such as 401, 421, 450, or 403).
+func NativeAuthRejectedHTTPStatus(err error) (int, bool) {
+	var authErr *nativeHTTPAuthError
+	if errors.As(err, &authErr) && authErr != nil && authErr.statusCode > 0 {
+		return authErr.statusCode, true
+	}
+	return 0, false
+}
+
+// mergeFreshAnisetteIntoHeaders overlays fresh per-hop Anisette headers onto a
+// base header map without mutating base, keeping X-Apple-I-MD* and X-Apple-MD*
+// mirrored and case-deduplicated.
+func mergeFreshAnisetteIntoHeaders(base, fresh map[string]string) map[string]string {
+	merged := make(map[string]string, len(base)+len(fresh)+4)
+	for k, v := range base {
+		merged[k] = v
+	}
+	setCI := func(name, val string) {
+		for existing := range merged {
+			if strings.EqualFold(existing, name) && existing != name {
+				delete(merged, existing)
+			}
+		}
+		merged[name] = val
+	}
+	if len(fresh) > 0 {
+		for k := range merged {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "x-apple-i-md", "x-apple-md", "x-apple-i-md-m", "x-apple-md-m",
+				"x-apple-i-md-rinfo", "x-apple-md-rinfo", "x-apple-i-client-time":
+				delete(merged, k)
+			}
+		}
+		for k, v := range fresh {
+			if strings.TrimSpace(v) == "" {
+				continue
+			}
+			setCI(k, v)
+		}
+	}
+	for _, pair := range [][2]string{
+		{"X-Apple-I-MD", "X-Apple-MD"},
+		{"X-Apple-I-MD-M", "X-Apple-MD-M"},
+		{"X-Apple-I-MD-RINFO", "X-Apple-MD-RINFO"},
+		{"X-Apple-I-MD-LU", "X-Apple-MD-LU"},
+	} {
+		iv := lookupFamilyHeader(merged, pair[0])
+		mv := lookupFamilyHeader(merged, pair[1])
+		if iv != "" {
+			setCI(pair[0], iv)
+			setCI(pair[1], iv)
+		} else if mv != "" {
+			setCI(pair[0], mv)
+			setCI(pair[1], mv)
+		}
+	}
+	return merged
+}
 
 // MailConfig contains credentials for the native IMAP connection. MailToken
 // falls back to the MME token when account settings omit a dedicated mail token.
@@ -38,6 +108,14 @@ type MailClient struct {
 
 func NewMailClient(transport http.RoundTripper, timeout time.Duration, session domain.NativeSessionSecrets, headers map[string]string) *MailClient {
 	return &MailClient{settings: newNativeAccountSettings(transport, timeout, session, headers)}
+}
+
+// SetHeaderSource configures an optional per-hop Anisette header source so each
+// outbound HTTP request and retry uses fresh one-time X-Apple-I-MD headers.
+func (c *MailClient) SetHeaderSource(source func(context.Context) (map[string]string, error)) {
+	if c != nil && c.settings != nil {
+		c.settings.headerSource = source
+	}
 }
 
 func (c *MailClient) Close() { c.settings.http.CloseIdleConnections() }
@@ -99,9 +177,30 @@ type nativeAccountSettings struct {
 	http          *http.Client
 	session       domain.NativeSessionSecrets
 	headers       map[string]string
+	headerSource  func(context.Context) (map[string]string, error)
 	cache         map[string]string
 	loaded        bool
 	fallbackEmail string
+}
+
+func (c *nativeAccountSettings) requestHeaders(ctx context.Context) (map[string]string, error) {
+	if c.headerSource == nil {
+		return c.headers, nil
+	}
+	fresh, err := c.headerSource(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(err, ErrAnisetteFailed) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %v", ErrAnisetteFailed, err)
+	}
+	if len(fresh) == 0 {
+		return c.headers, nil
+	}
+	return mergeFreshAnisetteIntoHeaders(c.headers, fresh), nil
 }
 
 func newNativeAccountSettings(transport http.RoundTripper, timeout time.Duration, session domain.NativeSessionSecrets, headers map[string]string) *nativeAccountSettings {
@@ -247,20 +346,27 @@ func (c *nativeAccountSettings) requestInternal(ctx context.Context, method, end
 	if !ok || u.Opaque != "" || strings.Contains(endpoint, "$") {
 		return nil, 0, ErrUpstreamService
 	}
-	var requestBody io.Reader
-	if len(payload) > 0 {
-		requestBody = bytes.NewReader(payload)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, requestBody)
-	if err != nil {
-		return nil, 0, ErrUpstreamService
-	}
-	nativeMailHeaders(req, c.session, c.headers)
-	req.Header.Set("Accept", "application/json, application/x-plist")
-	if len(payload) > 0 {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	body, headers, status, err := plusRead(c.http, req)
+	idempotent := method == http.MethodGet || method == http.MethodHead
+	body, headers, status, err := plusReadWithBuilder(ctx, c.http, idempotent, func() (*http.Request, error) {
+		reqHeaders, hErr := c.requestHeaders(ctx)
+		if hErr != nil {
+			return nil, hErr
+		}
+		var requestBody io.Reader
+		if len(payload) > 0 {
+			requestBody = bytes.NewReader(payload)
+		}
+		req, reqErr := http.NewRequestWithContext(ctx, method, endpoint, requestBody)
+		if reqErr != nil {
+			return nil, ErrUpstreamService
+		}
+		nativeMailHeaders(req, c.session, reqHeaders)
+		req.Header.Set("Accept", "application/json, application/x-plist")
+		if len(payload) > 0 {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		return req, nil
+	})
 	expired := status == http.StatusUnauthorized || status == http.StatusMisdirectedRequest || status == 450 ||
 		(treatForbiddenAsExpired && status == http.StatusForbidden)
 	if expired {
@@ -271,7 +377,7 @@ func (c *nativeAccountSettings) requestInternal(ctx context.Context, method, end
 			"status", status,
 		)
 		clear(body)
-		return nil, status, ErrNativeSessionExpired
+		return nil, status, &nativeHTTPAuthError{statusCode: status}
 	}
 	if status == http.StatusTooManyRequests {
 		clear(body)

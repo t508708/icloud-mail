@@ -69,7 +69,7 @@ var devicePresets = [...]DevicePreset{
 
 // Apple silicon uses board configuration identifiers rather than Intel Mac board hashes.
 func intelMacPreset(id, name, suggested string, year int, model, board string) DevicePreset {
-	return intelMacPresetWithOS(id, name, suggested, year, model, board, "13.4.1", "22F8", 1800, "CFNetwork/1408.0.4 Darwin/22.5.0")
+	return intelMacPresetWithOS(id, name, suggested, year, model, board, "15.3.2", "24D81", 2100, "CFNetwork/1568.400.1 Darwin/24.3.0")
 }
 
 func intelMacPresetWithOS(id, name, suggested string, year int, model, board, osVersion, osBuild string, osBuildNum int, network string) DevicePreset {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 )
 
 // Keep the durable schema version at v8 for compatibility with deployments
@@ -17,7 +18,17 @@ func (s *Store) Migrate(ctx context.Context) error {
 }
 
 func (s *Store) migratePostgres(ctx context.Context) error {
+	if ready, err := s.isSchemaRuntimeGuardCurrent(ctx); err != nil {
+		return fmt.Errorf("check postgres migration fast path: %w", err)
+	} else if ready {
+		return nil
+	}
 	return s.withPostgresMigrationSession(ctx, func(conn *sql.Conn) error {
+		if ready, err := s.isSchemaRuntimeGuardCurrentOnConn(ctx, conn); err != nil {
+			return fmt.Errorf("recheck postgres migration fast path: %w", err)
+		} else if ready {
+			return nil
+		}
 		return s.migratePostgresOnConn(ctx, conn)
 	})
 }
@@ -111,18 +122,14 @@ func (s *Store) migratePostgresOnConn(ctx context.Context, conn *sql.Conn) error
 			return fmt.Errorf("set postgres schema version: %w", err)
 		}
 	}
-	for _, statement := range postgresAliasCredentialModeConvergence {
-		if _, err := s.txExecContext(ctx, tx, statement); err != nil {
-			return fmt.Errorf("converge postgres alias credential schema: %w", err)
-		}
+	if err := s.convergePostgresAliasCredentialMode(ctx, tx); err != nil {
+		return fmt.Errorf("converge postgres alias credential schema: %w", err)
 	}
 	if err := s.convergePostgresMailGroupSchema(ctx, tx); err != nil {
 		return fmt.Errorf("converge postgres mail group schema: %w", err)
 	}
-	for _, statement := range postgresSchemaConvergence {
-		if _, err := s.txExecContext(ctx, tx, statement); err != nil {
-			return fmt.Errorf("converge postgres schema: %w", err)
-		}
+	if err := s.convergePostgresSchema(ctx, tx); err != nil {
+		return fmt.Errorf("converge postgres schema: %w", err)
 	}
 	if err := s.migrateSchemaRevisions(ctx, tx); err != nil {
 		return err
@@ -389,6 +396,15 @@ func (s *Store) convergeMailGroupNameKeys(ctx context.Context, tx *sql.Tx) error
 			}
 		}
 	}
+	if !changed {
+		idxExists, err := s.pgIndexExists(ctx, tx, "mail_groups", "mail_groups_name_key_uidx")
+		if err != nil {
+			return fmt.Errorf("check mail group name key unique index: %w", err)
+		}
+		if idxExists {
+			return nil
+		}
+	}
 	if _, err := s.txExecContext(ctx, tx,
 		`CREATE UNIQUE INDEX IF NOT EXISTS mail_groups_name_key_uidx ON mail_groups(name_key)`); err != nil {
 		return fmt.Errorf("create mail group name key unique index: %w", err)
@@ -396,18 +412,163 @@ func (s *Store) convergeMailGroupNameKeys(ctx context.Context, tx *sql.Tx) error
 	return nil
 }
 
+func (s *Store) convergePostgresAliasCredentialMode(ctx context.Context, tx *sql.Tx) error {
+	columns := []struct {
+		column string
+		stmt   string
+	}{
+		{"api_key_prefix", postgresAliasCredentialModeConvergence[0]},
+		{"credential_ciphertext", postgresAliasCredentialModeConvergence[1]},
+		{"imap_password_hash", postgresAliasCredentialModeConvergence[2]},
+		{"oauth_client_id", postgresAliasCredentialModeConvergence[3]},
+		{"refresh_token_hash", postgresAliasCredentialModeConvergence[4]},
+		{"credential_version", postgresAliasCredentialModeConvergence[5]},
+		{"credential_mode", postgresAliasCredentialModeConvergence[6]},
+		{"mailbox_uid_validity", postgresAliasCredentialModeConvergence[7]},
+		{"mailbox_uid_next", postgresAliasCredentialModeConvergence[8]},
+	}
+	for _, item := range columns {
+		exists, err := s.pgColumnExists(ctx, tx, "aliases", item.column)
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		if _, err := s.txExecContext(ctx, tx, item.stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) convergePostgresMailGroupSchema(ctx context.Context, tx *sql.Tx) error {
-	for _, statement := range postgresMailGroupSchema {
-		if _, err := s.txExecContext(ctx, tx, statement); err != nil {
+	mailGroupsExists, err := s.pgTableExists(ctx, tx, "mail_groups")
+	if err != nil {
+		return err
+	}
+	if !mailGroupsExists {
+		if _, err := s.txExecContext(ctx, tx, postgresMailGroupSchema[0]); err != nil {
+			return err
+		}
+	}
+	hasNameKey, err := s.pgColumnExists(ctx, tx, "mail_groups", "name_key")
+	if err != nil {
+		return err
+	}
+	if !hasNameKey {
+		if _, err := s.txExecContext(ctx, tx, postgresMailGroupSchema[1]); err != nil {
+			return err
+		}
+	}
+	hasLegacyConstraint, err := s.pgConstraintExists(ctx, tx, "mail_groups", "mail_groups_name_key")
+	if err != nil {
+		return err
+	}
+	if hasLegacyConstraint {
+		if _, err := s.txExecContext(ctx, tx, postgresMailGroupSchema[2]); err != nil {
+			return err
+		}
+	}
+	hasGroupID, err := s.pgColumnExists(ctx, tx, "aliases", "group_id")
+	if err != nil {
+		return err
+	}
+	if !hasGroupID {
+		if _, err := s.txExecContext(ctx, tx, postgresMailGroupSchema[3]); err != nil {
+			return err
+		}
+	}
+	hasGroupIdx, err := s.pgIndexExists(ctx, tx, "aliases", "aliases_group_id_idx")
+	if err != nil {
+		return err
+	}
+	if !hasGroupIdx {
+		if _, err := s.txExecContext(ctx, tx, postgresMailGroupSchema[4]); err != nil {
 			return err
 		}
 	}
 	if err := s.convergeMailGroupNameKeys(ctx, tx); err != nil {
 		return err
 	}
-	if _, err := s.txExecContext(ctx, tx,
-		`ALTER TABLE mail_groups ALTER COLUMN name_key SET NOT NULL`); err != nil {
-		return fmt.Errorf("enforce non-null mail group name keys: %w", err)
+	nameKeyNotNull, err := s.pgColumnIsNotNull(ctx, tx, "mail_groups", "name_key")
+	if err != nil {
+		return err
+	}
+	if !nameKeyNotNull {
+		if _, err := s.txExecContext(ctx, tx,
+			`ALTER TABLE mail_groups ALTER COLUMN name_key SET NOT NULL`); err != nil {
+			return fmt.Errorf("enforce non-null mail group name keys: %w", err)
+		}
+	}
+	return nil
+}
+
+func parseDDLTarget(statement string) (kind, table, name string) {
+	fields := strings.Fields(statement)
+	if len(fields) < 4 {
+		return "", "", ""
+	}
+	cleanIdent := func(tok string) string {
+		if idx := strings.IndexByte(tok, '('); idx >= 0 {
+			tok = tok[:idx]
+		}
+		return strings.ToLower(strings.Trim(tok, `" `))
+	}
+	switch {
+	case strings.EqualFold(fields[0], "CREATE") && strings.EqualFold(fields[1], "TABLE") &&
+		len(fields) >= 6 && strings.EqualFold(fields[2], "IF") && strings.EqualFold(fields[3], "NOT") && strings.EqualFold(fields[4], "EXISTS"):
+		return "table", cleanIdent(fields[5]), ""
+	case strings.EqualFold(fields[0], "CREATE"):
+		idxPos := 1
+		if strings.EqualFold(fields[idxPos], "UNIQUE") {
+			idxPos++
+		}
+		if idxPos+5 < len(fields) && strings.EqualFold(fields[idxPos], "INDEX") &&
+			strings.EqualFold(fields[idxPos+1], "IF") && strings.EqualFold(fields[idxPos+2], "NOT") && strings.EqualFold(fields[idxPos+3], "EXISTS") {
+			idxName := cleanIdent(fields[idxPos+4])
+			if idxPos+6 < len(fields) && strings.EqualFold(fields[idxPos+5], "ON") {
+				return "index", cleanIdent(fields[idxPos+6]), idxName
+			}
+		}
+	}
+	return "", "", ""
+}
+
+func (s *Store) convergePostgresSchema(ctx context.Context, tx *sql.Tx) error {
+	for _, statement := range postgresSchemaConvergence {
+		if statement == alterAliasDeletionJobsAddStartedAt {
+			exists, err := s.pgColumnExists(ctx, tx, "alias_deletion_jobs", "started_at")
+			if err != nil {
+				return err
+			}
+			if exists {
+				continue
+			}
+		} else {
+			kind, table, name := parseDDLTarget(statement)
+			switch kind {
+			case "table":
+				exists, err := s.pgTableExists(ctx, tx, table)
+				if err != nil {
+					return err
+				}
+				if exists {
+					continue
+				}
+			case "index":
+				exists, err := s.pgIndexExists(ctx, tx, table, name)
+				if err != nil {
+					return err
+				}
+				if exists {
+					continue
+				}
+			}
+		}
+		if _, err := s.txExecContext(ctx, tx, statement); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -23,6 +23,8 @@ const apsCourier = "1-courier.push.apple.com:5223"
 const apsServerName = "courier.push.apple.com"
 const apsALPN = "apns-security-v3"
 const apsDefaultHeartbeat = 4 * time.Minute
+const apsDefaultConnectTimeout = 30 * time.Second
+const apsDefaultHandshakeTimeout = 15 * time.Second
 
 var (
 	ErrAPSCredential   = errors.New("APS_INVALID_CREDENTIAL")
@@ -58,9 +60,11 @@ func (c *APSCredentials) NotAfter() time.Time { return c.certificate.NotAfter }
 type APSDial func(context.Context, string, string) (net.Conn, error)
 
 type apsCourierClient struct {
-	dial      APSDial
-	roots     *x509.CertPool
-	heartbeat time.Duration
+	dial             APSDial
+	roots            *x509.CertPool
+	heartbeat        time.Duration
+	connectTimeout   time.Duration
+	handshakeTimeout time.Duration
 }
 
 func apsJitteredHeartbeat(base time.Duration) time.Duration {
@@ -84,7 +88,13 @@ func apsReadTimeout(heartbeat time.Duration) time.Duration {
 
 // ListenAPS runs one Courier connection and stops when ctx is cancelled.
 func ListenAPS(ctx context.Context, dial APSDial, creds *APSCredentials, token []byte, connected func([]byte) error, notice func(APSNotice)) error {
-	return (apsCourierClient{dial, AppleRootCertPool(), apsDefaultHeartbeat}).listen(ctx, creds, token, connected, notice)
+	return (apsCourierClient{
+		dial:             dial,
+		roots:            AppleRootCertPool(),
+		heartbeat:        apsDefaultHeartbeat,
+		connectTimeout:   apsDefaultConnectTimeout,
+		handshakeTimeout: apsDefaultHandshakeTimeout,
+	}).listen(ctx, creds, token, connected, notice)
 }
 
 func (c apsCourierClient) listen(ctx context.Context, creds *APSCredentials, token []byte, connected func([]byte) error, notice func(APSNotice)) error {
@@ -94,9 +104,17 @@ func (c apsCourierClient) listen(ctx context.Context, creds *APSCredentials, tok
 		}
 		return err
 	}
-	start, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	connectTimeout := c.connectTimeout
+	if connectTimeout <= 0 {
+		connectTimeout = apsDefaultConnectTimeout
+	}
+	handshakeTimeout := c.handshakeTimeout
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = apsDefaultHandshakeTimeout
+	}
+	start, cancel := context.WithTimeout(ctx, connectTimeout)
 	raw, conn, err := c.connect(start)
+	cancel()
 	if err != nil {
 		if pErr := ctx.Err(); pErr != nil {
 			return pErr
@@ -110,8 +128,13 @@ func (c apsCourierClient) listen(ctx context.Context, creds *APSCredentials, tok
 	if protocol := conn.ConnectionState().NegotiatedProtocol; protocol != "" && protocol != apsALPN {
 		return connErr(ErrAPSConnection)
 	}
-	deadline, _ := start.Deadline()
-	if err := conn.SetReadDeadline(deadline); err != nil {
+	// Reserve an independent handshake budget for apsConnectCourier so dial/TLS
+	// failover across candidate addresses cannot starve Courier handshake I/O.
+	handshakeDeadline := time.Now().Add(handshakeTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(handshakeDeadline) {
+		handshakeDeadline = ctxDeadline
+	}
+	if err := conn.SetReadDeadline(handshakeDeadline); err != nil {
 		return connErr(ErrAPSConnection)
 	}
 	var writeMu sync.Mutex
@@ -121,7 +144,11 @@ func (c apsCourierClient) listen(ctx context.Context, creds *APSCredentials, tok
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := conn.SetWriteDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		writeDeadline := time.Now().Add(15 * time.Second)
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(writeDeadline) {
+			writeDeadline = ctxDeadline
+		}
+		if err := conn.SetWriteDeadline(writeDeadline); err != nil {
 			return connErr(ErrAPSConnection)
 		}
 		if err := writeAPSFrame(conn, f); err != nil {
@@ -130,7 +157,6 @@ func (c apsCourierClient) listen(ctx context.Context, creds *APSCredentials, tok
 		return nil
 	}
 	token, err = apsConnectCourier(creds, conn, send, token)
-	cancel()
 	if err != nil {
 		return connErr(err)
 	}

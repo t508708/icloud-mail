@@ -281,12 +281,11 @@ func (s *Service) accountDeviceHeadersMode(ctx context.Context, accountID int64,
 		if !isCN || !missing("X-MMe-Country") {
 			set("X-MMe-Country", effectiveCountry)
 		}
-		if missing("X-Apple-Requested-Partition") {
-			if isCN {
-				set("X-Apple-Requested-Partition", "1")
-			} else {
-				set("X-Apple-Requested-Partition", "0")
-			}
+		// 权威分区已知时始终覆写 X-Apple-Requested-Partition，避免沿用上游过期/错误分区头。
+		if isCN {
+			set("X-Apple-Requested-Partition", "1")
+		} else {
+			set("X-Apple-Requested-Partition", "0")
 		}
 		// 即使上游 ClearADI/remote_v3 预填了默认的 en_US，只要账号权威国别/分区非 US
 		// （或权威 LocaleProfile 非 en_US），必须以账号权威 LocaleProfile 强制覆写，保持 Persona 自洽。
@@ -307,6 +306,7 @@ func (s *Service) accountDeviceHeadersMode(ctx context.Context, accountID int64,
 		if proxyTZ != "" {
 			set("X-Apple-I-TimeZone", proxyTZ)
 			set("X-Mme-Timezone", proxyTZ)
+			del("X-Apple-I-TimeZone-Offset")
 		} else {
 			curTZ := strings.TrimSpace(lookupHeader(headers, "X-Apple-I-TimeZone"))
 			if curTZ == "" {
@@ -316,16 +316,28 @@ func (s *Service) accountDeviceHeadersMode(ctx context.Context, accountID int64,
 				if isPlaceholderTimezone(curTZ) {
 					set("X-Apple-I-TimeZone", profile.Timezone)
 					set("X-Mme-Timezone", profile.Timezone)
+					del("X-Apple-I-TimeZone-Offset")
 				}
 			} else if isPlaceholderTimezone(curTZ) {
 				// 清除上游默认 UTC 占位，交由 ResolveDevicePersona 派生一致的确定性美区时区。
 				del("X-Apple-I-TimeZone")
 				del("X-Mme-Timezone")
+				del("X-Apple-I-TimeZone-Offset")
 			}
 		}
-	} else if proxyTZ != "" {
-		set("X-Apple-I-TimeZone", proxyTZ)
-		set("X-Mme-Timezone", proxyTZ)
+	} else {
+		if domain.NormalizeAuthoritativeRegion(region) != "" {
+			if isCN {
+				set("X-Apple-Requested-Partition", "1")
+			} else {
+				set("X-Apple-Requested-Partition", "0")
+			}
+		}
+		if proxyTZ != "" {
+			set("X-Apple-I-TimeZone", proxyTZ)
+			set("X-Mme-Timezone", proxyTZ)
+			del("X-Apple-I-TimeZone-Offset")
+		}
 	}
 
 	if preserveRemotePersona && strings.TrimSpace(lookupHeader(headers, "X-Mme-Client-Info")) != "" && strings.TrimSpace(lookupHeader(headers, "User-Agent")) != "" {
@@ -339,8 +351,22 @@ func (s *Service) accountDeviceHeadersMode(ctx context.Context, accountID int64,
 		if strings.TrimSpace(lookupHeader(headers, "X-Apple-I-SRL-NO")) == "" {
 			set("X-Apple-I-SRL-NO", persona.SerialNumber)
 		}
-		if strings.TrimSpace(lookupHeader(headers, "X-Apple-I-TimeZone")) == "" && strings.TrimSpace(lookupHeader(headers, "X-Mme-Timezone")) == "" && persona.Route.Timezone != "" {
-			set("X-Apple-I-TimeZone", persona.Route.Timezone)
+		effectiveTZ := strings.TrimSpace(lookupHeader(headers, "X-Apple-I-TimeZone"))
+		if effectiveTZ == "" {
+			effectiveTZ = strings.TrimSpace(lookupHeader(headers, "X-Mme-Timezone"))
+		}
+		if effectiveTZ == "" && persona.Route.Timezone != "" {
+			effectiveTZ = persona.Route.Timezone
+			set("X-Apple-I-TimeZone", effectiveTZ)
+		}
+		if effectiveTZ != "" {
+			now := time.Now()
+			if s != nil && s.now != nil {
+				now = s.now()
+			}
+			if offset := applenative.TimezoneOffsetForIANA(effectiveTZ, now); offset != "" {
+				set("X-Apple-I-TimeZone-Offset", offset)
+			}
 		}
 		return headers
 	}

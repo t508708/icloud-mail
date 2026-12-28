@@ -698,11 +698,11 @@ func (s *Service) pushAPSEvent(w *apsWorker, notice applenative.APSNotice) {
 		if registered != nil {
 			if registered.SelfInitiated && registered.Command == 100 {
 				eventSnap := *registered
-				go func() {
+				s.startGuardTask(func() {
 					if !s.autoApproveLocalSignInAPSWithSource(w, eventSnap.Transaction, "local_signin_window") {
 						s.enqueueApproval(w, eventSnap)
 					}
-				}()
+				})
 			} else if registered.Command == 100 {
 				s.enqueueApproval(w, *registered)
 			} else {

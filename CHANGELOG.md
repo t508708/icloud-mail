@@ -2,6 +2,21 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.14 - 2026-12-28
+
+- **App Store 实时余额刷新与真实 DOM / DSID 防串号解析根治**：
+  - 修复点击「刷新套餐」或「刷新订阅与报价」时账号商店余额停留在旧缓存值的问题：新增 `internal/applenative/store_balance.go`（`FetchStoreAccountBalance`）并接入 `icloud_plus.go` 实时刷新流程，在每次刷新套餐/订阅报价时同步拉取 App Store 实时账户余额并原子回写落库，随后二次读取直接命中最新缓存。
+  - 针对 Apple 真实 `accountSummary` 页面结构完成深度解析加固：精确锚定 `#apple-id-account` 与 `account-credit` DOM 节点，落实隐藏子树全链路剪枝与 Unicode CSS 空白字符剥离，彻底解决真实页面文本嵌套导致的余额误解析与 `$0.00` 脏值覆写；引入 **DSID 优先、规范化 Apple ID 兜底**的跨账号守卫，兼容国区/外区别名账号并杜绝串号落库，零余额（如 `¥0.00` / `$0.00`）与非零余额（如 `$19.02`）均可准确同步。
+- **家庭拉入子号 / 子号主动加入 HTTP 401 修复与全协议上游对齐**：
+  - 根治家庭共享拉入子号、子号主动加入以及家庭成员变更链路中的认证令牌/请求头异常导致的 HTTP `401` 失败，补齐家庭读写与成员变更全链路回归测试（`pkg_b_family_regression_test.go`）。
+  - 完成全协议漏洞自查与 Apple 上游协议对齐：统一升级虚拟设备指纹与协议参数至 macOS 15.3.2 规范（覆盖 `device_persona.go`、`device_presets.go`、`gsa_device.go`、`delegate.go`、`aps_client.go`、`hme.go`、`mail.go`、`store_giftcard.go`、`store_ncsub.go`、`store_purchase.go`、`store_session.go` 及 `internal/apple/webmail.go`），修复多处协议头、边界状态与错误归一化缺陷（`pkg_b_protocol_regression_test.go`）。
+- **防封运行机制、调度惊群与孤儿状态全链路根治**：
+  - **拆除多账号续期共振惊群**：为后台 `native_session_renewal` 作业重构离散抖动排程，打散全库主号集中扎堆向 Apple 发起会话续期的峰值波次。
+  - **收敛 `device_registration` 重试风暴与单错双记**：为失败的设备注册作业引入 6 小时冷却退避，消除单次上游异常被多层调用栈重复记录导致误触发风控升级的问题。
+  - **删号彻底清理、孤儿熔断器净化与风控审计闭环**：补全删除账号时的遗留任务/状态/设备关联清理（`service_cleanup.go`），启动阶段自动净化 `egress_breaker_states` 孤儿熔断记录，并打通异常事件风控审计落库闭环（`runtime_antiban_rc14_test.go`）。
+- **PostgreSQL 在线 DDL 死锁幂等根治（Schema Rev 43）**：
+  - 重构在线 Schema 迁移锁策略与幂等守卫（`migrate.go`、`migration_registry.go`、`apple_native_migrate.go`），推进数据库至 **Rev 43**（`schema_runtime_guard_v1`），彻底消除带量升级期间在线 DDL 与热路径任务争抢表锁引发的死锁风险，并优化运行时任务、防封扩展与存储层读写 SQL（`pkg_d_rc14_test.go`）。
+
 ## v0.3.0-rc.13 - 2026-12-27
 
 - **一键连接商店协议根治与登录后全态商店余额展示**：

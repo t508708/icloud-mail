@@ -9,12 +9,22 @@ import (
 
 // Extend only the receive-mode checks; unrelated constraints keep their names.
 func (s *Store) migrateNativeReceiveChecks(ctx context.Context, tx *sql.Tx) error {
-	for _, item := range []struct{ table, column, values string }{
-		{"accounts", "receive_mode", "'none','imap','webmail','apple_native'"},
-		{"account_mail_transports", "transport", "'imap','webmail','apple_native'"},
-		{"apple_alias_creation_candidates", "channel", "'apple_account','icloud_web','apple_native'"},
+	for _, item := range []struct {
+		table, column, values string
+		requiredTokens        []string
+	}{
+		{"accounts", "receive_mode", "'none','imap','webmail','apple_native'", []string{"'none'", "'imap'", "'webmail'", "'apple_native'"}},
+		{"account_mail_transports", "transport", "'imap','webmail','apple_native'", []string{"'imap'", "'webmail'", "'apple_native'"}},
+		{"apple_alias_creation_candidates", "channel", "'apple_account','icloud_web','apple_native'", []string{"'apple_account'", "'icloud_web'", "'apple_native'"}},
 	} {
 		name := item.table + "_" + item.column + "_check"
+		matched, err := s.pgConstraintContainsAll(ctx, tx, item.table, name, item.requiredTokens...)
+		if err != nil {
+			return err
+		}
+		if matched {
+			continue
+		}
 		for _, query := range []string{
 			"ALTER TABLE " + item.table + " DROP CONSTRAINT IF EXISTS " + name,
 			"ALTER TABLE " + item.table + " ADD CONSTRAINT " + name + " CHECK(" + item.column + " IN (" + item.values + "))",

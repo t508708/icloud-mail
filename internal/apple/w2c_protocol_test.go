@@ -1,6 +1,8 @@
 package apple
 
 import (
+	"context"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -269,5 +271,63 @@ func TestW2CErrorServiceCodesClassification(t *testing.T) {
 	conflictErr := conflictResp.operationError("sign in", ErrService, nil)
 	if conflictErr.Retryable || conflictErr.ServiceCode != "-900007" {
 		t.Fatalf("unexpected -900007 error (must not be retryable): %+v", conflictErr)
+	}
+}
+
+func TestPkgB_WebMailEndpointUsesDynamicClientBuildAndMastering(t *testing.T) {
+	got := webMailEndpointWithBuild("https://p68-mccgateway.icloud.com", "/mailws2/v1/thread/search", "CID-9", "999001", "2701Build99", "2701Build88")
+	u, err := url.Parse(got)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", got, err)
+	}
+	if u.Query().Get("clientBuildNumber") != "2701Build99" {
+		t.Fatalf("clientBuildNumber=%q want 2701Build99", u.Query().Get("clientBuildNumber"))
+	}
+	if u.Query().Get("clientMasteringNumber") != "2701Build88" {
+		t.Fatalf("clientMasteringNumber=%q want 2701Build88", u.Query().Get("clientMasteringNumber"))
+	}
+
+	var seenBuilds, seenMasterings []string
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		seenBuilds = append(seenBuilds, req.URL.Query().Get("clientBuildNumber"))
+		seenMasterings = append(seenMasterings, req.URL.Query().Get("clientMasteringNumber"))
+		body := `{"domainObjects":[{"identifier":"folder-inbox","name":"INBOX","uidValidity":42}]}`
+		if strings.Contains(req.URL.Path, "/thread/search") {
+			body = `{"threadList":[]}`
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    req,
+		}, nil
+	})
+	client, err := NewClient(Config{
+		Transport:             rt,
+		ClientBuildNumber:     "2710Build11",
+		ClientMasteringNumber: "2710Build12",
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	sess := Session{
+		Region:         RegionGlobal,
+		DSID:           "999001",
+		ClientID:       "CID-9",
+		MailGatewayURL: "https://p68-mccgateway.icloud.com",
+		Cookies: []PersistentCookie{
+			{Name: "X-APPLE-WEBAUTH-TOKEN", Value: "tok", Domain: ".icloud.com", Path: "/"},
+		},
+	}
+	if _, _, err := client.readMailboxMail(context.Background(), sess, WebMailReadOptions{HeadOnly: true}); err != nil {
+		t.Fatalf("readMailboxMail: %v", err)
+	}
+	if len(seenBuilds) < 2 {
+		t.Fatalf("expected at least 2 webmail requests (geqs + search), got %d", len(seenBuilds))
+	}
+	for i := range seenBuilds {
+		if seenBuilds[i] != "2710Build11" || seenMasterings[i] != "2710Build12" {
+			t.Fatalf("request %d build=%q mastering=%q, want 2710Build11 / 2710Build12", i, seenBuilds[i], seenMasterings[i])
+		}
 	}
 }

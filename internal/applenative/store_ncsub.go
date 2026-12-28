@@ -82,7 +82,7 @@ func (c *StoreClient) ncsubReadRequest(ctx context.Context, identity StoreIdenti
 func storeDocumentExpired(doc map[string]any) bool {
 	status := strings.TrimSpace(storeValue(doc["status"]))
 	code := strings.TrimSpace(storeValue(doc["failureType"]))
-	return status == "401" || status == "403" || status == "421" || code == "2002" || code == "2034"
+	return status == "401" || status == "403" || status == "421" || code == "2002" || code == "2034" || code == "5008"
 }
 
 func storeDocumentRiskBlocked(doc map[string]any) bool {
@@ -458,6 +458,11 @@ func (c *StoreClient) changeNCSub(ctx context.Context, identity StoreIdentity, r
 		WroteHeaders: func() { sent.Store(true) },
 		WroteRequest: func(httptrace.WroteRequestInfo) { sent.Store(true) },
 	}))
+	if c.BeforeTransmit != nil {
+		if err := c.BeforeTransmit(ctx); err != nil {
+			return err
+		}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		if sent.Load() {
@@ -468,6 +473,9 @@ func (c *StoreClient) changeNCSub(ctx context.Context, identity StoreIdentity, r
 	defer resp.Body.Close()
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
 	defer clear(body)
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		return c.storeHTTPFailure("ncsub", resp.StatusCode, resp.Header, ErrRateLimited)
+	}
 	if readErr != nil || len(body) > 2<<20 || resp.StatusCode >= 500 || resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return ErrPurchaseUnconfirmed
 	}

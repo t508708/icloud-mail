@@ -7,15 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"icloud-api/internal/apple"
 	"icloud-api/internal/applenative"
 	"icloud-api/internal/domain"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 )
 
@@ -112,9 +115,9 @@ func (r *runtimeState) businessSnapshotNeeded(ctx context.Context, id int64) boo
 	return false
 }
 
-// An exp claim is only a scheduling hint. Opaque credentials use the normal cadence.
-func nativeRenewalDelay(now time.Time, lead time.Duration, tokens ...string) time.Duration {
-	delay := 6 * time.Hour
+// Keep expiry detection deterministic even when scheduled renewals are staggered.
+func nativeTokenLeadDelay(now time.Time, lead time.Duration, tokens ...string) time.Duration {
+	delay := time.Duration(1<<63 - 1)
 	for _, token := range tokens {
 		_, rest, ok := strings.Cut(token, ".")
 		if !ok {
@@ -140,19 +143,30 @@ func nativeRenewalDelay(now time.Time, lead time.Duration, tokens ...string) tim
 	return delay
 }
 
+func nativeRenewalDelay(now time.Time, lead time.Duration, accountID int64, tokens ...string) time.Duration {
+	// Spread adjacent IDs over the whole two-hour phase window.
+	phase := time.Duration((uint64(accountID)*2654435761)%7201)*time.Second - time.Hour
+	delay := 6*time.Hour + phase + rand.N(60*time.Minute+1) - 30*time.Minute
+	until := nativeTokenLeadDelay(now, lead, tokens...)
+	if until == 0 || until >= delay {
+		return min(until, delay)
+	}
+	return min(delay, until+rand.N(min(3*time.Minute, max(0, lead/2))+1))
+}
+
 func (r *runtimeState) renewalDelay(account domain.Account, session domain.NativeSession, lead time.Duration) time.Duration {
 	if r.service.cipher == nil {
-		return 6 * time.Hour
+		return nativeRenewalDelay(r.now(), lead, account.ID)
 	}
 	secrets, err := r.service.cipher.DecryptNativeSession(account.ID, session.SessionCiphertext, accountAppleLoginID(account))
 	if err != nil {
-		return 6 * time.Hour
+		return nativeRenewalDelay(r.now(), lead, account.ID)
 	}
 	defer clear(secrets.GSTokens)
 	if secrets.GSAAppSession != nil {
 		defer secrets.GSAAppSession.Clear()
 	}
-	return nativeRenewalDelay(r.now(), lead, secrets.MMEAuthToken, secrets.GSTokens[applenative.TokenFamily], secrets.CloudKitToken)
+	return nativeRenewalDelay(r.now(), lead, account.ID, secrets.MMEAuthToken, secrets.GSTokens[applenative.TokenFamily], secrets.CloudKitToken)
 }
 
 func (r *runtimeState) seedJobs(a *runtimeAccount) error {
@@ -450,7 +464,7 @@ func (r *runtimeState) runJob(job store.AccountJob) {
 
 func (r *runtimeState) jobContext(a *runtimeAccount, job store.AccountJob) (context.Context, context.CancelFunc) {
 	timeout := runtimeJobTimeout
-	if job.JobType == RuntimeJobNativeRenewal || job.JobType == RuntimeJobSessionRestore || job.JobType == RuntimeJobAPSCertificate {
+	if job.JobType == RuntimeJobNativeRenewal || job.JobType == RuntimeJobSessionRestore || job.JobType == RuntimeJobAPSCertificate || job.JobType == RuntimeJobDeviceRegistration {
 		timeout = 2 * time.Minute
 	}
 	deadline := minRuntimeTime(r.now().Add(timeout), job.LockUntil.Add(-runtimeStoreTimeout))
@@ -460,6 +474,16 @@ func (r *runtimeState) jobContext(a *runtimeAccount, job store.AccountJob) (cont
 // The caller holds both the account permit and a worker slot.
 func (r *runtimeState) runJobWithPermit(ctx context.Context, a *runtimeAccount, job store.AccountJob) {
 	r.runJobWithPermitBudget(ctx, a, job, nil, nil)
+}
+
+type runtimeRiskGuardKey struct{}
+
+func runtimeJobContext(ctx context.Context) context.Context {
+	ctx = netproxy.WithBackgroundManagement(netproxy.WithoutManualEgress(ctx), errRuntimeRestorePending)
+	// A nested egress permit installs its own guard. Retain the job guard separately.
+	guard := &egressRiskGuard{inGuardEgress: true, recorded: &atomic.Bool{}}
+	ctx = context.WithValue(ctx, runtimeRiskGuardKey{}, guard)
+	return context.WithValue(ctx, egressRiskGuardKey{}, guard)
 }
 
 func (r *runtimeState) runJobWithPermitBudget(ctx context.Context, a *runtimeAccount, job store.AccountJob, commitBudget, releaseBudget func()) {
@@ -525,6 +549,7 @@ func (r *runtimeState) runJobWithPermitBudget(ctx context.Context, a *runtimeAcc
 		r.finishJob(a, job, errRuntimeRestorePending, delay+runtimeJitter(time.Second))
 		return
 	}
+	ctx = runtimeJobContext(ctx)
 	err = r.executeJob(ctx, a, job.JobType)
 	delay := runtimeJitter(plan.interval)
 	if job.JobType == RuntimeJobNativeRenewal && err == nil {
@@ -536,7 +561,7 @@ func (r *runtimeState) runJobWithPermitBudget(ctx context.Context, a *runtimeAcc
 		} else {
 			delay = r.renewalDelay(account, sess, plan.interval)
 			if delay == 0 {
-				delay = plan.interval
+				delay = runtimeJitter(plan.interval)
 				job.ResultJSON = store.RuntimeJobNativeRenewalCooldownResult
 			} else {
 				job.ResultJSON = "{}"
@@ -548,14 +573,18 @@ func (r *runtimeState) runJobWithPermitBudget(ctx context.Context, a *runtimeAcc
 	} else if err != nil {
 		delay = runtimeRetryDelay(int64(job.Attempts))
 	}
-	r.finishJob(a, job, err, delay)
+	r.finishJobContext(ctx, a, job, err, delay)
 }
 
 func (r *runtimeState) finishJob(a *runtimeAccount, job store.AccountJob, jobErr error, delay time.Duration) {
+	r.finishJobContext(context.Background(), a, job, jobErr, delay)
+}
+
+func (r *runtimeState) finishJobContext(parent context.Context, a *runtimeAccount, job store.AccountJob, jobErr error, delay time.Duration) {
 	r.mu.Lock()
 	lease := a.lease
 	r.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), runtimeStoreTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), runtimeStoreTimeout)
 	defer cancel()
 	if shouldRecordRuntimeJobRisk(jobErr) {
 		r.service.RecordAccountRiskOutcome(ctx, a.account, "", jobErr)
@@ -563,6 +592,11 @@ func (r *runtimeState) finishJob(a *runtimeAccount, job store.AccountJob, jobErr
 			jobErr = paused
 		}
 	}
+	terminal := isTerminalRuntimeJobError(jobErr)
+	exhausted := job.MaxAttempts > 0 && job.Attempts >= job.MaxAttempts
+	registrationFailed := job.JobType == RuntimeJobDeviceRegistration && jobErr != nil &&
+		!errors.Is(jobErr, errRuntimeRestorePending) && !errors.Is(jobErr, ErrAccountUnavailable) &&
+		!errors.Is(jobErr, ErrAntiBanPanicStop) && !errors.Is(jobErr, ErrAccountRiskFrozen) && (terminal || exhausted)
 	job.Status = "pending"
 	job.NextRunAt = r.now().Add(delay)
 	job.LastErrorCode, job.LastErrorMessage = "", ""
@@ -571,6 +605,9 @@ func (r *runtimeState) finishJob(a *runtimeAccount, job store.AccountJob, jobErr
 	}
 	if jobErr != nil {
 		job.LastErrorCode = "APPLE_RUNTIME_JOB_RETRY"
+		if job.JobType == RuntimeJobDeviceRegistration {
+			job.LastErrorCode = deviceRegistrationErrorCode(jobErr)
+		}
 		job.LastErrorMessage = "设备维护任务等待重试"
 		switch {
 		case errors.Is(jobErr, ErrAntiBanPanicStop):
@@ -593,10 +630,18 @@ func (r *runtimeState) finishJob(a *runtimeAccount, job store.AccountJob, jobErr
 			job.NextRunAt = paused.AccountRiskResumeAt()
 		}
 		err = r.repo.RescheduleRuntimeJob(ctx, lease, job, job.NextRunAt, job.LastErrorCode, job.LastErrorMessage)
+	case registrationFailed:
+		if repo, ok := r.repo.(interface {
+			FailRuntimeJobCooldown(context.Context, store.AccountRuntimeLease, store.AccountJob, time.Time, string, string) error
+		}); ok {
+			err = repo.FailRuntimeJobCooldown(ctx, lease, job, r.now().Add(6*time.Hour), job.LastErrorCode, job.LastErrorMessage)
+		} else {
+			err = r.repo.FinishAccountJob(ctx, lease, job, "failed", "{}")
+		}
 	case errors.Is(jobErr, ErrAccountUnavailable):
 		err = r.repo.FinishAccountJob(ctx, lease, job, "cancelled", "{}")
 	case jobErr != nil && !errors.Is(jobErr, errRuntimeRestorePending):
-		if isTerminalRuntimeJobError(jobErr) || (job.MaxAttempts > 0 && job.Attempts >= job.MaxAttempts) {
+		if terminal || exhausted {
 			err = r.repo.FinishAccountJob(ctx, lease, job, "cancelled", "{}")
 		} else {
 			err = r.repo.RetryAccountJob(ctx, lease, job, job.NextRunAt, job.LastErrorCode, job.LastErrorMessage)
@@ -615,8 +660,16 @@ func (r *runtimeState) finishJob(a *runtimeAccount, job store.AccountJob, jobErr
 	}
 }
 
-func (r *runtimeState) executeJob(ctx context.Context, a *runtimeAccount, kind string) error {
+func (r *runtimeState) executeJob(ctx context.Context, a *runtimeAccount, kind string) (jobErr error) {
 	id := a.lease.AccountID
+	stage := "prepare"
+	if kind == RuntimeJobDeviceRegistration {
+		defer func() {
+			if jobErr != nil && !errors.Is(jobErr, errRuntimeRestorePending) {
+				slog.WarnContext(ctx, "device_registration_failed", "account_id", id, "stage", stage, "error_code", deviceRegistrationErrorCode(jobErr))
+			}
+		}()
+	}
 	if kind == RuntimeJobAPSHeartbeat {
 		r.service.apsMu.Lock()
 		worker := r.service.apsWorkers[id]
@@ -664,9 +717,11 @@ func (r *runtimeState) executeJob(ctx context.Context, a *runtimeAccount, kind s
 	case RuntimeJobAPSHeartbeat:
 		return r.ensureAPS(ctx, a, false)
 	case RuntimeJobDeviceRegistration:
+		stage = "rotation_guard"
 		if err := r.service.certificateRotationAllowed(ctx, id); err != nil {
 			return err
 		}
+		stage = "aps_device"
 		dev, err := r.service.repo.GetAppleAPSDevice(ctx, id)
 		if err != nil {
 			if readinessMissing(err) {
@@ -677,6 +732,15 @@ func (r *runtimeState) executeJob(ctx context.Context, a *runtimeAccount, kind s
 		if !dev.Enabled || dev.CertNotAfter.IsZero() || !dev.CertNotAfter.After(r.now()) || (!dev.DeviceRegistered && !dev.RotationReregisterPending) {
 			return nil
 		}
+		stage = "native_session"
+		sess, sessErr := r.service.repo.GetNativeSession(ctx, id)
+		if sessErr != nil && !readinessMissing(sessErr) {
+			return sessErr
+		}
+		if sessErr != nil || sess.Status != "authenticated" || strings.TrimSpace(sess.SessionCiphertext) == "" {
+			return ErrAuthRequired
+		}
+		stage = "register"
 		if _, err := r.service.registerTrustedDeviceIfIntended(ctx, id, dev.DeviceName); err != nil {
 			if errors.Is(err, store.ErrNativeAccountChanged) {
 				return nil
@@ -684,6 +748,7 @@ func (r *runtimeState) executeJob(ctx context.Context, a *runtimeAccount, kind s
 			return err
 		}
 		if dev.RotationReregisterPending {
+			stage = "connect_aps"
 			_, err = r.service.ConnectAPS(ctx, id, 0)
 			return err
 		}

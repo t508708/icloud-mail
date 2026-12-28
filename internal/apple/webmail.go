@@ -248,7 +248,12 @@ func queryWebMailInbox(ctx context.Context, op *operation, base, clientID, dsid 
 		"predicate":     map[string]any{"type": "eq", "expression": map[string]any{"type": "property", "property": "isMboxDeleted"}, "value": false},
 		"properties":    []string{"identifier", "name", "uidValidity"},
 	}
-	if err := webMailJSON(ctx, op, webMailEndpoint(base, "/mailws2/v1/geqs/query", clientID, dsid), body, &folders); err != nil {
+	var build, mastering string
+	if op != nil && op.owner != nil {
+		build = op.owner.clientBuildNumber
+		mastering = op.owner.clientMasteringNumber
+	}
+	if err := webMailJSON(ctx, op, webMailEndpointWithBuild(base, "/mailws2/v1/geqs/query", clientID, dsid, build, mastering), body, &folders); err != nil {
 		return "", 0, err
 	}
 	for _, f := range folders.DomainObjects {
@@ -280,7 +285,9 @@ func (c *Client) readMailboxMail(ctx context.Context, session Session, opts WebM
 		return result, checkpoint, err
 	}
 	clientID, dsid := session.ClientID, session.DSID
-	endpoint := func(path string) string { return webMailEndpoint(base, path, clientID, dsid) }
+	endpoint := func(path string) string {
+		return webMailEndpointWithBuild(base, path, clientID, dsid, c.clientBuildNumber, c.clientMasteringNumber)
+	}
 	conc := c.effectiveWebMailConcurrency(opts.Concurrency)
 
 	var inbox struct {
@@ -953,10 +960,22 @@ func webMailBase(s Session) (string, error) {
 	return "", fmt.Errorf("web mail service unavailable")
 }
 func webMailEndpoint(base, path, clientID, dsid string) string {
+	return webMailEndpointWithBuild(base, path, clientID, dsid, "", "")
+}
+
+func webMailEndpointWithBuild(base, path, clientID, dsid, build, mastering string) string {
+	build = strings.TrimSpace(build)
+	if build == "" {
+		build = defaultBuild
+	}
+	mastering = strings.TrimSpace(mastering)
+	if mastering == "" {
+		mastering = defaultMastering
+	}
 	u, _ := url.Parse(strings.TrimRight(base, "/") + path)
 	q := u.Query()
-	q.Set("clientBuildNumber", defaultBuild)
-	q.Set("clientMasteringNumber", defaultMastering)
+	q.Set("clientBuildNumber", build)
+	q.Set("clientMasteringNumber", mastering)
 	q.Set("clientId", clientID)
 	q.Set("dsid", dsid)
 	if path == "/mailws2/v1/geqs/query" {

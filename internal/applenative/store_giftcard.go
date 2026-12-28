@@ -161,16 +161,20 @@ func (c *StoreClient) loadGiftCardRedeemLandingURL(ctx context.Context, identity
 	if _, err := plist.Unmarshal(raw, &doc); err != nil || doc == nil {
 		return "", ErrStoreRejected
 	}
-	landing := plusText(doc["redeemLandingPage"])
-	if landing == "" {
-		landing = plusText(doc["loc-redeemLandingPage"])
+	landing := ""
+	for _, key := range []string{"redeemLandingPage", "loc-redeemLandingPage", "redeemCodeLanding", "loc-redeemCodeLanding"} {
+		if candidate := plusText(doc[key]); candidate != "" {
+			landing = candidate
+			break
+		}
 	}
 	if _, ok := validGiftCardBagURL(landing); !ok {
 		return "", ErrStoreRejected
 	}
 	c.redeemLandingPage = landing
 
-	// Cache SAP bag fields when present to avoid an extra bag.xml round-trip on submit.
+	// Cache SAP bag fields when present and strictly validated (version 200 and buy host auth endpoint)
+	// to avoid an extra bag.xml round-trip on submit.
 	setup := plusText(doc["sign-sap-setup"])
 	if setup == "" {
 		setup = plusText(doc["loc-sign-sap-setup"])
@@ -179,16 +183,31 @@ func (c *StoreClient) loadGiftCardRedeemLandingURL(ctx context.Context, identity
 	if cert == "" {
 		cert = plusText(doc["loc-sign-sap-setup-cert"])
 	}
-	if validStoreSAPURL(setup) && validStoreSAPURL(cert) && (c.sapBag == nil || c.sapBagGUID != identity.GUID) {
-		authEndpoint := plusText(doc["authenticateAccount"])
-		if authEndpoint == "" {
-			authEndpoint = plusText(doc["loc-authenticateAccount"])
+	version := doc["sign-sap-version"]
+	if version == nil || version == "" {
+		version = doc["loc-sign-sap-version"]
+	}
+	versionOK := version == nil || version == "" || version == "200" || version == uint64(200) || version == int64(200)
+	authVal, authPresent := doc["authenticateAccount"]
+	if authVal == nil || authVal == "" {
+		localized, present := doc["loc-authenticateAccount"]
+		authPresent = authPresent || present
+		authVal = localized
+	}
+	authEndpoint := storeLoginURL
+	authOK := true
+	if authPresent {
+		rawAuth, isStr := authVal.(string)
+		parsedAuth, parseErr := url.Parse(strings.TrimSpace(rawAuth))
+		if !isStr || parseErr != nil || parsedAuth == nil || !validStoreAuthURL(rawAuth) || !storeBuyHost(strings.ToLower(parsedAuth.Hostname())) {
+			authOK = false
+		} else {
+			authEndpoint = normalizeStoreAuthEndpoint(rawAuth)
 		}
-		if !validStoreAuthURL(authEndpoint) {
-			authEndpoint = storeLoginURL
-		}
+	}
+	if versionOK && authOK && validStoreSAPURL(setup) && validStoreSAPURL(cert) && (c.sapBag == nil || c.sapBagGUID != identity.GUID) {
 		c.sapBag = &StoreSAPBag{
-			AuthEndpoint:   normalizeStoreAuthEndpoint(authEndpoint),
+			AuthEndpoint:   authEndpoint,
 			SetupURL:       setup,
 			CertificateURL: cert,
 			Version:        200,
@@ -615,6 +634,11 @@ func (c *StoreClient) SubmitGiftCardRedeem(ctx context.Context, identity StoreId
 	noRedirectClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if err := ctx.Err(); err != nil {
 		return GiftCardRedeemResult{}, err
+	}
+	if c.BeforeTransmit != nil {
+		if err := c.BeforeTransmit(ctx); err != nil {
+			return GiftCardRedeemResult{}, err
+		}
 	}
 	raw, header, status, err := storeRead(&noRedirectClient, req)
 	defer clear(raw)

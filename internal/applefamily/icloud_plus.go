@@ -106,23 +106,33 @@ func (s *Service) refreshPlusOverview(ctx context.Context, accountID, adminID in
 			}
 			return result, err
 		}
+		bgBaseCtx, bgCancel := context.WithTimeout(s.backgroundContext(), 105*time.Second)
+		bgCtx, releaseLifecycle, lcErr := s.enterLifecycleContext(bgBaseCtx)
+		if lcErr != nil {
+			bgCancel()
+			return result, err
+		}
+		s.challengeMu.Lock()
+		closed := s.closed
+		s.challengeMu.Unlock()
+		if closed {
+			releaseLifecycle()
+			bgCancel()
+			return result, err
+		}
 		done := make(chan bool, 1)
-		bgCtx, bgCancel := context.WithTimeout(context.Background(), 105*time.Second)
 		go func() {
 			defer bgCancel()
-			s.challengeMu.Lock()
-			closed := s.closed
-			s.challengeMu.Unlock()
-			if closed {
-				done <- false
-				return
-			}
-			ok := s.ensureStoreSessionAuto(bgCtx, accountID, adminID, true)
-			if ok {
-				readyCtx, readyCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_, _ = s.GetAccountReadiness(readyCtx, accountID)
-				readyCancel()
-			}
+			ok := false
+			func() {
+				defer releaseLifecycle()
+				ok = s.ensureStoreSessionAuto(bgCtx, accountID, adminID, true)
+				if ok {
+					readyCtx, readyCancel := context.WithTimeout(bgCtx, 5*time.Second)
+					_, _ = s.GetAccountReadiness(readyCtx, accountID)
+					readyCancel()
+				}
+			}()
 			done <- ok
 		}()
 		timer := time.NewTimer(15 * time.Second)
@@ -194,8 +204,49 @@ func (s *Service) loadPlusOverviewOnce(ctx context.Context, accountID, adminID i
 				if err == nil {
 					storeDSID = identity.Secrets.DSID
 				}
+				if refresh && (err == nil || errors.Is(err, applenative.ErrSubscriptionUnavailable)) {
+					// 竞态保护：在发起 ReadAccountBalance 前记录观测时间，避免同秒或并发核销被旧快照覆写。
+					balObservedAt := s.now().UTC()
+					balTimeout := 10 * time.Second
+					canFetchBalance := ctx.Err() == nil
+					if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+						remaining := time.Until(deadline)
+						if remaining < 4*time.Second {
+							canFetchBalance = false
+						} else if remaining < balTimeout {
+							balTimeout = remaining
+						}
+					}
+					if canFetchBalance {
+						balCtx, balCancel := context.WithTimeout(ctx, balTimeout)
+						bal, balErr := callAccountEgress(balCtx, s, account, func(ctx context.Context) (applenative.AccountBalanceResult, error) {
+							return client.ReadAccountBalance(ctx, identity)
+						})
+						balCancel()
+						if balErr == nil && bal.Known && bal.Display != "" {
+							client.SetBalanceSnapshot(bal.Display, true, balObservedAt)
+						} else if balErr != nil {
+							slog.WarnContext(ctx, "refresh Apple Store account balance failed; keeping cached snapshot",
+								"account_id", account.ID,
+								"error_code", plusPurchaseCode(balErr))
+						} else {
+							slog.DebugContext(ctx, "refresh Apple Store account balance unknown; keeping cached snapshot",
+								"account_id", account.ID)
+						}
+					}
+				}
 				if !errors.Is(err, applenative.ErrStoreExpired) {
 					s.persistStoreFrameworkState(ctx, account, client, row, identity.GUID)
+					if balDisp, balKnown, balObs := client.BalanceSnapshot(); balKnown && balDisp != "" {
+						result.StoreSession.BalanceDisplay = balDisp
+						result.StoreSession.BalanceKnown = true
+						if !balObs.IsZero() {
+							obs := balObs.UTC()
+							result.StoreSession.BalanceObservedAt = &obs
+						} else {
+							result.StoreSession.BalanceObservedAt = nil
+						}
+					}
 				}
 			}
 			if err != nil {
@@ -291,6 +342,7 @@ func (s *Service) loadPlusOverviewOnce(ctx context.Context, accountID, adminID i
 		}
 	}
 	result.deriveEffectiveStorage()
+	s.fillPlusMarket(&result)
 	if err == nil {
 		err = s.applyPlusCapabilities(ctx, accountID, &result)
 	}
@@ -541,63 +593,95 @@ func (s *Service) persistStoreFrameworkState(ctx context.Context, account domain
 	if client == nil || strings.TrimSpace(guid) == "" {
 		return
 	}
+	unchangedCASRepo, hasUnchangedCAS := s.repo.(storeFrameworkStateUnchangedCASRepository)
 	casRepo, hasCAS := s.repo.(storeFrameworkStateCASRepository)
 	fwRepo, hasLegacy := s.repo.(storeFrameworkStateRepository)
-	if !hasCAS && !hasLegacy {
+	if !hasUnchangedCAS && !hasCAS && !hasLegacy {
 		return
 	}
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	var beforeFW applenative.StoreFrameworkState
+	if strings.TrimSpace(beforeRow.FrameworkState) != "" {
+		_ = json.Unmarshal([]byte(beforeRow.FrameworkState), &beforeFW)
+	}
 	var saveErr error
 	lockErr := s.withAccountLock(saveCtx, account.ID, func() error {
-		latest, err := s.repo.GetAppleStoreSession(saveCtx, account.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			return nil
+		maxAttempts := 1
+		if hasUnchangedCAS {
+			maxAttempts = 2
 		}
-		if err != nil {
-			return err
-		}
-		if latest.Status != "authenticated" ||
-			latest.GUID != guid ||
-			strings.TrimSpace(latest.Ciphertext) == "" ||
-			(beforeRow.Ciphertext != "" && latest.Ciphertext != beforeRow.Ciphertext) ||
-			!strings.EqualFold(latest.AppleID, accountAppleLoginID(account)) {
-			return nil
-		}
-		current, err := client.MarshalFrameworkState(guid)
-		if err != nil || current == "" || current == beforeRow.FrameworkState {
-			return err
-		}
-		if latest.FrameworkState != "" {
-			var latestFW applenative.StoreFrameworkState
-			if json.Unmarshal([]byte(latest.FrameworkState), &latestFW) == nil && latestFW.BalanceKnown && latestFW.BalanceDisplay != "" {
-				currentFW := client.ExportFrameworkState(guid)
-				currentObserved := currentFW.BalanceObservedAt
-				latestIsNewer := !latestFW.BalanceObservedAt.IsZero() &&
-					(currentObserved.IsZero() || latestFW.BalanceObservedAt.After(currentObserved))
-				if latestIsNewer || !currentFW.BalanceKnown {
-					client.SetBalanceSnapshot(latestFW.BalanceDisplay, true, latestFW.BalanceObservedAt)
-					current, err = client.MarshalFrameworkState(guid)
-					if err != nil {
-						return err
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			latest, err := s.repo.GetAppleStoreSession(saveCtx, account.ID)
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if latest.Status != "authenticated" ||
+				latest.GUID != guid ||
+				strings.TrimSpace(latest.Ciphertext) == "" ||
+				(beforeRow.Ciphertext != "" && latest.Ciphertext != beforeRow.Ciphertext) ||
+				!strings.EqualFold(latest.AppleID, accountAppleLoginID(account)) {
+				return nil
+			}
+			current, err := client.MarshalFrameworkState(guid)
+			if err != nil || current == "" || (attempt == 0 && current == beforeRow.FrameworkState) {
+				return err
+			}
+			if latest.FrameworkState != "" {
+				var latestFW applenative.StoreFrameworkState
+				if json.Unmarshal([]byte(latest.FrameworkState), &latestFW) == nil && latestFW.BalanceKnown && latestFW.BalanceDisplay != "" {
+					currentFW := client.ExportFrameworkState(guid)
+					currentObserved := currentFW.BalanceObservedAt
+					latestIsNewer := !latestFW.BalanceObservedAt.IsZero() &&
+						(currentObserved.IsZero() || latestFW.BalanceObservedAt.After(currentObserved))
+					dbUnchanged := latest.FrameworkState == beforeRow.FrameworkState
+					sameInstantConcurrentBalanceChange := !dbUnchanged &&
+						!latestFW.BalanceObservedAt.IsZero() &&
+						latestFW.BalanceObservedAt.Equal(currentObserved) &&
+						(latestFW.BalanceDisplay != beforeFW.BalanceDisplay || !latestFW.BalanceObservedAt.Equal(beforeFW.BalanceObservedAt))
+					if latestIsNewer || sameInstantConcurrentBalanceChange || !currentFW.BalanceKnown {
+						client.SetBalanceSnapshot(latestFW.BalanceDisplay, true, latestFW.BalanceObservedAt)
+						current, err = client.MarshalFrameworkState(guid)
+						if err != nil {
+							return err
+						}
 					}
 				}
 			}
-		}
-		if current == latest.FrameworkState {
-			return nil
-		}
-		if hasCAS {
-			err = casRepo.SaveAppleStoreFrameworkStateIfMatch(saveCtx, account.ID, accountAppleLoginID(account), account.Email, latest.GUID, latest.Ciphertext, current, proxyRevision(account))
-			if errors.Is(err, store.ErrNotFound) {
-				// Concurrent logout, expiry, or re-login replaced the session; skip cleanly.
+			if current == latest.FrameworkState {
 				return nil
 			}
-			saveErr = err
+			if hasUnchangedCAS {
+				err = unchangedCASRepo.SaveAppleStoreFrameworkStateIfUnchanged(
+					saveCtx, account.ID, accountAppleLoginID(account), account.Email,
+					latest.GUID, latest.Ciphertext, latest.FrameworkState, current, proxyRevision(account),
+				)
+				if errors.Is(err, store.ErrNotFound) {
+					if attempt == 0 {
+						// 跨实例并发冲突，重读合并 1 次再试。
+						continue
+					}
+					return nil
+				}
+				saveErr = err
+				return saveErr
+			}
+			if hasCAS {
+				err = casRepo.SaveAppleStoreFrameworkStateIfMatch(saveCtx, account.ID, accountAppleLoginID(account), account.Email, latest.GUID, latest.Ciphertext, current, proxyRevision(account))
+				if errors.Is(err, store.ErrNotFound) {
+					// Concurrent logout, expiry, or re-login replaced the session; skip cleanly.
+					return nil
+				}
+				saveErr = err
+				return saveErr
+			}
+			saveErr = fwRepo.SaveAppleStoreFrameworkState(saveCtx, account.ID, accountAppleLoginID(account), account.Email, current, proxyRevision(account))
 			return saveErr
 		}
-		saveErr = fwRepo.SaveAppleStoreFrameworkState(saveCtx, account.ID, accountAppleLoginID(account), account.Email, current, proxyRevision(account))
-		return saveErr
+		return nil
 	})
 	if lockErr != nil {
 		saveErr = lockErr
@@ -613,7 +697,8 @@ func giftCardStoreRetryable(err error) bool {
 
 // withGiftCardStoreCommerce performs at most one recovery before any caller's
 // irreversible write. Redeem callers deliberately disable operation retries;
-// their BeforeWrite hook remains the single claim point for the gift card.
+// their BeforeWrite hook runs read-only preflight checks and BeforeTransmit
+// remains the single claim point immediately before network transmission.
 func (s *Service) withGiftCardStoreCommerce(ctx context.Context, account domain.Account, adminID int64, retryOperation bool, operation func(store.AppleStoreSession, *applenative.StoreClient, applenative.StoreIdentity) error) (store.AppleStoreSession, error) {
 	var row store.AppleStoreSession
 	for attempt := 0; attempt < 2; attempt++ {
@@ -957,7 +1042,7 @@ func (s *Service) executePlusPurchase(ctx context.Context, account domain.Accoun
 		return err
 	}
 	eventRecorded := false
-	commerce.BeforeWrite = func(ctx context.Context) error {
+	checkPurchaseGuard := func(ctx context.Context) error {
 		if err := s.requirePrimaryPurchaseRole(ctx, account.ID); err != nil {
 			return err
 		}
@@ -979,17 +1064,25 @@ func (s *Service) executePlusPurchase(ctx context.Context, account domain.Accoun
 		if err := s.CheckFamilyObserveGuard(ctx, account.ID); err != nil {
 			return err
 		}
+		return nil
+	}
+	commerce.BeforeWrite = checkPurchaseGuard
+	commerce.BeforeTransmit = func(ctx context.Context) error {
+		if err := checkPurchaseGuard(ctx); err != nil {
+			return err
+		}
 		if !eventRecorded {
 			eventRecorded = true
 			s.RecordSensitiveBusinessEvent(ctx, account.ID, domain.AntiBanEventKindICloudPlusSub, result.Action)
 		}
-		// 仅在所有角色/会话/风控前置校验通过、真正即将发出远端写请求前标记 writeStarted。
+		// 仅在所有前置准备（含 SAP/Anisette）完成且会话重检通过、真正发包紧前标记 writeStarted。
 		result.writeStarted = true
 		return nil
 	}
 	if result.Action == "cancel_auto_renew" {
 		result.SubscriptionID = sub.SubscriptionID
 	}
+	beforeBalDisp, beforeBalKnown, beforeBalObs := commerce.BalanceSnapshot()
 	submitOnce := func() error {
 		_, err := callAccountEgress(ctx, s, account, func(ctx context.Context) (struct{}, error) {
 			if result.Action == "subscribe" {
@@ -1013,7 +1106,14 @@ func (s *Service) executePlusPurchase(ctx context.Context, account domain.Accoun
 			}
 		}
 	}
-	if submitErr != nil && !errors.Is(submitErr, applenative.ErrPurchaseUnconfirmed) {
+	if !errors.Is(submitErr, applenative.ErrStoreExpired) {
+		afterBalDisp, afterBalKnown, afterBalObs := commerce.BalanceSnapshot()
+		if afterBalKnown && afterBalDisp != "" && (!beforeBalKnown || afterBalDisp != beforeBalDisp || !afterBalObs.Equal(beforeBalObs)) {
+			commerce.SetBalanceSnapshot(afterBalDisp, true, s.now().UTC())
+			s.persistStoreFrameworkState(ctx, account, commerce, row, identity.GUID)
+		}
+	}
+	if submitErr != nil && !errors.Is(submitErr, applenative.ErrPurchaseUnconfirmed) && !(result.writeStarted && errors.Is(submitErr, applenative.ErrRateLimited)) {
 		return s.purchaseStoreError(ctx, row, submitErr)
 	}
 	result.State = "verification_pending"
@@ -1094,6 +1194,10 @@ type storeFrameworkStateRepository interface {
 
 type storeFrameworkStateCASRepository interface {
 	SaveAppleStoreFrameworkStateIfMatch(context.Context, int64, string, string, string, string, string, int64) error
+}
+
+type storeFrameworkStateUnchangedCASRepository interface {
+	SaveAppleStoreFrameworkStateIfUnchanged(ctx context.Context, accountID int64, appleID, email, guid, ciphertext, expectedFrameworkState, frameworkState string, proxyRevision int64) error
 }
 
 type GiftCardPrepareInput struct {
@@ -1288,7 +1392,7 @@ func (s *Service) RedeemGiftCard(ctx context.Context, accountID, adminID int64, 
 	var identity applenative.StoreIdentity
 	row, submitErr := s.withGiftCardStoreCommerce(ctx, account, adminID, false, func(currentRow store.AppleStoreSession, commerce *applenative.StoreClient, current applenative.StoreIdentity) error {
 		identity = current
-		commerce.BeforeWrite = func(ctx context.Context) error {
+		checkRedeemGuard := func(ctx context.Context) error {
 			if err := s.requirePrimaryPurchaseRole(ctx, account.ID); err != nil {
 				return err
 			}
@@ -1304,6 +1408,13 @@ func (s *Service) RedeemGiftCard(ctx context.Context, accountID, adminID int64, 
 				return store.ErrNativeAccountChanged
 			}
 			if err := s.CheckFamilyObserveGuard(ctx, account.ID); err != nil {
+				return err
+			}
+			return nil
+		}
+		commerce.BeforeWrite = checkRedeemGuard
+		commerce.BeforeTransmit = func(ctx context.Context) error {
+			if err := checkRedeemGuard(ctx); err != nil {
 				return err
 			}
 			pending, err := repo.ConsumeAppleGiftCard(ctx, attempt, proxyRevision(account))

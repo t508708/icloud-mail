@@ -32,6 +32,7 @@ type balanceTestRepo struct {
 	giftFinished    map[string]store.AppleGiftCardAttempt
 	giftCardMu      sync.Mutex
 	onStoreRead     func(accountID int64)
+	onStoreReadCtx  func(ctx context.Context, accountID int64)
 }
 
 func newBalanceTestRepo() *balanceTestRepo {
@@ -44,6 +45,9 @@ func newBalanceTestRepo() *balanceTestRepo {
 }
 
 func (r *balanceTestRepo) GetAppleStoreSession(ctx context.Context, accountID int64) (store.AppleStoreSession, error) {
+	if r.onStoreReadCtx != nil {
+		r.onStoreReadCtx(ctx, accountID)
+	}
 	if r.onStoreRead != nil {
 		r.onStoreRead(accountID)
 	}
@@ -794,5 +798,684 @@ func TestStoreBalanceGiftCardPrepareAndRedeemPersistOnce(t *testing.T) {
 	}
 	if redeemWithPersistErr.State != "completed" {
 		t.Fatalf("redeem state = %q, want completed", redeemWithPersistErr.State)
+	}
+}
+
+type unchangedCASBalanceTestRepo struct {
+	*balanceTestRepo
+	unchangedCASCalls atomic.Int32
+	onBeforeUnchanged func(call int32, accountID int64)
+}
+
+func (r *unchangedCASBalanceTestRepo) SaveAppleStoreFrameworkStateIfUnchanged(_ context.Context, accountID int64, appleID, email, expectedGUID, expectedCiphertext, expectedFrameworkState, frameworkState string, _ int64) error {
+	call := r.unchangedCASCalls.Add(1)
+	if r.onBeforeUnchanged != nil {
+		r.onBeforeUnchanged(call, accountID)
+	}
+	r.storeMu.Lock()
+	defer r.storeMu.Unlock()
+	row, ok := r.storeSessions[accountID]
+	if !ok || row.Status != "authenticated" || !strings.EqualFold(row.AppleID, appleID) ||
+		row.GUID != expectedGUID || row.Ciphertext != expectedCiphertext ||
+		row.FrameworkState != expectedFrameworkState {
+		return store.ErrNotFound
+	}
+	row.AppleID = appleID
+	row.AccountEmail = email
+	row.FrameworkState = frameworkState
+	r.storeSessions[accountID] = row
+	return nil
+}
+
+type purchaseBalanceTestRepo struct {
+	*balanceTestRepo
+	nativeSessions map[int64]domain.NativeSession
+	purchasesMu    sync.Mutex
+	reserved       map[string]store.ApplePurchaseAttempt
+	finished       map[string]store.ApplePurchaseAttempt
+}
+
+func newPurchaseBalanceTestRepo() *purchaseBalanceTestRepo {
+	return &purchaseBalanceTestRepo{
+		balanceTestRepo: newBalanceTestRepo(),
+		nativeSessions:  make(map[int64]domain.NativeSession),
+		reserved:        make(map[string]store.ApplePurchaseAttempt),
+		finished:        make(map[string]store.ApplePurchaseAttempt),
+	}
+}
+
+func (r *purchaseBalanceTestRepo) GetNativeSession(_ context.Context, accountID int64) (domain.NativeSession, error) {
+	if s, ok := r.nativeSessions[accountID]; ok {
+		return s, nil
+	}
+	return domain.NativeSession{}, store.ErrNotFound
+}
+
+func (r *purchaseBalanceTestRepo) ReserveApplePurchase(_ context.Context, input store.ApplePurchaseAttempt, _ int64) (store.ApplePurchaseAttempt, bool, error) {
+	r.purchasesMu.Lock()
+	defer r.purchasesMu.Unlock()
+	input.State = "pending"
+	r.reserved[input.Key] = input
+	return input, true, nil
+}
+
+func (r *purchaseBalanceTestRepo) FinishApplePurchase(_ context.Context, attempt store.ApplePurchaseAttempt) (store.ApplePurchaseAttempt, error) {
+	r.purchasesMu.Lock()
+	defer r.purchasesMu.Unlock()
+	r.finished[attempt.Key] = attempt
+	return attempt, nil
+}
+
+func TestStoreBalanceLiveRefreshAndGracefulDegradation(t *testing.T) {
+	now := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
+
+	summaryHTML := `<!doctype html><html><body><section class="account-summary"><div id="account-info-section">
+		<div class="row"><div class="label"><label>Apple Account:</label></div><div class="info"><span>user@example.com</span></div></div>
+		<div class="row"><div class="label"><label aria-label="Balance:">Balance:</label></div><div class="info"><span>$19.02</span></div><div class="action"><a href="/wa/add-funds">Add Money</a></div></div>
+	</div></section></body></html>`
+
+	t.Run("refresh_true_fetches_live_balance_updates_overview_and_persists", func(t *testing.T) {
+		repo := newBalanceTestRepo()
+		svc, cipher, acct := mustNewBalanceTestService(t, repo, now)
+		seedAuthenticatedStoreSession(t, repo, cipher, acct, &applenative.StoreFrameworkState{
+			GUID:              "001122334455",
+			BalanceDisplay:    "$1.00",
+			BalanceKnown:      true,
+			BalanceObservedAt: now.Add(-time.Hour),
+		})
+
+		subListJSON := `{"status":0,"result":{"active":[{"subscriptionId":"90001","salableAdamId":"6449562876"}]}}`
+		subDetailJSON := `{"status":0,"result":{"subscriptionId":"90001","isAutoRenewEnabled":true,"storageAmount":"50 GB","latestPlan":{"displayName":"iCloud+ 50GB"}}}`
+
+		var balanceHits atomic.Int32
+		var balanceUA string
+		origFn := newStoreClientFn
+		newStoreClientFn = func(*Service, context.Context, domain.Account) (*applenative.StoreClient, error) {
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case strings.Contains(r.URL.Path, "accountSummary"):
+					balanceHits.Add(1)
+					balanceUA = r.Header.Get("User-Agent")
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"text/html; charset=utf-8"}},
+						Body:       io.NopCloser(strings.NewReader(summaryHTML)),
+						Request:    r,
+					}, nil
+				case r.URL.Host == "init.itunes.apple.com":
+					return &http.Response{
+						StatusCode: http.StatusInternalServerError,
+						Header:     http.Header{},
+						Body:       io.NopCloser(strings.NewReader("")),
+						Request:    r,
+					}, nil
+				case strings.HasSuffix(r.URL.Path, "/list"):
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(subListJSON)),
+						Request:    r,
+					}, nil
+				case strings.HasSuffix(r.URL.Path, "/detail"):
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(subDetailJSON)),
+						Request:    r,
+					}, nil
+				default:
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Header:     http.Header{},
+						Body:       io.NopCloser(strings.NewReader("not found")),
+						Request:    r,
+					}, nil
+				}
+			})
+			return applenative.NewStoreClient(rt, 5*time.Second), nil
+		}
+		t.Cleanup(func() { newStoreClientFn = origFn })
+
+		overview, err := svc.LoadPlusOverview(context.Background(), acct.ID, 1, true)
+		if err != nil {
+			t.Fatalf("LoadPlusOverview(refresh=true): %v", err)
+		}
+		if balanceHits.Load() != 1 {
+			t.Fatalf("accountSummary hits = %d, want 1", balanceHits.Load())
+		}
+		if !strings.HasPrefix(balanceUA, "AppStore/3.0 ") {
+			t.Fatalf("accountSummary User-Agent = %q, want AppStore/3.0", balanceUA)
+		}
+		if !overview.BalanceKnown || overview.BalanceDisplay != "$19.02" ||
+			!overview.StoreSession.BalanceKnown || overview.StoreSession.BalanceDisplay != "$19.02" {
+			t.Fatalf("overview balance not refreshed: top=(%v,%q) session=(%v,%q)",
+				overview.BalanceKnown, overview.BalanceDisplay, overview.StoreSession.BalanceKnown, overview.StoreSession.BalanceDisplay)
+		}
+		saved, _ := repo.GetAppleStoreSession(context.Background(), acct.ID)
+		if dto := storeSessionDTO(saved); !dto.BalanceKnown || dto.BalanceDisplay != "$19.02" {
+			t.Fatalf("persisted balance = %+v, want $19.02", dto)
+		}
+	})
+
+	t.Run("refresh_false_never_triggers_live_balance_request", func(t *testing.T) {
+		repo := newBalanceTestRepo()
+		svc, cipher, acct := mustNewBalanceTestService(t, repo, now)
+		seedAuthenticatedStoreSession(t, repo, cipher, acct, &applenative.StoreFrameworkState{
+			GUID:              "001122334455",
+			BalanceDisplay:    "$9.50",
+			BalanceKnown:      true,
+			BalanceObservedAt: now.Add(-time.Minute),
+		})
+
+		origFn := newStoreClientFn
+		newStoreClientFn = func(*Service, context.Context, domain.Account) (*applenative.StoreClient, error) {
+			t.Fatal("cached LoadPlusOverview(refresh=false) must not create StoreClient or fetch balance")
+			return nil, errors.New("unexpected")
+		}
+		t.Cleanup(func() { newStoreClientFn = origFn })
+
+		overview, err := svc.LoadPlusOverview(context.Background(), acct.ID, 1, false)
+		if err != nil {
+			t.Fatalf("LoadPlusOverview(refresh=false): %v", err)
+		}
+		if !overview.BalanceKnown || overview.BalanceDisplay != "$9.50" {
+			t.Fatalf("cached balance = (%v, %q), want (true, $9.50)", overview.BalanceKnown, overview.BalanceDisplay)
+		}
+	})
+
+	t.Run("balance_5008_network_or_unknown_degrades_gracefully_without_expiring_session", func(t *testing.T) {
+		cases := []struct {
+			name string
+			resp func(*http.Request) (*http.Response, error)
+		}{
+			{
+				name: "standalone_mzfinance_5008",
+				resp: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"text/xml"}},
+						Body:       io.NopCloser(strings.NewReader(`<?xml version="1.0"?><plist version="1.0"><dict><key>failureType</key><string>5008</string></dict></plist>`)),
+						Request:    r,
+					}, nil
+				},
+			},
+			{
+				name: "network_error",
+				resp: func(*http.Request) (*http.Response, error) {
+					return nil, errors.New("dial tcp timeout")
+				},
+			},
+			{
+				name: "unknown_html",
+				resp: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"text/html"}},
+						Body:       io.NopCloser(strings.NewReader(`<html><body>temporary page</body></html>`)),
+						Request:    r,
+					}, nil
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				repo := newBalanceTestRepo()
+				svc, cipher, acct := mustNewBalanceTestService(t, repo, now)
+				seedAuthenticatedStoreSession(t, repo, cipher, acct, &applenative.StoreFrameworkState{
+					GUID:              "001122334455",
+					BalanceDisplay:    "$40.00",
+					BalanceKnown:      true,
+					BalanceObservedAt: now.Add(-time.Hour),
+				})
+				subListJSON := `{"status":0,"result":{"active":[{"subscriptionId":"90001","salableAdamId":"6449562876"}]}}`
+				subDetailJSON := `{"status":0,"result":{"subscriptionId":"90001","isAutoRenewEnabled":true,"storageAmount":"50 GB","latestPlan":{"displayName":"iCloud+ 50GB"}}}`
+				var balanceHits atomic.Int32
+				origFn := newStoreClientFn
+				newStoreClientFn = func(*Service, context.Context, domain.Account) (*applenative.StoreClient, error) {
+					rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						switch {
+						case strings.Contains(r.URL.Path, "accountSummary"):
+							balanceHits.Add(1)
+							return tc.resp(r)
+						case r.URL.Host == "init.itunes.apple.com":
+							return &http.Response{StatusCode: http.StatusInternalServerError, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+						case strings.HasSuffix(r.URL.Path, "/list"):
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Header:     http.Header{"Content-Type": {"application/json"}},
+								Body:       io.NopCloser(strings.NewReader(subListJSON)),
+								Request:    r,
+							}, nil
+						case strings.HasSuffix(r.URL.Path, "/detail"):
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Header:     http.Header{"Content-Type": {"application/json"}},
+								Body:       io.NopCloser(strings.NewReader(subDetailJSON)),
+								Request:    r,
+							}, nil
+						default:
+							return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+						}
+					})
+					return applenative.NewStoreClient(rt, 5*time.Second), nil
+				}
+				t.Cleanup(func() { newStoreClientFn = origFn })
+
+				overview, err := svc.LoadPlusOverview(context.Background(), acct.ID, 1, true)
+				if err != nil {
+					t.Fatalf("LoadPlusOverview err = %v", err)
+				}
+				if balanceHits.Load() != 1 {
+					t.Fatalf("case %s expected accountSummary hit once, got %d", tc.name, balanceHits.Load())
+				}
+				if overview.StoreSession.Status != "authenticated" {
+					t.Fatalf("StoreSession.Status = %q, want authenticated", overview.StoreSession.Status)
+				}
+				if !overview.BalanceKnown || overview.BalanceDisplay != "$40.00" {
+					t.Fatalf("degraded refresh must keep cached $40.00, got (%v, %q)", overview.BalanceKnown, overview.BalanceDisplay)
+				}
+			})
+		}
+	})
+}
+
+func TestStoreBalancePersistUnchangedCASAndSameSecondRace(t *testing.T) {
+	t0 := time.Date(2026, 12, 27, 20, 30, 0, 0, time.UTC)
+	t1 := t0.Add(time.Minute)
+
+	t.Run("unchanged_cas_allows_fixed_clock_update_and_retries_once_on_conflict", func(t *testing.T) {
+		base := newBalanceTestRepo()
+		repo := &unchangedCASBalanceTestRepo{balanceTestRepo: base}
+		svc, cipher, acct := mustNewBalanceTestService(t, base, t0)
+		svc.repo = repo
+
+		// 1) Fixed clock T0 == T0 with DB unchanged updates balance via SaveAppleStoreFrameworkStateIfUnchanged.
+		row := seedAuthenticatedStoreSession(t, base, cipher, acct, &applenative.StoreFrameworkState{
+			GUID:              "001122334455",
+			BalanceDisplay:    "$10.00",
+			BalanceKnown:      true,
+			BalanceObservedAt: t0,
+		})
+		client := applenative.NewStoreClient(nil, 5*time.Second)
+		client.SetBalanceSnapshot("$19.02", true, t0)
+		svc.persistStoreFrameworkState(context.Background(), acct, client, row, "001122334455")
+
+		if repo.unchangedCASCalls.Load() != 1 || base.fwSaveCalls.Load() != 0 {
+			t.Fatalf("expected SaveAppleStoreFrameworkStateIfUnchanged=1 legacy=0, got %d / %d", repo.unchangedCASCalls.Load(), base.fwSaveCalls.Load())
+		}
+		saved, _ := base.GetAppleStoreSession(context.Background(), acct.ID)
+		if dto := storeSessionDTO(saved); dto.BalanceDisplay != "$19.02" {
+			t.Fatalf("fixed-clock unchanged DB update = %+v, want $19.02", dto)
+		}
+
+		// 2) Cross-instance CAS conflict on attempt 1 retries once and merges newer DB balance $88.00@t1.
+		row2 := seedAuthenticatedStoreSession(t, base, cipher, acct, &applenative.StoreFrameworkState{
+			GUID:              "001122334455",
+			BalanceDisplay:    "$10.00",
+			BalanceKnown:      true,
+			BalanceObservedAt: t0,
+		})
+		repo.unchangedCASCalls.Store(0)
+		repo.onBeforeUnchanged = func(call int32, accountID int64) {
+			if call == 1 {
+				// Simulate another instance writing $88.00@t1 before our CAS UPDATE commits.
+				rawFW, _ := json.Marshal(applenative.StoreFrameworkState{
+					GUID:              "001122334455",
+					BalanceDisplay:    "$88.00",
+					BalanceKnown:      true,
+					BalanceObservedAt: t1,
+				})
+				base.storeMu.Lock()
+				r := base.storeSessions[accountID]
+				r.FrameworkState = string(rawFW)
+				base.storeSessions[accountID] = r
+				base.storeMu.Unlock()
+			}
+		}
+		defer func() { repo.onBeforeUnchanged = nil }()
+
+		client2 := applenative.NewStoreClient(nil, 5*time.Second)
+		client2.RestoreFrameworkState(applenative.StoreFrameworkState{
+			GUID:              "001122334455",
+			LastAuthHost:      "p25-buy.itunes.apple.com",
+			BalanceDisplay:    "$15.00",
+			BalanceKnown:      true,
+			BalanceObservedAt: t0,
+		})
+		svc.persistStoreFrameworkState(context.Background(), acct, client2, row2, "001122334455")
+
+		if repo.unchangedCASCalls.Load() != 2 {
+			t.Fatalf("expected 1 CAS retry (2 calls total), got %d", repo.unchangedCASCalls.Load())
+		}
+		saved2, _ := base.GetAppleStoreSession(context.Background(), acct.ID)
+		dto2 := storeSessionDTO(saved2)
+		if !dto2.BalanceKnown || dto2.BalanceDisplay != "$88.00" {
+			t.Fatalf("retry merge must preserve newer cross-instance balance $88.00, got %+v", dto2)
+		}
+		if disp, known, _ := client2.BalanceSnapshot(); !known || disp != "$88.00" {
+			t.Fatalf("client snapshot should be updated to merged $88.00, got (%q, %v)", disp, known)
+		}
+	})
+
+	t.Run("same_second_concurrent_redeem_is_not_overwritten_by_older_refresh", func(t *testing.T) {
+		repo := newBalanceTestRepo()
+		svc, cipher, acct := mustNewBalanceTestService(t, repo, t0)
+		beforeRow := seedAuthenticatedStoreSession(t, repo, cipher, acct, &applenative.StoreFrameworkState{
+			GUID:              "001122334455",
+			BalanceDisplay:    "$10.00",
+			BalanceKnown:      true,
+			BalanceObservedAt: t0.Add(-5 * time.Minute),
+		})
+		// Concurrent gift-card redeem writes $60.00 at exact same timestamp t0 as refresh's balObservedAt.
+		rawConcurrent, _ := json.Marshal(applenative.StoreFrameworkState{
+			GUID:              "001122334455",
+			BalanceDisplay:    "$60.00",
+			BalanceKnown:      true,
+			BalanceObservedAt: t0,
+		})
+		_ = repo.SaveAppleStoreFrameworkState(context.Background(), acct.ID, accountAppleLoginID(acct), acct.Email, string(rawConcurrent), proxyRevision(acct))
+
+		refreshClient := applenative.NewStoreClient(nil, 5*time.Second)
+		refreshClient.SetBalanceSnapshot("$10.00", true, t0)
+		svc.persistStoreFrameworkState(context.Background(), acct, refreshClient, beforeRow, "001122334455")
+
+		saved, _ := repo.GetAppleStoreSession(context.Background(), acct.ID)
+		if dto := storeSessionDTO(saved); dto.BalanceDisplay != "$60.00" {
+			t.Fatalf("same-second concurrent redeem $60.00 was overwritten: %+v", dto)
+		}
+	})
+}
+
+func TestStoreBalanceDualHooksGiftCardAndPurchase(t *testing.T) {
+	now := time.Date(2026, 12, 27, 21, 0, 0, 0, time.UTC)
+	bagPlist, _ := plist.Marshal(map[string]any{
+		"authenticateAccount": "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate",
+		"sign-sap-setup":      "https://buy.itunes.apple.com/setup",
+		"sign-sap-setup-cert": "https://buy.itunes.apple.com/cert",
+		"sign-sap-version":    "200",
+	}, plist.XMLFormat)
+
+	t.Run("giftcard_sap_or_anisette_failure_never_consumes_idempotency_record", func(t *testing.T) {
+		for _, mode := range []string{"sap_fail", "anisette_fail"} {
+			t.Run(mode, func(t *testing.T) {
+				repo := newBalanceTestRepo()
+				svc, cipher, acct := mustNewBalanceTestService(t, repo, now)
+				seedAuthenticatedStoreSession(t, repo, cipher, acct, &applenative.StoreFrameworkState{
+					GUID: "001122334455",
+				})
+				var submitHTTP atomic.Int32
+				origFn := newStoreClientFn
+				newStoreClientFn = func(*Service, context.Context, domain.Account) (*applenative.StoreClient, error) {
+					rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						if r.URL.Host == "init.itunes.apple.com" {
+							return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/xml"}}, Body: io.NopCloser(bytes.NewReader(bagPlist)), Request: r}, nil
+						}
+						submitHTTP.Add(1)
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+					})
+					c := applenative.NewStoreClient(rt, 5*time.Second)
+					if mode == "sap_fail" {
+						c.SAPSigner = func(context.Context, string, applenative.StoreSAPBag, []byte) (string, error) {
+							return "", errors.New("sap_failed")
+						}
+					} else {
+						c.SAPSigner = func(context.Context, string, applenative.StoreSAPBag, []byte) (string, error) {
+							return base64.StdEncoding.EncodeToString([]byte("sig")), nil
+						}
+						c.AnisetteHeaders = func(context.Context) (map[string]string, error) {
+							return nil, errors.New("anisette_failed")
+						}
+					}
+					return c, nil
+				}
+				t.Cleanup(func() { newStoreClientFn = origFn })
+
+				_, err := svc.RedeemGiftCard(context.Background(), acct.ID, 1, GiftCardRedeemInput{
+					Key:           "gift-fail-" + mode,
+					Code:          "XABCD1234EFGH567",
+					SubmitURL:     "https://finance-app.itunes.apple.com/redeem/submit",
+					ConfirmRedeem: true,
+				})
+				if !errors.Is(err, applenative.ErrStoreRedeemUnavailable) {
+					t.Fatalf("%s RedeemGiftCard err = %v, want ErrStoreRedeemUnavailable", mode, err)
+				}
+				repo.giftCardMu.Lock()
+				consumedCount := len(repo.giftConsumed)
+				repo.giftCardMu.Unlock()
+				if consumedCount != 0 || submitHTTP.Load() != 0 {
+					t.Fatalf("%s must not consume gift card or send HTTP: consumed=%d http=%d", mode, consumedCount, submitHTTP.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("purchase_sap_failure_keeps_writeStarted_false_and_success_persists_creditDisplay", func(t *testing.T) {
+		repo := newPurchaseBalanceTestRepo()
+		svc, cipher, acct := mustNewBalanceTestService(t, repo.balanceTestRepo, now)
+		svc.repo = repo
+		seedAuthenticatedStoreSession(t, repo.balanceTestRepo, cipher, acct, &applenative.StoreFrameworkState{
+			GUID:              "001122334455",
+			BalanceDisplay:    "$20.00",
+			BalanceKnown:      true,
+			BalanceObservedAt: now.Add(-time.Hour),
+		})
+		nativeCT, err := cipher.EncryptNativeSession(acct.ID, domain.NativeSessionSecrets{
+			AppleID:      accountAppleLoginID(acct),
+			ADSID:        "001002-03-4455",
+			DSID:         "100200300",
+			MMEAuthToken: "mme-auth-token-test",
+		}, accountAppleLoginID(acct))
+		if err != nil {
+			t.Fatalf("EncryptNativeSession: %v", err)
+		}
+		repo.nativeSessions[acct.ID] = domain.NativeSession{
+			AccountID:         acct.ID,
+			AppleID:           accountAppleLoginID(acct),
+			Status:            "authenticated",
+			SessionCiphertext: nativeCT,
+		}
+
+		subListJSON := `{"status":0,"result":{"active":[{"subscriptionId":"90001","salableAdamId":"6449562876"}]}}`
+		subDetailActive := `{"status":0,"result":{"subscriptionId":"90001","isAutoRenewEnabled":true,"storageAmount":"50 GB","latestPlan":{"displayName":"iCloud+ 50GB"}}}`
+		subDetailCanceled := `{"status":0,"result":{"subscriptionId":"90001","isAutoRenewEnabled":false,"storageAmount":"50 GB","latestPlan":{"displayName":"iCloud+ 50GB"}}}`
+		cancelOKPlist, _ := plist.Marshal(map[string]any{
+			"status":        0,
+			"jingleDocType": "purchaseSuccess",
+			"creditDisplay": "$12.50",
+		}, plist.XMLFormat)
+
+		// Case 1: SAP failure keeps WriteStarted=false.
+		origFn := newStoreClientFn
+		newStoreClientFn = func(*Service, context.Context, domain.Account) (*applenative.StoreClient, error) {
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.URL.Host == "init.itunes.apple.com":
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/xml"}}, Body: io.NopCloser(bytes.NewReader(bagPlist)), Request: r}, nil
+				case strings.HasSuffix(r.URL.Path, "/list"):
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(subListJSON)), Request: r}, nil
+				case strings.HasSuffix(r.URL.Path, "/detail"):
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(subDetailActive)), Request: r}, nil
+				default:
+					return &http.Response{StatusCode: http.StatusInternalServerError, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+				}
+			})
+			c := applenative.NewStoreClient(rt, 5*time.Second)
+			c.SAPSigner = func(context.Context, string, applenative.StoreSAPBag, []byte) (string, error) {
+				return "", errors.New("sap_err")
+			}
+			return c, nil
+		}
+		t.Cleanup(func() { newStoreClientFn = origFn })
+
+		_, err = svc.CancelPlusAutoRenew(context.Background(), acct.ID, 1, CancelRenewInput{
+			Key:           "cancel-sap-fail-01",
+			ConfirmCancel: true,
+		})
+		if err == nil {
+			t.Fatal("expected SAP error")
+		}
+		if fin := repo.finished["cancel-sap-fail-01"]; fin.WriteStarted {
+			t.Fatalf("SAP failure must keep WriteStarted=false, got %+v", fin)
+		}
+
+		// Case 2: Cancel succeeds with creditDisplay="$12.50" -> persists new balance to Store framework_state.
+		var canceled atomic.Bool
+		newStoreClientFn = func(*Service, context.Context, domain.Account) (*applenative.StoreClient, error) {
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.URL.Host == "init.itunes.apple.com":
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/xml"}}, Body: io.NopCloser(bytes.NewReader(bagPlist)), Request: r}, nil
+				case strings.HasSuffix(r.URL.Path, "/list"):
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(subListJSON)), Request: r}, nil
+				case strings.HasSuffix(r.URL.Path, "/detail"):
+					body := subDetailActive
+					if canceled.Load() {
+						body = subDetailCanceled
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+				case strings.HasSuffix(r.URL.Path, "/buyProduct"):
+					canceled.Store(true)
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/x-apple-plist"}}, Body: io.NopCloser(bytes.NewReader(cancelOKPlist)), Request: r}, nil
+				default:
+					return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+				}
+			})
+			c := applenative.NewStoreClient(rt, 5*time.Second)
+			c.SAPSigner = func(context.Context, string, applenative.StoreSAPBag, []byte) (string, error) {
+				return base64.StdEncoding.EncodeToString([]byte("sig")), nil
+			}
+			return c, nil
+		}
+
+		outcome, err := svc.CancelPlusAutoRenew(context.Background(), acct.ID, 1, CancelRenewInput{
+			Key:           "cancel-bal-ok-01",
+			ConfirmCancel: true,
+		})
+		if err != nil {
+			t.Fatalf("CancelPlusAutoRenew err = %v", err)
+		}
+		if outcome.State != "completed" || !outcome.WriteStarted {
+			t.Fatalf("outcome = %+v, want completed + WriteStarted=true", outcome)
+		}
+		saved, _ := repo.GetAppleStoreSession(context.Background(), acct.ID)
+		if dto := storeSessionDTO(saved); !dto.BalanceKnown || dto.BalanceDisplay != "$12.50" {
+			t.Fatalf("buyProduct creditDisplay $12.50 was not persisted: %+v", dto)
+		}
+	})
+
+	t.Run("post_transmit_429_enters_verification_pending_instead_of_failed", func(t *testing.T) {
+		repo := newPurchaseBalanceTestRepo()
+		svc, cipher, acct := mustNewBalanceTestService(t, repo.balanceTestRepo, now)
+		svc.repo = repo
+		seedAuthenticatedStoreSession(t, repo.balanceTestRepo, cipher, acct, &applenative.StoreFrameworkState{
+			GUID:              "001122334455",
+			BalanceDisplay:    "$20.00",
+			BalanceKnown:      true,
+			BalanceObservedAt: now.Add(-time.Hour),
+		})
+		nativeCT, err := cipher.EncryptNativeSession(acct.ID, domain.NativeSessionSecrets{
+			AppleID:      accountAppleLoginID(acct),
+			ADSID:        "001002-03-4455",
+			DSID:         "100200300",
+			MMEAuthToken: "mme-auth-token-test",
+		}, accountAppleLoginID(acct))
+		if err != nil {
+			t.Fatalf("EncryptNativeSession: %v", err)
+		}
+		repo.nativeSessions[acct.ID] = domain.NativeSession{
+			AccountID:         acct.ID,
+			AppleID:           accountAppleLoginID(acct),
+			Status:            "authenticated",
+			SessionCiphertext: nativeCT,
+		}
+
+		subListJSON := `{"status":0,"result":{"active":[{"subscriptionId":"90001","salableAdamId":"6449562876"}]}}`
+		subDetailActive := `{"status":0,"result":{"subscriptionId":"90001","isAutoRenewEnabled":true,"storageAmount":"50 GB","latestPlan":{"displayName":"iCloud+ 50GB"}}}`
+
+		origFn := newStoreClientFn
+		newStoreClientFn = func(*Service, context.Context, domain.Account) (*applenative.StoreClient, error) {
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.URL.Host == "init.itunes.apple.com":
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/xml"}}, Body: io.NopCloser(bytes.NewReader(bagPlist)), Request: r}, nil
+				case strings.HasSuffix(r.URL.Path, "/list"):
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(subListJSON)), Request: r}, nil
+				case strings.HasSuffix(r.URL.Path, "/detail"):
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(subDetailActive)), Request: r}, nil
+				case strings.HasSuffix(r.URL.Path, "/buyProduct"):
+					return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"60"}}, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+				default:
+					return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+				}
+			})
+			c := applenative.NewStoreClient(rt, 5*time.Second)
+			c.SAPSigner = func(context.Context, string, applenative.StoreSAPBag, []byte) (string, error) {
+				return base64.StdEncoding.EncodeToString([]byte("sig")), nil
+			}
+			return c, nil
+		}
+		t.Cleanup(func() { newStoreClientFn = origFn })
+
+		outcome, err := svc.CancelPlusAutoRenew(context.Background(), acct.ID, 1, CancelRenewInput{
+			Key:           "cancel-post-429-01",
+			ConfirmCancel: true,
+		})
+		if err != nil {
+			t.Fatalf("post-transmit 429 should return verification_pending outcome without fatal err, got %v", err)
+		}
+		if outcome.State != "verification_pending" || !outcome.WriteStarted {
+			t.Fatalf("post-transmit 429 outcome = %+v, want state=verification_pending + WriteStarted=true", outcome)
+		}
+		if fin := repo.finished["cancel-post-429-01"]; fin.State != "verification_pending" || !fin.WriteStarted {
+			t.Fatalf("persisted attempt must stay verification_pending (never failed), got %+v", fin)
+		}
+	})
+}
+
+func TestStoreJITBackgroundGoroutineLifecycleTracked(t *testing.T) {
+	now := time.Date(2026, 12, 27, 21, 30, 0, 0, time.UTC)
+	repo := newBalanceTestRepo()
+	svc, _, acct := mustNewBalanceTestService(t, repo, now)
+
+	// Verify Service.Close() cancels needsStoreJIT's background context immediately
+	// so shutdown is not blocked for 105s, while still waiting for lifecycle release.
+	started := make(chan struct{})
+	ctxCanceled := make(chan struct{})
+	var once sync.Once
+	repo.onStoreReadCtx = func(ctx context.Context, _ int64) {
+		if _, hasDeadline := ctx.Deadline(); hasDeadline {
+			once.Do(func() { close(started) })
+			<-ctx.Done()
+			select {
+			case <-ctxCanceled:
+			default:
+				close(ctxCanceled)
+			}
+		}
+	}
+
+	callerCtx, callerCancel := context.WithCancel(context.Background())
+	go func() {
+		<-started
+		callerCancel()
+	}()
+
+	_, _ = svc.refreshPlusOverview(callerCtx, acct.ID, 1, true)
+
+	closeDone := make(chan struct{})
+	go func() {
+		svc.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-ctxCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Service.Close() did not cancel needsStoreJIT background context")
+	}
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Service.Close() did not complete promptly after cancelling needsStoreJIT background context")
 	}
 }

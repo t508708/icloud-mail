@@ -9,6 +9,7 @@ import (
 
 func (s *Store) migrateAppleNative(ctx context.Context, tx *sql.Tx) error {
 	const deviceIdentityIndex = `CREATE UNIQUE INDEX IF NOT EXISTS apple_native_devices_device_id_hash_uidx ON apple_native_devices (device_id_hash) WHERE device_id_hash <> ''`
+	const deviceProviderDefault = `ALTER TABLE apple_native_devices ALTER COLUMN provider SET DEFAULT 'sidecar_adi'`
 	statements := []string{
 		`CREATE TABLE IF NOT EXISTS mail_setup_progress (
 			account_id BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -56,7 +57,7 @@ func (s *Store) migrateAppleNative(ctx context.Context, tx *sql.Tx) error {
 			updated_at BIGINT NOT NULL
 		)`,
 		deviceIdentityIndex,
-		`ALTER TABLE apple_native_devices ALTER COLUMN provider SET DEFAULT 'sidecar_adi'`,
+		deviceProviderDefault,
 		`CREATE TABLE IF NOT EXISTS apple_native_sessions (
 			account_id BIGINT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
 			apple_id TEXT NOT NULL,
@@ -177,6 +178,15 @@ func (s *Store) migrateAppleNative(ctx context.Context, tx *sql.Tx) error {
 				return err
 			}
 		}
+		if stmt == deviceProviderDefault {
+			matched, err := s.pgColumnDefaultContains(ctx, tx, "apple_native_devices", "provider", "'sidecar_adi'")
+			if err != nil {
+				return fmt.Errorf("check apple_native_devices provider default: %w", err)
+			}
+			if matched {
+				continue
+			}
+		}
 		if _, err := s.txExecContext(ctx, tx, stmt); err != nil {
 			return fmt.Errorf("migrate native Apple data: %w", err)
 		}
@@ -203,6 +213,13 @@ func (s *Store) migrateAppleNative(ctx context.Context, tx *sql.Tx) error {
 }
 
 func (s *Store) ensureAppleStoreFrameworkStateColumn(ctx context.Context, tx *sql.Tx) error {
+	exists, err := s.pgColumnExists(ctx, tx, "apple_store_sessions", "store_framework_state_enc")
+	if err != nil {
+		return fmt.Errorf("check apple_store_sessions store_framework_state_enc: %w", err)
+	}
+	if exists {
+		return nil
+	}
 	if _, err := s.txExecContext(ctx, tx, `ALTER TABLE apple_store_sessions ADD COLUMN IF NOT EXISTS store_framework_state_enc TEXT`); err != nil {
 		return fmt.Errorf("migrate apple_store_sessions store_framework_state_enc: %w", err)
 	}
@@ -263,15 +280,26 @@ func (s *Store) migrateAppleStoreLedger(ctx context.Context, tx *sql.Tx) error {
 				SELECT 1 FROM apple_store_events e WHERE e.kind='purchase'
 				AND e.idempotency_key=p.idempotency_key AND e.account_id=p.account_id)`,
 	}
-	statements = append(statements,
-		`CREATE OR REPLACE FUNCTION apple_store_events_immutable() RETURNS trigger LANGUAGE plpgsql
-			AS $$ BEGIN RAISE EXCEPTION 'Apple Store events are append-only'; END $$`,
-		`DROP TRIGGER IF EXISTS apple_store_events_immutable ON apple_store_events`,
-		`CREATE TRIGGER apple_store_events_immutable BEFORE UPDATE OR DELETE ON apple_store_events
-			FOR EACH ROW EXECUTE FUNCTION apple_store_events_immutable()`)
 	for _, stmt := range statements {
 		if _, err := s.txExecContext(ctx, tx, stmt); err != nil {
 			return fmt.Errorf("migrate Apple Store ledger: %w", err)
+		}
+	}
+	triggerExists, err := s.pgTriggerExists(ctx, tx, "apple_store_events", "apple_store_events_immutable")
+	if err != nil {
+		return fmt.Errorf("check Apple Store ledger trigger: %w", err)
+	}
+	if !triggerExists {
+		for _, stmt := range []string{
+			`CREATE OR REPLACE FUNCTION apple_store_events_immutable() RETURNS trigger LANGUAGE plpgsql
+				AS $$ BEGIN RAISE EXCEPTION 'Apple Store events are append-only'; END $$`,
+			`DROP TRIGGER IF EXISTS apple_store_events_immutable ON apple_store_events`,
+			`CREATE TRIGGER apple_store_events_immutable BEFORE UPDATE OR DELETE ON apple_store_events
+				FOR EACH ROW EXECUTE FUNCTION apple_store_events_immutable()`,
+		} {
+			if _, err := s.txExecContext(ctx, tx, stmt); err != nil {
+				return fmt.Errorf("migrate Apple Store ledger: %w", err)
+			}
 		}
 	}
 	return nil
@@ -305,6 +333,14 @@ func (s *Store) checkAppleNativeDeviceIdentityConflicts(ctx context.Context, tx 
 }
 
 func (s *Store) ensureApplePurchaseResume(ctx context.Context, tx *sql.Tx) error {
+	matched, err := s.pgConstraintContainsAll(ctx, tx, "apple_purchase_attempts", "apple_purchase_attempts_action_check",
+		"'subscribe'", "'cancel_auto_renew'", "'resume_auto_renew'")
+	if err != nil {
+		return err
+	}
+	if matched {
+		return nil
+	}
 	for _, stmt := range []string{`ALTER TABLE apple_purchase_attempts DROP CONSTRAINT IF EXISTS apple_purchase_attempts_action_check`, `ALTER TABLE apple_purchase_attempts ADD CONSTRAINT apple_purchase_attempts_action_check CHECK (action IN ('subscribe','cancel_auto_renew','resume_auto_renew'))`} {
 		if _, err := s.txExecContext(ctx, tx, stmt); err != nil {
 			return err
@@ -314,23 +350,62 @@ func (s *Store) ensureApplePurchaseResume(ctx context.Context, tx *sql.Tx) error
 }
 
 func (s *Store) ensureApplePurchaseResolution(ctx context.Context, tx *sql.Tx) error {
-	for _, stmt := range []string{
-		`ALTER TABLE apple_purchase_attempts ADD COLUMN IF NOT EXISTS resolution_note TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE apple_purchase_attempts ADD COLUMN IF NOT EXISTS resolved_by_admin_id BIGINT NOT NULL DEFAULT 0`,
-		`ALTER TABLE apple_purchase_attempts ADD COLUMN IF NOT EXISTS resolved_at BIGINT`,
-		`ALTER TABLE apple_purchase_attempts DROP CONSTRAINT IF EXISTS apple_purchase_attempts_state_check`,
-		`ALTER TABLE apple_purchase_attempts ADD CONSTRAINT apple_purchase_attempts_state_check CHECK (state IN ('pending','completed','verification_pending','unknown','failed'))`,
-	} {
-		if _, err := s.txExecContext(ctx, tx, stmt); err != nil {
+	cols := []struct {
+		name string
+		stmt string
+	}{
+		{"resolution_note", `ALTER TABLE apple_purchase_attempts ADD COLUMN IF NOT EXISTS resolution_note TEXT NOT NULL DEFAULT ''`},
+		{"resolved_by_admin_id", `ALTER TABLE apple_purchase_attempts ADD COLUMN IF NOT EXISTS resolved_by_admin_id BIGINT NOT NULL DEFAULT 0`},
+		{"resolved_at", `ALTER TABLE apple_purchase_attempts ADD COLUMN IF NOT EXISTS resolved_at BIGINT`},
+	}
+	for _, col := range cols {
+		exists, err := s.pgColumnExists(ctx, tx, "apple_purchase_attempts", col.name)
+		if err != nil {
+			return fmt.Errorf("check Apple purchase resolution column %s: %w", col.name, err)
+		}
+		if exists {
+			continue
+		}
+		if _, err := s.txExecContext(ctx, tx, col.stmt); err != nil {
 			return fmt.Errorf("migrate Apple purchase resolution: %w", err)
 		}
 	}
-	for _, stmt := range []string{
-		`DROP INDEX IF EXISTS apple_purchase_unresolved_idx`,
-		`CREATE UNIQUE INDEX apple_purchase_unresolved_idx ON apple_purchase_attempts(account_id,apple_id) WHERE state IN ('pending','verification_pending','unknown')`,
-		`CREATE INDEX IF NOT EXISTS apple_purchase_recent_idx ON apple_purchase_attempts(account_id,apple_id,owner_admin_id,created_at)`,
-	} {
-		if _, err := s.txExecContext(ctx, tx, stmt); err != nil {
+	stateMatched, err := s.pgConstraintContainsAll(ctx, tx, "apple_purchase_attempts", "apple_purchase_attempts_state_check",
+		"'pending'", "'completed'", "'verification_pending'", "'unknown'", "'failed'")
+	if err != nil {
+		return fmt.Errorf("check Apple purchase state constraint: %w", err)
+	}
+	if !stateMatched {
+		for _, stmt := range []string{
+			`ALTER TABLE apple_purchase_attempts DROP CONSTRAINT IF EXISTS apple_purchase_attempts_state_check`,
+			`ALTER TABLE apple_purchase_attempts ADD CONSTRAINT apple_purchase_attempts_state_check CHECK (state IN ('pending','completed','verification_pending','unknown','failed'))`,
+		} {
+			if _, err := s.txExecContext(ctx, tx, stmt); err != nil {
+				return fmt.Errorf("migrate Apple purchase resolution: %w", err)
+			}
+		}
+	}
+	unresolvedMatched, err := s.pgIndexContainsAll(ctx, tx, "apple_purchase_attempts", "apple_purchase_unresolved_idx",
+		"'pending'", "'verification_pending'", "'unknown'")
+	if err != nil {
+		return fmt.Errorf("check Apple purchase unresolved index: %w", err)
+	}
+	if !unresolvedMatched {
+		for _, stmt := range []string{
+			`DROP INDEX IF EXISTS apple_purchase_unresolved_idx`,
+			`CREATE UNIQUE INDEX apple_purchase_unresolved_idx ON apple_purchase_attempts(account_id,apple_id) WHERE state IN ('pending','verification_pending','unknown')`,
+		} {
+			if _, err := s.txExecContext(ctx, tx, stmt); err != nil {
+				return fmt.Errorf("migrate Apple purchase indexes: %w", err)
+			}
+		}
+	}
+	recentExists, err := s.pgIndexExists(ctx, tx, "apple_purchase_attempts", "apple_purchase_recent_idx")
+	if err != nil {
+		return fmt.Errorf("check Apple purchase recent index: %w", err)
+	}
+	if !recentExists {
+		if _, err := s.txExecContext(ctx, tx, `CREATE INDEX IF NOT EXISTS apple_purchase_recent_idx ON apple_purchase_attempts(account_id,apple_id,owner_admin_id,created_at)`); err != nil {
 			return fmt.Errorf("migrate Apple purchase indexes: %w", err)
 		}
 	}
@@ -348,6 +423,13 @@ func (s *Store) ensureAppleAPSRegistrationColumns(ctx context.Context, tx *sql.T
 		{"rotation_reregister_pending", "BOOLEAN NOT NULL DEFAULT FALSE"},
 	}
 	for _, col := range cols {
+		exists, err := s.pgColumnExists(ctx, tx, "apple_aps_devices", col.name)
+		if err != nil {
+			return fmt.Errorf("check apple_aps_devices column %s: %w", col.name, err)
+		}
+		if exists {
+			continue
+		}
 		if _, err := s.txExecContext(ctx, tx, "ALTER TABLE apple_aps_devices ADD COLUMN IF NOT EXISTS "+col.name+" "+col.def); err != nil {
 			return fmt.Errorf("migrate apple_aps_devices column %s: %w", col.name, err)
 		}

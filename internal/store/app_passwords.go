@@ -64,10 +64,14 @@ type AppleAppPasswordReconcileResult struct {
 }
 
 func (s *Store) migrateAppleAppPasswords(ctx context.Context, tx *sql.Tx) error {
-	pk := "BIGSERIAL PRIMARY KEY"
-	for _, stmt := range []string{
-		`CREATE TABLE IF NOT EXISTS apple_app_passwords (
-			id ` + pk + `,
+	tableExists, err := s.pgTableExists(ctx, tx, "apple_app_passwords")
+	if err != nil {
+		return err
+	}
+	if !tableExists {
+		pk := "BIGSERIAL PRIMARY KEY"
+		if _, err := s.txExecContext(ctx, tx, `CREATE TABLE IF NOT EXISTS apple_app_passwords (
+			id `+pk+`,
 			account_id BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
 			login_id_snapshot TEXT NOT NULL DEFAULT '',
 			dsid_snapshot TEXT NOT NULL DEFAULT '',
@@ -79,15 +83,25 @@ func (s *Store) migrateAppleAppPasswords(ctx context.Context, tx *sql.Tx) error 
 			status TEXT NOT NULL CHECK(status IN ('active','creation_uncertain','revoked')),
 			created_at BIGINT NOT NULL,
 			updated_at BIGINT NOT NULL
-		)`,
-		`CREATE INDEX IF NOT EXISTS apple_app_passwords_account_status_idx ON apple_app_passwords(account_id, status, id)`,
-	} {
-		if _, err := s.txExecContext(ctx, tx, stmt); err != nil {
+		)`); err != nil {
 			return err
 		}
 	}
-	for _, stmt := range []string{
-		`DO $$ BEGIN
+	idxExists, err := s.pgIndexExists(ctx, tx, "apple_app_passwords", "apple_app_passwords_account_status_idx")
+	if err != nil {
+		return err
+	}
+	if !idxExists {
+		if _, err := s.txExecContext(ctx, tx, `CREATE INDEX IF NOT EXISTS apple_app_passwords_account_status_idx ON apple_app_passwords(account_id, status, id)`); err != nil {
+			return err
+		}
+	}
+	hasLoginIDSnapshot, err := s.pgColumnExists(ctx, tx, "apple_app_passwords", "login_id_snapshot")
+	if err != nil {
+		return err
+	}
+	if !hasLoginIDSnapshot {
+		if _, err := s.txExecContext(ctx, tx, `DO $$ BEGIN
 			IF NOT EXISTS (
 				SELECT 1 FROM information_schema.columns
 				WHERE table_schema = current_schema()
@@ -96,14 +110,28 @@ func (s *Store) migrateAppleAppPasswords(ctx context.Context, tx *sql.Tx) error 
 			) THEN
 				ALTER TABLE apple_app_passwords ADD COLUMN login_id_snapshot TEXT NOT NULL DEFAULT '';
 				UPDATE apple_app_passwords SET login_id_snapshot = COALESCE((
-					SELECT ` + accountLoginSQLExpr + ` FROM accounts a WHERE a.id=apple_app_passwords.account_id
+					SELECT `+accountLoginSQLExpr+` FROM accounts a WHERE a.id=apple_app_passwords.account_id
 					AND a.updated_at <= apple_app_passwords.created_at), '');
 			END IF;
-		END $$`,
-		`ALTER TABLE apple_app_passwords ADD COLUMN IF NOT EXISTS dsid_snapshot TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE apple_app_passwords ADD COLUMN IF NOT EXISTS reserved_until BIGINT NOT NULL DEFAULT 0`,
+		END $$`); err != nil {
+			return err
+		}
+	}
+	for _, col := range []struct {
+		name string
+		ddl  string
+	}{
+		{"dsid_snapshot", `ALTER TABLE apple_app_passwords ADD COLUMN IF NOT EXISTS dsid_snapshot TEXT NOT NULL DEFAULT ''`},
+		{"reserved_until", `ALTER TABLE apple_app_passwords ADD COLUMN IF NOT EXISTS reserved_until BIGINT NOT NULL DEFAULT 0`},
 	} {
-		if _, err := s.txExecContext(ctx, tx, stmt); err != nil {
+		exists, err := s.pgColumnExists(ctx, tx, "apple_app_passwords", col.name)
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		if _, err := s.txExecContext(ctx, tx, col.ddl); err != nil {
 			return err
 		}
 	}

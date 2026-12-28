@@ -37,8 +37,8 @@ func TestClearUnsupportedDeviceRiskStatesOnly(t *testing.T) {
 }
 
 func TestSchemaRevisionAppendsAccountRiskStates(t *testing.T) {
-	if got := ExpectedUnifiedSchemaRevision(); got != 42 {
-		t.Fatalf("expected 42 schema revisions, got %d", got)
+	if got := ExpectedUnifiedSchemaRevision(); got != 43 {
+		t.Fatalf("expected 43 schema revisions, got %d", got)
 	}
 	if orderedSchemaRevisions[34].Slug != "system_settings" {
 		t.Fatalf("expected revision 35 to stay system_settings, got %q", orderedSchemaRevisions[34].Slug)
@@ -63,6 +63,9 @@ func TestSchemaRevisionAppendsAccountRiskStates(t *testing.T) {
 	}
 	if orderedSchemaRevisions[41].Slug != "pool_members_sync_triggers_schema_safe" {
 		t.Fatalf("expected revision 42 to refresh schema-safe pool member triggers, got %q", orderedSchemaRevisions[41].Slug)
+	}
+	if orderedSchemaRevisions[42].Slug != "schema_runtime_guard_v1" {
+		t.Fatalf("expected revision 43 to be schema_runtime_guard_v1, got %q", orderedSchemaRevisions[42].Slug)
 	}
 }
 

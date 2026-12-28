@@ -73,13 +73,18 @@ func TestRuntimeRenewalDeadline(t *testing.T) {
 	token := func(d time.Duration) string {
 		return "a." + base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"exp":%d}`, now.Add(d).Unix()))) + ".b"
 	}
-	if got := nativeRenewalDelay(now, 30*time.Minute, "opaque"); got != 6*time.Hour {
-		t.Fatal(got)
+	short := make(map[time.Duration]bool)
+	for range 20 {
+		got := nativeRenewalDelay(now, 30*time.Minute, 1, token(3*time.Hour), token(45*time.Minute))
+		if got < 15*time.Minute || got > 18*time.Minute {
+			t.Fatal(got)
+		}
+		short[got] = true
 	}
-	if got := nativeRenewalDelay(now, 30*time.Minute, token(3*time.Hour), token(45*time.Minute)); got != 15*time.Minute {
-		t.Fatal(got)
+	if len(short) < 2 {
+		t.Fatal("short expiry did not jitter")
 	}
-	if got := nativeRenewalDelay(now, 30*time.Minute, token(time.Minute)); got != 0 {
+	if got := nativeRenewalDelay(now, 30*time.Minute, 1, token(time.Minute)); got != 0 {
 		t.Fatal(got)
 	}
 }
@@ -120,7 +125,7 @@ func TestRuntimeSeedByDemand(t *testing.T) {
 	for _, j := range repo.seeded {
 		seen[j.JobType] = j.NextRunAt
 	}
-	if !seen[RuntimeJobNativeRenewal].Equal(now.Add(6*time.Hour)) || seen[RuntimeJobBusinessSnapshot].IsZero() {
+	if d := seen[RuntimeJobNativeRenewal].Sub(now); d < 270*time.Minute || d > 450*time.Minute || seen[RuntimeJobBusinessSnapshot].IsZero() {
 		t.Fatal(seen)
 	}
 	for kind, want := range map[string]time.Duration{RuntimeJobAPSHeartbeat: 10 * time.Minute, RuntimeJobBusinessSnapshot: 2 * time.Hour} {

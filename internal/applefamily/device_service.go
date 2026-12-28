@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"strings"
@@ -570,20 +571,41 @@ func (s *Service) registerTrustedDeviceIfIntended(ctx context.Context, accountID
 	return s.registerTrustedDevice(ctx, accountID, deviceName, true)
 }
 
+func deviceRegistrationErrorCode(err error) string {
+	if matchesAccountRiskStateError(err) {
+		return riskReasonCode(err)
+	}
+	for _, cause := range []error{ErrAuthRequired, ErrAPSNotConfigured, ErrAccountRiskFrozen, ErrEgressOpen,
+		applenative.ErrDeviceIdentityRequired, applenative.ErrDevicePermission, applenative.ErrNativeSessionExpired,
+		applenative.ErrRateLimited, applenative.ErrInvalidCredentials, applenative.ErrAPSCredential} {
+		if errors.Is(err, cause) {
+			return cause.Error()
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return "REQUEST_TIMEOUT"
+	}
+	return applenative.ErrDeviceRegistration.Error()
+}
+
 func (s *Service) registerTrustedDevice(ctx context.Context, accountID int64, deviceName string, requireActiveIntent bool) (TrustedDeviceRegisterResult, error) {
 	result, err := s.registerTrustedDeviceOnce(ctx, accountID, deviceName, true, requireActiveIntent)
 	if !errors.Is(err, applenative.ErrDeviceIdentityRequired) {
 		return result, err
 	}
+	slog.WarnContext(ctx, "device_registration_identity_required", "account_id", accountID, "stage", "heartbeat_refresh", "error_code", deviceRegistrationErrorCode(err))
 	_, _ = s.MigrateLegacyTrustedDevice(ctx, accountID)
 	account, readErr := s.repo.GetAccount(ctx, accountID)
 	if readErr != nil || !s.hasSavedStorePassword(ctx, account) {
 		return result, err
 	}
 	if current, readErr := s.repo.GetNativeSession(ctx, accountID); readErr == nil {
-		if recoverErr := s.recoverNativeSession(ctx, accountID, current.SessionCiphertext); recoverErr == nil {
-			return s.registerTrustedDeviceOnce(ctx, accountID, deviceName, true, requireActiveIntent)
+		// A refreshed Family token alone cannot repair a rejected registration token.
+		if recoverErr := s.recoverNativeSessionWithOptions(ctx, accountID, current.SessionCiphertext, true); recoverErr != nil {
+			slog.WarnContext(ctx, "device_registration_recovery_failed", "account_id", accountID, "stage", "native_recovery", "error_code", deviceRegistrationErrorCode(recoverErr))
+			return result, recoverErr
 		}
+		return s.registerTrustedDeviceOnce(ctx, accountID, deviceName, true, requireActiveIntent)
 	}
 	return result, err
 }

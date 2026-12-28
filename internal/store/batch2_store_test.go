@@ -650,8 +650,18 @@ func TestBatch2StoreP1ClaimAccountJobRotationKeepsFullTTL(t *testing.T) {
 			wantUntilMs: now.Add(ttl).UnixMilli(),
 		},
 		{
-			name:        "regular_job_truncates_to_lease_until",
+			name:        "device_registration_keeps_independent_3m_ttl",
 			jobType:     "device_registration",
+			wantUntilMs: now.Add(ttl).UnixMilli(),
+		},
+		{
+			name:        "native_session_renewal_keeps_independent_3m_ttl",
+			jobType:     "native_session_renewal",
+			wantUntilMs: now.Add(ttl).UnixMilli(),
+		},
+		{
+			name:        "regular_job_truncates_to_lease_until",
+			jobType:     "aps_heartbeat",
 			wantUntilMs: leaseUntil.UnixMilli(),
 		},
 	}
@@ -768,6 +778,8 @@ func TestBatch2StoreP1RotationReregisterPendingLifecycle(t *testing.T) {
 						now.UnixMilli(), now.UnixMilli(),
 					}},
 				}, nil
+			case strings.Contains(q, "FROM information_schema.columns"):
+				return &stubRows{cols: []string{"exists"}, data: [][]driver.Value{{false}}}, nil
 			case strings.Contains(q, "SELECT EXISTS"):
 				return &stubRows{cols: []string{"exists"}, data: [][]driver.Value{{true}}}, nil
 			default:

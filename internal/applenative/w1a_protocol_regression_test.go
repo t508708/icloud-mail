@@ -306,16 +306,16 @@ func TestDaemonHeaders_ADSIDToken_AndFreshPerRequestOTP(t *testing.T) {
 			}
 			uniq[otp] = true
 		}
-		wantICloudToken := base64.StdEncoding.EncodeToString([]byte(creds.ADSID + ":" + creds.ICloudToken))
-		wantFamilyToken := base64.StdEncoding.EncodeToString([]byte(creds.ADSID + ":" + creds.FamilyToken))
+		wantICloudToken := base64.StdEncoding.EncodeToString([]byte(creds.DSID + ":" + creds.ICloudToken))
+		wantFamilyToken := base64.StdEncoding.EncodeToString([]byte(creds.DSID + ":" + creds.FamilyToken))
 		for _, tok := range seenGSTokens {
 			if tok != wantICloudToken {
-				t.Fatalf("X-Apple-GS-Token=%q, want ADSID-based token %q", tok, wantICloudToken)
+				t.Fatalf("X-Apple-GS-Token=%q, want DSID-based token %q", tok, wantICloudToken)
 			}
 		}
 		for _, tok := range seenFamilyGSTokens {
 			if tok != wantFamilyToken {
-				t.Fatalf("X-Apple-Family-GS-Token=%q, want ADSID-based token %q", tok, wantFamilyToken)
+				t.Fatalf("X-Apple-Family-GS-Token=%q, want DSID-based token %q", tok, wantFamilyToken)
 			}
 		}
 	})

@@ -1,6 +1,6 @@
 # 安装与交付
 
-官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.13**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
+官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.14**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
 ## 1. 标准镜像安装（GHCR / 私有镜像仓库）
 
@@ -82,8 +82,8 @@ docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-unzip icloud-mail-v0.3.0-rc.13-linux-amd64.zip
-cd icloud-mail-v0.3.0-rc.13
+unzip icloud-mail-v0.3.0-rc.14-linux-amd64.zip
+cd icloud-mail-v0.3.0-rc.14
 cp -n .env.example .env
 chmod 600 .env
 docker load -i images/linux-amd64.tar.gz
@@ -91,6 +91,12 @@ docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull n
 ```
 
 ## 发布记录
+
+### v0.3.0-rc.14（2026-12-28 · 预发布候选版）
+
+- **App Store 实时余额刷新与真实 DOM / DSID 防串号解析根治**：刷新套餐与刷新订阅报价时自动联动拉取 App Store 实时账户余额并原子回写落库；适配真实 `#apple-id-account` / `account-credit` DOM、隐藏子树剪枝与 Unicode CSS 空白剥离，并通过 DSID 优先跨账号守卫彻底避免误采与串号，零余额与非零余额均可精准同步。
+- **家庭拉入子号 / 子号主动加入 HTTP 401 修复与全协议上游对齐**：修复家庭成员拉入、子号主动加入与家庭写操作链路的 HTTP `401` 故障；完成全栈协议漏洞自查并将默认虚拟设备指纹对齐至 macOS 15.3.2 规范，覆盖 GSA/Delegate/APS/HME/Mail/Store 全链路协议加固。
+- **防封调度惊群拆除、孤儿状态清理与 PG 在线 DDL 防死锁（Rev 43）**：重构 `native_session_renewal` 离散抖动排程消除多账号续期共振，收敛 `device_registration` 6h 冷却退避并消除单错双记；完善删号清理、净化历史孤儿 `egress_breaker_states` 记录并打通防封审计落库；根治在线 DDL 升级表锁死锁风险并平滑升级 PostgreSQL Schema 至 **Rev 43**（`schema_runtime_guard_v1`）。
 
 ### v0.3.0-rc.13（2026-12-27 · 预发布候选版）
 

@@ -1,6 +1,7 @@
 package applenative
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -310,6 +311,11 @@ func (f *FamilyClient) familyMutation(ctx context.Context, opName, endpoint stri
 			if opName != "" {
 				famUp.Operation = opName
 			}
+			// 写入结果不明错误（如写后 303->GET 返回 409/200 业务错误或 5xx）严禁降级为 FamilyPreconditionError，
+			// 防止外层误释放 consumed_at 邀请码租约或绕过目标态回读确认。
+			if errors.Is(err, ErrFamilyWriteUnconfirmed) {
+				return result, err
+			}
 			if famUp.HTTPStatus == http.StatusBadRequest || famUp.HTTPStatus == http.StatusConflict || famUp.HTTPStatus == http.StatusUnprocessableEntity {
 				if check := classifyFamilyPreconditionMessage(famUp.StatusMessage); check != "" {
 					return nil, &FamilyPreconditionError{
@@ -401,6 +407,27 @@ func (f *FamilyClient) confirmedMemberSnapshot(ctx context.Context, creds Family
 	})
 }
 
+func familyBagEndpoint(urls map[string]any, fallback string, keys ...string) string {
+	for _, key := range keys {
+		if bagURL := strings.TrimSpace(familyString(urls[key])); bagURL != "" {
+			if _, err := familyAppleURL(bagURL); err == nil {
+				return bagURL
+			}
+		}
+	}
+	return fallback
+}
+
+// clearAuthRejectedBeforeWrite defensively ensures post-write read/confirm errors
+// can never trigger an outer write replay.
+func clearAuthRejectedBeforeWrite(err error) error {
+	var up *FamilyUpstreamError
+	if errors.As(err, &up) && up != nil && up.AuthRejectedBeforeWrite {
+		up.AuthRejectedBeforeWrite = false
+	}
+	return err
+}
+
 func (f *FamilyClient) CreateFamily(ctx context.Context, creds FamilyCredentials) (domain.FamilySnapshot, error) {
 	urls, routeKey, fromCache, err := f.familyEndpointsWithSource(ctx, creds)
 	if err != nil {
@@ -427,7 +454,8 @@ func (f *FamilyClient) CreateFamily(ctx context.Context, creds FamilyCredentials
 	} else if errors.Is(preErr, ErrRateLimited) || errors.Is(preErr, ErrNativeSessionExpired) {
 		return domain.FamilySnapshot{}, preErr
 	}
-	_, writeErr := f.writeFamilyJSON(ctx, "createFamily", familySetupURL+"mac/family/createFamily", map[string]any{
+	createEndpoint := familyBagEndpoint(urls, familySetupURL+"mac/family/createFamily", "createFamily")
+	_, writeErr := f.writeFamilyJSON(ctx, "createFamily", createEndpoint, map[string]any{
 		"organizerAppleId": creds.AppleID, "organizerAppleIdForPurchases": creds.AppleID,
 		"organizerShareMyLocationEnabledDefault": false, "organizerShareMyPurchasesEnabledDefault": false,
 	}, creds)
@@ -436,16 +464,18 @@ func (f *FamilyClient) CreateFamily(ctx context.Context, creds FamilyCredentials
 			probeCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			defer stop()
 			if details, probeErr := f.confirmRoster(probeCtx, creds, urls, 3, isOrganizer); probeErr == nil {
-				return f.confirmedMemberSnapshot(probeCtx, creds, urls, details)
+				snap, snapErr := f.confirmedMemberSnapshot(probeCtx, creds, urls, details)
+				return snap, clearAuthRejectedBeforeWrite(snapErr)
 			}
 		}
 		return domain.FamilySnapshot{}, writeErr
 	}
 	details, err := f.confirmRoster(ctx, creds, urls, 4, isOrganizer)
 	if err != nil {
-		return domain.FamilySnapshot{}, err
+		return domain.FamilySnapshot{}, clearAuthRejectedBeforeWrite(err)
 	}
-	return f.confirmedMemberSnapshot(ctx, creds, urls, details)
+	snap, snapErr := f.confirmedMemberSnapshot(ctx, creds, urls, details)
+	return snap, clearAuthRejectedBeforeWrite(snapErr)
 }
 
 type familyStorageAction string
@@ -490,7 +520,8 @@ func (f *FamilyClient) updateFamilyStorage(ctx context.Context, creds FamilyCred
 	case familyStorageActionLeave:
 		storageOp = "leaveStorage"
 	}
-	_, err := f.writeFamilyJSON(ctx, storageOp, familyUpdateURL, map[string]any{
+	updateEndpoint := familyBagEndpoint(urls, familyUpdateURL, "updateStorage", "updateSharedServices")
+	_, err := f.writeFamilyJSON(ctx, storageOp, updateEndpoint, map[string]any{
 		"action": string(action), "path": "APP_ICLOUD_STORAGE", "familyId": roster.id, "organizerDsId": roster.organizerDSID,
 	}, creds)
 	if err != nil {
@@ -537,7 +568,7 @@ func (f *FamilyClient) updateFamilyStorage(ctx context.Context, creds FamilyCred
 		details, detErr := f.familyDetails(probe, creds, urls)
 		stop()
 		if errors.Is(detErr, ErrRateLimited) || errors.Is(detErr, ErrNativeSessionExpired) {
-			return domain.FamilySnapshot{}, detErr
+			return domain.FamilySnapshot{}, clearAuthRejectedBeforeWrite(detErr)
 		}
 		if detErr != nil {
 			continue
@@ -548,7 +579,7 @@ func (f *FamilyClient) updateFamilyStorage(ctx context.Context, creds FamilyCred
 		}
 		snapshot, snapErr := f.confirmedMemberSnapshot(confirmCtx, creds, urls, details)
 		if errors.Is(snapErr, ErrRateLimited) || errors.Is(snapErr, ErrNativeSessionExpired) {
-			return domain.FamilySnapshot{}, snapErr
+			return domain.FamilySnapshot{}, clearAuthRejectedBeforeWrite(snapErr)
 		}
 		if snapErr != nil {
 			continue
@@ -561,12 +592,7 @@ func (f *FamilyClient) updateFamilyStorage(ctx context.Context, creds FamilyCred
 }
 
 func familyMemberCheckEndpoint(urls map[string]any) string {
-	if bagURL := familyString(urls["checkFamilyMember"]); bagURL != "" {
-		if _, err := familyAppleURL(bagURL); err == nil {
-			return bagURL
-		}
-	}
-	return familyMemberURL
+	return familyBagEndpoint(urls, familyMemberURL, "checkiCloudMembership", "checkFamilyMember")
 }
 
 func (f *FamilyClient) CheckICloudMember(ctx context.Context, creds FamilyCredentials, email string) (FamilyMemberCheck, error) {
@@ -649,9 +675,13 @@ func (f *FamilyClient) verifyNewMemberWithIdentity(ctx context.Context, creds Fa
 			return nil, familyRoster{}, ErrFamilyPrecondition
 		}
 	}
-	urls, roster, err := f.readRoster(ctx, creds)
-	if err != nil {
-		return nil, familyRoster{}, err
+	urls, roster, reused := f.recentRoster(creds.DSID, defaultFamilyRosterCacheTTL)
+	if !reused || !roster.bound || !roster.selfOrganizer {
+		var err error
+		urls, roster, err = f.readRoster(ctx, creds)
+		if err != nil {
+			return nil, familyRoster{}, err
+		}
 	}
 	if !roster.bound || !roster.selfOrganizer {
 		return nil, familyRoster{}, ErrFamilyPrecondition
@@ -753,9 +783,10 @@ func (f *FamilyClient) AddFamilyMemberWithPrecheck(ctx context.Context, creds Fa
 		return r.bound && r.selfOrganizer && r.id == precheck.before.id && matches == 1
 	})
 	if err != nil {
-		return domain.FamilySnapshot{}, err
+		return domain.FamilySnapshot{}, clearAuthRejectedBeforeWrite(err)
 	}
-	return f.confirmedMemberSnapshot(ctx, creds, precheck.urls, details)
+	snap, snapErr := f.confirmedMemberSnapshot(ctx, creds, precheck.urls, details)
+	return snap, clearAuthRejectedBeforeWrite(snapErr)
 }
 
 func (f *FamilyClient) AddFamilyMemberWithIdentity(ctx context.Context, creds FamilyCredentials, targetDSID string, candidateEmails []string, inviteEmail, passwordEquivToken string) (domain.FamilySnapshot, error) {
@@ -769,17 +800,16 @@ func (f *FamilyClient) AddFamilyMemberWithIdentity(ctx context.Context, creds Fa
 	return f.AddFamilyMemberWithPrecheck(ctx, creds, precheck, passwordEquivToken)
 }
 
-func (f *FamilyClient) BuildAndRegisterInvite(ctx context.Context, creds FamilyCredentials, email string) ([]byte, error) {
+// BuildFamilyInvite runs member eligibility verification and issues the invite
+// code via buildInvite without registering delivery yet, enabling safe resume
+// of RegisterFamilyInviteSent if the second hop receives HTTP 401/421.
+func (f *FamilyClient) BuildFamilyInvite(ctx context.Context, creds FamilyCredentials, email string) ([]byte, error) {
 	email = strings.TrimSpace(email)
 	urls, _, err := f.verifyNewMember(ctx, creds, email)
 	if err != nil {
 		return nil, err
 	}
-	endpoint := familyString(urls["checkFamilyMember"])
-	if endpoint == "" {
-		endpoint = familyMemberURL
-	}
-	check, err := f.checkICloudMember(ctx, creds, endpoint, email)
+	check, err := f.checkICloudMember(ctx, creds, familyMemberCheckEndpoint(urls), email)
 	if err != nil {
 		return nil, err
 	}
@@ -795,13 +825,39 @@ func (f *FamilyClient) BuildAndRegisterInvite(ctx context.Context, creds FamilyC
 	if code == "" || len(code) > 4096 {
 		return nil, ErrFamilyWriteUnconfirmed
 	}
-	_, err = f.writeFamilyJSON(ctx, "registerInvite", familySetupURL+"familykit/macos/registerInviteSent", map[string]any{
-		"inviteRecipients": recipients, "inviteCode": code, "transportMode": "messages", "completionStatus": "success",
+	return []byte(code), nil
+}
+
+// RegisterFamilyInviteSent records an already-issued invite code with Apple.
+// It copies the invite code locally and never wipes the caller's slice so an
+// outer 401/421 replay can safely retry registration without rebuilding a second invite.
+func (f *FamilyClient) RegisterFamilyInviteSent(ctx context.Context, creds FamilyCredentials, email string, inviteCode []byte) error {
+	email = strings.TrimSpace(email)
+	if email == "" || len(inviteCode) == 0 || len(inviteCode) > 4096 {
+		return ErrFamilyPrecondition
+	}
+	localCode := bytes.Clone(inviteCode)
+	defer clear(localCode)
+	code := strings.TrimSpace(string(localCode))
+	if code == "" {
+		return ErrFamilyPrecondition
+	}
+	_, err := f.writeFamilyJSON(ctx, "registerInvite", familySetupURL+"familykit/macos/registerInviteSent", map[string]any{
+		"inviteRecipients": []string{email}, "inviteCode": code, "transportMode": "messages", "completionStatus": "success",
 	}, creds)
+	return err
+}
+
+func (f *FamilyClient) BuildAndRegisterInvite(ctx context.Context, creds FamilyCredentials, email string) ([]byte, error) {
+	code, err := f.BuildFamilyInvite(ctx, creds, email)
 	if err != nil {
 		return nil, err
 	}
-	return []byte(code), nil
+	if err := f.RegisterFamilyInviteSent(ctx, creds, email, code); err != nil {
+		clear(code)
+		return nil, err
+	}
+	return code, nil
 }
 
 func familyInviteCode(node any, depth int) string {
@@ -829,11 +885,18 @@ func familyInviteCode(node any, depth int) string {
 }
 
 func (f *FamilyClient) AcceptFamilyInvitation(ctx context.Context, creds FamilyCredentials, claim func() ([]byte, error), recordAccepted func() error) (domain.FamilySnapshot, error) {
-	urls, err := f.familyEndpoints(ctx, creds)
+	urls, routeKey, fromCache, err := f.familyEndpointsWithSource(ctx, creds)
 	if err != nil {
 		return domain.FamilySnapshot{}, err
 	}
 	endpoint, err := familyAppleURL(familyString(urls["acceptFamilyInvitation"]))
+	if err != nil && fromCache {
+		if refreshed, refreshErr := f.reloadURLBagAfterNotFound(ctx, creds, routeKey); refreshErr == nil {
+			urls = refreshed
+			fromCache = false
+			endpoint, err = familyAppleURL(familyString(urls["acceptFamilyInvitation"]))
+		}
+	}
 	if err != nil {
 		return domain.FamilySnapshot{}, ErrUpstreamService
 	}
@@ -841,12 +904,21 @@ func (f *FamilyClient) AcceptFamilyInvitation(ctx context.Context, creds FamilyC
 	if err != nil {
 		return domain.FamilySnapshot{}, err
 	}
-	defer clear(code)
-	_, err = f.writeFamilyJSON(ctx, "acceptInvite", endpoint.String(), map[string]any{
-		"invitationCode": string(code), "appleId": creds.AppleID, "appleIdForPurchases": creds.AppleID,
-		"shareMyPurchasesEnabledDefault": false, "shareMyLocationEnabledDefault": false,
-	}, creds)
-	clear(code)
+	// 只清本地拷贝，绝不清空调用方持有的明文邀请码切片，确保外层 401/421 重放可安全复用同一个邀请码。
+	localCode := bytes.Clone(code)
+	defer clear(localCode)
+	acceptPayload := func() map[string]any {
+		return map[string]any{
+			"invitationCode": string(localCode), "appleId": creds.AppleID, "appleIdForPurchases": creds.AppleID,
+			"shareMyPurchasesEnabledDefault": false, "shareMyLocationEnabledDefault": false,
+		}
+	}
+	_, err = f.writeFamilyJSON(ctx, "acceptInvite", endpoint.String(), acceptPayload(), creds)
+	if fromCache && isFamilyBagNotFoundError(err) && f.BagCache != nil {
+		// 仅失效本地缓存，禁止对写操作执行 404 自动重放，避免重复提交或掩盖写后跳转错误。
+		f.BagCache.Invalidate(routeKey)
+	}
+	clear(localCode)
 	if err != nil {
 		return domain.FamilySnapshot{}, err
 	}
@@ -862,7 +934,7 @@ func (f *FamilyClient) AcceptFamilyInvitation(ctx context.Context, creds FamilyC
 	})
 	if err != nil {
 		if errors.Is(err, ErrRateLimited) || errors.Is(err, ErrNativeSessionExpired) {
-			return domain.FamilySnapshot{}, err
+			return domain.FamilySnapshot{}, clearAuthRejectedBeforeWrite(err)
 		}
 		return domain.FamilySnapshot{}, ErrFamilyWriteUnconfirmed
 	}
@@ -882,7 +954,7 @@ func (f *FamilyClient) AcceptFamilyInvitation(ctx context.Context, creds FamilyC
 		snapshot, err := f.memberSnapshot(postCtx, creds, urls, details, domain.FamilySnapshot{CheckedAt: time.Now().UTC(), APSTokenUsed: len(creds.APSToken) == 32})
 		if err != nil {
 			if errors.Is(err, ErrRateLimited) || errors.Is(err, ErrNativeSessionExpired) {
-				return domain.FamilySnapshot{}, err
+				return domain.FamilySnapshot{}, clearAuthRejectedBeforeWrite(err)
 			}
 			continue
 		}
@@ -1138,7 +1210,8 @@ func (f *FamilyClient) RemoveFamilyMemberWithIdentity(ctx context.Context, creds
 	}
 	// macOS 原生家庭移除成员接口为 /setup/mac/family/removeFamilyMember（JSON body: familyId + dsid），
 	// 旧 /setup/family/removeFromFamily 会在不同载荷下返回 400/500 或 "leaving member is null"。
-	writeRes, err := f.writeFamilyJSON(ctx, "removeFamilyMember", familyRemoveURL, map[string]any{
+	removeEndpoint := familyBagEndpoint(urls, familyRemoveURL, "removeFamilyMember")
+	writeRes, err := f.writeFamilyJSON(ctx, "removeFamilyMember", removeEndpoint, map[string]any{
 		"familyId": before.id,
 		"dsid":     dsid,
 	}, creds)
@@ -1148,7 +1221,8 @@ func (f *FamilyClient) RemoveFamilyMemberWithIdentity(ctx context.Context, creds
 	confirmedByWrite := err == nil && removeResponseConfirmed(writeRes, dsid)
 	if confirmedByWrite {
 		if fastDetails, ok := detailsFromRemoveResponse(writeRes, creds); ok {
-			return f.confirmedMemberSnapshot(ctx, creds, urls, fastDetails)
+			snap, snapErr := f.confirmedMemberSnapshot(ctx, creds, urls, fastDetails)
+			return snap, clearAuthRejectedBeforeWrite(snapErr)
 		}
 	}
 	details, confirmErr := f.confirmRoster(ctx, creds, urls, 4, func(r familyRoster) bool {
@@ -1171,12 +1245,14 @@ func (f *FamilyClient) RemoveFamilyMemberWithIdentity(ctx context.Context, creds
 	if confirmErr != nil {
 		if confirmedByWrite {
 			if fallbackDetails, ok := detailsFromRemoveResponse(writeRes, creds); ok {
-				return f.confirmedMemberSnapshot(ctx, creds, urls, fallbackDetails)
+				snap, snapErr := f.confirmedMemberSnapshot(ctx, creds, urls, fallbackDetails)
+				return snap, clearAuthRejectedBeforeWrite(snapErr)
 			}
 		}
-		return domain.FamilySnapshot{}, confirmErr
+		return domain.FamilySnapshot{}, clearAuthRejectedBeforeWrite(confirmErr)
 	}
-	return f.confirmedMemberSnapshot(ctx, creds, urls, details)
+	snap, snapErr := f.confirmedMemberSnapshot(ctx, creds, urls, details)
+	return snap, clearAuthRejectedBeforeWrite(snapErr)
 }
 
 func (f *FamilyClient) LeaveFamily(ctx context.Context, creds FamilyCredentials) (domain.FamilySnapshot, error) {
@@ -1214,7 +1290,8 @@ func (f *FamilyClient) LeaveFamily(ctx context.Context, creds FamilyCredentials)
 		return domain.FamilySnapshot{}, ErrFamilyPrecondition
 	}
 	// macOS 原生子号主动退出家庭组接口为 /setup/mac/family/leaveFamily（JSON body: familyId）。
-	_, err = f.writeFamilyJSON(ctx, "leaveFamily", familyLeaveURL, map[string]any{
+	leaveEndpoint := familyBagEndpoint(urls, familyLeaveURL, "leaveFamily")
+	_, err = f.writeFamilyJSON(ctx, "leaveFamily", leaveEndpoint, map[string]any{
 		"familyId": before.id,
 	}, creds)
 	if err != nil && !errors.Is(err, ErrFamilyWriteUnconfirmed) {

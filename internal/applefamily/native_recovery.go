@@ -440,8 +440,8 @@ func (s *Service) nativeTokensNearExpiry(account domain.Account, row domain.Nati
 		defer secrets.GSAAppSession.Clear()
 	}
 	now := s.now()
-	mmeOrCloudKitNear = nativeRenewalDelay(now, lead, secrets.MMEAuthToken, secrets.CloudKitToken) == 0
-	familyNear = nativeRenewalDelay(now, lead, secrets.GSTokens[applenative.TokenFamily]) == 0
+	mmeOrCloudKitNear = nativeTokenLeadDelay(now, lead, secrets.MMEAuthToken, secrets.CloudKitToken) == 0
+	familyNear = nativeTokenLeadDelay(now, lead, secrets.GSTokens[applenative.TokenFamily]) == 0
 	return mmeOrCloudKitNear, familyNear
 }
 
@@ -1475,7 +1475,11 @@ func (s *Service) tryRefreshNativeSubtokensInPermit(
 	}
 	updated := false
 	var transientErr error
-	for _, service := range []string{applenative.TokenFamily, applenative.TokenICloud} {
+	services := []string{applenative.TokenFamily, applenative.TokenICloud}
+	if device.HasAPSCredential || strings.TrimSpace(old.GSTokens[applenative.TokenHeartbeat]) != "" {
+		services = append(services, applenative.TokenHeartbeat)
+	}
+	for _, service := range services {
 		token, err := client.RefreshAppToken(ctx, old.ADSID, *master, service)
 		if err != nil {
 			if ctx.Err() != nil {

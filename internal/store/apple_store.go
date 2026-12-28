@@ -227,6 +227,69 @@ func (s *Store) SaveAppleStoreFrameworkStateIfMatch(ctx context.Context, account
 	}, accountEmail)
 }
 
+// SaveAppleStoreFrameworkStateIfUnchanged enforces strict CAS on both the
+// authenticated store session identity (guid, encrypted_payload) and the
+// persisted framework state (supporting empty, raw ciphertext envelope, or
+// decrypted plaintext JSON in expectedFrameworkState).
+func (s *Store) SaveAppleStoreFrameworkStateIfUnchanged(ctx context.Context, accountID int64, appleID, email, guid, ciphertext, expectedFrameworkState, frameworkState string, proxyRevision int64) error {
+	appleID = strings.ToLower(strings.TrimSpace(appleID))
+	guid = strings.TrimSpace(guid)
+	ciphertext = strings.TrimSpace(ciphertext)
+	if accountID <= 0 || appleID == "" || guid == "" || ciphertext == "" {
+		return errors.New("invalid Apple Store framework state CAS target")
+	}
+	var fwEnc sql.NullString
+	if frameworkState != "" {
+		enc, err := s.encryptStoreFrameworkState(accountID, appleID, frameworkState)
+		if err != nil {
+			return err
+		}
+		fwEnc = sql.NullString{String: enc, Valid: true}
+	}
+	return s.nativeWriteTx(ctx, accountID, appleID, &proxyRevision, func(tx *sql.Tx) error {
+		if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, fwEnc.String); err != nil {
+			return err
+		}
+		expectedEnc := expectedFrameworkState
+		if expectedFrameworkState != "" && !validStoreFrameworkCiphertext(expectedFrameworkState) {
+			var currentEnc string
+			err := s.txQueryRowContext(ctx, tx, `SELECT COALESCE(store_framework_state_enc, '')
+				FROM apple_store_sessions
+				WHERE account_id=? AND apple_id=? AND status='authenticated' AND guid=? AND encrypted_payload=?
+				FOR UPDATE`,
+				accountID, appleID, guid, ciphertext).Scan(&currentEnc)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			if currentEnc == "" {
+				return ErrNotFound
+			}
+			if currentEnc != expectedFrameworkState {
+				currentPlain, decErr := s.decryptStoreFrameworkState(accountID, appleID, currentEnc)
+				if decErr != nil {
+					return fmt.Errorf("decrypt store framework state for cas: %w", decErr)
+				}
+				if currentPlain != expectedFrameworkState {
+					return ErrNotFound
+				}
+			}
+			expectedEnc = currentEnc
+		}
+		res, err := s.txExecContext(ctx, tx, `UPDATE apple_store_sessions
+			SET store_framework_state_enc=?
+			WHERE account_id=? AND apple_id=? AND status='authenticated' AND guid=? AND encrypted_payload=?
+			  AND COALESCE(store_framework_state_enc, '') = ?`,
+			fwEnc, accountID, appleID, guid, ciphertext, expectedEnc)
+		if err != nil {
+			return err
+		}
+		return requireAffected(res, "apple store framework state")
+	}, email)
+}
+
 func (s *Store) ExpireAppleStoreSession(ctx context.Context, session AppleStoreSession) error {
 	_, err := s.execContext(ctx, `UPDATE apple_store_sessions SET status='expired',encrypted_payload='',
 		last_error_code='STORE_SESSION_EXPIRED',updated_at=? WHERE account_id=? AND encrypted_payload=?`,

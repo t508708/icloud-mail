@@ -264,7 +264,7 @@ func (s *Service) withDeviceTokenPolicy(ctx context.Context, conn *familyConnect
 			renewed = ""
 		}
 	}
-	if renewed == "" {
+	if renewed == "" || renewed == token {
 		return applenative.ErrDeviceIdentityRequired
 	}
 	if err := request(renewed); err != nil {

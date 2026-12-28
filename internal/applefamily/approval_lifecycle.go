@@ -303,7 +303,7 @@ func (s *Service) dispatchCompensatingAPSApprove(w *apsWorker, accountID int64, 
 	if s == nil || w == nil || handle == "" || w.ctx.Err() != nil {
 		return
 	}
-	go func() {
+	s.startGuardTask(func() {
 		approveCtx, cancel := context.WithTimeout(w.ctx, 10*time.Second)
 		defer cancel()
 		err := s.respondAPS(approveCtx, accountID, 0, handle, "approve", true)
@@ -336,7 +336,7 @@ func (s *Service) dispatchCompensatingAPSApprove(w *apsWorker, accountID int64, 
 			}
 		}
 		_ = s.expireApprovalContext(expireCtx, accountID, challengeID, "local_auth_completed")
-	}()
+	})
 }
 
 func (s *Service) closeCompletedLocalApproval(ctx context.Context, row store.AuthChallenge) error {

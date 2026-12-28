@@ -1,6 +1,7 @@
 package applefamily
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -43,6 +45,57 @@ func (s *Service) runFamilyChangeReplayable(ctx context.Context, connection *fam
 	return s.runFamilyChangeTracked(ctx, connection, canReplay, "", false, change)
 }
 
+func isFamilyAuthRejectedBeforeWrite(err error) bool {
+	if err == nil || isNativeRecoveryStopLossError(err) || errors.Is(err, applenative.ErrFamilyWriteUnconfirmed) {
+		return false
+	}
+	var upErr *applenative.FamilyUpstreamError
+	if !errors.As(err, &upErr) || upErr == nil {
+		return false
+	}
+	return upErr.IsAuthRejectedBeforeWrite() && (upErr.HTTPStatus == http.StatusUnauthorized || upErr.HTTPStatus == http.StatusMisdirectedRequest)
+}
+
+func isJoinFamilyStorageFatalError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, applenative.ErrRateLimited) || errors.Is(err, applenative.ErrCodeCooldown) ||
+		errors.Is(err, ErrEgressOpen) ||
+		errors.Is(err, applenative.ErrNativeSessionExpired) ||
+		errors.Is(err, applenative.ErrDeviceIdentityRequired) ||
+		errors.Is(err, applenative.ErrAnisetteFailed) ||
+		errors.Is(err, applenative.ErrUpstreamService) ||
+		errors.Is(err, applenative.ErrFamilyWriteUnconfirmed) ||
+		errors.Is(err, applenative.ErrAccountLocked) ||
+		errors.Is(err, applenative.ErrSignInRestricted) ||
+		errors.Is(err, ErrAuthRequired) ||
+		isNativeRecoveryStopLossError(err) {
+		return true
+	}
+	var retryErr *applenative.RetryError
+	if errors.As(err, &retryErr) && retryErr != nil {
+		return true
+	}
+	var recErr *applenative.NativeSessionRecoveryError
+	if errors.As(err, &recErr) && recErr != nil {
+		return true
+	}
+	var upErr *applenative.FamilyUpstreamError
+	if errors.As(err, &upErr) && upErr != nil {
+		if upErr.HTTPStatus == http.StatusUnauthorized ||
+			upErr.HTTPStatus == http.StatusForbidden ||
+			upErr.HTTPStatus == http.StatusMisdirectedRequest ||
+			upErr.HTTPStatus == http.StatusTooManyRequests ||
+			upErr.HTTPStatus >= 500 ||
+			upErr.HTTPStatus == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) runFamilyChangeTracked(ctx context.Context, connection *familyConnection, canReplay func() bool, reason string, observeGuard bool, change familyChange) (FamilyStatus, error) {
 	if err := s.familyWriteGuard(connection, nil)(ctx); err != nil {
 		return FamilyStatus{}, err
@@ -53,10 +106,11 @@ func (s *Service) runFamilyChangeTracked(ctx context.Context, connection *family
 	}
 	var snapshot domain.FamilySnapshot
 	previous, _ := s.repo.GetFamilySnapshot(ctx, connection.account.ID)
-	previousGuard := connection.client.BeforeWrite
+	externalGuard := connection.client.BeforeWrite
 	writeAttempted := false
+	eventRecorded := false
 	attachGuard := func() {
-		baseGuard := s.familyWriteGuard(connection, previousGuard)
+		baseGuard := s.familyWriteGuard(connection, externalGuard)
 		connection.client.BeforeWrite = func(callCtx context.Context) error {
 			if err := baseGuard(callCtx); err != nil {
 				return err
@@ -66,19 +120,24 @@ func (s *Service) runFamilyChangeTracked(ctx context.Context, connection *family
 					return err
 				}
 			}
-			if !writeAttempted && reason != "" {
+			if !eventRecorded && reason != "" {
 				s.RecordSensitiveBusinessEvent(callCtx, connection.account.ID, domain.AntiBanEventKindFamilyChange, reason)
+				eventRecorded = true
 			}
 			writeAttempted = true
 			return nil
 		}
 	}
 	attachGuard()
-	defer func() { connection.client.BeforeWrite = previousGuard }()
+	defer func() { connection.client.BeforeWrite = externalGuard }()
 	snapshot, err = change(connection.client, ctx, connection.creds)
-	if !writeAttempted && (canReplay == nil || canReplay()) && errors.Is(err, applenative.ErrNativeSessionExpired) && !isNativeRecoveryStopLossError(err) {
+	replayEligible := err != nil &&
+		(canReplay == nil || canReplay()) &&
+		!isNativeRecoveryStopLossError(err) &&
+		!errors.Is(err, applenative.ErrFamilyWriteUnconfirmed) &&
+		((!writeAttempted && errors.Is(err, applenative.ErrNativeSessionExpired)) || isFamilyAuthRejectedBeforeWrite(err))
+	if replayEligible {
 		if recErr := s.refreshNativeDelegateSession(ctx, connection); recErr == nil {
-			previousGuard = connection.client.BeforeWrite
 			attachGuard()
 			snapshot, err = change(connection.client, ctx, connection.creds)
 		} else {
@@ -105,8 +164,8 @@ func (s *Service) runFamilyChangeTracked(ctx context.Context, connection *family
 		if err := s.checkFamilyConnection(saveCtx, connection); err != nil {
 			return err
 		}
-		if previousGuard != nil {
-			if err := previousGuard(saveCtx); err != nil {
+		if externalGuard != nil {
+			if err := externalGuard(saveCtx); err != nil {
 				return err
 			}
 		}
@@ -319,6 +378,21 @@ func (s *Service) EnableFamilyStorageSharing(ctx context.Context, accountID int6
 	return result, err
 }
 
+func familyRawSnapshotContainsTarget(snap domain.FamilySnapshot, targetID int64, targetDSID string, targetCandidates []string) bool {
+	if !snap.Member {
+		return false
+	}
+	wantDSIDKey := domain.FamilyUsageDSIDKey(targetDSID)
+	if wantDSIDKey != "" {
+		for _, member := range snap.Members {
+			if member.DSIDKey != "" && strings.EqualFold(member.DSIDKey, wantDSIDKey) {
+				return true
+			}
+		}
+	}
+	return familySnapshotContainsTarget(&Snapshot{FamilySnapshot: &snap}, targetID, targetCandidates)
+}
+
 func (s *Service) JoinFamilyOrganizer(ctx context.Context, targetID, organizerID, adminID int64, password []byte, options MemberAddOptions) (MemberAddResult, error) {
 	defer clear(password)
 	var result MemberAddResult
@@ -344,8 +418,8 @@ func (s *Service) JoinFamilyOrganizer(ctx context.Context, targetID, organizerID
 				}
 				alreadyInOrganizerFamily := false
 				if orgSnap, snapErr := s.repo.GetFamilySnapshot(ctx, organizerID); snapErr == nil && orgSnap.Member && orgSnap.Organizer {
-					_, localCandidates := s.targetFamilyIdentity(ctx, targetAccount, nil)
-					alreadyInOrganizerFamily = familySnapshotContainsTarget(&Snapshot{FamilySnapshot: &orgSnap}, targetID, localCandidates)
+					localDSID, localCandidates := s.targetFamilyIdentity(ctx, targetAccount, nil)
+					alreadyInOrganizerFamily = familyRawSnapshotContainsTarget(orgSnap, targetID, localDSID, localCandidates)
 				}
 				if !alreadyInOrganizerFamily {
 					if err := s.verifyFamilyAccountsRegionCompatible(ctx, organizerID, targetID); err != nil {
@@ -370,7 +444,13 @@ func (s *Service) JoinFamilyOrganizer(ctx context.Context, targetID, organizerID
 					if !organizerStatus.Snapshot.Member || !organizerStatus.Snapshot.Organizer {
 						return applenative.ErrFamilyPrecondition
 					}
-					contains = familySnapshotContainsTarget(organizerStatus.Snapshot, targetID, targetCandidates)
+					// organizerStatus.Snapshot 已经过 familySnapshotForViewer 脱敏，
+					// 优先读取刚刚持久化的未脱敏原始快照做权威 DSID/明文匹配，避免掩码导致误判未入组。
+					if rawSnap, rawErr := s.repo.GetFamilySnapshot(ctx, organizerID); rawErr == nil && rawSnap.Member && rawSnap.Organizer {
+						contains = familyRawSnapshotContainsTarget(rawSnap, targetID, targetDSID, targetCandidates)
+					} else {
+						contains = familySnapshotContainsTarget(organizerStatus.Snapshot, targetID, targetCandidates)
+					}
 				} else {
 					contains, err = organizer.client.FamilyContainsMemberWithIdentity(ctx, organizer.creds, targetDSID, targetCandidates...)
 					if err != nil {
@@ -378,6 +458,15 @@ func (s *Service) JoinFamilyOrganizer(ctx context.Context, targetID, organizerID
 					}
 				}
 				if !contains {
+					// 复用本次已刷新的组织者状态预热直加预检缓存，减少后续 StartFamilyMemberAddWithOptions 的重复查询。
+					if ts, tsErr := s.repo.GetNativeSession(ctx, targetID); tsErr == nil {
+						if preErr := s.checkDirectAddCached(ctx, organizer, targetAccount, ts, targetDSID, targetCandidates); preErr != nil {
+							mapped := s.familyConnectionError(ctx, organizer, preErr)
+							if ctx.Err() != nil || errors.Is(mapped, applenative.ErrRateLimited) || errors.Is(mapped, applenative.ErrCodeCooldown) || errors.Is(mapped, ErrEgressOpen) {
+								return mapped
+							}
+						}
+					}
 					return nil
 				}
 				if err := s.EnsureNativeSession(ctx, targetID); err != nil {
@@ -388,7 +477,26 @@ func (s *Service) JoinFamilyOrganizer(ctx context.Context, targetID, organizerID
 					return err
 				}
 				defer target.close()
+				if !options.AutoJoinStorage {
+					current, refreshErr := s.refreshConnectedFamily(ctx, target)
+					if refreshErr != nil && isJoinFamilyStorageFatalError(refreshErr) {
+						return refreshErr
+					}
+					s.clearFamilyAvailability(ctx, targetID)
+					joined = true
+					result = MemberAddResult{
+						Status:              "added",
+						TargetAccountID:     targetID,
+						TargetEmail:         target.account.Email,
+						OrganizerFamily:     &organizerStatus,
+						TargetStorageJoined: refreshErr == nil && confirmedTargetStorage(current.Snapshot),
+					}
+					return nil
+				}
 				current, storageErr := s.joinConnectedSharedStorage(ctx, target)
+				if storageErr != nil && isJoinFamilyStorageFatalError(storageErr) {
+					return storageErr
+				}
 				s.clearFamilyAvailability(ctx, targetID)
 				joined = true
 				result = MemberAddResult{Status: "added", TargetAccountID: targetID, TargetEmail: target.account.Email, OrganizerFamily: &organizerStatus,
@@ -768,6 +876,7 @@ func (s *Service) CreateFamilyInvitation(ctx context.Context, organizerID, targe
 		defer organizer.close()
 		organizer.peerAccountID = targetID
 		writeAttempted := false
+		eventRecorded := false
 		attachInviteGuard := func() {
 			baseGuard := s.familyWriteGuard(organizer, func(ctx context.Context) error { return s.checkFamilyAccount(ctx, target) })
 			organizer.client.BeforeWrite = func(callCtx context.Context) error {
@@ -777,8 +886,9 @@ func (s *Service) CreateFamilyInvitation(ctx context.Context, organizerID, targe
 				if err := s.checkFamilyAddObserveGuard(callCtx, organizerID, targetID); err != nil {
 					return err
 				}
-				if !writeAttempted {
+				if !eventRecorded {
 					s.RecordSensitiveBusinessEvent(callCtx, organizerID, domain.AntiBanEventKindFamilyChange, "invite_member")
+					eventRecorded = true
 				}
 				writeAttempted = true
 				return nil
@@ -804,12 +914,13 @@ func (s *Service) CreateFamilyInvitation(ctx context.Context, organizerID, targe
 		if err := s.checkFamilyAccount(ctx, target); err != nil {
 			return err
 		}
-		code, err := organizer.client.BuildAndRegisterInvite(ctx, organizer.creds, accountAppleLoginID(target))
-		if !writeAttempted && errors.Is(err, applenative.ErrNativeSessionExpired) && !isNativeRecoveryStopLossError(err) {
+		targetLoginID := accountAppleLoginID(target)
+		code, err := organizer.client.BuildFamilyInvite(ctx, organizer.creds, targetLoginID)
+		if err != nil && !isNativeRecoveryStopLossError(err) && ((!writeAttempted && errors.Is(err, applenative.ErrNativeSessionExpired)) || isFamilyAuthRejectedBeforeWrite(err)) {
 			if recErr := s.refreshNativeDelegateSession(ctx, organizer); recErr == nil {
 				organizer.peerAccountID = targetID
 				attachInviteGuard()
-				code, err = organizer.client.BuildAndRegisterInvite(ctx, organizer.creds, accountAppleLoginID(target))
+				code, err = organizer.client.BuildFamilyInvite(ctx, organizer.creds, targetLoginID)
 			} else {
 				err = &applenative.NativeSessionRecoveryError{Cause: recErr}
 			}
@@ -818,6 +929,20 @@ func (s *Service) CreateFamilyInvitation(ctx context.Context, organizerID, targe
 			return s.familyConnectionError(ctx, organizer, err)
 		}
 		defer clear(code)
+		err = organizer.client.RegisterFamilyInviteSent(ctx, organizer.creds, targetLoginID, code)
+		if isFamilyAuthRejectedBeforeWrite(err) {
+			// buildInvite 已成功拿到 inviteCode，仅刷新并重放第二步 registerInviteSent，严禁重跑 buildInvite。
+			if recErr := s.refreshNativeDelegateSession(ctx, organizer); recErr == nil {
+				organizer.peerAccountID = targetID
+				attachInviteGuard()
+				err = organizer.client.RegisterFamilyInviteSent(ctx, organizer.creds, targetLoginID, code)
+			} else {
+				err = &applenative.NativeSessionRecoveryError{Cause: recErr}
+			}
+		}
+		if err != nil {
+			return s.familyConnectionError(ctx, organizer, err)
+		}
 		now := s.now()
 		inv := store.FamilyInvitation{ID: id, OwnerAdminID: adminID, OrganizerAccountID: organizer.account.ID, TargetAccountID: target.ID,
 			TargetEmail: target.Email, OrganizerEmail: organizer.account.Email, TargetEmailHash: familyEmailDigest(target.Email),
@@ -900,14 +1025,23 @@ func (s *Service) AcceptFamilyInvitation(ctx context.Context, accountID, adminID
 		target.peerAccountID = organizerID
 		target.client.BeforeWrite = func(ctx context.Context) error { return s.checkFamilyAccount(ctx, organizerAccount) }
 		inviteConsumed := false
+		inviteDecrypted := false
 		acceptedCallbackInvoked := false
+		var markAcceptedErr error
 		consumedInvID := id
 		consumedCiphertext := ""
-		defer func() { consumedCiphertext = "" }()
-		result, err = s.runFamilyChangeTracked(ctx, target, func() bool { return !inviteConsumed }, "accept_invitation", true, func(client *applenative.FamilyClient, ctx context.Context, creds applenative.FamilyCredentials) (domain.FamilySnapshot, error) {
+		var cachedCode []byte
+		defer func() {
+			clear(cachedCode)
+			consumedCiphertext = ""
+		}()
+		result, err = s.runFamilyChangeTracked(ctx, target, func() bool { return !acceptedCallbackInvoked }, "accept_invitation", true, func(client *applenative.FamilyClient, ctx context.Context, creds applenative.FamilyCredentials) (domain.FamilySnapshot, error) {
 			return client.AcceptFamilyInvitation(ctx, creds, func() ([]byte, error) {
 				if err := s.checkFamilyAccount(ctx, target.account); err != nil {
 					return nil, err
+				}
+				if inviteConsumed && len(cachedCode) > 0 {
+					return bytes.Clone(cachedCode), nil
 				}
 				emailHash := familyEmailDigest(target.account.Email)
 				inv, ciphertext, err := s.repo.ConsumeFamilyInvitation(ctx, id, accountID, adminID, emailHash, s.now())
@@ -926,17 +1060,65 @@ func (s *Service) AcceptFamilyInvitation(ctx context.Context, accountID, adminID
 				if err != nil {
 					return nil, err
 				}
-				return []byte(plain), nil
+				inviteDecrypted = true
+				cachedCode = []byte(plain)
+				return bytes.Clone(cachedCode), nil
 			}, func() error {
 				acceptedCallbackInvoked = true
 				finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				defer stop()
-				return s.repo.MarkFamilyInvitationAccepted(finish, id)
+				markAcceptedErr = s.repo.MarkFamilyInvitationAccepted(finish, consumedInvID)
+				return markAcceptedErr
 			})
 		})
 		if err != nil {
-			if inviteConsumed && !acceptedCallbackInvoked && !errors.Is(err, ErrInvitationExpired) {
-				s.releaseFamilyInvitationClaimBestEffort(ctx, consumedInvID, accountID, adminID, consumedCiphertext)
+			finalizeConfirmed := func(confirmed FamilyStatus, hadInitialMarkAttempt bool) error {
+				finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+				defer stop()
+				var markErr error
+				if !hadInitialMarkAttempt {
+					markErr = s.repo.MarkFamilyInvitationAccepted(finish, consumedInvID)
+				} else {
+					markErr = markAcceptedErr
+				}
+				if markErr != nil {
+					select {
+					case <-finish.Done():
+					case <-time.After(100 * time.Millisecond):
+						markErr = s.repo.MarkFamilyInvitationAccepted(finish, consumedInvID)
+					}
+				}
+				if markErr != nil {
+					slog.ErrorContext(finish, "family_invitation_mark_accepted_failed_after_confirm",
+						"invitation_id", consumedInvID, "account_id", accountID, "organizer_id", organizerID, "error", markErr)
+					if invErr := s.invalidateFamilyRelatedState(finish, domain.FamilySnapshot{}, organizerID); invErr != nil {
+						slog.WarnContext(finish, "family_invitation_invalidate_after_mark_error_failed",
+							"organizer_id", organizerID, "error", invErr)
+					}
+					s.refreshFamilyAccount(finish, organizerID)
+					return markErr
+				}
+				if invErr := s.invalidateFamilyRelatedState(finish, domain.FamilySnapshot{}, organizerID); invErr != nil {
+					return invErr
+				}
+				s.refreshFamilyAccount(finish, organizerID)
+				if confirmed.Snapshot != nil {
+					result = confirmed
+				} else if fallback, fbErr := s.GetFamilyStatus(finish, target.account.ID); fbErr == nil {
+					result = fallback
+				}
+				return nil
+			}
+			if acceptedCallbackInvoked && markAcceptedErr != nil {
+				confirmed, _ := s.confirmAcceptedInvitationMembership(ctx, target, organizerAccount)
+				return finalizeConfirmed(confirmed, true)
+			}
+			if inviteConsumed && !acceptedCallbackInvoked {
+				if !inviteDecrypted || shouldReleaseFamilyInviteClaim(err) {
+					s.releaseFamilyInvitationClaimBestEffort(ctx, consumedInvID, accountID, adminID, consumedCiphertext)
+				} else if confirmed, ok := s.confirmAcceptedInvitationMembership(ctx, target, organizerAccount); ok {
+					return finalizeConfirmed(confirmed, false)
+				}
 			}
 			return err
 		}
@@ -1339,6 +1521,79 @@ func (s *Service) refreshFamilyAccountAsync(ctx context.Context, accountID int64
 			}
 		}
 	}()
+}
+
+// shouldReleaseFamilyInviteClaim 仅在可明确证明远端未写入或明确在写前/业务校验阶段被拒时返回 true。
+// 对于超时、断流、5xx、429、ErrFamilyWriteUnconfirmed 等写入结果不明错误一律返回 false，
+// 防止已生效的邀请码被错误释放并重复提交。
+func shouldReleaseFamilyInviteClaim(err error) bool {
+	if err == nil || errors.Is(err, ErrInvitationExpired) || errors.Is(err, applenative.ErrFamilyWriteUnconfirmed) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, applenative.ErrRateLimited) {
+		return false
+	}
+	if isFamilyAuthRejectedBeforeWrite(err) {
+		return true
+	}
+	if errors.Is(err, store.ErrNativeAccountChanged) ||
+		errors.Is(err, ErrAccountUnavailable) ||
+		errors.Is(err, ErrAuthRequired) ||
+		errors.Is(err, ErrAntiBanPanicStop) ||
+		errors.Is(err, ErrAccountRiskFrozen) ||
+		errors.Is(err, ErrFamilyRiskObserveCooldown) ||
+		errors.Is(err, ErrEgressOpen) ||
+		errors.Is(err, applenative.ErrFamilyPrecondition) ||
+		errors.Is(err, applenative.ErrFamilyUnsupportedAuth) {
+		return true
+	}
+	var preErr *applenative.FamilyPreconditionError
+	if errors.As(err, &preErr) && preErr != nil {
+		return true
+	}
+	var upErr *applenative.FamilyUpstreamError
+	if errors.As(err, &upErr) && upErr != nil {
+		if upErr.HTTPStatus >= 400 && upErr.HTTPStatus < 500 && upErr.HTTPStatus != http.StatusTooManyRequests {
+			return true
+		}
+		if upErr.HTTPStatus == http.StatusOK && upErr.StatusCode != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// confirmAcceptedInvitationMembership 在接受邀请写入结果不明时实时回读当前账号家庭状态，
+// 使用未脱敏的落库快照核对目标组织者，仅当明确匹配到目标组织者家庭时判定接受已生效。
+func (s *Service) confirmAcceptedInvitationMembership(ctx context.Context, target *familyConnection, organizer domain.Account) (FamilyStatus, bool) {
+	if s == nil || target == nil {
+		return FamilyStatus{}, false
+	}
+	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+	defer cancel()
+	status, err := s.refreshConnectedFamily(probeCtx, target)
+	if err != nil || status.Snapshot == nil || !status.Snapshot.Member || status.Snapshot.Organizer {
+		return FamilyStatus{}, false
+	}
+	members := status.Snapshot.Members
+	if rawSnap, rawErr := s.repo.GetFamilySnapshot(probeCtx, target.account.ID); rawErr == nil && rawSnap.Member && !rawSnap.Organizer {
+		members = s.enrichFamilyMembers(probeCtx, rawSnap).Members
+	}
+	organizerEmail := domain.NormalizeEmail(organizer.Email)
+	organizerLogin := domain.NormalizeEmail(organizer.AppleLoginID)
+	for _, member := range members {
+		if !member.Organizer {
+			continue
+		}
+		if member.LocalAccountID > 0 && member.LocalAccountID == organizer.ID {
+			return status, true
+		}
+		memberEmail := domain.NormalizeEmail(member.AppleID)
+		if memberEmail != "" && (memberEmail == organizerEmail || (organizerLogin != "" && memberEmail == organizerLogin)) {
+			return status, true
+		}
+	}
+	return FamilyStatus{}, false
 }
 
 // releaseFamilyInvitationClaimBestEffort 通过局部可选接口释放已消费但未完成接受的家庭邀请租约，

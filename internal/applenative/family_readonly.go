@@ -257,16 +257,21 @@ func (f *FamilyClient) clearRosterCache() {
 }
 
 type FamilyUpstreamError struct {
-	Operation     string
-	HTTPStatus    int
-	StatusCode    int
-	RawStatus     string
-	StatusMessage string
-	ResponseKeys  []string
-	ReasonClass   string
-	ContentType   string
-	BodyBytes     int
-	Underlying    error
+	Operation               string
+	HTTPStatus              int
+	StatusCode              int
+	RawStatus               string
+	StatusMessage           string
+	ResponseKeys            []string
+	ReasonClass             string
+	ContentType             string
+	BodyBytes               int
+	AuthRejectedBeforeWrite bool
+	Underlying              error
+}
+
+func (e *FamilyUpstreamError) IsAuthRejectedBeforeWrite() bool {
+	return e != nil && e.AuthRejectedBeforeWrite
 }
 
 func (e *FamilyUpstreamError) Error() string {
@@ -380,25 +385,51 @@ func isAllowedFamilyAnisetteHeader(key string) bool {
 }
 
 func mergeFreshFamilyAnisetteHeaders(base, fresh map[string]string) map[string]string {
-	merged := make(map[string]string, len(base)+len(fresh))
+	merged := make(map[string]string, len(base)+len(fresh)+4)
 	for k, v := range base {
 		switch strings.ToLower(strings.TrimSpace(k)) {
 		case "x-apple-i-md", "x-apple-md", "x-apple-i-md-m", "x-apple-md-m",
 			"x-apple-i-md-rinfo", "x-apple-md-rinfo", "x-apple-i-client-time":
 			continue
 		}
-		if isAllowedFamilyAnisetteHeader(k) {
+		if isAllowedFamilyAnisetteHeader(k) || strings.EqualFold(k, "User-Agent") {
 			merged[k] = v
 		}
 	}
-	for k, v := range fresh {
+	setMerged := func(name, value string) {
+		if strings.TrimSpace(value) == "" {
+			return
+		}
 		for existing := range merged {
-			if strings.EqualFold(existing, k) {
+			if strings.EqualFold(existing, name) {
 				delete(merged, existing)
 			}
 		}
-		if isAllowedFamilyAnisetteHeader(k) || strings.EqualFold(k, "Accept-Language") {
-			merged[k] = v
+		merged[name] = value
+	}
+	for k, v := range fresh {
+		if isAllowedFamilyAnisetteHeader(k) || strings.EqualFold(k, "Accept-Language") || strings.EqualFold(k, "User-Agent") {
+			setMerged(k, v)
+		}
+	}
+	// 将新鲜的 X-Apple-I-MD* 同步镜像写入 X-Apple-MD* 兼容头，不再剔除 X-Apple-MD*，
+	// 避免部分家庭端点仅认短名或长名头导致 HTTP 401。
+	for _, pair := range [][2]string{
+		{"X-Apple-I-MD", "X-Apple-MD"},
+		{"X-Apple-I-MD-M", "X-Apple-MD-M"},
+		{"X-Apple-I-MD-RINFO", "X-Apple-MD-RINFO"},
+		{"X-Apple-I-MD-LU", "X-Apple-MD-LU"},
+	} {
+		if v := strings.TrimSpace(lookupFamilyHeader(fresh, pair[0])); v != "" {
+			setMerged(pair[0], v)
+			setMerged(pair[1], v)
+		} else if v := strings.TrimSpace(lookupFamilyHeader(fresh, pair[1])); v != "" {
+			setMerged(pair[0], v)
+			setMerged(pair[1], v)
+		} else if v := strings.TrimSpace(lookupFamilyHeader(merged, pair[0])); v != "" {
+			setMerged(pair[1], v)
+		} else if v := strings.TrimSpace(lookupFamilyHeader(merged, pair[1])); v != "" {
+			setMerged(pair[0], v)
 		}
 	}
 	return merged
@@ -411,7 +442,23 @@ func (f *FamilyClient) applyHeaders(req *http.Request, credentials FamilyCredent
 		}
 	}
 	route := persona.Route
-	if route.Partition == "1" {
+	reqHost := ""
+	if req.URL != nil {
+		reqHost = strings.ToLower(strings.TrimSpace(req.URL.Hostname()))
+	}
+	isCNHost := reqHost == "icloud.com.cn" || strings.HasSuffix(reqHost, ".icloud.com.cn") ||
+		reqHost == "apple.com.cn" || strings.HasSuffix(reqHost, ".apple.com.cn")
+	if isCNHost {
+		req.Header.Set("X-Apple-Requested-Partition", "1")
+		if req.Header.Get("X-Apple-I-Country") == "" && route.Region != "" {
+			req.Header.Set("X-Apple-I-Country", route.Region)
+		}
+	} else if reqHost != "" {
+		// 发往全球域（如 setup.icloud.com）时不得携带 CN 分区 "1"，确保与目标 host 严格一致。
+		if strings.TrimSpace(req.Header.Get("X-Apple-Requested-Partition")) == "1" {
+			req.Header.Del("X-Apple-Requested-Partition")
+		}
+	} else if route.Partition == "1" {
 		if req.Header.Get("X-Apple-Requested-Partition") == "" {
 			req.Header.Set("X-Apple-Requested-Partition", "1")
 		}
@@ -421,7 +468,10 @@ func (f *FamilyClient) applyHeaders(req *http.Request, credentials FamilyCredent
 	}
 	clientInfo := normalizeGSAClientInfo(lookupFamilyHeader(credentials.AnisetteHeaders, "X-Mme-Client-Info"))
 	profile := persona.HardwareProfile
-	networkUA := strings.TrimPrefix(profile.SetupUserAgent, "Setup/1.0 ")
+	networkUA := strings.TrimSpace(strings.TrimPrefix(profile.SetupUserAgent, "Setup/1.0"))
+	if networkUA == "" {
+		networkUA = strings.TrimSpace(strings.TrimPrefix(defaultDeviceHardwareProfile().SetupUserAgent, "Setup/1.0"))
+	}
 	if kind == familyBag {
 		req.Header.Set("User-Agent", "Setup/1.0 "+networkUA)
 		if clientInfo != "" {
@@ -448,13 +498,17 @@ func (f *FamilyClient) applyHeaders(req *http.Request, credentials FamilyCredent
 	}
 	req.Header.Set("Accept-Language", acceptLanguageHeader(route.Language, ""))
 	if credentials.MMEAuthToken != "" {
-		gsIdentity := strings.TrimSpace(credentials.ADSID)
-		if gsIdentity == "" {
-			gsIdentity = credentials.DSID
-		}
 		req.Header.Set("Authorization", "Basic "+basicFamilyToken(credentials.DSID, credentials.MMEAuthToken))
-		req.Header.Set("X-Apple-GS-Token", basicFamilyToken(gsIdentity, credentials.ICloudToken))
-		req.Header.Set("X-Apple-Family-GS-Token", basicFamilyToken(gsIdentity, credentials.FamilyToken))
+		if strings.TrimSpace(credentials.ICloudToken) != "" {
+			req.Header.Set("X-Apple-GS-Token", basicFamilyToken(credentials.DSID, credentials.ICloudToken))
+		} else {
+			req.Header.Del("X-Apple-GS-Token")
+		}
+		if strings.TrimSpace(credentials.FamilyToken) != "" {
+			req.Header.Set("X-Apple-Family-GS-Token", basicFamilyToken(credentials.DSID, credentials.FamilyToken))
+		} else {
+			req.Header.Del("X-Apple-Family-GS-Token")
+		}
 		req.Header.Set("X-Apple-ADSID", credentials.ADSID)
 		req.Header.Set("X-MMe-LoggedIn-AppleID", credentials.AppleID)
 		devID := strings.TrimSpace(lookupFamilyHeader(credentials.AnisetteHeaders, "X-Mme-Device-Id"))
@@ -1052,6 +1106,9 @@ func isExplicitFamilyBusinessRejectionReason(reason string) bool {
 }
 
 func isFamilyBagNotFoundError(err error) bool {
+	if errors.Is(err, ErrFamilyWriteUnconfirmed) {
+		return false
+	}
 	var up *FamilyUpstreamError
 	return errors.As(err, &up) && up != nil && up.HTTPStatus == http.StatusNotFound
 }
@@ -1116,6 +1173,7 @@ func (f *FamilyClient) request(ctx context.Context, method, endpoint string, pay
 	}
 
 	var resp *http.Response
+	redirectedAfterMutation := false
 	for hop := 0; ; hop++ {
 		visited[currentMethod+" "+currentURL.String()] = true
 		var anisetteErr error
@@ -1181,6 +1239,19 @@ func (f *FamilyClient) request(ctx context.Context, method, endpoint string, pay
 			currentMethod = http.MethodGet
 			currentPayload = nil
 			contentType = ""
+			if mutation {
+				redirectedAfterMutation = true
+			}
+		} else if mutation && (doResp.StatusCode == http.StatusMovedPermanently || doResp.StatusCode == http.StatusFound) {
+			// 写请求收到 301/302 时严禁携带原请求体继续重发 POST，避免向重定向目标重复写入；
+			// 直接返回 ErrFamilyWriteUnconfirmed 交由上层按目标态回读核实。
+			return nil, &FamilyUpstreamError{
+				Operation:               opName,
+				HTTPStatus:              doResp.StatusCode,
+				StatusMessage:           "mutation redirected (" + http.StatusText(doResp.StatusCode) + ")",
+				AuthRejectedBeforeWrite: false,
+				Underlying:              ErrFamilyWriteUnconfirmed,
+			}
 		} else {
 			preserve := doResp.StatusCode == http.StatusTemporaryRedirect ||
 				doResp.StatusCode == http.StatusPermanentRedirect ||
@@ -1191,6 +1262,9 @@ func (f *FamilyClient) request(ctx context.Context, method, endpoint string, pay
 				currentPayload = nil
 				contentType = ""
 			}
+			if mutation && currentMethod != http.MethodPost {
+				redirectedAfterMutation = true
+			}
 		}
 		if visited[currentMethod+" "+nextURL.String()] {
 			return nil, &FamilyUpstreamError{Operation: opName, HTTPStatus: doResp.StatusCode, StatusMessage: "redirect loop detected", Underlying: ErrUpstreamService}
@@ -1200,7 +1274,7 @@ func (f *FamilyClient) request(ctx context.Context, method, endpoint string, pay
 	defer resp.Body.Close()
 	if nativeRetryResponse(resp.StatusCode, resp.Header) {
 		kind := ErrRateLimited
-		if mutation && resp.StatusCode == http.StatusServiceUnavailable {
+		if mutation && (resp.StatusCode == http.StatusServiceUnavailable || redirectedAfterMutation) {
 			kind = ErrFamilyWriteUnconfirmed
 		}
 		return nil, &FamilyUpstreamError{Operation: opName, HTTPStatus: resp.StatusCode, Underlying: retryError(kind, resp.Header)}
@@ -1212,7 +1286,34 @@ func (f *FamilyClient) request(ctx context.Context, method, endpoint string, pay
 		if kind == familyBag || baseCreds.MMEAuthToken == "" {
 			return nil, &FamilyUpstreamError{Operation: opName, HTTPStatus: resp.StatusCode, StatusCode: sc, RawStatus: rawStatus, StatusMessage: msg, ResponseKeys: keys, ReasonClass: reason, ContentType: ct, BodyBytes: bodyBytes, Underlying: ErrUpstreamService}
 		}
-		return nil, &FamilyUpstreamError{Operation: opName, HTTPStatus: resp.StatusCode, StatusCode: sc, RawStatus: rawStatus, StatusMessage: msg, ResponseKeys: keys, ReasonClass: reason, ContentType: ct, BodyBytes: bodyBytes, Underlying: ErrNativeSessionExpired}
+		if redirectedAfterMutation {
+			return nil, &FamilyUpstreamError{
+				Operation:               opName,
+				HTTPStatus:              resp.StatusCode,
+				StatusCode:              sc,
+				RawStatus:               rawStatus,
+				StatusMessage:           msg,
+				ResponseKeys:            keys,
+				ReasonClass:             reason,
+				ContentType:             ct,
+				BodyBytes:               bodyBytes,
+				AuthRejectedBeforeWrite: false,
+				Underlying:              ErrFamilyWriteUnconfirmed,
+			}
+		}
+		return nil, &FamilyUpstreamError{
+			Operation:               opName,
+			HTTPStatus:              resp.StatusCode,
+			StatusCode:              sc,
+			RawStatus:               rawStatus,
+			StatusMessage:           msg,
+			ResponseKeys:            keys,
+			ReasonClass:             reason,
+			ContentType:             ct,
+			BodyBytes:               bodyBytes,
+			AuthRejectedBeforeWrite: mutation,
+			Underlying:              ErrNativeSessionExpired,
+		}
 	}
 	if resp.StatusCode == http.StatusForbidden {
 		sc, rawStatus, msg, keys, reason, ct, bodyBytes := extractFamilyErrorDiagnostics(resp.Header.Get("Content-Type"), data)
@@ -1220,14 +1321,16 @@ func (f *FamilyClient) request(ctx context.Context, method, endpoint string, pay
 			return nil, &FamilyUpstreamError{Operation: opName, HTTPStatus: resp.StatusCode, StatusCode: sc, RawStatus: rawStatus, StatusMessage: msg, ResponseKeys: keys, ReasonClass: reason, ContentType: ct, BodyBytes: bodyBytes, Underlying: ErrUpstreamService}
 		}
 		underlying := ErrNativeSessionExpired
-		if isExplicitFamilyBusinessRejectionReason(reason) {
+		if redirectedAfterMutation {
+			underlying = ErrFamilyWriteUnconfirmed
+		} else if isExplicitFamilyBusinessRejectionReason(reason) {
 			underlying = ErrFamilyUnsupportedAuth
 		}
 		return nil, &FamilyUpstreamError{Operation: opName, HTTPStatus: resp.StatusCode, StatusCode: sc, RawStatus: rawStatus, StatusMessage: msg, ResponseKeys: keys, ReasonClass: reason, ContentType: ct, BodyBytes: bodyBytes, Underlying: underlying}
 	}
 	if resp.StatusCode != http.StatusOK {
 		sc, rawStatus, msg, keys, reason, ct, bodyBytes := extractFamilyErrorDiagnostics(resp.Header.Get("Content-Type"), data)
-		if mutation && resp.StatusCode >= 500 {
+		if redirectedAfterMutation || (mutation && resp.StatusCode >= 500) {
 			return nil, &FamilyUpstreamError{Operation: opName, HTTPStatus: resp.StatusCode, StatusCode: sc, RawStatus: rawStatus, StatusMessage: msg, ResponseKeys: keys, ReasonClass: reason, ContentType: ct, BodyBytes: bodyBytes, Underlying: ErrFamilyWriteUnconfirmed}
 		}
 		return nil, &FamilyUpstreamError{Operation: opName, HTTPStatus: resp.StatusCode, StatusCode: sc, RawStatus: rawStatus, StatusMessage: msg, ResponseKeys: keys, ReasonClass: reason, ContentType: ct, BodyBytes: bodyBytes, Underlying: ErrUpstreamService}
@@ -1238,6 +1341,20 @@ func (f *FamilyClient) request(ctx context.Context, method, endpoint string, pay
 	object, err := familyDecodeObject(data)
 	if err != nil {
 		return nil, familyRequestFailure(opName, resp.StatusCode, mutation, err)
+	}
+	if redirectedAfterMutation && familyResponseError(object) {
+		code, _, msg := familyStatusMessageFromObject(object)
+		return nil, &FamilyUpstreamError{
+			Operation:               opName,
+			HTTPStatus:              resp.StatusCode,
+			StatusCode:              code,
+			RawStatus:               extractFamilyRawStatus(object),
+			StatusMessage:           msg,
+			ResponseKeys:            extractFamilyResponseKeys(object),
+			ReasonClass:             ClassifyFamilyUpstreamReason(code, msg, len(object)),
+			AuthRejectedBeforeWrite: false,
+			Underlying:              ErrFamilyWriteUnconfirmed,
+		}
 	}
 	return object, err
 }
@@ -1531,7 +1648,11 @@ func validCacheableFamilyBag(urls map[string]any) bool {
 		"getFamilyDetailsURL",
 		"checkFamilyEligibility",
 		"getFamilySubscriptions",
+		"checkiCloudMembership",
 		"checkFamilyMember",
+		"createFamily",
+		"updateStorage",
+		"updateSharedServices",
 		"acceptFamilyInvitation",
 		"removeFromFamily",
 		"leaveFamily",

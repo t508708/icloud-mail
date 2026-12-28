@@ -767,9 +767,10 @@ func TestW1C_NativeHMEGenerateAndReserveDoNotReplayOn401(t *testing.T) {
 		device: domain.NativeDevice{AccountID: 61, Provider: "remote_v3", DeviceCiphertext: devCT},
 	}
 	svc := &Service{
-		repo:    repo,
-		cipher:  cipher,
-		headers: w1cStaticHeadersProvider{},
+		repo:        repo,
+		cipher:      cipher,
+		headers:     w1cStaticHeadersProvider{},
+		coordinator: newChallengeCoordinator(),
 		cfg: config.Config{
 			NativeTimeout:   5 * time.Second,
 			AnisetteServers: []string{"http://anisette.local"},
@@ -780,6 +781,8 @@ func TestW1C_NativeHMEGenerateAndReserveDoNotReplayOn401(t *testing.T) {
 	if err != nil {
 		t.Fatalf("familyTransport: %v", err)
 	}
+	var statusToReturn atomic.Int32
+	statusToReturn.Store(http.StatusInternalServerError)
 	svc.familyTransportMu.Lock()
 	svc.familyAppleRTs[tr] = w1cRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		switch {
@@ -788,9 +791,10 @@ func TestW1C_NativeHMEGenerateAndReserveDoNotReplayOn401(t *testing.T) {
 		case strings.Contains(req.URL.Path, "/reserve"):
 			reserveHits.Add(1)
 		}
+		code := int(statusToReturn.Load())
 		return &http.Response{
-			StatusCode: http.StatusUnauthorized,
-			Status:     "401 Unauthorized",
+			StatusCode: code,
+			Status:     http.StatusText(code),
 			Header:     make(http.Header),
 			Body:       http.NoBody,
 			Request:    req,
@@ -798,18 +802,40 @@ func TestW1C_NativeHMEGenerateAndReserveDoNotReplayOn401(t *testing.T) {
 	})
 	svc.familyTransportMu.Unlock()
 
-	if _, err := svc.NativeHMEGenerate(context.Background(), 61); err == nil {
-		t.Fatal("expected NativeHMEGenerate to fail on HTTP 401")
-	}
-	if got := generateHits.Load(); got != 1 {
-		t.Fatalf("NativeHMEGenerate must NOT replay on 401: got %d requests, want 1", got)
+	// 非 401/421 错误（如 500、403）严禁重放。
+	for _, code := range []int{http.StatusInternalServerError, http.StatusForbidden} {
+		statusToReturn.Store(int32(code))
+		generateHits.Store(0)
+		reserveHits.Store(0)
+		if _, err := svc.NativeHMEGenerate(context.Background(), 61); err == nil {
+			t.Fatalf("expected NativeHMEGenerate to fail on HTTP %d", code)
+		}
+		if got := generateHits.Load(); got != 1 {
+			t.Fatalf("NativeHMEGenerate must NOT replay on HTTP %d: got %d requests, want 1", code, got)
+		}
+		if _, err := svc.NativeHMEReserve(context.Background(), 61, "alias@icloud.com", "lbl", "note"); err == nil {
+			t.Fatalf("expected NativeHMEReserve to fail on HTTP %d", code)
+		}
+		if got := reserveHits.Load(); got != 1 {
+			t.Fatalf("NativeHMEReserve must NOT replay on HTTP %d: got %d requests, want 1", code, got)
+		}
 	}
 
+	// 无可刷新根凭证时收到 401：尝试恢复失败即中止，绝不带着旧凭证盲目重放写请求。
+	statusToReturn.Store(http.StatusUnauthorized)
+	generateHits.Store(0)
+	reserveHits.Store(0)
+	if _, err := svc.NativeHMEGenerate(context.Background(), 61); err == nil {
+		t.Fatal("expected NativeHMEGenerate to fail on HTTP 401 without recoverable root credentials")
+	}
+	if got := generateHits.Load(); got != 1 {
+		t.Fatalf("NativeHMEGenerate must NOT blindly replay on 401 when refresh fails: got %d requests, want 1", got)
+	}
 	if _, err := svc.NativeHMEReserve(context.Background(), 61, "alias@icloud.com", "lbl", "note"); err == nil {
-		t.Fatal("expected NativeHMEReserve to fail on HTTP 401")
+		t.Fatal("expected NativeHMEReserve to fail on HTTP 401 without recoverable root credentials")
 	}
 	if got := reserveHits.Load(); got != 1 {
-		t.Fatalf("NativeHMEReserve must NOT replay on 401: got %d requests, want 1", got)
+		t.Fatalf("NativeHMEReserve must NOT blindly replay on 401 when refresh fails: got %d requests, want 1", got)
 	}
 }
 

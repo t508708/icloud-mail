@@ -388,6 +388,18 @@ func routeTimezoneOffset(route domain.ServiceRoute, now time.Time) string {
 	return ""
 }
 
+// TimezoneOffsetForIANA returns the UTC offset in seconds for an IANA timezone name.
+func TimezoneOffsetForIANA(tz string, now time.Time) string {
+	tz = strings.TrimSpace(tz)
+	if tz == "" {
+		return ""
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return routeTimezoneOffset(domain.ServiceRoute{Timezone: tz}, now)
+}
+
 func ResolveDevicePersona(secrets domain.NativeDeviceSecrets, headers map[string]string) domain.DevicePersona {
 	persona := domain.DevicePersona{
 		HardwareProfile: ResolveDeviceHardwareProfile(secrets), IdentityVersion: secrets.IdentityVersion,
@@ -417,23 +429,32 @@ func devicePersonaFromHeaders(headers map[string]string) domain.DevicePersona {
 	knownNetwork := false
 	if !parsed {
 		profile = defaultDeviceHardwareProfile()
+		knownNetwork = true
 	} else if known, ok := hardwareProfileForOSVersion(profile.OSVersion); ok {
 		profile.HelperUserAgent, profile.AKDUserAgent, profile.SetupUserAgent = known.HelperUserAgent, known.AKDUserAgent, known.SetupUserAgent
 		knownNetwork = true
+	} else if ua := delegateHelperUserAgentForVersion(profile.OSVersion, profile.OSBuild); ua != "" {
+		if suffix := providerNetworkUA.FindStringSubmatch(ua); len(suffix) == 2 {
+			profile.HelperUserAgent = "com.apple.iCloudHelper/282 " + suffix[1]
+			profile.AKDUserAgent = "akd/1.0 " + suffix[1]
+			profile.SetupUserAgent = "Setup/1.0 " + suffix[1]
+			knownNetwork = true
+		}
 	}
 	if suffix := providerNetworkUA.FindStringSubmatch(lookupFamilyHeader(headers, "User-Agent")); !knownNetwork && len(suffix) == 2 {
 		profile.HelperUserAgent = "com.apple.iCloudHelper/282 " + suffix[1]
 		profile.AKDUserAgent = "akd/1.0 " + suffix[1]
 		profile.SetupUserAgent = "Setup/1.0 " + suffix[1]
 	}
+	def := defaultDeviceHardwareProfile()
 	if profile.HelperUserAgent == "" {
-		profile.HelperUserAgent = "com.apple.iCloudHelper/282"
+		profile.HelperUserAgent = def.HelperUserAgent
 	}
 	if profile.AKDUserAgent == "" {
-		profile.AKDUserAgent = "akd/1.0"
+		profile.AKDUserAgent = def.AKDUserAgent
 	}
 	if profile.SetupUserAgent == "" {
-		profile.SetupUserAgent = "Setup/1.0"
+		profile.SetupUserAgent = def.SetupUserAgent
 	}
 	return domain.DevicePersona{HardwareProfile: profile, Route: ResolveServiceRoute(headers),
 		DeviceID: lookupFamilyHeader(headers, "X-Mme-Device-Id"), SerialNumber: lookupFamilyHeader(headers, "X-Apple-I-SRL-NO")}

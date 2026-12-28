@@ -17,6 +17,7 @@ const (
 	runtimeWorkerCount    = 4
 	runtimeDiscoveryLimit = 100
 	runtimeEgressLimit    = 1024
+	runtimeEgressRate     = 1.0 / 10.0
 	runtimeEgressIdleTTL  = time.Minute
 )
 
@@ -103,7 +104,7 @@ func (b *runtimeBudgets) tryReserve(now time.Time, group string) (time.Duration,
 	}
 	b.global.refill(now)
 	localTokens := 1.0
-	localRate := 1.0
+	localRate := runtimeEgressRate
 	if local != nil {
 		local.refill(now)
 		localTokens = local.tokens
@@ -136,7 +137,7 @@ func (b *runtimeBudgets) commitReserve(now time.Time, group string) {
 	local := b.egress[group]
 	if local == nil {
 		b.evictIdleEgressLocked(now)
-		local = &runtimeBucket{rate: 1, burst: 1}
+		local = &runtimeBucket{rate: runtimeEgressRate, burst: 1}
 		b.egress[group] = local
 	}
 	b.global.refill(now)
@@ -175,7 +176,7 @@ func (b *runtimeBudgets) take(now time.Time, group string) time.Duration {
 	}
 	b.global.refill(now)
 	localTokens := 1.0
-	localRate := 1.0
+	localRate := runtimeEgressRate
 	if local != nil {
 		local.refill(now)
 		localTokens = local.tokens
@@ -187,7 +188,7 @@ func (b *runtimeBudgets) take(now time.Time, group string) time.Duration {
 		return delay
 	}
 	if local == nil {
-		local = &runtimeBucket{rate: 1, burst: 1}
+		local = &runtimeBucket{rate: runtimeEgressRate, burst: 1}
 		local.refill(now)
 		b.egress[group] = local
 	}
