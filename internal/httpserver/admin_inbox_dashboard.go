@@ -26,18 +26,18 @@ const (
 )
 
 type inboxAliasDTO struct {
-	ID               int64   `json:"id"`
-	AccountID        int64   `json:"account_id,omitempty"`
-	AccountEmail     string  `json:"account_email,omitempty"`
-	Address          string  `json:"address"`
-	Label            string  `json:"label,omitempty"`
-	GroupID          *int64  `json:"group_id,omitempty"`
-	GroupName        string  `json:"group_name,omitempty"`
-	Enabled          bool    `json:"enabled"`
-	AccountEnabled   bool    `json:"account_enabled"`
-	MailTransport    string  `json:"mail_transport,omitempty"`
-	LastSyncedAt     *string `json:"last_synced_at"`
-	LatestReceivedAt *string `json:"latest_received_at,omitempty"`
+	ID                 int64   `json:"id"`
+	AccountID          int64   `json:"account_id,omitempty"`
+	AccountEmail       string  `json:"account_email,omitempty"`
+	Address            string  `json:"address"`
+	Label              string  `json:"label,omitempty"`
+	GroupID            *int64  `json:"group_id,omitempty"`
+	GroupName          string  `json:"group_name,omitempty"`
+	Enabled            bool    `json:"enabled"`
+	AccountEnabled     bool    `json:"account_enabled"`
+	MailTransport      string  `json:"mail_transport,omitempty"`
+	LastSyncedAt       *string `json:"last_synced_at"`
+	LatestReceivedAt   *string `json:"latest_received_at,omitempty"`
 	OTPURLPath         string  `json:"otp_url_path,omitempty"`
 	InboxSharePath     string  `json:"inbox_share_path,omitempty"`
 	StorageWarningCode string  `json:"storage_warning_code,omitempty"`

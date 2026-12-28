@@ -40,7 +40,7 @@ func isManualDemandSync(ctx context.Context) bool {
 }
 
 const (
-	manualDemandMinInterval = 3 * time.Second
+	manualDemandMinInterval        = 3 * time.Second
 	defaultActiveFreshness         = 105 * time.Second
 	defaultActiveFallbackFreshness = 8 * time.Second
 	defaultActiveArmWindow         = 90 * time.Second

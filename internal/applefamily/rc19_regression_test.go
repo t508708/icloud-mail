@@ -61,7 +61,7 @@ func TestRC19_CachedPlusOverviewDecouplesStoreAndNativeVersion(t *testing.T) {
 	repo := &rc19PlusRepo{
 		account: domain.Account{ID: 7, Email: "u7@icloud.com", AppleLoginID: "u7@icloud.com", Enabled: true, MailboxType: domain.MailboxTypeICloud},
 		native:  domain.NativeSession{AccountID: 7, AppleID: "u7@icloud.com", Status: "authenticated", SessionCiphertext: nativeCipher},
-		storeS: store.AppleStoreSession{AccountID: 7, AppleID: "u7@icloud.com", Status: "authenticated", Ciphertext: newStoreCipher},
+		storeS:  store.AppleStoreSession{AccountID: 7, AppleID: "u7@icloud.com", Status: "authenticated", Ciphertext: newStoreCipher},
 		snap: store.ApplePlusSnapshot{
 			AccountID:     7,
 			AppleID:       "u7@icloud.com",

@@ -482,7 +482,7 @@ func (s *Service) startStoreSession(ctx context.Context, accountID, adminID int6
 			ch := &storeChallenge{id: challengeID, account: account, adminID: adminID, guid: guid,
 				client: client, expires: challengeExpires, savedCredentialsRevision: savedRevision,
 				requireAutoLoginEnabled: requireAutoLoginEnabled,
-				expectedCiphertext: expected, authAttempts: identity.Attempts}
+				expectedCiphertext:      expected, authAttempts: identity.Attempts}
 			box, err := s.cipher.EncryptNativeChallengePassword(ch.binding(), password)
 			if err != nil {
 				return err
