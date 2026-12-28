@@ -60,10 +60,35 @@
         <span>{{ tt("隐私邮箱", "Hide My Email") }}</span>
         <strong>
           {{ formatNum(account.aliasCount) }}
+          <el-tag
+            v-if="isFull740"
+            size="small"
+            type="warning"
+            effect="plain"
+            disable-transitions
+            style="margin-left: 4px"
+          >
+            {{ tt("已满 ≥740", "Full ≥740") }}
+          </el-tag>
+          <el-tag
+            v-else-if="account.mailboxType !== 'custom' && Number(account.aliasCount || 0) === 0"
+            size="small"
+            type="success"
+            effect="plain"
+            disable-transitions
+            style="margin-left: 4px"
+          >
+            {{ tt("新号", "Fresh") }}
+          </el-tag>
           <small v-if="account.disabledAliasCount > 0">
             {{ tt("（+{n} 停用）", " (+{n} off)", { n: formatNum(account.disabledAliasCount) }) }}
           </small>
         </strong>
+      </div>
+      <div v-if="account.mailboxType !== 'custom'" class="account-inline-expand__metric lg-crystal-subrow">
+        <span>{{ tt("家庭共享", "Family Group") }}</span>
+        <strong>{{ familySummaryText }}</strong>
+        <small v-if="familySubText">{{ familySubText }}</small>
       </div>
       <div class="account-inline-expand__metric lg-crystal-subrow">
         <span>{{ tt("网页自动保活", "Web Keepalive") }}</span>
@@ -108,6 +133,15 @@
         {{ tt("进入完整详情", "Open Full Detail") }}
       </el-button>
       <el-button
+        v-if="!isDisabled && account.mailboxType !== 'custom' && familyQuickAction"
+        :type="familyQuickAction.type"
+        plain
+        size="small"
+        @click="$emit('open-family-quick', { account, mode: familyQuickAction.mode })"
+      >
+        {{ familyQuickAction.label }}
+      </el-button>
+      <el-button
         v-if="!isDisabled && account.mailboxType !== 'custom' && (account.healthBucket === 'auth_invalid' || account.healthBucket === 'expiring')"
         type="warning"
         plain
@@ -131,6 +165,7 @@
 <script setup>
 import { computed } from "vue";
 import { useI18n } from "../../i18n/index.js";
+import { isAliasCountFull, resolveAccountFamilyStatus, resolveFamilySeats } from "../../utils/accountFamilyQuickFilter.js";
 import { formatAccountRegionBadge } from "../../utils/accountFamilyTree.js";
 import { formatNumber as formatNum, formatTime } from "../../utils/format.js";
 
@@ -146,12 +181,60 @@ const props = defineProps({
   canNext: { type: Boolean, default: false },
 });
 
-defineEmits(["close", "navigate", "open-detail", "open-repair", "open-doctor"]);
+defineEmits(["close", "navigate", "open-detail", "open-repair", "open-doctor", "open-family-quick"]);
 
 const { t, tt } = useI18n();
 
 const isDisabled = computed(() => props.account?.enabled === false || props.account?.enabled === 0);
+const isFull740 = computed(() => isAliasCountFull(props.account));
 const regionBadgeLabel = computed(() => formatAccountRegionBadge(props.account));
+
+const familyStatus = computed(() => resolveAccountFamilyStatus(props.account));
+const familySeats = computed(() => resolveFamilySeats(props.account));
+
+const familySummaryText = computed(() => {
+  if (familyStatus.value === "organizer") {
+    return familySeats.value.isFull
+      ? tt("组织者 · 6/6 已满", "Organizer · 6/6 Full")
+      : tt("组织者 · {cur}/6（余 {rem} 位）", "Organizer · {cur}/6 ({rem} left)", {
+          cur: familySeats.value.current,
+          rem: familySeats.value.remaining,
+        });
+  }
+  if (familyStatus.value === "member") {
+    return tt("家庭成员", "Family Member");
+  }
+  return tt("未入组", "Not in Family");
+});
+
+const familySubText = computed(() => {
+  if (familyStatus.value === "member" && props.account?.familyOrganizerEmail) {
+    return tt("组织者：{email}", "Organizer: {email}", { email: props.account.familyOrganizerEmail });
+  }
+  if (familyStatus.value === "not_joined") {
+    return props.account?.accountRole === "member"
+      ? tt("可原地拉入或加入家庭组", "Ready to join a family")
+      : tt("可原地建组或加入他人家庭组", "Create or join a family inline");
+  }
+  return "";
+});
+
+const familyQuickAction = computed(() => {
+  if (!props.account || props.account.mailboxType === "custom") return null;
+  if (familyStatus.value === "organizer") {
+    return familySeats.value.isFull
+      ? { mode: "invite", type: "warning", label: tt("家庭成员管理 (6/6)", "Manage Members (6/6)") }
+      : { mode: "invite", type: "success", label: tt("原地拉人 (余{n}位)", "Invite ({n} left)", { n: familySeats.value.remaining }) };
+  }
+  if (familyStatus.value === "member") {
+    return { mode: "member", type: "info", label: tt("家庭管理 / 换组", "Family / Leave") };
+  }
+  return {
+    mode: "join",
+    type: "primary",
+    label: props.account.accountRole === "member" ? tt("原地加入家庭组", "Join Family") : tt("原地入组 / 建组", "Join / Create Family"),
+  };
+});
 
 const receiveModeLabel = computed(() => {
   if (props.account?.mailboxType === "custom") return "";
@@ -359,7 +442,7 @@ const readinessItems = computed(() => {
 
 .account-inline-expand__metrics {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
   gap: 10px;
 }
 

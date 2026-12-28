@@ -270,6 +270,7 @@ func run() error {
 		},
 		logger,
 		autocreate.WithChannelAvailability(hmeService.CreationChannelAvailability),
+		autocreate.WithChannelRecovery(hmeService.DemandScheduledCreationRecovery),
 	)
 	if err != nil {
 		return fmt.Errorf("初始化隐私邮箱自动创建服务: %w", err)

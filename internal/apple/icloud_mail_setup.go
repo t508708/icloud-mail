@@ -433,7 +433,7 @@ func (op *operation) acceptPre2FATermsInCurrentSession(ctx context.Context, requ
 	if loginErr != nil {
 		return false, loginErr
 	}
-	if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden || response.status == 450 {
+	if isSetupSessionExpiredStatus(response) {
 		return false, response.operationError("exchange Apple session token", ErrInvalidSession, nil)
 	}
 	if response.status < 200 || response.status >= 300 {

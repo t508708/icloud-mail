@@ -95,6 +95,10 @@ type Creator func(context.Context, int64) (domain.Alias, error)
 // Availability reads local session state only; it must not probe Apple.
 type ChannelAvailability func(context.Context, int64) (domain.CreationChannelAvailability, error)
 
+// ChannelRecovery wakes background automatic login when a scheduled slot is
+// skipped because fallback creation channels have expired or are unavailable.
+type ChannelRecovery func(context.Context, int64, domain.CreationChannelAvailability)
+
 // CreationGuard checks anti-ban panic stop, risk freeze, or egress breaker
 // state before claiming or executing an automatic alias creation slot.
 type CreationGuard func(context.Context, int64) error
@@ -107,6 +111,23 @@ func WithChannelAvailability(read ChannelAvailability) Option {
 		m.channelAvailability = read
 		return nil
 	}
+}
+
+func WithChannelRecovery(recoverFn ChannelRecovery) Option {
+	return func(m *Manager) error {
+		if recoverFn == nil {
+			return errors.New("channel recovery handler is required")
+		}
+		m.channelRecovery = recoverFn
+		return nil
+	}
+}
+
+func (m *Manager) SetChannelRecovery(recoverFn ChannelRecovery) {
+	if m == nil {
+		return
+	}
+	m.channelRecovery = recoverFn
 }
 
 func WithCreationGuard(guard CreationGuard) Option {
@@ -164,6 +185,7 @@ type Manager struct {
 	workerWG            sync.WaitGroup
 	runSeq              atomic.Uint64
 	channelAvailability ChannelAvailability
+	channelRecovery     ChannelRecovery
 	creationGuard       CreationGuard
 	egressRoute         func(context.Context, int64) (string, error)
 	warmupMu            sync.RWMutex

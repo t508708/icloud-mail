@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"icloud-api/internal/apple"
 	"icloud-api/internal/applenative"
 	"icloud-api/internal/config"
 	"icloud-api/internal/domain"
@@ -921,42 +922,32 @@ func TestPkgB_NativeHMEWriteReplayOnlyOn401Or421AndPerHopHeaders(t *testing.T) {
 	}
 	defer svc.Close()
 
-	// 1) Generate receives 401 -> refreshes session and replays once with a fresh OTP -> succeeds.
+	// 1) Pure maildomainws 401 on Generate must NOT trigger full native recovery/replay (anti-ban boundary).
 	var genHits atomic.Int32
-	var genOTPs []string
 	pkgBAttachRT(t, svc, repo.accounts[60], func(req *http.Request) (*http.Response, error) {
-		genOTPs = append(genOTPs, req.Header.Get("X-Apple-I-MD"))
-		n := genHits.Add(1)
-		if n == 1 {
-			pkgBRefreshSessionTokens(t, repo, cipher, 60, "hme60@icloud.com", "100060", "new-mme-60-gen", "new-fam-60", extraURLs)
-			return pkgBHTTPResp(req, http.StatusUnauthorized, `{}`), nil
-		}
-		return pkgBHTTPResp(req, http.StatusOK, `{"success":true,"result":{"hme":"fresh.alias@icloud.com"}}`), nil
+		genHits.Add(1)
+		pkgBRefreshSessionTokens(t, repo, cipher, 60, "hme60@icloud.com", "100060", "new-mme-60-gen", "new-fam-60", extraURLs)
+		return pkgBHTTPResp(req, http.StatusUnauthorized, `{}`), nil
 	})
-	alias, err := svc.NativeHMEGenerate(context.Background(), 60)
-	if err != nil || alias.HME != "fresh.alias@icloud.com" {
-		t.Fatalf("NativeHMEGenerate 401 replay failed: alias=%+v err=%v", alias, err)
+	if _, err := svc.NativeHMEGenerate(context.Background(), 60); !errors.Is(err, apple.ErrHMEAuthentication) || errors.Is(err, applenative.ErrNativeSessionExpired) {
+		t.Fatalf("NativeHMEGenerate maildomainws 401 expected ErrHMEAuthentication without ErrNativeSessionExpired, got %v", err)
 	}
-	if genHits.Load() != 2 || len(genOTPs) != 2 || genOTPs[0] == genOTPs[1] {
-		t.Fatalf("expected 2 attempts with distinct OTPs, hits=%d otps=%v", genHits.Load(), genOTPs)
+	if genHits.Load() != 1 {
+		t.Fatalf("NativeHMEGenerate maildomainws 401 must NOT trigger native recovery replay, got %d hits", genHits.Load())
 	}
 
-	// 2) Reserve receives 421 -> refreshes session and replays once -> succeeds.
+	// 2) Pure maildomainws 421 on Reserve must NOT trigger full native recovery/replay either.
 	var resHits atomic.Int32
 	pkgBAttachRT(t, svc, repo.accounts[60], func(req *http.Request) (*http.Response, error) {
-		n := resHits.Add(1)
-		if n == 1 {
-			pkgBRefreshSessionTokens(t, repo, cipher, 60, "hme60@icloud.com", "100060", "new-mme-60-res", "new-fam-60", extraURLs)
-			return pkgBHTTPResp(req, http.StatusMisdirectedRequest, `{}`), nil
-		}
-		return pkgBHTTPResp(req, http.StatusOK, `{"success":true,"result":{"hme":{"anonymousId":"id-1","hme":"fresh.alias@icloud.com","label":"lbl","note":"note","isActive":true}}}`), nil
+		resHits.Add(1)
+		pkgBRefreshSessionTokens(t, repo, cipher, 60, "hme60@icloud.com", "100060", "new-mme-60-res", "new-fam-60", extraURLs)
+		return pkgBHTTPResp(req, http.StatusMisdirectedRequest, `{}`), nil
 	})
-	reserved, err := svc.NativeHMEReserve(context.Background(), 60, "fresh.alias@icloud.com", "lbl", "note")
-	if err != nil || reserved.HME != "fresh.alias@icloud.com" {
-		t.Fatalf("NativeHMEReserve 421 replay failed: alias=%+v err=%v", reserved, err)
+	if _, err := svc.NativeHMEReserve(context.Background(), 60, "fresh.alias@icloud.com", "lbl", "note"); !errors.Is(err, apple.ErrHMEAuthentication) || errors.Is(err, applenative.ErrNativeSessionExpired) {
+		t.Fatalf("NativeHMEReserve maildomainws 421 expected ErrHMEAuthentication without ErrNativeSessionExpired, got %v", err)
 	}
-	if resHits.Load() != 2 {
-		t.Fatalf("expected 2 reserve attempts on HTTP 421, got %d", resHits.Load())
+	if resHits.Load() != 1 {
+		t.Fatalf("NativeHMEReserve maildomainws 421 must NOT trigger native recovery replay, got %d hits", resHits.Load())
 	}
 
 	// 3) 403 / 500 / network error must NEVER replay even when refreshed credentials exist.

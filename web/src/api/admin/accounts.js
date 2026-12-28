@@ -149,6 +149,14 @@ export async function getAccountPage(params = {}, requestOptions = {}) {
       params.accountRole && params.accountRole !== "all"
         ? params.accountRole
         : "",
+    alias_bucket:
+      params.aliasBucket && params.aliasBucket !== "all"
+        ? params.aliasBucket
+        : "",
+    family_status:
+      params.familyStatus && params.familyStatus !== "all"
+        ? params.familyStatus
+        : "",
     ...resolveSortQuery(params, ACCOUNTS_SORT_KEYS),
   });
   const bypassCache = Boolean(requestOptions?.bypassCache || params?.bypassCache);

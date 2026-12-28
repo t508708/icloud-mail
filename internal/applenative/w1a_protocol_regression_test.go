@@ -479,10 +479,11 @@ func TestNativeHME_HTTP403NotMappedToSessionExpired(t *testing.T) {
 		t.Fatalf("expected forbidden reason, got %+v", appleErr.AccountAction)
 	}
 
-	// Contrast: HTTP 401 must still map to ErrNativeSessionExpired.
+	// Contrast: maildomainws HTTP 401 maps to apple.ErrHMEAuthentication (not ErrNativeSessionExpired)
+	// so maildomainws rejection never forces full native device session recovery.
 	err401 := parseNativeHMEError(http.StatusUnauthorized, []byte(`{"success":false,"error":{"errorCode":"401"}}`))
-	if !errors.Is(err401, ErrNativeSessionExpired) {
-		t.Fatalf("HTTP 401 must still map to ErrNativeSessionExpired, got %v", err401)
+	if !errors.Is(err401, apple.ErrHMEAuthentication) || errors.Is(err401, ErrNativeSessionExpired) {
+		t.Fatalf("maildomainws HTTP 401 must map to apple.ErrHMEAuthentication without ErrNativeSessionExpired, got %v", err401)
 	}
 }
 

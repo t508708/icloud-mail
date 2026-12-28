@@ -200,72 +200,80 @@ func (s *Service) expireWebSessionPreservingTrustIfCurrent(ctx context.Context, 
 	return s.WithAutoLoginSettingsLock(ctx, id, func() error {
 		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
 		defer cancel()
-		current, err := s.repo.GetAppleWebSession(persistCtx, id)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil
-			}
-			return err
-		}
-		if !current.Authenticated || current.Ciphertext != expected.Ciphertext || !current.UpdatedAt.Equal(expected.UpdatedAt) {
-			return nil
-		}
-		casRepo, hasCAS := s.repo.(interface {
-			ExpireAppleWebSessionIfCurrent(context.Context, domain.AppleWebSession, domain.AppleWebSession) (bool, error)
-			DeleteAppleWebSessionIfCurrent(context.Context, domain.AppleWebSession) (bool, error)
-		})
-		if !hasCAS {
-			return s.expireWebSessionPreservingTrust(persistCtx, id)
-		}
-		previous, decErr := s.decryptSessionForChannel(persistCtx, expected, LocalCodePurposeICloudWeb)
-		if _, supported := s.repo.(accountSessionRepository); supported {
-			managed, readErr := s.readAccountManagementSession(persistCtx, id)
-			if readErr != nil && !errors.Is(readErr, store.ErrNotFound) && Code(readErr) != CodeAccountSessionExpired {
-				return readErr
-			}
-			if readErr == nil {
-				if saveErr := s.saveAccountManagementSession(persistCtx, id, *managed); saveErr != nil {
-					return saveErr
-				}
-			}
-		}
-		if decErr != nil || previous.TrustToken == "" {
-			if _, supported := s.repo.(accountSessionRepository); !supported && decErr == nil && previous.Account != nil && previous.Account.APIKey != "" {
-				// Preserve legacy embedded account management session if no dedicated table exists.
-				return s.expireWebSessionPreservingTrust(persistCtx, id)
-			}
-			changed, delErr := casRepo.DeleteAppleWebSessionIfCurrent(persistCtx, expected)
-			if delErr == nil && changed {
-				s.NotifyAutomaticLogin(id)
-			}
-			return delErr
-		}
-		trusted := apple.Session{
-			AppleID:         previous.AppleID,
-			Region:          previous.Region,
-			CountryCode:     previous.CountryCode,
-			ClientID:        previous.ClientID,
-			TrustToken:      previous.TrustToken,
-			SetupServiceURL: preservedSetupServiceURL(previous.SetupServiceURL, previous.Region),
-		}
-		if _, supported := s.repo.(accountSessionRepository); !supported {
-			trusted.Account = previous.Account
-		}
-		payload, err := json.Marshal(trusted)
-		if err != nil {
-			return err
-		}
-		next := expected
-		next.Ciphertext, err = s.encryptAppleSessionPayload(persistCtx, id, LocalCodePurposeICloudWeb, string(payload))
-		if err != nil {
-			return err
-		}
-		next.Authenticated = false
-		next = withSessionRefreshProjection(next, trusted)
-		changed, err := casRepo.ExpireAppleWebSessionIfCurrent(persistCtx, expected, next)
-		if err == nil && changed {
-			s.NotifyAutomaticLogin(id)
-		}
+		_, err := s.expireWebSessionPreservingTrustIfCurrentBody(persistCtx, id, expected)
 		return err
 	})
+}
+
+func (s *Service) expireWebSessionPreservingTrustIfCurrentBody(ctx context.Context, id int64, expected domain.AppleWebSession) (bool, error) {
+	if !expected.Authenticated || strings.TrimSpace(expected.Ciphertext) == "" {
+		return false, nil
+	}
+	current, err := s.repo.GetAppleWebSession(ctx, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !sameAppleSessionCheckpoint(current, expected) {
+		return false, nil
+	}
+	casRepo, hasCAS := s.repo.(interface {
+		ExpireAppleWebSessionIfCurrent(context.Context, domain.AppleWebSession, domain.AppleWebSession) (bool, error)
+		DeleteAppleWebSessionIfCurrent(context.Context, domain.AppleWebSession) (bool, error)
+	})
+	if !hasCAS {
+		err := s.expireWebSessionPreservingTrust(ctx, id)
+		return err == nil, err
+	}
+	previous, decErr := s.decryptSessionForChannel(ctx, expected, LocalCodePurposeICloudWeb)
+	if accRepo, supported := s.repo.(accountSessionRepository); supported && decErr == nil && previous.Account != nil && previous.Account.APIKey != "" {
+		if _, accErr := accRepo.GetAppleAccountSession(ctx, id); errors.Is(accErr, store.ErrNotFound) {
+			if saveErr := s.saveAccountManagementSession(ctx, id, *previous.Account); saveErr != nil {
+				return false, saveErr
+			}
+		} else if accErr != nil {
+			return false, accErr
+		}
+	}
+	if decErr != nil || previous.TrustToken == "" {
+		if _, supported := s.repo.(accountSessionRepository); !supported && decErr == nil && previous.Account != nil && previous.Account.APIKey != "" {
+			// Preserve legacy embedded account management session if no dedicated table exists.
+			err := s.expireWebSessionPreservingTrust(ctx, id)
+			return err == nil, err
+		}
+		changed, delErr := casRepo.DeleteAppleWebSessionIfCurrent(ctx, expected)
+		if delErr == nil && changed {
+			s.NotifyAutomaticLogin(id)
+		}
+		return changed, delErr
+	}
+	trusted := apple.Session{
+		AppleID:         previous.AppleID,
+		Region:          previous.Region,
+		CountryCode:     previous.CountryCode,
+		ClientID:        previous.ClientID,
+		TrustToken:      previous.TrustToken,
+		SetupServiceURL: preservedSetupServiceURL(previous.SetupServiceURL, previous.Region),
+	}
+	if _, supported := s.repo.(accountSessionRepository); !supported {
+		trusted.Account = previous.Account
+	}
+	payload, err := json.Marshal(trusted)
+	if err != nil {
+		return false, err
+	}
+	next := expected
+	next.Ciphertext, err = s.encryptAppleSessionPayload(ctx, id, LocalCodePurposeICloudWeb, string(payload))
+	if err != nil {
+		return false, err
+	}
+	next.Authenticated = false
+	next = withSessionRefreshProjection(next, trusted)
+	changed, err := casRepo.ExpireAppleWebSessionIfCurrent(ctx, expected, next)
+	if err == nil && changed {
+		s.NotifyAutomaticLogin(id)
+	}
+	return changed, err
 }

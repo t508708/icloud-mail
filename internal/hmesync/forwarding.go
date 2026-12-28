@@ -144,15 +144,6 @@ func (s *Service) forwardingWebResponse(ctx context.Context, session *apple.Sess
 		}
 		validated, validateErr := s.client.Validate(ctx, validateSession)
 		if validateErr != nil {
-			var exchangeErr *apple.Error
-			if errors.As(validateErr, &exchangeErr) &&
-				exchangeErr.Op == "exchange Apple session token" &&
-				exchangeErr.StatusCode == http.StatusMisdirectedRequest &&
-				!apple.IsRateLimited(validateErr) && !errors.Is(validateErr, apple.ErrTermsRequired) {
-				// Treat a 421 on trusted-token accountLogin as an expired Web checkpoint
-				// so withForwardingWebSnapshot preserves TrustToken and triggers auto-login once.
-				return wrapError(CodeSessionExpired, ErrSessionExpired, errors.Join(apple.ErrInvalidSession, validateErr))
-			}
 			return mapAppleError(validateErr, false)
 		}
 		if identityErr := forwardingSessionIdentity(*session, validated); identityErr != nil {

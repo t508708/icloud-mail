@@ -50,7 +50,7 @@ func (s *Service) nativeHMECapabilityScope(ctx context.Context, accountID int64)
 	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 
-const entitledNativeHMEUnavailableTTL = 10 * time.Minute
+const entitledNativeHMEUnavailableTTL = 6 * time.Hour
 
 func (s *Service) hasLocalPaidOrFamilyStorage(ctx context.Context, accountID int64) bool {
 	if family, err := s.repo.GetFamilySnapshot(ctx, accountID); err == nil && family.Member &&

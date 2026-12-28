@@ -94,6 +94,7 @@ function buildErrorDiag() {
     requestId: requestId.value,
     diagnosticDetails: diagnosticSummary.value,
     summary: displayMessage.value,
+    occurredAt: props.error?.occurredAt || "",
   });
 }
 

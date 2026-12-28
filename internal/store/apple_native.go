@@ -20,6 +20,7 @@ type AccountPageState struct {
 	Family              domain.FamilySnapshot
 	Web, Account        domain.AppleWebSession
 	NativeAuthenticated bool
+	NativeStatus        string
 }
 
 func (s *Store) AccountPageStates(ctx context.Context, ids []int64) (map[int64]AccountPageState, error) {
@@ -29,7 +30,7 @@ func (s *Store) AccountPageStates(ctx context.Context, ids []int64) (map[int64]A
 	}
 	rows, err := s.queryContext(ctx, `SELECT a.id,COALESCE(f.member,false),COALESCE(f.organizer,false),
 		COALESCE(f.storage_known,false),COALESCE(f.storage_participating,false),COALESCE(f.storage_enabled,false),COALESCE(p.storage_source,''),
-		COALESCE(n.status='authenticated',false),
+		COALESCE(n.status='authenticated',false),COALESCE(n.status,''),
 		COALESCE(w.account_id,0),COALESCE(w.authenticated,false),COALESCE(w.refresh_state,''),w.last_validated_at,w.next_refresh_at,
 		COALESCE(m.account_id,0),COALESCE(m.authenticated,false),COALESCE(m.refresh_state,''),m.last_validated_at,m.next_refresh_at
 		FROM accounts a LEFT JOIN apple_family_snapshots f ON f.account_id=a.id
@@ -48,7 +49,7 @@ func (s *Store) AccountPageStates(ctx context.Context, ids []int64) (map[int64]A
 		var source string
 		var wl, wn, ml, mn sql.NullInt64
 		if err := rows.Scan(&f.AccountID, &f.Member, &f.Organizer, &f.StorageKnown, &f.StorageParticipating, &f.StorageEnabled, &source,
-			&v.NativeAuthenticated, &w.AccountID, &w.Authenticated, &w.RefreshState, &wl, &wn,
+			&v.NativeAuthenticated, &v.NativeStatus, &w.AccountID, &w.Authenticated, &w.RefreshState, &wl, &wn,
 			&m.AccountID, &m.Authenticated, &m.RefreshState, &ml, &mn); err != nil {
 			return nil, err
 		}
@@ -56,6 +57,43 @@ func (s *Store) AccountPageStates(ctx context.Context, ids []int64) (map[int64]A
 		m.LastValidatedAt, m.NextRefreshAt = timePtr(ml), timePtr(mn)
 		normalizeLoadedFamilyStorageSource(f, source)
 		result[f.AccountID] = v
+	}
+	return result, rows.Err()
+}
+
+// AliasCountPairsByAccountIDs returns [enabled, disabled] alias counts for a batch
+// of account IDs, serving directly from the in-process aliasCountEpoch cache
+// when fresh and falling back to a single partial-index grouped query.
+func (s *Store) AliasCountPairsByAccountIDs(ctx context.Context, ids []int64) (map[int64][2]int, error) {
+	result := make(map[int64][2]int, len(ids))
+	if len(ids) == 0 {
+		return result, nil
+	}
+	if counts, _ := s.cachedAccountCounts(); counts != nil {
+		for _, id := range ids {
+			if pair, ok := counts.byID[id]; ok {
+				result[id] = pair
+			}
+		}
+		return result, nil
+	}
+	rows, err := s.queryContext(ctx, `SELECT account_id,
+		COALESCE(SUM(CASE WHEN enabled = TRUE THEN 1 ELSE 0 END), 0) AS alias_count,
+		COALESCE(SUM(CASE WHEN enabled = FALSE THEN 1 ELSE 0 END), 0) AS disabled_alias_count
+		FROM aliases
+		WHERE account_id = ANY(?::bigint[]) AND COALESCE(last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'
+		GROUP BY account_id`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var enabledCount, disabledCount int
+		if err := rows.Scan(&id, &enabledCount, &disabledCount); err != nil {
+			return nil, err
+		}
+		result[id] = [2]int{enabledCount, disabledCount}
 	}
 	return result, rows.Err()
 }

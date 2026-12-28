@@ -17,16 +17,57 @@ type channelAutoCreateRepository interface {
 }
 
 type aliasCreationContext struct {
-	AccountOnly bool
-	Session     apple.Session
-	Record      domain.AppleWebSession
+	AccountOnly           bool
+	AccountSessionExpired bool
+	Session               apple.Session
+	Record                domain.AppleWebSession
+}
+
+func (s *Service) hasExpiredAccountCreationSessionRecord(ctx context.Context, accountID int64) (bool, error) {
+	if repo, ok := s.repo.(accountSessionRepository); ok {
+		row, err := repo.GetAppleAccountSession(ctx, accountID)
+		if err == nil && !row.Authenticated {
+			return true, nil
+		}
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return false, err
+		}
+	}
+	hasHistory, err := s.automaticChannelHasLoginHistory(ctx, accountID, domain.AutoLoginChannelAppleAccount)
+	if err != nil {
+		return false, err
+	}
+	return hasHistory, nil
+}
+
+func (s *Service) hasExpiredAccountCreationSession(ctx context.Context, account domain.Account) (bool, error) {
+	if _, ok := s.repo.(accountSessionRepository); !ok {
+		return false, nil
+	}
+	if _, ok := s.client.(accountDirectoryLister); !ok {
+		return false, nil
+	}
+	managed, err := s.readAccountManagementSession(ctx, account.ID)
+	if Code(err) == CodeAccountSessionExpired {
+		return true, nil
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return s.hasExpiredAccountCreationSessionRecord(ctx, account.ID)
+	}
+	if err != nil {
+		return false, err
+	}
+	if !accountCreationSessionUsable(managed, s.now()) || managed.SCNT == "" {
+		return true, nil
+	}
+	return false, nil
 }
 
 // Select the independent Account path before loading or validating Web cookies.
 // Legacy adapters retain their original Web-envelope publication contract.
 func (s *Service) prepareAliasCreation(ctx context.Context, account domain.Account, channel string) (aliasCreationContext, error) {
 	var result aliasCreationContext
-	if channel == "icloud_web" || domain.WebOnlyCreation(ctx) || channel == "auto" && domain.ScheduledCreationChannel(ctx) == "icloud_web" {
+	if channel == "icloud_web" {
 		return result, nil
 	}
 	if _, ok := s.repo.(channelAutoCreateRepository); !ok {
@@ -38,10 +79,29 @@ func (s *Service) prepareAliasCreation(ctx context.Context, account domain.Accou
 	if _, ok := s.client.(accountDirectoryLister); !ok {
 		return result, nil
 	}
+	if domain.WebOnlyCreation(ctx) || (channel == "auto" && domain.ScheduledCreationChannel(ctx) == "icloud_web") {
+		if channel == "auto" {
+			expired, err := s.hasExpiredAccountCreationSession(ctx, account)
+			if err != nil {
+				return result, err
+			}
+			result.AccountSessionExpired = expired
+		}
+		return result, nil
+	}
 	managed, err := s.readAccountManagementSession(ctx, account.ID)
 	if errors.Is(err, store.ErrNotFound) || Code(err) == CodeAccountSessionExpired {
 		if channel == "apple_account" {
 			return result, wrapError(CodeAccountLoginRequired, ErrLoginRequired, err)
+		}
+		if Code(err) == CodeAccountSessionExpired {
+			result.AccountSessionExpired = true
+		} else {
+			expired, checkErr := s.hasExpiredAccountCreationSessionRecord(ctx, account.ID)
+			if checkErr != nil {
+				return result, checkErr
+			}
+			result.AccountSessionExpired = expired
 		}
 		return result, nil
 	}
@@ -52,6 +112,7 @@ func (s *Service) prepareAliasCreation(ctx context.Context, account domain.Accou
 		if channel == "apple_account" {
 			return result, wrapError(CodeAccountLoginRequired, ErrLoginRequired, nil)
 		}
+		result.AccountSessionExpired = true
 		return result, nil
 	}
 	if !sameEmail(managed.AppleID, account.LoginID()) {

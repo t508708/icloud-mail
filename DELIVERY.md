@@ -1,6 +1,6 @@
 # 安装与交付
 
-官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.14**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
+官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.15**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
 ## 1. 标准镜像安装（GHCR / 私有镜像仓库）
 
@@ -82,8 +82,8 @@ docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-unzip icloud-mail-v0.3.0-rc.14-linux-amd64.zip
-cd icloud-mail-v0.3.0-rc.14
+unzip icloud-mail-v0.3.0-rc.15-linux-amd64.zip
+cd icloud-mail-v0.3.0-rc.15
 cp -n .env.example .env
 chmod 600 .env
 docker load -i images/linux-amd64.tar.gz
@@ -91,6 +91,12 @@ docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull n
 ```
 
 ## 发布记录
+
+### v0.3.0-rc.15（2026-12-28 · 预发布候选版）
+
+- **三通道保活与自动创建未达标根治**：隔离待机原生号与自动创建工作号保活策略（待机原生号静默零风暴、工作号稳定维持 `apple_account + icloud_web` 双通道热态与主动续期）；重构 `keepAliveICloudWebSession` 为锁外网络 `Validate` + 固定锁序短锁原子 CAS，彻底消除假活 `icloud_web` 撞 `421` 死循环与连接检测误判（精准分流 `ShowGCBDTermsNotification` 条款、锁号与瞬时 DB 读错）。
+- **`auto` 模式会话过期自愈闭环与精准诊断时间戳**：补齐 `auto` 回退链路中提交 `401`、`expireAutoSession` 及准备阶段降级回退三处漏唤醒后台自动重登断点；前端错误诊断补齐 `ApiError.occurredAt` 精确失败时间戳。
+- **账号列表快捷筛选与零切页原地家庭组弹窗**：后端新增零 N+1 `alias_bucket` / `family_status` 组合筛选；前端上线 5 场景快捷预设、「隐藏 ≥740」一键开关、行内家庭直达按钮、批量入组与一体化原地弹窗 `AccountFamilyQuickDialog.vue`（含原地拉人、移出腾位、建组/入组/退组换组及原地 2FA 验证，通过 1440/1024/390 全视口零溢出验收）。
 
 ### v0.3.0-rc.14（2026-12-28 · 预发布候选版）
 

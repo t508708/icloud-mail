@@ -19,7 +19,7 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 }
 
 export class ApiError extends Error {
-  constructor({ status, code, message, requestId, fields, details, data, retryAfterSeconds }) {
+  constructor({ status, code, message, requestId, fields, details, data, retryAfterSeconds, occurredAt }) {
     super(message || t("errors.requestFailed"));
     this.name = "ApiError";
     this.status = status;
@@ -29,6 +29,7 @@ export class ApiError extends Error {
     this.details = details || null;
     this.data = data ?? null;
     this.retryAfterSeconds = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0 ? Math.ceil(retryAfterSeconds) : null;
+    this.occurredAt = occurredAt || new Date().toISOString();
   }
 }
 

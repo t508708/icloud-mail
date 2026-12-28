@@ -105,6 +105,17 @@ func (s *Server) adminAPIRequestHMEConnection(c *gin.Context) {
 	case errors.Is(err, hmesync.ErrAccountChanged):
 		status, code, message = http.StatusConflict, hmesync.CodeAccountChanged, "账户连接状态已更新，请刷新后重新连接"
 	default:
+		if !errors.Is(err, store.ErrNotFound) {
+			if apiErr := s.classifyAdminAPIAppleError(err); apiErr.Status != http.StatusInternalServerError {
+				var accountAction any
+				if apiErr.AccountActionDiagnostics != nil {
+					accountAction = apiErr.AccountActionDiagnostics
+				}
+				s.audit(c, &admin.AdminID, admin.Username, "hme_connection", "account", strconv.FormatInt(accountID, 10), "failed", apiErr.Code)
+				writeMappedAppleError(c, apiErr.Status, apiErr.Code, apiErr.Message, apiErr.Details, apiErr.RetryAfterSeconds, accountAction)
+				return
+			}
+		}
 		s.writeAdminAPIStoreReadError(c, err)
 		return
 	}

@@ -260,6 +260,8 @@ const FAMILY_CANDIDATE_SCHEMA = {
   accountId: F.raw(null),
   name: F.str(""),
   email: F.str(""),
+  aliasCount: F.int(0),
+  disabledAliasCount: F.int(0),
   accountRole: F.fn(normalizeRoleValue),
   nativeStatus: F.nonEmpty("login_required"),
   inFamily: F.bool(false),

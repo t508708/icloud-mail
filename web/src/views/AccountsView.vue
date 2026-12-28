@@ -78,6 +78,66 @@
       <AccountPoolHealthBar v-model="healthFilter" :summary="localizedHealthSummary" @change="applyRoleFilter" />
 
       <div
+        class="accounts-quick-filter-bar lg-crystal-bar lg-conic-rim"
+        role="region"
+        :aria-label="tt('家庭组与容量快捷筛选', 'Quick family and capacity filters')"
+      >
+        <div class="accounts-quick-presets" role="group" :aria-label="tt('快捷场景筛选', 'Quick scenario presets')">
+          <button
+            v-for="preset in quickFilterPresets"
+            :key="preset.key"
+            type="button"
+            class="accounts-quick-pill"
+            :class="{ 'is-active': activeQuickPreset === preset.key }"
+            :data-quick-preset="preset.key"
+            @click="applyQuickPreset(preset)"
+          >
+            {{ currentLocale().startsWith('zh') ? preset.labelZh : preset.labelEn }}
+          </button>
+        </div>
+
+        <div class="accounts-quick-selects">
+          <el-select
+            v-model="aliasBucketFilter"
+            size="small"
+            class="accounts-quick-select"
+            :aria-label="tt('按隐私邮箱容量筛选', 'Filter by alias capacity')"
+            @change="applyRoleFilter"
+          >
+            <el-option :label="tt('全部容量', 'All Capacity')" value="all" />
+            <el-option :label="tt('0 隐私邮箱 (新号)', '0 Aliases (Fresh)')" value="zero" />
+            <el-option :label="tt('未满 (<740)', 'Under 740 (<740)')" value="under_740" />
+            <el-option :label="tt('已满额 (≥740)', 'Full (≥740)')" value="full_740" />
+          </el-select>
+
+          <el-select
+            v-model="familyStatusFilter"
+            size="small"
+            class="accounts-quick-select"
+            :aria-label="tt('按家庭组状态筛选', 'Filter by family status')"
+            @change="applyRoleFilter"
+          >
+            <el-option :label="tt('全部家庭状态', 'All Family States')" value="all" />
+            <el-option :label="tt('未入组 (主号/子号)', 'Not in Family')" value="not_joined" />
+            <el-option :label="tt('家庭组织者 (全部)', 'Family Organizer')" value="organizer" />
+            <el-option :label="tt('有空位组织者 (<6/6)', 'Open Organizer (<6/6)')" value="organizer_open" />
+            <el-option :label="tt('已满员组织者 (6/6)', 'Full Organizer (6/6)')" value="organizer_full" />
+            <el-option :label="tt('家庭成员', 'Family Member')" value="member" />
+          </el-select>
+
+          <button
+            type="button"
+            class="accounts-quick-pill accounts-quick-pill--toggle"
+            :class="{ 'is-active': isHidingFull740 }"
+            data-toggle-hide-740="true"
+            @click="toggleHideFull740"
+          >
+            {{ isHidingFull740 ? tt("已隐藏 ≥740", "Hiding ≥740") : tt("隐藏 ≥740", "Hide ≥740") }}
+          </button>
+        </div>
+      </div>
+
+      <div
         v-if="accounts.length > 0 || selectedCount > 0"
         class="account-selection-toolbar lg-crystal-bar lg-conic-rim"
         role="group"
@@ -161,6 +221,22 @@
         <span class="account-selection-toolbar__spacer" />
 
         <el-button
+          v-if="canBatchFamilyJoin"
+          type="primary"
+          plain
+          size="small"
+          :disabled="selectionBusy || selectedCount <= 0"
+          data-batch-join-family-btn="true"
+          @click="openBatchJoinFamilyDialog"
+        >
+          {{
+            selectedCount > 0
+              ? t("accountsSec.selection.batchJoinFamilyCountBtn", { count: formatNum(selectedCount) })
+              : t("accountsSec.selection.batchJoinFamilyBtn", {}, "批量入组")
+          }}
+        </el-button>
+
+        <el-button
           v-if="canBatchDelete"
           type="danger"
           plain
@@ -199,7 +275,7 @@
         <RequestAlert v-if="loadError" :error="loadError" closable @close="loadError = null" />
 
         <Transition name="lg-inline-expand">
-          <div v-if="expandedAccount && (!isMobileViewport || pageSize > 100 || pageSize === ALL_PAGE_SIZE)" class="accounts-inline-expand-stage" :style="expandOriginStyle"><AccountInlineExpandCard :account="expandedAccount" mode="desktop" :keepalive-label="resolveRowKeepaliveLabel(expandedAccount)" :keepalive-next-text="resolveRowKeepaliveNextText(expandedAccount)" :readiness="expandedReadiness" :readiness-loading="expandedReadinessLoading" :readiness-error="expandedReadinessError" :can-prev="expandedAccountIndex > 0" :can-next="expandedAccountIndex >= 0 && expandedAccountIndex < displayedAccounts.length - 1" @close="closeInlineExpand" @navigate="navigateInlineExpand" @open-detail="openAccount" @open-repair="openAccountRepair" @open-doctor="openAccountDeviceDoctor" /></div>
+          <div v-if="expandedAccount && (!isMobileViewport || pageSize > 100 || pageSize === ALL_PAGE_SIZE)" class="accounts-inline-expand-stage" :style="expandOriginStyle"><AccountInlineExpandCard :account="expandedAccount" mode="desktop" :keepalive-label="resolveRowKeepaliveLabel(expandedAccount)" :keepalive-next-text="resolveRowKeepaliveNextText(expandedAccount)" :readiness="expandedReadiness" :readiness-loading="expandedReadinessLoading" :readiness-error="expandedReadinessError" :can-prev="expandedAccountIndex > 0" :can-next="expandedAccountIndex >= 0 && expandedAccountIndex < displayedAccounts.length - 1" @close="closeInlineExpand" @navigate="navigateInlineExpand" @open-detail="openAccount" @open-repair="openAccountRepair" @open-doctor="openAccountDeviceDoctor" @open-family-quick="handleInlineFamilyQuick" /></div>
         </Transition>
 
         <div
@@ -260,8 +336,9 @@
                     <button type="button" class="accounts-expand-name-btn" :title="row.mailboxType === 'custom' ? `@${row.emailSuffix}` : row.email" :aria-expanded="expandedAccountId === row.id ? 'true' : 'false'" :data-account-expand-row="row.id" @click="toggleInlineExpand(row, $event)"><span class="accounts-expand-chevron" :class="{ 'is-open': expandedAccountId === row.id }" aria-hidden="true">▸</span><strong>{{ row.mailboxType === "custom" ? `@${row.emailSuffix}` : row.email }}</strong></button>
                   </div>
                   <div class="list-identity-subline">
-                    <el-tag v-if="row._treeRole === 'organizer' && row._treeChildCount > 0" size="small" type="success" effect="plain" disable-transitions>{{ row._treeCollapsed ? tt("已收起 {n} 子号", "{n} hidden", { n: row._treeChildCount }) : (row._treeTotalMembers > 0 ? `${row._treeTotalMembers}/6` : tt("{n} 子号", "{n} members", { n: row._treeChildCount })) }}</el-tag>
-                    <el-tag v-if="row._treeStandaloneHint" size="small" type="info" effect="plain" disable-transitions>{{ row._treeStandaloneHint }}</el-tag>
+                    <el-tag v-if="row._treeRole === 'organizer' && row._treeChildCount > 0" size="small" :type="resolveRowFamilySeatTag(row).type" effect="plain" disable-transitions>{{ row._treeCollapsed ? tt("已收起 {n} 子号", "{n} hidden", { n: row._treeChildCount }) : resolveRowFamilySeatTag(row).label }}</el-tag>
+                    <el-tag v-else-if="resolveRowFamilySeatTag(row)" size="small" :type="resolveRowFamilySeatTag(row).type" effect="plain" disable-transitions :title="resolveRowFamilySeatTag(row).title">{{ resolveRowFamilySeatTag(row).label }}</el-tag>
+                    <el-tag v-if="row._treeStandaloneHint && !resolveRowFamilySeatTag(row)" size="small" type="info" effect="plain" disable-transitions>{{ row._treeStandaloneHint }}</el-tag>
                     <el-tag v-if="row.mailboxType !== 'custom' && row.receiveMode === 'apple_native'" size="small" type="success" effect="plain" disable-transitions>{{ t("accountsSec.badges.nativeMail", {}, "原生邮件") }}</el-tag>
                     <el-tag v-else-if="row.mailboxType !== 'custom' && row.receiveMode === 'none'" size="small" type="info" effect="plain" disable-transitions>{{ t("accountsSec.badges.deviceOnly", {}, "纯设备") }}</el-tag>
                     <el-tag v-else-if="row.mailboxType !== 'custom' && row.receiveMode === 'webmail'" size="small" type="info" effect="plain" disable-transitions>{{ t("accountsSec.badges.webmail", {}, "网页收件") }}</el-tag>
@@ -289,10 +366,14 @@
                 </div>
               </template>
               <template v-else-if="column.key === 'aliasCount'">
-                <span>{{ formatNum(row.aliasCount) }}</span>
-                <small v-if="row.disabledAliasCount > 0" class="accounts-alias-disabled-note">
-                  {{ tt("（+{n} 停用）", " (+{n} off)", { n: formatNum(row.disabledAliasCount) }) }}
-                </small>
+                <div class="accounts-alias-cell tabular-nums">
+                  <span>{{ formatNum(row.aliasCount) }}</span>
+                  <span v-if="isAliasCountFull(row)" class="accounts-alias-badge accounts-alias-badge--full">{{ tt("已满", "Full") }}</span>
+                  <span v-else-if="row.mailboxType !== 'custom' && Number(row.aliasCount || 0) === 0" class="accounts-alias-badge accounts-alias-badge--fresh">{{ tt("新号", "New") }}</span>
+                  <small v-if="row.disabledAliasCount > 0" class="accounts-alias-disabled-note">
+                    {{ tt("（+{n} 停用）", " (+{n} off)", { n: formatNum(row.disabledAliasCount) }) }}
+                  </small>
+                </div>
               </template>
               <template v-else-if="column.key === 'lastSyncedAt'">
                 {{ formatTime(row.lastSyncedAt || row.hmeDirectorySyncedAt, { seconds: true }) }}
@@ -300,6 +381,15 @@
               <template v-else-if="column.key === 'actions'">
                 <div class="accounts-row-actions list-row-actions">
                   <el-button link type="info" :data-account-expand-btn="row.id" @click="toggleInlineExpand(row, $event)">{{ expandedAccountId === row.id ? tt("收起", "Collapse") : tt("预览", "Preview") }}</el-button>
+                  <el-button
+                    v-if="resolveRowFamilyQuickAction(row)"
+                    link
+                    :type="resolveRowFamilyQuickAction(row).type"
+                    :data-account-family-quick="row.id"
+                    @click.stop="openFamilyQuickDialog(row, resolveRowFamilyQuickAction(row).mode)"
+                  >
+                    {{ resolveRowFamilyQuickAction(row).label }}
+                  </el-button>
                   <el-button v-if="!isRowDisabled(row) && row.mailboxType !== 'custom' && row.capabilityFocus" link :type="capabilityActionTarget(row).buttonType" @click="openCapabilityTarget(row)">{{ capabilityActionTarget(row).label }}</el-button>
                   <el-button v-if="!isRowDisabled(row) && row.mailboxType !== 'custom' && (row.healthBucket === 'auth_invalid' || row.healthBucket === 'expiring')" link type="warning" @click="openAccountRepair(row.id)">{{ t("accountsSec.list.repairBtn", {}, "修复连接") }}</el-button>
                   <el-button v-if="!isRowDisabled(row) && row.mailboxType !== 'custom' && (row.healthBucket === 'auth_invalid' || row.healthBucket === 'expiring')" link type="info" @click="openAccountDeviceDoctor(row.id)">{{ t("accountsSec.list.doctorBtn", {}, "设备诊断") }}</el-button>
@@ -339,8 +429,9 @@
                     <el-tag v-else-if="account.mailboxType !== 'custom'" size="small" type="info" effect="plain" disable-transitions>{{ t("accountsSec.roles.primary", {}, "主号") }}</el-tag>
                     <el-tag v-if="formatRegionBadge(account)" size="small" type="info" effect="plain" disable-transitions>{{ formatRegionBadge(account) }}</el-tag>
                     <strong>{{ account.mailboxType === "custom" ? `@${account.emailSuffix}` : account.email }}</strong>
-                    <el-tag v-if="account._treeRole === 'organizer' && account._treeChildCount > 0" size="small" type="success" effect="plain" disable-transitions>{{ account._treeCollapsed ? tt("已收起 {n} 子号", "{n} hidden", { n: account._treeChildCount }) : (account._treeTotalMembers > 0 ? `${account._treeTotalMembers}/6` : tt("{n} 子号", "{n} members", { n: account._treeChildCount })) }}</el-tag>
-                    <el-tag v-if="account._treeStandaloneHint" size="small" type="info" effect="plain" disable-transitions>{{ account._treeStandaloneHint }}</el-tag>
+                    <el-tag v-if="account._treeRole === 'organizer' && account._treeChildCount > 0" size="small" :type="resolveRowFamilySeatTag(account).type" effect="plain" disable-transitions>{{ account._treeCollapsed ? tt("已收起 {n} 子号", "{n} hidden", { n: account._treeChildCount }) : resolveRowFamilySeatTag(account).label }}</el-tag>
+                    <el-tag v-else-if="resolveRowFamilySeatTag(account)" size="small" :type="resolveRowFamilySeatTag(account).type" effect="plain" disable-transitions>{{ resolveRowFamilySeatTag(account).label }}</el-tag>
+                    <el-tag v-if="account._treeStandaloneHint && !resolveRowFamilySeatTag(account)" size="small" type="info" effect="plain" disable-transitions>{{ account._treeStandaloneHint }}</el-tag>
                     <el-tag v-if="isRowDisabled(account)" size="small" type="info" effect="plain" disable-transitions>{{ t("common.disabled", {}, "已停用") }}</el-tag>
                   </div>
                   <small>{{ account.name ? tt(`备注：${account.name}`, `Note: ${account.name}`) : t("accountsSec.common.noNote", {}, "未填写备注") }}</small>
@@ -367,6 +458,8 @@
                 <dt>{{ t("accountsSec.list.colAliases", {}, "隐私邮箱") }}</dt>
                 <dd>
                   {{ formatNum(account.aliasCount) }}
+                  <span v-if="isAliasCountFull(account)" class="accounts-alias-badge accounts-alias-badge--full">{{ tt("已满", "Full") }}</span>
+                  <span v-else-if="account.mailboxType !== 'custom' && Number(account.aliasCount || 0) === 0" class="accounts-alias-badge accounts-alias-badge--fresh">{{ tt("新号", "New") }}</span>
                   <small v-if="account.disabledAliasCount > 0" class="accounts-alias-disabled-note">
                     {{ tt("（+{n} 停用）", " (+{n} off)", { n: formatNum(account.disabledAliasCount) }) }}
                   </small>
@@ -379,11 +472,20 @@
             </dl>
             <footer class="mobile-record__actions">
               <el-button plain :data-account-expand-btn="account.id" @click="toggleInlineExpand(account, $event)">{{ expandedAccountId === account.id ? tt("收起预览", "Hide Preview") : tt("原地预览", "Inline Preview") }}</el-button>
+              <el-button
+                v-if="resolveRowFamilyQuickAction(account)"
+                :type="resolveRowFamilyQuickAction(account).type"
+                plain
+                :data-account-family-quick="account.id"
+                @click="openFamilyQuickDialog(account, resolveRowFamilyQuickAction(account).mode)"
+              >
+                {{ resolveRowFamilyQuickAction(account).mobileLabel || resolveRowFamilyQuickAction(account).label }}
+              </el-button>
               <el-button v-if="!isRowDisabled(account) && account.mailboxType !== 'custom' && account.capabilityFocus" :type="capabilityActionTarget(account).buttonType" plain @click="openCapabilityTarget(account)">{{ capabilityActionTarget(account).label }}</el-button>
               <el-button v-if="!isRowDisabled(account) && account.mailboxType !== 'custom' && (account.healthBucket === 'auth_invalid' || account.healthBucket === 'expiring')" type="warning" plain @click="openAccountRepair(account.id)">{{ t("accountsSec.list.repairBtn", {}, "修复连接") }}</el-button>
               <el-button :icon="Setting" @click="openAccount(account.id, $event)">{{ t("accountsSec.list.manageAccountBtn", {}, "管理账号") }}</el-button>
             </footer>
-            <Transition name="lg-inline-expand"><AccountInlineExpandCard v-if="expandedAccountId === account.id" :account="account" mode="mobile" :keepalive-label="resolveRowKeepaliveLabel(account)" :keepalive-next-text="resolveRowKeepaliveNextText(account)" :readiness="expandedReadiness" :readiness-loading="expandedReadinessLoading" :readiness-error="expandedReadinessError" :can-prev="false" :can-next="false" @close="closeInlineExpand" @open-detail="openAccount" @open-repair="openAccountRepair" @open-doctor="openAccountDeviceDoctor" /></Transition>
+            <Transition name="lg-inline-expand"><AccountInlineExpandCard v-if="expandedAccountId === account.id" :account="account" mode="mobile" :keepalive-label="resolveRowKeepaliveLabel(account)" :keepalive-next-text="resolveRowKeepaliveNextText(account)" :readiness="expandedReadiness" :readiness-loading="expandedReadinessLoading" :readiness-error="expandedReadinessError" :can-prev="false" :can-next="false" @close="closeInlineExpand" @open-detail="openAccount" @open-repair="openAccountRepair" @open-doctor="openAccountDeviceDoctor" @open-family-quick="handleInlineFamilyQuick" /></Transition>
           </article>
         </div>
 
@@ -403,6 +505,15 @@
       :account-ids="batchDeleteAccountIds"
       @completed="handleBatchMutationCompleted"
     />
+
+    <AccountFamilyQuickDialog
+      v-model="familyQuickVisible"
+      :mode="familyQuickMode"
+      :account="familyQuickAccount"
+      :batch-accounts="familyQuickBatchAccounts"
+      :known-accounts="accounts"
+      @completed="handleBatchMutationCompleted"
+    />
   </section>
 </template>
 
@@ -418,6 +529,7 @@ import { getAccountHealthSummary } from "../api/admin/accountHealth.js";
 import AccountBatchCreateDialog from "../components/accounts/AccountBatchCreateDialog.vue";
 import AccountBatchDeleteDialog from "../components/accounts/AccountBatchDeleteDialog.vue";
 import AccountCapabilityFilterBanner from "../components/accounts/AccountCapabilityFilterBanner.vue";
+import AccountFamilyQuickDialog from "../components/accounts/AccountFamilyQuickDialog.vue";
 import AccountInlineExpandCard from "../components/accounts/AccountInlineExpandCard.vue";
 import AccountPoolHealthBar from "../components/accounts/AccountPoolHealthBar.vue";
 import AccountRoiPanel from "../components/accounts/AccountRoiPanel.vue";
@@ -438,6 +550,15 @@ import VirtualDataTable from "../components/VirtualDataTable.vue";
 import { useLiquidSegmented } from "../composables/useLiquidMotion.js";
 import { useI18n } from "../i18n/index.js";
 import { openBatchCenter } from "../stores/batchCenter.js";
+import {
+  QUICK_FILTER_PRESETS,
+  isAliasCountFull,
+  normalizeAliasBucket,
+  normalizeFamilyStatusFilter,
+  resolveAccountFamilyStatus,
+  resolveActiveQuickPreset,
+  resolveFamilySeats,
+} from "../utils/accountFamilyQuickFilter.js";
 import * as healthPoolMod from "../utils/accountPoolHealth.js";
 import { normalizeRoiDispositionFilter } from "../utils/accountRoi.js";
 import { createLatestRequestGate } from "../utils/asyncState.js";
@@ -460,6 +581,7 @@ const router = useRouter();
 const auth = useAuth();
 const canBatchCreate = computed(() => auth.canGlobal("manage_account"));
 const canBatchDelete = computed(() => auth.canAnyAccount("manage_account"));
+const canBatchFamilyJoin = computed(() => auth.canAnyAccount("manage_account"));
 
 const BATCH_INVALIDATE_PATHS = [
   "/accounts",
@@ -475,6 +597,11 @@ const batchCreateVisible = ref(false);
 const batchCreateDefaultRole = ref("primary");
 const batchDeleteVisible = ref(false);
 const batchDeleteAccountIds = ref([]);
+const familyQuickVisible = ref(false);
+const familyQuickMode = ref("invite");
+const familyQuickAccount = ref(null);
+const familyQuickBatchAccounts = ref([]);
+const quickFilterPresets = QUICK_FILTER_PRESETS;
 const tabTrackRef = ref(null);
 function hasExplicitRoiDisposition(raw) {
   return normalizeRoiDispositionFilter(raw, "all") !== "all";
@@ -501,13 +628,48 @@ const localizedAccountColumns = computed(() => {
   void currentLocale();
   return [
     { key: "selection", title: "", width: 44, minWidth: 44, align: "center", fixed: "left" },
-    { key: "account", title: t("accountsSec.list.colAccount", {}, "账号"), sortableKey: "email", width: 266, minWidth: 224, flexGrow: 3 },
-    { key: "status", title: t("accountsSec.list.colStatus", {}, "状态"), sortableKey: "health_bucket", width: 196, minWidth: 144, flexGrow: 2 },
-    { key: "aliasCount", title: t("accountsSec.list.colAliases", {}, "隐私邮箱"), sortableKey: "alias_count", width: 92, minWidth: 78, align: "center" },
-    { key: "lastSyncedAt", title: t("accountsSec.list.colLastSync", {}, "最近同步"), sortableKey: "updated_at", width: 132, minWidth: 104, flexGrow: 1 },
-    { key: "actions", title: t("accountsSec.list.colActions", {}, "操作"), width: 254, minWidth: 226, align: "right", fixed: "right" },
+    { key: "account", title: t("accountsSec.list.colAccount", {}, "账号"), sortableKey: "email", width: 320, minWidth: 248, flexGrow: 5 },
+    { key: "status", title: t("accountsSec.list.colStatus", {}, "状态"), sortableKey: "health_bucket", width: 148, minWidth: 120, flexGrow: 1 },
+    { key: "aliasCount", title: t("accountsSec.list.colAliases", {}, "隐私邮箱"), sortableKey: "alias_count", width: 92, minWidth: 84, align: "center" },
+    { key: "lastSyncedAt", title: t("accountsSec.list.colLastSync", {}, "最近同步"), sortableKey: "updated_at", width: 102, minWidth: 92 },
+    { key: "actions", title: t("accountsSec.list.colActions", {}, "操作"), width: 212, minWidth: 204, align: "right", fixed: "right" },
   ];
 });
+
+function resolveRowFamilySeatTag(row) {
+  if (!row || row.mailboxType === "custom") return null;
+  const status = resolveAccountFamilyStatus(row);
+  if (status === "organizer") {
+    const seats = resolveFamilySeats(row);
+    return seats.isFull
+      ? { type: "warning", label: tt("家庭 6/6 已满", "Family 6/6 Full"), title: tt("家庭组已满员，点「家庭6/6」可移出成员腾位", "Family full; manage members to free seats") }
+      : { type: "success", label: tt("家庭 {cur}/6 · 余{rem}位", "Family {cur}/6 · {rem} left", { cur: seats.current, rem: seats.remaining }), title: "" };
+  }
+  if (status === "member") {
+    if (row._treeDepth === 1) return null;
+    return {
+      type: "info",
+      label: tt("已入组", "In Family"),
+      title: row.familyOrganizerEmail ? tt("所属组织者：{email}", "Organizer: {email}", { email: row.familyOrganizerEmail }) : "",
+    };
+  }
+  return { type: "info", label: tt("未入组", "No Family"), title: "" };
+}
+
+function resolveRowFamilyQuickAction(row) {
+  if (!row || isRowDisabled(row) || row.mailboxType === "custom") return null;
+  const status = resolveAccountFamilyStatus(row);
+  if (status === "organizer") {
+    const seats = resolveFamilySeats(row);
+    return seats.isFull
+      ? { mode: "invite", type: "warning", label: tt("家庭6/6", "Family 6/6"), mobileLabel: tt("家庭管理 (6/6)", "Family (6/6)") }
+      : { mode: "invite", type: "success", label: tt("拉人(余{n})", "Invite ({n})", { n: seats.remaining }), mobileLabel: tt("原地拉人 (余{n}位)", "Invite ({n} left)", { n: seats.remaining }) };
+  }
+  if (status === "member") {
+    return { mode: "member", type: "info", label: tt("家庭", "Family"), mobileLabel: tt("家庭管理 / 换组", "Family / Leave") };
+  }
+  return { mode: "join", type: "primary", label: tt("入组", "Join"), mobileLabel: row.accountRole === "member" ? tt("原地入组", "Join Family") : tt("原地入组 / 建组", "Join / Create") };
+}
 
 function formatRowIdentity(row) {
   if (!row) return "";
@@ -606,7 +768,11 @@ const resolveCapState = capNav.normalizeCapabilityStateFilter;
 
 const accounts = shallowRef([]), sortBy = ref(""), sortOrder = ref(""), currentPage = ref(1), total = ref(0);
 const queryDraft = ref(String(route.query?.q || "").trim()), appliedQuery = ref(String(route.query?.q || "").trim()), roleFilter = ref("all");
+const aliasBucketFilter = ref(normalizeAliasBucket(route.query?.alias_bucket));
+const familyStatusFilter = ref(normalizeFamilyStatusFilter(route.query?.family_status));
 const healthFilter = ref(resolveHealthFilter(route.query?.health)), capabilityFilter = ref(resolveCapKey(route.query?.capability)), capabilityStateFilter = ref(resolveCapState(route.query?.capability_state, "all"));
+const activeQuickPreset = computed(() => resolveActiveQuickPreset({ aliasBucket: aliasBucketFilter.value, familyStatus: familyStatusFilter.value }));
+const isHidingFull740 = computed(() => aliasBucketFilter.value === "under_740" || aliasBucketFilter.value === "zero");
 const healthSummary = shallowRef(null);
 const localizedHealthSummary = computed(() => {
   void currentLocale();
@@ -625,15 +791,15 @@ const hasDenseBadgeRow = computed(() => displayedAccounts.value.some((row) => {
   return extraBadges === 1 ? hasKeepaliveBadge(resolveRowKeepaliveMeta(row)) : extraBadges >= 2;
 }));
 const accountRowHeight = computed(() => {
-  if (!hasDenseBadgeRow.value) return isCompactDesktop.value ? 64 : 58;
-  return isCompactDesktop.value ? 80 : 72;
+  if (!hasDenseBadgeRow.value) return isCompactDesktop.value ? 72 : 58;
+  return isCompactDesktop.value ? 86 : 72;
 });
 const singleFocusedAccount = computed(() => capabilityFilter.value && displayedAccounts.value.length === 1 && displayedAccounts.value[0]?.mailboxType !== "custom" ? displayedAccounts.value[0] : null);
-const hasAccountFilter = computed(() => Boolean(appliedQuery.value || roleFilter.value !== "all" || healthFilter.value !== "all" || capabilityFilter.value));
+const hasAccountFilter = computed(() => Boolean(appliedQuery.value || roleFilter.value !== "all" || healthFilter.value !== "all" || capabilityFilter.value || aliasBucketFilter.value !== "all" || familyStatusFilter.value !== "all"));
 const loading = ref(activeTab.value === "list");
 const hasLoadedOnce = ref(false);
 const loadError = ref(null);
-const selectionBusy = computed(() => loading.value || batchCreateVisible.value || batchDeleteVisible.value);
+const selectionBusy = computed(() => loading.value || batchCreateVisible.value || batchDeleteVisible.value || familyQuickVisible.value);
 const accountSelection = useAccountSelection({
   visibleRows: displayedAccounts,
   allLoadedRows: accounts,
@@ -642,6 +808,8 @@ const accountSelection = useAccountSelection({
   filterResetDeps: () => [
     appliedQuery.value,
     roleFilter.value,
+    aliasBucketFilter.value,
+    familyStatusFilter.value,
     healthFilter.value,
     capabilityFilter.value,
     capabilityStateFilter.value,
@@ -650,6 +818,7 @@ const accountSelection = useAccountSelection({
 const accountSelectionContainer = accountSelection.selectionContainer;
 const {
   selectedIds,
+  selectedRecords,
   selectedCount,
   selectedPrimaryCount,
   selectedMemberCount,
@@ -688,10 +857,14 @@ function syncHealthQuery() {
   const currentQuerySearch = String(route.query?.q || "").trim();
   const currentQueryCap = resolveCapKey(route.query?.capability);
   const currentQueryCapState = resolveCapState(route.query?.capability_state, "all");
+  const currentQueryAliasBucket = normalizeAliasBucket(route.query?.alias_bucket);
+  const currentQueryFamilyStatus = normalizeFamilyStatusFilter(route.query?.family_status);
   if (
     currentQueryHealth === healthFilter.value &&
     currentQuerySearch === appliedQuery.value &&
     currentQueryCap === capabilityFilter.value &&
+    currentQueryAliasBucket === aliasBucketFilter.value &&
+    currentQueryFamilyStatus === familyStatusFilter.value &&
     (!capabilityFilter.value || currentQueryCapState === capabilityStateFilter.value)
   ) {
     return;
@@ -701,6 +874,10 @@ function syncHealthQuery() {
   else query.health = healthFilter.value;
   if (!appliedQuery.value) delete query.q;
   else query.q = appliedQuery.value;
+  if (aliasBucketFilter.value === "all") delete query.alias_bucket;
+  else query.alias_bucket = aliasBucketFilter.value;
+  if (familyStatusFilter.value === "all") delete query.family_status;
+  else query.family_status = familyStatusFilter.value;
   if (!capabilityFilter.value) {
     delete query.capability;
     delete query.capability_state;
@@ -709,6 +886,18 @@ function syncHealthQuery() {
     query.capability_state = capabilityStateFilter.value;
   }
   void router.replace({ name: "accounts", query });
+}
+
+function applyQuickPreset(preset) {
+  if (!preset) return;
+  aliasBucketFilter.value = normalizeAliasBucket(preset.aliasBucket);
+  familyStatusFilter.value = normalizeFamilyStatusFilter(preset.familyStatus);
+  applyRoleFilter();
+}
+
+function toggleHideFull740() {
+  aliasBucketFilter.value = isHidingFull740.value ? "all" : "under_740";
+  applyRoleFilter();
 }
 
 function handleCapabilityStateChange(nextState) {
@@ -731,6 +920,8 @@ function clearAccountSearch() {
   queryDraft.value = "";
   appliedQuery.value = "";
   roleFilter.value = "all";
+  aliasBucketFilter.value = "all";
+  familyStatusFilter.value = "all";
   healthFilter.value = "all";
   capabilityFilter.value = "";
   capabilityStateFilter.value = "all";
@@ -741,7 +932,7 @@ function clearAccountSearch() {
   void loadAccounts();
 }
 function buildLoadKey() {
-  return `${viewMode.value}\u0000${appliedQuery.value}\u0000${roleFilter.value}\u0000${isTreeMode.value ? 1 : currentPage.value}\u0000${isTreeMode.value ? 0 : pageSize.value}\u0000${healthFilter.value}\u0000${capabilityFilter.value}\u0000${capabilityStateFilter.value}\u0000${sortBy.value}\u0000${sortOrder.value}`;
+  return `${viewMode.value}\u0000${appliedQuery.value}\u0000${roleFilter.value}\u0000${aliasBucketFilter.value}\u0000${familyStatusFilter.value}\u0000${isTreeMode.value ? 1 : currentPage.value}\u0000${isTreeMode.value ? 0 : pageSize.value}\u0000${healthFilter.value}\u0000${capabilityFilter.value}\u0000${capabilityStateFilter.value}\u0000${sortBy.value}\u0000${sortOrder.value}`;
 }
 
 let healthRequest = null;
@@ -776,16 +967,17 @@ async function loadAccounts({ silent = false, bypassCache = false, refreshHealth
   if (selectedPageSize !== pageSize.value) pageSize.value = selectedPageSize;
   const treeMode = isTreeMode.value;
   const query = appliedQuery.value, selectedRole = roleFilter.value, selectedHealth = healthFilter.value;
+  const selectedAliasBucket = aliasBucketFilter.value, selectedFamilyStatus = familyStatusFilter.value;
   const selectedCap = capabilityFilter.value, selectedCapState = selectedCap ? capabilityStateFilter.value : "";
   const sort = sortBy.value, order = sortOrder.value;
-  const requestKey = `${viewMode.value}\u0000${query}\u0000${selectedRole}\u0000${treeMode ? 1 : page}\u0000${treeMode ? 0 : selectedPageSize}\u0000${selectedHealth}\u0000${selectedCap}\u0000${capabilityStateFilter.value}\u0000${sort}\u0000${order}`;
+  const requestKey = `${viewMode.value}\u0000${query}\u0000${selectedRole}\u0000${selectedAliasBucket}\u0000${selectedFamilyStatus}\u0000${treeMode ? 1 : page}\u0000${treeMode ? 0 : selectedPageSize}\u0000${selectedHealth}\u0000${selectedCap}\u0000${capabilityStateFilter.value}\u0000${sort}\u0000${order}`;
   const ticket = loadGate.begin(requestKey);
   listAbortController?.abort();
   const abortController = new AbortController();
   listAbortController = abortController;
   if (!silent) { loading.value = true; loadError.value = null; }
   try {
-    const listParams = { query, accountRole: selectedRole, healthBucket: selectedHealth, capability: selectedCap, capabilityState: selectedCapState, sort, order, signal: abortController.signal, bypassCache };
+    const listParams = { query, accountRole: selectedRole, aliasBucket: selectedAliasBucket, familyStatus: selectedFamilyStatus, healthBucket: selectedHealth, capability: selectedCap, capabilityState: selectedCapState, sort, order, signal: abortController.signal, bypassCache };
     const [listRes] = await Promise.allSettled([
       (treeMode || selectedPageSize === ALL_PAGE_SIZE)
         ? getAllAccounts(listParams).then((items) => ({ items }))
@@ -873,18 +1065,47 @@ const liveRefresh = createLiveRefresh(() => {
   getIntervalMs: () => keepaliveDueTracker.computeIntervalMs(accounts.value),
 });
 useApprovalViewAutoRefresh(() => {
-  if (viewActive && activeTab.value === "list" && !batchCreateVisible.value && !batchDeleteVisible.value) {
+  if (viewActive && activeTab.value === "list" && !batchCreateVisible.value && !batchDeleteVisible.value && !familyQuickVisible.value) {
     if (expandedAccountId.value != null) invalidateReadinessCache(expandedAccountId.value);
     return loadAccounts({ silent: true, bypassCache: true, refreshHealth: true });
   }
 }, { ignoreSources: ["accounts"] });
 let stopSwrRevalidate = null;
 function handleSwrRevalidate(payload) {
-  if (!viewActive || activeTab.value !== "list" || batchCreateVisible.value || batchDeleteVisible.value) return;
+  if (!viewActive || activeTab.value !== "list" || batchCreateVisible.value || batchDeleteVisible.value || familyQuickVisible.value) return;
   if (/\/(?:accounts|family)(?:\/|\?|$)/i.test(String(payload?.path || ""))) {
     void loadAccounts({ silent: true, bypassCache: false, refreshHealth: false });
     if (expandedAccountId.value != null) invalidateReadinessCache(expandedAccountId.value);
   }
+}
+
+function openFamilyQuickDialog(row, mode = "invite") {
+  if (!row || row.mailboxType === "custom") return;
+  familyQuickAccount.value = row;
+  familyQuickBatchAccounts.value = [];
+  familyQuickMode.value = mode;
+  familyQuickVisible.value = true;
+}
+
+function handleInlineFamilyQuick({ account, mode } = {}) {
+  if (!account) return;
+  openFamilyQuickDialog(account, mode || "invite");
+}
+
+function openBatchJoinFamilyDialog() {
+  if (!canBatchFamilyJoin.value || selectedIds.value.length === 0) return;
+  const rowsById = new Map();
+  for (const row of accounts.value) {
+    if (row?.id) rowsById.set(Number(row.id), row);
+  }
+  const targets = selectedIds.value
+    .map((id) => rowsById.get(Number(id)) || selectedRecords.value.get(Number(id)))
+    .filter(Boolean);
+  if (!targets.length) return;
+  familyQuickAccount.value = null;
+  familyQuickBatchAccounts.value = targets;
+  familyQuickMode.value = "batch-join";
+  familyQuickVisible.value = true;
 }
 
 function openBatchCreateDialog() {
@@ -969,7 +1190,7 @@ function selectTab(next) {
 
 function syncAccountRoute({ activated = false } = {}) {
   if (!viewActive || (route.name && route.name !== "accounts")) return;
-  const { health, q, capability, capability_state: state, tab } = route.query;
+  const { health, q, capability, capability_state: state, tab, alias_bucket: aliasBucket, family_status: familyStatus } = route.query;
   const nextTab = resolveTab(tab);
   const tabChanged = activeTab.value !== nextTab;
   activeTab.value = nextTab;
@@ -977,15 +1198,20 @@ function syncAccountRoute({ activated = false } = {}) {
   const nextQ = String(q || "").trim();
   const nextCap = resolveCapKey(capability);
   const nextState = resolveCapState(state, "all");
+  const nextAliasBucket = normalizeAliasBucket(aliasBucket);
+  const nextFamilyStatus = normalizeFamilyStatusFilter(familyStatus);
   const clearRole = (health !== undefined || capability !== undefined) && !nextQ && roleFilter.value !== "all";
   const changed = nextHealth !== healthFilter.value || nextQ !== appliedQuery.value ||
-    nextCap !== capabilityFilter.value || nextState !== capabilityStateFilter.value || clearRole;
+    nextCap !== capabilityFilter.value || nextState !== capabilityStateFilter.value ||
+    nextAliasBucket !== aliasBucketFilter.value || nextFamilyStatus !== familyStatusFilter.value || clearRole;
   if (changed) {
     if (nextQ !== appliedQuery.value) queryDraft.value = nextQ;
     appliedQuery.value = nextQ;
     healthFilter.value = nextHealth;
     capabilityFilter.value = nextCap;
     capabilityStateFilter.value = nextState;
+    aliasBucketFilter.value = nextAliasBucket;
+    familyStatusFilter.value = nextFamilyStatus;
     if (clearRole) roleFilter.value = "all";
     currentPage.value = 1;
     accounts.value = [];
@@ -1053,9 +1279,96 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 .tabular-nums { font-variant-numeric: tabular-nums lining-nums; }
+.virtual-list-page { min-width: 0; max-width: 100%; }
 .accounts-mode-bar { display: flex; align-items: center; justify-content: flex-start; }
-.accounts-search-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 16px; border-radius: 16px; }
-.accounts-search-bar .el-input { flex: 1 1 240px; max-width: 420px; }
+.accounts-search-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 16px; border-radius: 16px; min-width: 0; max-width: 100%; }
+.accounts-search-bar .el-input { flex: 1 1 220px; min-width: 0; max-width: 420px; }
+.accounts-quick-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  min-width: 0;
+  max-width: 100%;
+}
+.accounts-quick-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.accounts-quick-selects {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.accounts-quick-select {
+  width: 152px;
+  max-width: 100%;
+}
+.accounts-quick-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+.accounts-quick-pill:hover {
+  border-color: var(--el-color-primary-light-3, var(--el-color-primary));
+  color: var(--text-primary);
+}
+.accounts-quick-pill.is-active {
+  border-color: var(--el-color-primary);
+  background: color-mix(in srgb, var(--el-color-primary) 13%, transparent);
+  color: var(--el-color-primary);
+  font-weight: 600;
+}
+.accounts-quick-pill--toggle.is-active {
+  border-color: var(--el-color-warning);
+  background: color-mix(in srgb, var(--el-color-warning) 14%, transparent);
+  color: var(--el-color-warning);
+}
+.accounts-alias-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.accounts-alias-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.accounts-alias-badge--full {
+  color: var(--el-color-warning);
+  background: color-mix(in srgb, var(--el-color-warning) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--el-color-warning) 35%, transparent);
+}
+.accounts-alias-badge--fresh {
+  color: var(--el-color-success);
+  background: color-mix(in srgb, var(--el-color-success) 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--el-color-success) 32%, transparent);
+}
 .account-selection-toolbar {
   display: flex;
   align-items: center;
@@ -1111,8 +1424,13 @@ onBeforeUnmount(() => {
 }
 .accounts-identity-row { display: flex; align-items: center; flex-wrap: nowrap; gap: 4px 6px; min-width: 0; max-width: 100%; }
 .accounts-identity-row--mobile { flex-wrap: wrap; }
-.accounts-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px 6px; flex-wrap: nowrap; width: 100%; }
-.accounts-row-actions :deep(.el-button.is-link) { padding: 2px 4px; }
+@media (max-width: 1180px) {
+  .accounts-identity-row { flex-wrap: wrap; row-gap: 3px; }
+  .accounts-identity-row .accounts-expand-name-btn { flex: 1 1 160px; }
+}
+.accounts-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px 8px; flex-wrap: nowrap; width: 100%; }
+.accounts-row-actions :deep(.el-button + .el-button) { margin-left: 0; }
+.accounts-row-actions :deep(.el-button.is-link) { padding: 2px 2px; }
 .accounts-alias-disabled-note { display: inline-block; margin-left: 2px; font-size: 11px; color: var(--text-secondary); white-space: nowrap; }
 .accounts-count-pill { margin-left: auto; display: inline-flex; align-items: center; min-width: 76px; justify-content: center; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--el-fill-color-light); color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .accounts-count-pill.is-loading { border-style: dashed; animation: accounts-pill-pulse 1.5s ease-in-out infinite; }
@@ -1132,6 +1450,14 @@ onBeforeUnmount(() => {
 .lg-inline-expand-leave-active { transition: opacity 160ms ease-in, transform 180ms ease-in; }
 .lg-inline-expand-enter-from, .lg-inline-expand-leave-to { opacity: 0; transform: translate3d(0, 8px, 0) scale(0.985); }
 @media (max-width: 640px) {
+  .accounts-quick-filter-bar {
+    padding: 10px 12px;
+  }
+  .accounts-quick-select {
+    flex: 1 1 140px;
+    width: auto;
+    min-width: 0;
+  }
   .account-selection-toolbar {
     padding: 10px 12px;
     gap: 8px;

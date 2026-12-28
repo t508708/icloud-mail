@@ -287,6 +287,25 @@ func (s *Server) adminAPIFamilyCandidates(c *gin.Context) {
 		s.adminFamilyRefreshError(c, err)
 		return
 	}
+	if len(result.Candidates) > 0 && s.store != nil {
+		ids := make([]int64, 0, len(result.Candidates))
+		for _, cand := range result.Candidates {
+			if cand.AccountID > 0 {
+				ids = append(ids, cand.AccountID)
+			}
+		}
+		counts, countErr := s.store.AliasCountPairsByAccountIDs(c.Request.Context(), ids)
+		if countErr != nil {
+			s.writeAdminAPIInternalError(c, countErr)
+			return
+		}
+		for i := range result.Candidates {
+			if pair, ok := counts[result.Candidates[i].AccountID]; ok {
+				result.Candidates[i].AliasCount = pair[0]
+				result.Candidates[i].DisabledAliasCount = pair[1]
+			}
+		}
+	}
 	writeAdminAPIData(c, http.StatusOK, result)
 }
 

@@ -636,6 +636,8 @@ func diagnoseAliasCreationError(err error) aliasCreationErrorInfo {
 			info.code = "APPLE_ALIAS_CAPACITY_REACHED"
 		case errors.Is(err, apple.ErrCreationNotAllowed):
 			info.code = "APPLE_CREATION_NOT_ALLOWED"
+		case errors.Is(err, apple.ErrHMEUnavailable):
+			info.code = "APPLE_HME_UNAVAILABLE"
 		}
 	}
 	if info.code == "" {
@@ -666,6 +668,8 @@ func diagnoseAliasCreationError(err error) aliasCreationErrorInfo {
 				info.code = "APPLE_CREDENTIALS_INVALID"
 			case errors.Is(upstream, apple.ErrTermsRequired):
 				info.code = "APPLE_ACCOUNT_ACTION_REQUIRED"
+			case errors.Is(upstream, apple.ErrHMEUnavailable):
+				info.code = "APPLE_HME_UNAVAILABLE"
 			default:
 				info.code = "APPLE_UPSTREAM_ERROR"
 			}
@@ -714,7 +718,9 @@ var aliasCreationErrorCodes = map[string]errorCodeMeta{
 	"APPLE_SIGNIN_RESTRICTED":             {"account_state", "Apple 已限制该主号登录，已保留自动创建计划"},
 	"APPLE_RISK_BLOCKED":                  {"account_state", "Apple 已拒绝该主号操作，已保留自动创建计划"},
 	"APPLE_ACCOUNT_TERMS_UPDATE_REQUIRED": {"account_state", "Apple 账户需要确认更新后的条款"},
+	"APPLE_HME_UNAVAILABLE":               {"account_state", "当前账号未开通隐藏邮箱服务或原生通道未返回隐藏邮箱入口，系统将按可用网页通道或待能力就绪后继续"},
 	"APPLE_HME_AUTH_FAILED":               {"account_state", "Apple 账户已通过验证，但隐藏邮箱目录未接受此会话；登录状态已保留，自动创建已暂停，请检查 iCloud 网页的隐藏邮箱服务"},
+	"HME_CONNECTION_RETRY_WAIT":           {"session", "Apple 自动连接正处于冷却重试等待期，冷却结束后自动恢复"},
 	"APPLE_RATE_LIMITED":                  {"apple_upstream", "Apple 请求被限流，受影响通道冷却后继续执行；公共前置请求限流时暂停主号计划"},
 	"APPLE_ALIAS_CAPACITY_REACHED":        {"capacity", "Apple 已明确返回隐藏邮箱数量达到上限，请先在 Apple 端整理不再使用的地址；重新登录不会增加容量"},
 	"APPLE_CREATION_NOT_ALLOWED":          {"apple_upstream", "Apple 暂未允许创建隐藏邮箱（HTTP 412），返回信息未明确说明原因；这不代表需要处理账户条款，原因记录见操作日志"},

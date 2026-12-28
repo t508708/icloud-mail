@@ -7,11 +7,13 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"icloud-api/internal/apple"
 	"icloud-api/internal/applenative"
+	"icloud-api/internal/config"
 	"icloud-api/internal/domain"
 )
 
@@ -219,13 +221,125 @@ func TestInspectTermsAcceptedWithPoll(t *testing.T) {
 }
 
 func TestHMEWrappedSessionExpiredRetryEligibility(t *testing.T) {
-	wrapped := &apple.Error{Kind: apple.ErrHMEAuthentication, StatusCode: 401, Err: applenative.ErrNativeSessionExpired}
-	if !errors.Is(wrapped, applenative.ErrNativeSessionExpired) || isNativeRecoveryStopLossError(wrapped) {
-		t.Fatalf("wrapped HME 401 must be eligible for recovery retry: %v", wrapped)
+	// Pure maildomainws 401/421/450 rejections (ErrHMEAuthentication without
+	// ErrNativeSessionExpired) must NEVER trigger full native session recovery.
+	for _, status := range []int{http.StatusUnauthorized, http.StatusMisdirectedRequest, 450} {
+		endpointErr := &apple.Error{Kind: apple.ErrHMEAuthentication, StatusCode: status}
+		if errors.Is(endpointErr, applenative.ErrNativeSessionExpired) {
+			t.Fatalf("pure maildomainws HTTP %d must not match ErrNativeSessionExpired: %v", status, endpointErr)
+		}
+		if isReplayableNativeHMESessionExpired(endpointErr) {
+			t.Fatalf("pure maildomainws HTTP %d must not be replayable via native session recovery: %v", status, endpointErr)
+		}
+	}
+	// True native session expiry (non-stop-loss) remains eligible for 1 recovery retry.
+	if !isReplayableNativeHMESessionExpired(applenative.ErrNativeSessionExpired) {
+		t.Fatal("pure ErrNativeSessionExpired must remain eligible for 1 recovery retry")
 	}
 	stopWrapped := fmt.Errorf("wrap %w: %w", applenative.ErrNativeSessionExpired, applenative.ErrRiskBlocked)
 	if !isNativeRecoveryStopLossError(stopWrapped) {
 		t.Fatalf("wrapped ErrRiskBlocked must trigger stop-loss: %v", stopWrapped)
+	}
+	if isReplayableNativeHMESessionExpired(stopWrapped) {
+		t.Fatalf("stop-loss wrapped ErrNativeSessionExpired must not be replayable: %v", stopWrapped)
+	}
+}
+
+func TestTrackC_MaildomainwsAuthIsolationAndTTL(t *testing.T) {
+	if entitledNativeHMEUnavailableTTL != 6*time.Hour {
+		t.Fatalf("entitledNativeHMEUnavailableTTL = %v, want 6h", entitledNativeHMEUnavailableTTL)
+	}
+
+	cipher := newW1CTestCipher(t)
+	now := time.Now().UTC()
+	repo := newPkgBFakeRepo()
+	extraURLs := map[string]string{
+		"premiumMailSettingsURL": "https://p10-maildomainws.icloud.com",
+	}
+	pkgBSeedAccount(t, repo, cipher, 66, "hme66@icloud.com", "100066", "mme-66", "fam-66", extraURLs)
+
+	svc := &Service{
+		repo:        repo,
+		cipher:      cipher,
+		headers:     &pkgBStaticHeaders{},
+		coordinator: newChallengeCoordinator(),
+		cfg:         config.Config{NativeTimeout: 5 * time.Second, AnisetteServers: []string{"http://anisette.local"}},
+		now:         func() time.Time { return now },
+	}
+	defer svc.Close()
+
+	// 1) maildomainws 401/421/450 on List/Generate/Reserve must NEVER trigger native
+	//    session recovery or replay; they must return apple.ErrHMEAuthentication with
+	//    the preserved HTTP status and without wrapping ErrNativeSessionExpired.
+	for _, status := range []int{http.StatusUnauthorized, http.StatusMisdirectedRequest, 450} {
+		t.Run(fmt.Sprintf("maildomainws_%d_no_native_recovery", status), func(t *testing.T) {
+			var hits atomic.Int32
+			pkgBAttachRT(t, svc, repo.accounts[66], func(req *http.Request) (*http.Response, error) {
+				hits.Add(1)
+				// Even if a fresh token were available in storage, maildomainws rejection must not replay.
+				pkgBRefreshSessionTokens(t, repo, cipher, 66, "hme66@icloud.com", "100066", fmt.Sprintf("mme-66-%d-%d", status, hits.Load()), "fam-66", extraURLs)
+				return pkgBHTTPResp(req, status, fmt.Sprintf(`{"success":false,"error":{"errorCode":"%d"}}`, status)), nil
+			})
+
+			checkErr := func(op string, err error) {
+				t.Helper()
+				if err == nil {
+					t.Fatalf("%s: expected error for HTTP %d", op, status)
+				}
+				if errors.Is(err, applenative.ErrNativeSessionExpired) {
+					t.Fatalf("%s: HTTP %d from maildomainws must not wrap ErrNativeSessionExpired: %v", op, status, err)
+				}
+				var appleErr *apple.Error
+				if !errors.As(err, &appleErr) || appleErr.Kind != apple.ErrHMEAuthentication || appleErr.StatusCode != status {
+					t.Fatalf("%s: want *apple.Error{Kind: ErrHMEAuthentication, StatusCode: %d}, got %#v", op, status, err)
+				}
+			}
+
+			hits.Store(0)
+			_, listErr := svc.NativeHMEList(context.Background(), 66)
+			checkErr("NativeHMEList", listErr)
+			if hits.Load() != 1 {
+				t.Fatalf("NativeHMEList HTTP %d must not replay/recover native session: hits=%d", status, hits.Load())
+			}
+
+			hits.Store(0)
+			_, genErr := svc.NativeHMEGenerate(context.Background(), 66)
+			checkErr("NativeHMEGenerate", genErr)
+			if hits.Load() != 1 {
+				t.Fatalf("NativeHMEGenerate HTTP %d must not replay/recover native session: hits=%d", status, hits.Load())
+			}
+
+			hits.Store(0)
+			_, resErr := svc.NativeHMEReserve(context.Background(), 66, "candidate@icloud.com", "lbl", "note")
+			checkErr("NativeHMEReserve", resErr)
+			if hits.Load() != 1 {
+				t.Fatalf("NativeHMEReserve HTTP %d must not replay/recover native session: hits=%d", status, hits.Load())
+			}
+		})
+	}
+
+	// 2) True native setup/get_account_settings HTTP 401 (when premiumMailSettingsURL is not cached)
+	//    still triggers 1 native session recovery and replays successfully.
+	pkgBSeedAccount(t, repo, cipher, 67, "hme67@icloud.com", "100067", "old-mme-67", "old-fam-67", nil)
+	var setupHits, generateHits atomic.Int32
+	pkgBAttachRT(t, svc, repo.accounts[67], func(req *http.Request) (*http.Response, error) {
+		if strings.Contains(req.URL.Path, "get_account_settings") {
+			n := setupHits.Add(1)
+			if n == 1 {
+				pkgBRefreshSessionTokens(t, repo, cipher, 67, "hme67@icloud.com", "100067", "new-mme-67", "new-fam-67", extraURLs)
+				return pkgBHTTPResp(req, http.StatusUnauthorized, `{}`), nil
+			}
+			return pkgBHTTPResp(req, http.StatusOK, `{"status":0,"com.apple.mobileme":{"status":0,"service-data":{"com.apple.Dataclass.PremiumMailSettings":{"url":"https://p10-maildomainws.icloud.com"}}}}`), nil
+		}
+		generateHits.Add(1)
+		return pkgBHTTPResp(req, http.StatusOK, `{"success":true,"result":{"hme":"recovered.alias@icloud.com"}}`), nil
+	})
+	alias, err := svc.NativeHMEGenerate(context.Background(), 67)
+	if err != nil || alias.HME != "recovered.alias@icloud.com" {
+		t.Fatalf("true setup/get_account_settings 401 should still recover and replay: alias=%+v err=%v", alias, err)
+	}
+	if setupHits.Load() != 1 || generateHits.Load() != 1 {
+		t.Fatalf("expected 1 setup 401 + 1 recovered generate hit, got setup=%d generate=%d", setupHits.Load(), generateHits.Load())
 	}
 }
 

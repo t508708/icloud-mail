@@ -331,14 +331,21 @@ func nativeMailUserAgent(headers map[string]string) string {
 }
 
 func (c *nativeAccountSettings) request(ctx context.Context, method, endpoint string, payload []byte) ([]byte, int, error) {
-	return c.requestInternal(ctx, method, endpoint, payload, true)
+	return c.requestInternal(ctx, method, endpoint, payload, true, true)
 }
 
 func (c *nativeAccountSettings) requestAllowForbidden(ctx context.Context, method, endpoint string, payload []byte) ([]byte, int, error) {
-	return c.requestInternal(ctx, method, endpoint, payload, false)
+	return c.requestInternal(ctx, method, endpoint, payload, true, false)
 }
 
-func (c *nativeAccountSettings) requestInternal(ctx context.Context, method, endpoint string, payload []byte, treatForbiddenAsExpired bool) ([]byte, int, error) {
+// requestHME sends maildomainws Hide My Email requests without translating
+// upstream HTTP 401/421/450/403 into ErrNativeSessionExpired, preventing HME
+// endpoint rejections from triggering full native device re-authentication.
+func (c *nativeAccountSettings) requestHME(ctx context.Context, method, endpoint string, payload []byte) ([]byte, int, error) {
+	return c.requestInternal(ctx, method, endpoint, payload, false, false)
+}
+
+func (c *nativeAccountSettings) requestInternal(ctx context.Context, method, endpoint string, payload []byte, treatAuthAsNativeExpired, treatForbiddenAsExpired bool) ([]byte, int, error) {
 	if numericDSID(c.session.DSID) == "" || c.session.ADSID == "" || c.session.MMEAuthToken == "" {
 		return nil, 0, ErrNativeSessionExpired
 	}
@@ -367,8 +374,8 @@ func (c *nativeAccountSettings) requestInternal(ctx context.Context, method, end
 		}
 		return req, nil
 	})
-	expired := status == http.StatusUnauthorized || status == http.StatusMisdirectedRequest || status == 450 ||
-		(treatForbiddenAsExpired && status == http.StatusForbidden)
+	authRejected := status == http.StatusUnauthorized || status == http.StatusMisdirectedRequest || status == 450
+	expired := treatAuthAsNativeExpired && (authRejected || (treatForbiddenAsExpired && status == http.StatusForbidden))
 	if expired {
 		slog.Warn("native_account_settings_auth_rejected",
 			"method", method,
@@ -378,6 +385,14 @@ func (c *nativeAccountSettings) requestInternal(ctx context.Context, method, end
 		)
 		clear(body)
 		return nil, status, &nativeHTTPAuthError{statusCode: status}
+	}
+	if !treatAuthAsNativeExpired && authRejected {
+		slog.Warn("native_hme_endpoint_auth_rejected",
+			"method", method,
+			"host", u.Host,
+			"path", u.Path,
+			"status", status,
+		)
 	}
 	if status == http.StatusTooManyRequests {
 		clear(body)

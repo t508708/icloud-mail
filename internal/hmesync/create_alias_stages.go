@@ -229,7 +229,21 @@ func (s *Service) tryNativeAliasCreationPath(
 			return domain.Alias{}, true, effectiveChannel, attempt, guardErr
 		}
 		alias, createErr := s.createNativeAlias(ctx, accountID, effectiveChannel, probe)
-		if !s.allowNativeWebFallback(ctx, accountID) || !s.rememberNativeHMEUnavailable(ctx, accountID, createErr) {
+		if createErr == nil {
+			return alias, true, effectiveChannel, attempt, nil
+		}
+		var pendingMarker interface{ PendingConfirmation() bool }
+		canFallback := !attempt.claimed &&
+			!errors.Is(createErr, ErrAliasConfirmationPending) &&
+			Code(createErr) != CodeAliasConfirmationPending &&
+			!(errors.As(createErr, &pendingMarker) && pendingMarker.PendingConfirmation())
+		switch {
+		case canFallback && nativeHMECapabilityMissing(createErr) && s.legacyHMERecoverable(ctx, accountID):
+			s.rememberMissingNativeHME(ctx, accountID)
+		case canFallback && isNativeHMEEndpointAuthRejected(createErr) && s.legacyHMERecoverable(ctx, accountID):
+			s.rememberNativeHMEAuthBypass(ctx, accountID, createErr)
+		case canFallback && s.allowNativeWebFallback(ctx, accountID) && s.rememberNativeHMEUnavailable(ctx, accountID, createErr):
+		default:
 			return alias, true, effectiveChannel, attempt, createErr
 		}
 		if !probe {
@@ -312,21 +326,21 @@ func (r *aliasCreationRun) claimCreationSlot(ctx context.Context) error {
 	return nil
 }
 
-func (r *aliasCreationRun) expireAutoSession(ctx context.Context, sessionErr error) error {
+func (r *aliasCreationRun) demandChannelAutoLogin(ctx context.Context, channel string) {
+	if r.probe || (r.requestedChannel != channel && r.requestedChannel != "auto") {
+		return
+	}
+	demandCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
+	demanded := r.s.markAutomaticChannelDemandedOnExpiry(demandCtx, r.accountID, channel)
+	cancel()
+	if demanded {
+		r.s.NotifyAutomaticLogin(r.accountID)
+	}
+}
+
+func (r *aliasCreationRun) expireWebAutoSession(ctx context.Context, sessionErr error) error {
 	cleanupContext, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
 	defer cancelCleanup()
-	if r.accountOnly {
-		managed, readErr := r.s.readAccountManagementSession(cleanupContext, r.accountID)
-		if readErr == nil && managed != nil {
-			managed.RefreshRejected, managed.UpdatedAt = true, r.s.now()
-			readErr = r.s.persistAccountManagementSession(cleanupContext, r.accountID, r.creationIdentity, *managed)
-		}
-		if r.requestedChannel == domain.AutoLoginChannelAppleAccount && !r.probe {
-			r.s.markAutomaticChannelDemandedOnExpiry(cleanupContext, r.accountID, domain.AutoLoginChannelAppleAccount)
-			r.s.NotifyAutomaticLogin(r.accountID)
-		}
-		return wrapError(CodeAccountSessionExpired, ErrSessionExpired, errors.Join(sessionErr, readErr))
-	}
 	deleteErr := r.s.locker.WithAccountLock(cleanupContext, r.accountID, func() error {
 		err := r.s.expireWebSessionPreservingTrust(cleanupContext, r.accountID)
 		if errors.Is(err, store.ErrNotFound) {
@@ -334,10 +348,7 @@ func (r *aliasCreationRun) expireAutoSession(ctx context.Context, sessionErr err
 		}
 		return err
 	})
-	if r.requestedChannel == domain.AutoLoginChannelICloudWeb && !r.probe {
-		r.s.markAutomaticChannelDemandedOnExpiry(cleanupContext, r.accountID, domain.AutoLoginChannelICloudWeb)
-		r.s.NotifyAutomaticLogin(r.accountID)
-	}
+	r.demandChannelAutoLogin(cleanupContext, domain.AutoLoginChannelICloudWeb)
 	if errors.Is(deleteErr, store.ErrNotFound) {
 		deleteErr = nil
 	}
@@ -348,6 +359,21 @@ func (r *aliasCreationRun) expireAutoSession(ctx context.Context, sessionErr err
 		sessionErr,
 		fmt.Errorf("delete expired Apple session: %w", deleteErr),
 	))
+}
+
+func (r *aliasCreationRun) expireAutoSession(ctx context.Context, sessionErr error) error {
+	if r.accountOnly {
+		cleanupContext, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
+		defer cancelCleanup()
+		managed, readErr := r.s.readAccountManagementSession(cleanupContext, r.accountID)
+		if readErr == nil && managed != nil {
+			managed.RefreshRejected, managed.UpdatedAt = true, r.s.now()
+			readErr = r.s.persistAccountManagementSession(cleanupContext, r.accountID, r.creationIdentity, *managed)
+		}
+		r.demandChannelAutoLogin(cleanupContext, domain.AutoLoginChannelAppleAccount)
+		return wrapError(CodeAccountSessionExpired, ErrSessionExpired, errors.Join(sessionErr, readErr))
+	}
+	return r.expireWebAutoSession(ctx, sessionErr)
 }
 
 func (r *aliasCreationRun) canTryWebCreation(err error) bool {
@@ -573,6 +599,9 @@ func (r *aliasCreationRun) loadAndValidateSession(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if prepared.AccountSessionExpired {
+		r.demandChannelAutoLogin(ctx, domain.AutoLoginChannelAppleAccount)
+	}
 	r.accountOnly = prepared.AccountOnly
 	r.record = prepared.Record
 	session := prepared.Session
@@ -683,8 +712,9 @@ func (r *aliasCreationRun) loadAndValidateSession(ctx context.Context) error {
 	r.listedAt = r.s.now()
 	settings, listedSession, err := r.listAliases(r.appleCtx, validated)
 	if r.canTryWebCreation(err) {
+		accountSessionInvalid := explicitWebFailure(err, apple.ErrInvalidSession)
 		if listedSession.Account != nil {
-			if explicitWebFailure(err, apple.ErrInvalidSession) {
+			if accountSessionInvalid {
 				listedSession.Account.RefreshRejected = true
 				listedSession.Account.UpdatedAt = r.s.now()
 			}
@@ -692,8 +722,14 @@ func (r *aliasCreationRun) loadAndValidateSession(ctx context.Context) error {
 				return errors.Join(mapAppleError(err, false), wrapPersistenceError(saveErr))
 			}
 		}
+		if accountSessionInvalid {
+			r.demandChannelAutoLogin(ctx, domain.AutoLoginChannelAppleAccount)
+		}
 		fallback, list, fallbackErr := r.s.prepareWebCreationFallback(r.appleCtx, account, "", false)
 		if fallbackErr != nil {
+			if errors.Is(fallbackErr, ErrSessionExpired) {
+				fallbackErr = r.expireWebAutoSession(ctx, fallbackErr)
+			}
 			return errors.Join(mapAppleError(err, false), fallbackErr)
 		}
 		r.useWebCreation(fallback)
@@ -1093,6 +1129,7 @@ func (r *aliasCreationRun) reserveAndConfirmAlias(ctx context.Context) (domain.A
 		}
 	}
 
+	var webCleanupErr error
 	if created.HME == "" && created.AnonymousID == "" && r.canTryWebCreation(createErr) {
 		if isoErr := r.s.checkScheduledSelfHealIsolation(ctx, r.accountID, r.probe); isoErr != nil {
 			createErr = isoErr
@@ -1119,6 +1156,16 @@ func (r *aliasCreationRun) reserveAndConfirmAlias(ctx context.Context) (domain.A
 					r.remoteCreationStarted = true
 				}
 			}
+		} else if errors.Is(fallbackErr, ErrSessionExpired) {
+			// Clean up the expired Web session and wake icloud_web relogin without
+			// polluting createErr: if the original apple_account failure was a non-auth
+			// 412 rejection, joining ErrSessionExpired into createErr would make the
+			// error path below falsely mark the valid apple_account session as
+			// RefreshRejected. Preserve only real Web cleanup persistence failures and
+			// join them after original-channel error handling finishes.
+			if expireErr := r.expireWebAutoSession(ctx, fallbackErr); expireErr != nil && expireErr != fallbackErr {
+				webCleanupErr = expireErr
+			}
 		}
 	}
 
@@ -1142,7 +1189,7 @@ func (r *aliasCreationRun) reserveAndConfirmAlias(ctx context.Context) (domain.A
 	if strings.TrimSpace(created.HME) == "" {
 		if remoteCreationDefinitelyFailed(createErr) {
 			if releaseErr := r.s.releaseCreationIntent(ctx, intent); releaseErr != nil {
-				return domain.Alias{}, errors.Join(markPendingConfirmation(wrapPersistenceError(releaseErr)), mappedCreateErr)
+				return domain.Alias{}, errors.Join(markPendingConfirmation(wrapPersistenceError(releaseErr)), mappedCreateErr, webCleanupErr)
 			}
 			r.pendingConfirmationTracked = false
 		}
@@ -1151,11 +1198,14 @@ func (r *aliasCreationRun) reserveAndConfirmAlias(ctx context.Context) (domain.A
 				!errors.Is(mappedCreateErr, context.DeadlineExceeded) &&
 				hasAppleSessionState(updated) {
 				if checkpointErr := r.checkpointReturnedSession(ctx, &updated, r.listedSession.Region); checkpointErr != nil {
-					return domain.Alias{}, errors.Join(wrapPersistenceError(checkpointErr), mappedCreateErr)
+					return domain.Alias{}, errors.Join(wrapPersistenceError(checkpointErr), mappedCreateErr, webCleanupErr)
 				}
 			}
 			if errors.Is(mappedCreateErr, ErrSessionExpired) {
 				mappedCreateErr = r.expireAutoSession(ctx, mappedCreateErr)
+			}
+			if webCleanupErr != nil {
+				return domain.Alias{}, errors.Join(mappedCreateErr, webCleanupErr)
 			}
 			return domain.Alias{}, mappedCreateErr
 		}

@@ -497,3 +497,43 @@ func TestErrorI18nDistinguishesLocalCooldownVsAppleRateLimit(t *testing.T) {
 		t.Fatalf("APPLE_RATE_LIMITED en=%q mismatch", enRate)
 	}
 }
+
+func TestAdminAPIRequestHMEConnectionMapsUpstreamProbeErrors(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+	t.Run("rate_limited_429_with_retry_after", func(t *testing.T) {
+		srv, _, account, router := newTestForwardingServer(t, now)
+		srv.hmeSync = &stubHMEConnectionRetryService{
+			err: &apple.Error{
+				Op:         "validate",
+				Kind:       apple.ErrRateLimited,
+				StatusCode: http.StatusTooManyRequests,
+				RetryAfter: 45 * time.Second,
+			},
+		}
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/admin/api/v1/accounts/%d/hme-connection", account.ID), bytes.NewBufferString(`{"intent":"connect"}`))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("status=%d want=429 body=%s", w.Code, w.Body.String())
+		}
+		if got := w.Header().Get("Retry-After"); got != "45" {
+			t.Fatalf("Retry-After=%q want=45 body=%s", got, w.Body.String())
+		}
+	})
+
+	t.Run("timeout_returns_504_not_500", func(t *testing.T) {
+		srv, _, account, router := newTestForwardingServer(t, now)
+		srv.hmeSync = &stubHMEConnectionRetryService{
+			err: context.DeadlineExceeded,
+		}
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/admin/api/v1/accounts/%d/hme-connection", account.ID), bytes.NewBufferString(`{"intent":"connect"}`))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusGatewayTimeout {
+			t.Fatalf("status=%d want=504 body=%s", w.Code, w.Body.String())
+		}
+	})
+}

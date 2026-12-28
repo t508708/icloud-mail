@@ -54,6 +54,9 @@ func (s *Service) readHMEConnection(ctx context.Context, accountID int64) (hmeCo
 		return x, nativeErr
 	}
 	native = native && nativeErr == nil
+	if native && s.nativeHMEBypassed(ctx, accountID) {
+		native = false
+	}
 	if native {
 		x.info.Channels.AppleNative.Status = StatusAuthenticated
 	} else if nativeExpired {

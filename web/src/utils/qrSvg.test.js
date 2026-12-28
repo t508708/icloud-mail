@@ -209,11 +209,23 @@ test("buildRedactedDiagnosticText strips query strings and formats clean summary
     requestId: "req-42",
     diagnosticDetails: "op=claim · status=500",
     summary: "请求超时\n请重试",
+    occurredAt: "2026-12-28T08:34:51.732Z",
   });
   assert.match(out, /Version: v0\.3\.0-rc\.1 · docker · commit=7e0e509a/);
   assert.match(out, /Page: \/admin\/pool$/m);
   assert.doesNotMatch(out, /secret123/);
   assert.match(out, /Request-ID: req-42/);
+  assert.match(out, /Time: 2026-12-28T08:34:51\.732Z$/m);
+});
+
+test("buildRedactedDiagnosticText falls back to current time when occurredAt is invalid", () => {
+  const out = buildRedactedDiagnosticText({
+    routePath: "/admin/accounts/29",
+    httpStatus: "502",
+    summary: "服务暂时不可用",
+    occurredAt: "not-a-timestamp",
+  });
+  assert.match(out, /Time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/m);
 });
 
 test("community config decodes verified payload, ignores runtime overrides and is deeply frozen", () => {

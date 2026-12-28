@@ -212,6 +212,134 @@ func (s *Service) creationChannelAvailability(ctx context.Context, id int64, man
 	return result, nil
 }
 
+// DemandScheduledCreationRecovery wakes background automatic login when an
+// active automatic alias schedule has fallen back from native HME (or has no
+// native HME) and a creation channel is genuinely expired/unavailable on a
+// skipped slot. It never wakes channels that are merely paused by 429 cooldown,
+// healthy but temporarily backing off, in a terminal needs_action dead-letter
+// state, or already demanded within channelDemandTTL.
+func (s *Service) DemandScheduledCreationRecovery(ctx context.Context, id int64, channels domain.CreationChannelAvailability) {
+	if s == nil || id < 1 || channels.AppleNative || (channels.AppleAccount && channels.ICloudWeb) {
+		return
+	}
+	if s.isPanicStopActive(ctx) || s.isAccountRiskFrozen(ctx, id) {
+		return
+	}
+	repo, ok := s.repo.(automaticLoginRepository)
+	if !ok {
+		return
+	}
+	account, err := s.repo.GetAccount(ctx, id)
+	if err != nil || !account.Enabled || domain.NormalizeMailboxType(account.MailboxType) != domain.MailboxTypeICloud {
+		return
+	}
+	config, err := repo.GetAccountAutoLoginConfig(ctx, id)
+	if err != nil || !config.Enabled {
+		return
+	}
+
+	targetChannel := ""
+	if !channels.AppleAccount && s.scheduledRecoveryAccountCandidate(ctx, account, config) {
+		targetChannel = domain.AutoLoginChannelAppleAccount
+	} else if !channels.ICloudWeb && s.scheduledRecoveryWebCandidate(ctx, account, config) {
+		targetChannel = domain.AutoLoginChannelICloudWeb
+	}
+	if targetChannel == "" {
+		return
+	}
+
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
+	defer cancel()
+	demanded := false
+	_ = s.WithAutoLoginSettingsLock(persistCtx, id, func() error {
+		if s.isPanicStopActive(persistCtx) || s.isAccountRiskFrozen(persistCtx, id) {
+			return nil
+		}
+		latestAccount, accErr := s.repo.GetAccount(persistCtx, id)
+		if accErr != nil || !latestAccount.Enabled || domain.NormalizeMailboxType(latestAccount.MailboxType) != domain.MailboxTypeICloud {
+			return accErr
+		}
+		current, cfgErr := repo.GetAccountAutoLoginConfig(persistCtx, id)
+		if cfgErr != nil || !current.Enabled {
+			return cfgErr
+		}
+		// Re-verify channel expiry, cooldown, terminal state, and pending demand
+		// under the settings lock so a concurrent manual login is never clobbered.
+		lockedTarget := ""
+		if !channels.AppleAccount && s.scheduledRecoveryAccountCandidate(persistCtx, latestAccount, current) {
+			lockedTarget = domain.AutoLoginChannelAppleAccount
+		} else if !channels.ICloudWeb && s.scheduledRecoveryWebCandidate(persistCtx, latestAccount, current) {
+			lockedTarget = domain.AutoLoginChannelICloudWeb
+		}
+		if lockedTarget == "" {
+			return nil
+		}
+		demanded = s.saveAutomaticChannelDemand(persistCtx, current, lockedTarget, false)
+		return nil
+	})
+	if demanded {
+		s.NotifyAutomaticLogin(id)
+	}
+}
+
+func (s *Service) scheduledRecoveryAccountCandidate(ctx context.Context, account domain.Account, config domain.AccountAutoLoginConfig) bool {
+	if !s.supportsAccountHMEOperation(domain.HMEIntentCreate) {
+		return false
+	}
+	if pausedUntil, err := s.creationChannelPausedUntil(ctx, account.ID, domain.AutoLoginChannelAppleAccount); err != nil || s.now().Before(pausedUntil) {
+		return false
+	}
+	if !s.scheduledRecoveryStateEligible(ctx, config, domain.AutoLoginChannelAppleAccount) {
+		return false
+	}
+	expired, err := s.hasExpiredAccountCreationSession(ctx, account)
+	return err == nil && expired
+}
+
+func (s *Service) scheduledRecoveryWebCandidate(ctx context.Context, account domain.Account, config domain.AccountAutoLoginConfig) bool {
+	if pausedUntil, err := s.creationChannelPausedUntil(ctx, account.ID, domain.AutoLoginChannelICloudWeb); err != nil || s.now().Before(pausedUntil) {
+		return false
+	}
+	if !s.scheduledRecoveryStateEligible(ctx, config, domain.AutoLoginChannelICloudWeb) {
+		return false
+	}
+	web, err := s.GetSession(ctx, account.ID)
+	if err != nil || web.Status == StatusAuthenticated {
+		return false
+	}
+	if row, rowErr := s.repo.GetAppleWebSession(ctx, account.ID); rowErr == nil && !row.Authenticated {
+		return true
+	}
+	if hasHistory, histErr := s.automaticChannelHasLoginHistory(ctx, account.ID, domain.AutoLoginChannelICloudWeb); histErr == nil && hasHistory {
+		return true
+	}
+	return false
+}
+
+func (s *Service) scheduledRecoveryStateEligible(ctx context.Context, config domain.AccountAutoLoginConfig, channel string) bool {
+	repo, ok := s.repo.(automaticLoginRepository)
+	if !ok {
+		return false
+	}
+	state, err := repo.GetAccountAutoLoginState(ctx, config.AccountID, channel)
+	if errors.Is(err, store.ErrNotFound) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	if state.ConfigRevision != config.Revision {
+		return true
+	}
+	if isTerminalAutoLoginAction(state) {
+		return false
+	}
+	if s.channelDemandPending(ctx, config, channel, state, nil) {
+		return false
+	}
+	return true
+}
+
 // Refresh under the same account lock as creation, so waiting batches retain
 // management cookies without overwriting concurrent Web-session changes.
 func (s *Service) KeepAliveAccountSession(ctx context.Context, id int64) error {
@@ -321,6 +449,12 @@ func (s *Service) keepAliveAccountSessionAttempt(ctx context.Context, id int64, 
 		}
 		return nil, false, false
 	}
+	notifyAutoLogin := false
+	defer func() {
+		if notifyAutoLogin {
+			s.NotifyAutomaticLogin(id)
+		}
+	}()
 	release, err := s.acquireOperation(ctx, id)
 	if err != nil {
 		return err, false, false
@@ -389,6 +523,13 @@ func (s *Service) keepAliveAccountSessionAttempt(ctx context.Context, id int64, 
 		if persistErr := s.persistAccountManagementSession(persistCtx, id, identityOf(account), failed); persistErr != nil {
 			// The old checkpoint still looks authenticated, so it cannot prove recovery.
 			return errors.Join(mappedErr, wrapPersistenceError(persistErr)), false, false
+		}
+		if !netproxy.ManualEgress(ctx) && failed.RefreshRejected {
+			active, _ := s.activeLegacyCreationWorkRequired(persistCtx, id)
+			if active || domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative {
+				s.markAutomaticChannelDemandedOnExpiry(persistCtx, id, domain.AutoLoginChannelAppleAccount)
+				notifyAutoLogin = true
+			}
 		}
 		if logger != nil {
 			logger.Debug("Apple Account 续期状态已保存", "account_id", id, "operation", "apple_account_session_checkpoint",
@@ -803,9 +944,16 @@ func (s *Service) createRemoteAliasWithModeContext(ctx, appleCtx context.Context
 				web.Account = &managed
 				persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
 				persistErr := s.saveAccountManagementSession(persistCtx, id, managed)
+				demanded := false
+				if persistErr == nil && !probe && (channel == domain.AutoLoginChannelAppleAccount || channel == "auto") {
+					demanded = s.markAutomaticChannelDemandedOnExpiry(persistCtx, id, domain.AutoLoginChannelAppleAccount)
+				}
 				cancel()
 				if persistErr != nil {
 					return alias, web, errors.Join(wrapPersistenceError(persistErr), err)
+				}
+				if demanded {
+					s.NotifyAutomaticLogin(id)
 				}
 				err = wrapError(CodeAccountSessionExpired, ErrUpstream, err)
 			}

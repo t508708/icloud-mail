@@ -117,6 +117,13 @@ const ACCOUNT_SCHEMA = {
   familyOrganizerAccountId: F.fn((v) => Number(v) || 0),
   familyOrganizerEmail: F.trim(""),
   familyMembersCount: F.fn((v) => Number(v) || 0),
+  nativeSessionStatus: F.lower(""),
+  nativeAuthenticated: (src) => {
+    const raw = firstDefined(src, "native_authenticated", "nativeAuthenticated");
+    if (typeof raw === "boolean") return raw;
+    const status = String(firstDefined(src, "native_session_status", "nativeSessionStatus") || "").trim().toLowerCase();
+    return status ? status === "authenticated" : undefined;
+  },
   mailboxType: F.nonEmpty("icloud", "mailbox_type", "account_type", "provider"),
   receiveMode: F.fn((v, _src, out) => v || (String(out.mailboxType).trim().toLowerCase() === "custom" ? "imap" : "apple_native")),
   receiverId: F.posIntOrNull(),

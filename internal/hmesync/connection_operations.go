@@ -41,18 +41,20 @@ func (s *Service) ensureHMEOperation(ctx context.Context, id int64, intent, chan
 		}
 	}
 	if requiredChannel == "" && intent != domain.HMEIntentWebmail {
-		if native, err := s.nativeHMEDirectReady(ctx, id); err != nil {
-			nativeErr = err
-			if !s.rememberNativeHMEUnavailable(ctx, id, err) {
-				return err
+		if !s.nativeHMEBypassed(ctx, id) {
+			if native, err := s.nativeHMEDirectReady(ctx, id); err != nil {
+				nativeErr = err
+				if !s.rememberNativeHMEUnavailable(ctx, id, err) {
+					return err
+				}
+			} else if native {
+				return nil
+			} else if s.nativeHME != nil && s.hasAuthenticatedNativeSession(ctx, id) {
+				return nil
 			}
-		} else if native {
-			return nil
-		} else if s.nativeHME != nil && s.hasAuthenticatedNativeSession(ctx, id) {
-			return nil
 		}
 		if pause, ok := s.nativeHMEUnavailable.Load(id); ok {
-			if pause, ok := pause.(nativeHMEPause); ok && pause.cause != nil {
+			if pause, ok := pause.(nativeHMEPause); ok && pause.cause != nil && !pause.authBypass {
 				nativeErr = pause.cause
 			}
 		}

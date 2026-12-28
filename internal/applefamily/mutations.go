@@ -530,7 +530,10 @@ func (s *Service) requireEnabledICloudFamilyAccount(ctx context.Context, account
 type FamilyCandidate struct {
 	AccountRole          string `json:"account_role"`
 	AccountID            int64  `json:"account_id"`
+	Name                 string `json:"name,omitempty"`
 	Email                string `json:"email"`
+	AliasCount           int    `json:"alias_count"`
+	DisabledAliasCount   int    `json:"disabled_alias_count,omitempty"`
 	NativeStatus         string `json:"native_status"`
 	InFamily             bool   `json:"in_family"`
 	EligibleLocal        bool   `json:"eligible_local"`
@@ -632,10 +635,11 @@ func (s *Service) GetFamilyCandidates(ctx context.Context, organizerID, checkTar
 			compatible, mismatchSummary := CheckAccountMarketCompatibility(orgMarket, candMarket)
 			candidate := FamilyCandidate{
 				AccountID:        row.AccountID,
+				Name:             row.Name,
 				Email:            row.Email,
 				NativeStatus:     row.NativeStatus,
 				AccountRole:      domain.NormalizeAccountRole(row.AccountRole),
-				InFamily:         row.Snapshot != nil && row.Snapshot.Member,
+				InFamily:         row.Snapshot != nil && (row.Snapshot.Member || row.Snapshot.Organizer),
 				StoreCurrency:    candMarket.Currency,
 				StoreFrontPrefix: candMarket.StoreFrontPrefix,
 				MarketCode:       candMarket.CountryCode,

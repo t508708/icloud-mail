@@ -265,6 +265,8 @@ type adminAPIAccountDTO struct {
 	FamilyOrganizerAccountID int64                    `json:"family_organizer_account_id,omitempty"`
 	FamilyOrganizerEmail     string                   `json:"family_organizer_email,omitempty"`
 	FamilyMembersCount       int                      `json:"family_members_count,omitempty"`
+	NativeSessionStatus      string                   `json:"native_session_status,omitempty"`
+	NativeAuthenticated      bool                     `json:"native_authenticated"`
 	WebKeepalive             *webKeepaliveDTO         `json:"web_keepalive,omitempty"`
 	SyncProgress             *adminAPISyncProgressDTO `json:"sync_progress,omitempty"`
 	Proxy                    adminAPIProxyDTO         `json:"proxy"`

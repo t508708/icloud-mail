@@ -375,8 +375,11 @@ func TestICloudMailSetupInspect_PreservesSessionExpired(t *testing.T) {
 
 func TestHME_421RiskBlockedAndEmptyMutation(t *testing.T) {
 	err421 := parseNativeHMEError(http.StatusMisdirectedRequest, nil)
-	if !errors.Is(err421, ErrNativeSessionExpired) {
-		t.Fatalf("expected 421 to wrap ErrNativeSessionExpired, got %v", err421)
+	if !errors.Is(err421, apple.ErrHMEAuthentication) {
+		t.Fatalf("expected maildomainws 421 to map to apple.ErrHMEAuthentication, got %v", err421)
+	}
+	if errors.Is(err421, ErrNativeSessionExpired) {
+		t.Fatalf("maildomainws 421 must not wrap ErrNativeSessionExpired (prevents forced native re-login), got %v", err421)
 	}
 	errRisk := parseNativeHMEError(http.StatusOK, []byte(`{"success":false,"error":{"errorCode":"-22421","errorMessage":"blocked"}}`))
 	if !errors.Is(errRisk, ErrRiskBlocked) {

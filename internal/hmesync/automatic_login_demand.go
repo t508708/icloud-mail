@@ -15,9 +15,11 @@ import (
 )
 
 const (
-	standbyWebRefreshInterval         = 48 * time.Hour
-	standbyICloudWebKeepAliveInterval = 36 * time.Hour
-	explicitManageDemandWindow        = 30 * time.Minute
+	standbyWebRefreshInterval            = 48 * time.Hour
+	standbyICloudWebKeepAliveInterval    = 36 * time.Hour
+	activeLegacyICloudWebKeepAliveBase   = 6 * time.Hour
+	activeLegacyICloudWebKeepAliveJitter = 1 * time.Hour
+	explicitManageDemandWindow           = 30 * time.Minute
 
 	// Native-First Phase 2.1: when an account already holds a healthy native
 	// Apple device session, stretch background Web keepalive/standby baselines
@@ -60,7 +62,68 @@ func effectiveNativeFirstAccountWebRenewalInterval(accountID int64, lastConfirme
 	return nativeFirstAccountWebRenewalBase + nativeFirstWebJitter(accountID, domain.AutoLoginChannelAppleAccount, lastConfirmed, nativeFirstWebJitterSpread)
 }
 
+// activeLegacyCreationWorkRequired reports whether accountID currently relies
+// on legacy Web/Account channels to run enabled automatic alias creation
+// (enabled iCloud account, not risk-frozen, schedule enabled, below capacity,
+// and native HME explicitly unavailable without a native-auth failure).
+func (s *Service) activeLegacyCreationWorkRequired(ctx context.Context, accountID int64) (bool, error) {
+	if s == nil || accountID < 1 {
+		return false, nil
+	}
+	account, err := s.repo.GetAccount(ctx, accountID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !account.Enabled || domain.NormalizeMailboxType(account.MailboxType) != domain.MailboxTypeICloud {
+		return false, nil
+	}
+	if s.isAccountRiskFrozen(ctx, accountID) {
+		return false, nil
+	}
+	schedRepo, ok := s.repo.(interface {
+		GetAliasCreationSchedule(context.Context, int64) (domain.AliasCreationSchedule, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	schedule, err := schedRepo.GetAliasCreationSchedule(ctx, accountID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !schedule.Enabled {
+		return false, nil
+	}
+	if occRepo, ok := s.repo.(interface {
+		CountAliasCreationOccupancy(context.Context, int64) (int, error)
+	}); ok {
+		count, err := occRepo.CountAliasCreationOccupancy(ctx, accountID)
+		if err != nil {
+			return false, err
+		}
+		if count >= domain.MaxEnabledAliasesPerAccount {
+			return false, nil
+		}
+	}
+	if s.nativeHME == nil || s.nativeHMEBypassed(ctx, accountID) {
+		return true, nil
+	}
+	direct, err := s.nativeHMEDirectReady(ctx, accountID)
+	if err != nil {
+		return false, nil
+	}
+	return !direct, nil
+}
+
 func (s *Service) effectiveICloudWebKeepAliveInterval(ctx context.Context, account domain.Account, lastValidated *time.Time) time.Duration {
+	if active, err := s.activeLegacyCreationWorkRequired(ctx, account.ID); err == nil && active {
+		return activeLegacyICloudWebKeepAliveBase + nativeFirstWebJitter(account.ID, domain.AutoLoginChannelICloudWeb, lastValidated, activeLegacyICloudWebKeepAliveJitter)
+	}
 	nativeHealthy, err := s.hasHealthyNativeSession(ctx, account.ID)
 	if err != nil || !nativeHealthy {
 		return standbyICloudWebKeepAliveInterval
@@ -441,6 +504,11 @@ func (s *Service) automaticWebChannelEnabled(ctx context.Context, account domain
 			if err != nil || demanded {
 				return demanded, err
 			}
+			if active, err := s.activeLegacyCreationWorkRequired(ctx, account.ID); err != nil {
+				return false, err
+			} else if active {
+				return true, nil
+			}
 			return s.standbyWebAutoHealAllowed(ctx, account, config, channel)
 		}
 	}
@@ -459,6 +527,11 @@ func (s *Service) automaticWebChannelEnabled(ctx context.Context, account domain
 		demanded, err := s.automaticChannelDemanded(ctx, config, channel)
 		if err != nil || demanded {
 			return demanded, err
+		}
+		if active, err := s.activeLegacyCreationWorkRequired(ctx, account.ID); err != nil {
+			return false, err
+		} else if active {
+			return true, nil
 		}
 		nativeHealthy, err := s.hasHealthyNativeSession(ctx, account.ID)
 		if err != nil {
@@ -555,17 +628,21 @@ func (s *Service) channelDemandPending(ctx context.Context, config domain.Accoun
 		info = &current
 	}
 	var validated *time.Time
-	if channel == domain.AutoLoginChannelAppleAccount {
-		validated = s.lastAppleAccountConfirmation(ctx, config.AccountID)
-		if repo, ok := s.repo.(accountSessionRepository); ok {
-			if row, err := repo.GetAppleAccountSession(ctx, config.AccountID); err == nil {
-				validated = latestTimePtr(validated, row.LastValidatedAt)
+	var infoConfirmed *time.Time
+	if info != nil && info.Status == StatusAuthenticated {
+		infoConfirmed = latestTimePtr(info.AuthenticatedAt, info.LastRefreshedAt)
+		if channel == domain.AutoLoginChannelAppleAccount {
+			validated = s.lastAppleAccountConfirmation(ctx, config.AccountID)
+			if repo, ok := s.repo.(accountSessionRepository); ok {
+				if row, err := repo.GetAppleAccountSession(ctx, config.AccountID); err == nil && row.Authenticated {
+					validated = latestTimePtr(validated, row.LastValidatedAt)
+				}
 			}
+		} else if row, err := s.repo.GetAppleWebSession(ctx, config.AccountID); err == nil && row.Authenticated {
+			validated = row.LastValidatedAt
 		}
-	} else if row, err := s.repo.GetAppleWebSession(ctx, config.AccountID); err == nil {
-		validated = row.LastValidatedAt
 	}
-	return hasUnsatisfiedChannelDemand(state, config.Revision, latestTimePtr(validated, info.AuthenticatedAt, info.LastRefreshedAt))
+	return hasUnsatisfiedChannelDemand(state, config.Revision, latestTimePtr(validated, infoConfirmed))
 }
 
 func (s *Service) automaticChannelDemanded(ctx context.Context, config domain.AccountAutoLoginConfig, channel string) (bool, error) {
@@ -600,15 +677,25 @@ func (s *Service) accountChannelDemanded(ctx context.Context, accountID int64) (
 }
 
 // The caller holds the account operation lock, including during alias creation.
-func (s *Service) markAutomaticChannelDemandedOnExpiry(ctx context.Context, id int64, channel string) {
+func (s *Service) markAutomaticChannelDemandedOnExpiry(ctx context.Context, id int64, channel string) bool {
 	repo, ok := s.repo.(automaticLoginRepository)
 	if !ok {
-		return
+		return false
+	}
+	if pausedUntil, err := s.creationChannelPausedUntil(ctx, id, channel); err != nil || s.now().Before(pausedUntil) {
+		return false
 	}
 	config, err := repo.GetAccountAutoLoginConfig(ctx, id)
-	if err == nil && config.Enabled {
-		s.saveAutomaticChannelDemand(ctx, config, channel, false)
+	if err != nil || !config.Enabled {
+		return false
 	}
+	if state, stateErr := repo.GetAccountAutoLoginState(ctx, id, channel); stateErr == nil &&
+		state.ConfigRevision == config.Revision && isTerminalAutoLoginAction(state) {
+		return false
+	} else if stateErr != nil && !errors.Is(stateErr, store.ErrNotFound) {
+		return false
+	}
+	return s.saveAutomaticChannelDemand(ctx, config, channel, false)
 }
 
 func (s *Service) saveAutomaticChannelDemand(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, manualForce bool) bool {

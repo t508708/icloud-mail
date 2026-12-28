@@ -299,8 +299,15 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 	}
 	m.clearPrecheckBackoff(schedule.AccountID)
 	// Consume deadlines lacking a usable creation and confirmation channel,
-	// keeping operator opt-in and slot order.
+	// keeping operator opt-in and slot order. When native HME is unavailable
+	// and a fallback channel is missing/expired, wake background auto-login so
+	// skipped slots cannot deadlock permanently.
 	if skipped {
+		if m.channelRecovery != nil && !channels.AppleNative && (!channels.AppleAccount || !channels.ICloudWeb) {
+			recoveryCtx, cancelRecovery := context.WithTimeout(ctx, terminalStatePersistTimeout)
+			m.channelRecovery(recoveryCtx, schedule.AccountID, channels)
+			cancelRecovery()
+		}
 		return
 	}
 	// Claim time is persisted before the remote side effect. Re-read the clock
@@ -588,6 +595,7 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 			failureRecorded,
 			creationDisabled,
 		)
+		m.triggerPostSlotChannelRecovery(ctx, schedule.AccountID, creationDisabled)
 		return
 	}
 	m.recordWarmupCreation(schedule.AccountID, attemptedAt)
@@ -624,4 +632,18 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 		resultRecorded,
 		stopped,
 	)
+	m.triggerPostSlotChannelRecovery(ctx, schedule.AccountID, stopped)
+}
+
+func (m *Manager) triggerPostSlotChannelRecovery(ctx context.Context, accountID int64, creationDisabled bool) {
+	if creationDisabled || ctx.Err() != nil || m.channelRecovery == nil || m.channelAvailability == nil {
+		return
+	}
+	postCtx, cancel := context.WithTimeout(ctx, terminalStatePersistTimeout)
+	defer cancel()
+	postChannels, err := m.channelAvailability(postCtx, accountID)
+	if err != nil || postChannels.AppleNative || (postChannels.AppleAccount && postChannels.ICloudWeb) {
+		return
+	}
+	m.channelRecovery(postCtx, accountID, postChannels)
 }

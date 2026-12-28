@@ -219,42 +219,25 @@ func (s *Service) NativeHMEList(ctx context.Context, id int64) (result apple.Lis
 	return result, err
 }
 
-type nativeHMEAuthReplayError struct {
-	cause error
-}
-
-func (e *nativeHMEAuthReplayError) Error() string {
-	if e != nil && e.cause != nil {
-		return e.cause.Error()
-	}
-	return applenative.ErrNativeSessionExpired.Error()
-}
-
-func (e *nativeHMEAuthReplayError) Unwrap() []error {
-	if e == nil || e.cause == nil {
-		return []error{applenative.ErrNativeSessionExpired}
-	}
-	return []error{applenative.ErrNativeSessionExpired, e.cause}
-}
-
-func isExplicitNativeHMEAuthRejected(err error) bool {
+func isReplayableNativeHMESessionExpired(err error) bool {
 	if err == nil || isNativeRecoveryStopLossError(err) {
+		return false
+	}
+	if !errors.Is(err, applenative.ErrNativeSessionExpired) {
 		return false
 	}
 	if status, ok := applenative.NativeAuthRejectedHTTPStatus(err); ok {
 		return status == http.StatusUnauthorized || status == http.StatusMisdirectedRequest
 	}
-	var appleErr *apple.Error
-	if errors.As(err, &appleErr) && appleErr != nil {
-		return appleErr.StatusCode == http.StatusUnauthorized || appleErr.StatusCode == http.StatusMisdirectedRequest
-	}
-	return false
+	return true
 }
 
 // withAuthReplayableNativeHMEWrite runs a non-idempotent HME write (Generate/Reserve).
-// It allows at most 1 session refresh + replay ONLY when the upstream explicitly
-// rejected authentication with HTTP 401 or HTTP 421. All other errors (5xx, 403,
-// 450, timeout, network, business errors) are never replayed.
+// It allows at most 1 native session refresh + replay ONLY when the native session
+// itself is expired (ErrNativeSessionExpired and non-stop-loss, e.g. local expired
+// session or setup/get_account_settings HTTP 401/421). Pure maildomainws
+// ErrHMEAuthentication rejections are never wrapped into ErrNativeSessionExpired
+// and are returned directly so upper layers can pause native HME and fall back.
 func (s *Service) withAuthReplayableNativeHMEWrite(ctx context.Context, id int64, operation func(*applenative.HMEClient) error) error {
 	if s.coordinator == nil {
 		if err := s.EnsureNativeSession(ctx, id); err != nil {
@@ -270,11 +253,8 @@ func (s *Service) withAuthReplayableNativeHMEWrite(ctx context.Context, id int64
 		if err == nil {
 			return nil
 		}
-		if attempt == 1 && isExplicitNativeHMEAuthRejected(err) {
-			if errors.Is(err, applenative.ErrNativeSessionExpired) {
-				return err
-			}
-			return &nativeHMEAuthReplayError{cause: err}
+		if attempt == 1 && isReplayableNativeHMESessionExpired(err) {
+			return err
 		}
 		nonReplayable = err
 		return nil
@@ -285,8 +265,9 @@ func (s *Service) withAuthReplayableNativeHMEWrite(ctx context.Context, id int64
 	return err
 }
 
-// NativeHMEGenerate 与 NativeHMEReserve 属于非幂等写操作：仅在明确收到上游 HTTP 401/421
-// 鉴权拒绝时允许至多 1 次刷新原生会话并安全重放，网络错误/5xx/403/450 等严禁重放。
+// NativeHMEGenerate 与 NativeHMEReserve 属于非幂等写操作：仅在原生会话本身过期
+// （ErrNativeSessionExpired 且非止损错）时允许至多 1 次刷新原生会话并安全重放，
+// 纯 maildomainws 401/421/450 鉴权拒绝及其他错误（网络/5xx/403 等）严禁重放。
 func (s *Service) NativeHMEGenerate(ctx context.Context, id int64) (result apple.Alias, err error) {
 	err = s.withAuthReplayableNativeHMEWrite(ctx, id, func(client *applenative.HMEClient) error {
 		var callErr error

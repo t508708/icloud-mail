@@ -12,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"icloud-api/internal/apple"
+	"icloud-api/internal/applefamily"
 	"icloud-api/internal/autologincode"
 	"icloud-api/internal/domain"
 	"icloud-api/internal/secure"
@@ -337,7 +338,139 @@ var (
 	accountHealthPageStatesFunc = func(s *Server, ctx context.Context, ids []int64) (map[int64]store.AccountPageState, error) {
 		return s.store.AccountPageStates(ctx, ids)
 	}
+	accountHealthResolveTreeMetaFunc = func(s *Server, ctx context.Context, accounts []domain.Account, allowed func(int64) bool) map[int64]applefamily.AccountTreeMeta {
+		if s.familyService == nil || len(accounts) == 0 {
+			return nil
+		}
+		return s.familyService.ResolveAccountsTreeMeta(ctx, accounts, allowed)
+	}
+	accountHealthResolveTreeMetaStrictFunc = func(s *Server, ctx context.Context, accounts []domain.Account, allowed func(int64) bool) (map[int64]applefamily.AccountTreeMeta, error) {
+		if s.familyService == nil || len(accounts) == 0 {
+			return nil, nil
+		}
+		return s.familyService.ResolveAccountsTreeMetaStrict(ctx, accounts, allowed, false)
+	}
 )
+
+const (
+	accountAliasFullThreshold = 740
+	accountFamilyMaxMembers   = 6
+)
+
+func parseAccountAliasBucketQuery(c *gin.Context) (string, string) {
+	values, present := c.GetQueryArray("alias_bucket")
+	if !present {
+		return "", ""
+	}
+	if len(values) != 1 {
+		return "", "alias_bucket must be zero, under_740 or full_740"
+	}
+	val := strings.ToLower(strings.TrimSpace(values[0]))
+	if val == "" || val == "all" {
+		return "", ""
+	}
+	switch val {
+	case "zero", "under_740", "full_740":
+		return val, ""
+	default:
+		return "", "alias_bucket must be zero, under_740 or full_740"
+	}
+}
+
+func parseAccountFamilyStatusQuery(c *gin.Context) (string, string) {
+	values, present := c.GetQueryArray("family_status")
+	if !present {
+		return "", ""
+	}
+	if len(values) != 1 {
+		return "", "family_status must be not_joined, organizer, organizer_open, organizer_full or member"
+	}
+	val := strings.ToLower(strings.TrimSpace(values[0]))
+	if val == "" || val == "all" {
+		return "", ""
+	}
+	switch val {
+	case "not_joined", "organizer", "organizer_open", "organizer_full", "member":
+		return val, ""
+	default:
+		return "", "family_status must be not_joined, organizer, organizer_open, organizer_full or member"
+	}
+}
+
+func accountMatchesAliasBucket(a domain.Account, aliasBucket string) bool {
+	switch aliasBucket {
+	case "":
+		return true
+	case "zero":
+		return a.AliasCount == 0
+	case "under_740":
+		return a.AliasCount < accountAliasFullThreshold
+	case "full_740":
+		return a.AliasCount >= accountAliasFullThreshold
+	default:
+		return false
+	}
+}
+
+func accountMatchesFamilyStatus(a domain.Account, meta applefamily.AccountTreeMeta, hasMeta bool, familyStatus string) bool {
+	if familyStatus == "" {
+		return true
+	}
+	if effectiveMailboxType(a.MailboxType) == domain.MailboxTypeCustom {
+		return false
+	}
+	status := "not_joined"
+	membersCount := 0
+	if hasMeta {
+		if normalized := strings.ToLower(strings.TrimSpace(meta.FamilyMembershipStatus)); normalized != "" {
+			status = normalized
+		}
+		membersCount = meta.FamilyMembersCount
+	}
+	switch familyStatus {
+	case "not_joined":
+		return status == "not_joined"
+	case "organizer":
+		return status == "organizer"
+	case "organizer_open":
+		return status == "organizer" && membersCount < accountFamilyMaxMembers
+	case "organizer_full":
+		return status == "organizer" && membersCount >= accountFamilyMaxMembers
+	case "member":
+		return status == "member"
+	default:
+		return false
+	}
+}
+
+func (s *Server) filterAccountsByFamilyStatus(
+	ctx context.Context,
+	accounts []domain.Account,
+	familyStatus string,
+	allowed func(int64) bool,
+) ([]domain.Account, map[int64]applefamily.AccountTreeMeta, error) {
+	if familyStatus == "" || len(accounts) == 0 {
+		return accounts, nil, nil
+	}
+	icloudAccounts := make([]domain.Account, 0, len(accounts))
+	for _, a := range accounts {
+		if effectiveMailboxType(a.MailboxType) != domain.MailboxTypeCustom {
+			icloudAccounts = append(icloudAccounts, a)
+		}
+	}
+	metaByID, err := accountHealthResolveTreeMetaStrictFunc(s, ctx, icloudAccounts, allowed)
+	if err != nil {
+		return nil, nil, err
+	}
+	filtered := make([]domain.Account, 0, len(icloudAccounts))
+	for _, a := range icloudAccounts {
+		meta, ok := metaByID[a.ID]
+		if accountMatchesFamilyStatus(a, meta, ok, familyStatus) {
+			filtered = append(filtered, a)
+		}
+	}
+	return filtered, metaByID, nil
+}
 
 func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType, query string, limit, offset int) {
 	spec, ok := adminListSort(c, "accounts")
@@ -348,6 +481,16 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 	bucket := c.Query("health_bucket")
 	if _, present := c.GetQueryArray("health_bucket"); present && (len(c.QueryArray("health_bucket")) != 1 || !validAccountHealthBucket(bucket)) {
 		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "health_bucket must be healthy, expiring, throttled, auth_invalid or disabled")
+		return
+	}
+	aliasBucket, aliasBucketErr := parseAccountAliasBucketQuery(c)
+	if aliasBucketErr != "" {
+		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", aliasBucketErr)
+		return
+	}
+	familyStatus, familyStatusErr := parseAccountFamilyStatusQuery(c)
+	if familyStatusErr != "" {
+		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", familyStatusErr)
 		return
 	}
 	capability, capabilityState, apsExpiring, capErrMsg := parseAccountCapabilityQuery(c)
@@ -373,16 +516,17 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 	normalizedQuery := strings.ToLower(strings.ReplaceAll(strings.ToValidUTF8(query, "\uFFFD"), "\x00", "\uFFFD"))
 
 	var (
-		page         []adminAPIAccountDTO
-		pageAccounts []domain.Account
-		pageIDs      []int64
-		total        int
+		page                []adminAPIAccountDTO
+		pageAccounts        []domain.Account
+		pageIDs             []int64
+		total               int
+		preResolvedTreeMeta map[int64]applefamily.AccountTreeMeta
 	)
 
 	healthFilteringOrSorting := bucket != "" || apsExpiring || spec.Key == "health_bucket" || spec.Key == "credential_expires_at"
 
 	switch {
-	case !healthFilteringOrSorting && capability == "" && spec.Key == "" && grants.allows(0, adminPermissionView) && isASCIIWithoutNull(query):
+	case !healthFilteringOrSorting && capability == "" && aliasBucket == "" && familyStatus == "" && spec.Key == "" && grants.allows(0, adminPermissionView) && isASCIIWithoutNull(query):
 		// Fast path 1: default listing/search without health filters uses SQL
 		// pagination directly and only queries/evaluates health signals for
 		// the accounts on the current page.
@@ -436,7 +580,9 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 		filtered := make([]domain.Account, 0, len(accounts))
 		capByAccount := make(map[int64]*adminAPIAccountCapabilityDTO)
 		for _, a := range accounts {
-			if !grants.allows(a.ID, adminPermissionView) || !accountMatchesBasicFilters(a, role, mailboxType, normalizedQuery) {
+			if !grants.allows(a.ID, adminPermissionView) ||
+				!accountMatchesBasicFilters(a, role, mailboxType, normalizedQuery) ||
+				!accountMatchesAliasBucket(a, aliasBucket) {
 				continue
 			}
 			if capability != "" {
@@ -451,6 +597,16 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 				capByAccount[a.ID] = capFocus
 			}
 			filtered = append(filtered, a)
+		}
+		if familyStatus != "" {
+			var treeErr error
+			filtered, preResolvedTreeMeta, treeErr = s.filterAccountsByFamilyStatus(c.Request.Context(), filtered, familyStatus, func(id int64) bool {
+				return grants.allows(id, adminPermissionView)
+			})
+			if treeErr != nil {
+				s.writeAdminAPIInternalError(c, treeErr)
+				return
+			}
 		}
 		sortAccountsByMetadata(filtered, spec)
 		total = len(filtered)
@@ -498,7 +654,9 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 		candidateIDs := make([]int64, 0, len(accounts))
 		capByAccount := make(map[int64]*adminAPIAccountCapabilityDTO)
 		for _, a := range accounts {
-			if !grants.allows(a.ID, adminPermissionView) || !accountMatchesBasicFilters(a, role, mailboxType, normalizedQuery) {
+			if !grants.allows(a.ID, adminPermissionView) ||
+				!accountMatchesBasicFilters(a, role, mailboxType, normalizedQuery) ||
+				!accountMatchesAliasBucket(a, aliasBucket) {
 				continue
 			}
 			if capability != "" {
@@ -513,6 +671,19 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 				capByAccount[a.ID] = capFocus
 			}
 			candidates = append(candidates, a)
+		}
+		if familyStatus != "" {
+			var treeErr error
+			candidates, preResolvedTreeMeta, treeErr = s.filterAccountsByFamilyStatus(c.Request.Context(), candidates, familyStatus, func(id int64) bool {
+				return grants.allows(id, adminPermissionView)
+			})
+			if treeErr != nil {
+				s.writeAdminAPIInternalError(c, treeErr)
+				return
+			}
+		}
+		candidateIDs = candidateIDs[:0]
+		for _, a := range candidates {
 			candidateIDs = append(candidateIDs, a.ID)
 		}
 		var (
@@ -574,6 +745,12 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 	for i := range page {
 		state := states[page[i].ID]
 		applyAccountFamilyStorage(&page[i], state.Family)
+		if effectiveMailboxType(page[i].MailboxType) != domain.MailboxTypeCustom {
+			page[i].NativeAuthenticated = state.NativeAuthenticated
+			if state.NativeStatus != "" {
+				page[i].NativeSessionStatus = state.NativeStatus
+			}
+		}
 		if !page[i].Enabled {
 			keepalive := webKeepaliveDTO{Enabled: false, Status: "disabled"}
 			page[i].WebKeepalive = &keepalive
@@ -582,10 +759,13 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 		keepalive := s.webKeepaliveFromState(persistedKeepalive(state.Web, state.Account), state)
 		page[i].WebKeepalive = &keepalive
 	}
-	if s.familyService != nil && len(pageAccounts) > 0 {
-		treeMeta := s.familyService.ResolveAccountsTreeMeta(c.Request.Context(), pageAccounts, func(id int64) bool {
-			return grants.allows(id, adminPermissionView)
-		})
+	if len(pageAccounts) > 0 {
+		treeMeta := preResolvedTreeMeta
+		if treeMeta == nil {
+			treeMeta = accountHealthResolveTreeMetaFunc(s, c.Request.Context(), pageAccounts, func(id int64) bool {
+				return grants.allows(id, adminPermissionView)
+			})
+		}
 		for i := range page {
 			if meta, ok := treeMeta[page[i].ID]; ok {
 				applyAccountTreeMetaToDTO(&page[i], meta)

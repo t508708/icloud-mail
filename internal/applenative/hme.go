@@ -88,7 +88,7 @@ func (c *HMEClient) requestWithEmptyPolicy(ctx context.Context, method, path str
 		}
 		defer clear(body)
 	}
-	response, status, err := c.settings.requestAllowForbidden(ctx, method, endpoint, body)
+	response, status, err := c.settings.requestHME(ctx, method, endpoint, body)
 	defer clear(response)
 	if err != nil {
 		return nil, status, err
@@ -128,7 +128,7 @@ func (c *HMEClient) listPage(ctx context.Context, path string) (apple.ListResult
 	if err != nil {
 		return apple.ListResult{}, 0, err
 	}
-	data, status, err := c.settings.requestAllowForbidden(ctx, http.MethodGet, endpoint, nil)
+	data, status, err := c.settings.requestHME(ctx, http.MethodGet, endpoint, nil)
 	defer clear(data)
 	if err != nil {
 		return apple.ListResult{}, status, err
@@ -656,10 +656,9 @@ func parseNativeHMEError(status int, body []byte) error {
 		cause = ErrRiskBlocked
 		retryable = false
 	case status == http.StatusUnauthorized || status == http.StatusMisdirectedRequest || status == 450 ||
-		errCode == "401" || errCode == "421" || upperCode == "UNAUTHORIZED" || upperCode == "UNAUTHENTICATED":
+		errCode == "401" || errCode == "421" || errCode == "450" || upperCode == "UNAUTHORIZED" || upperCode == "UNAUTHENTICATED":
 		kind = apple.ErrHMEAuthentication
 		reasonCode = "authentication_required"
-		cause = ErrNativeSessionExpired
 		retryable = false
 	case status == http.StatusForbidden || errCode == "403":
 		kind = apple.ErrService

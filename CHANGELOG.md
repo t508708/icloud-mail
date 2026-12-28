@@ -2,6 +2,19 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.15 - 2026-12-28
+
+- **三通道保活瘫痪、原生 HME 无效撞墙与自动创建未达标全面根治**：
+  - **工作号与待机号保活分层隔离 & 零惊群续期**：重构到期续期调度与查询边界（`account_renewal_due.go`、`account_renewal.go`），确保停留在待机态的纯原生主号完全静默零保活风暴，同时让开启自动创建的工作号稳定维持 `apple_account` + `icloud_web` 双通道热态并按计划主动续期，彻底恢复 23 槽/小时双通道稳态产能。
+  - **`keepAliveICloudWebSession` 三阶段并发锁序与原子 CAS 加固**：将网络 `Validate` 完全移至锁外执行，避免保活探活阻塞业务操作；Phase 3 按 `acquireOperation` → `WithAccountLock` 固定锁序短锁复查代次/身份/检查点后再执行数据库级原子 CAS 写回（严格与 `ClearAccountAuth` 串行，防旧内嵌 Account 会话复活），瞬时 DB 读错原样透传不误判为变更，CAS 成功后补齐 `markWebCapabilityReady` 与 `syncAuthoritativeAutoLoginRegion`。
+  - **消除假活 `icloud_web` 撞 `421` 死循环与连接检测误判**：修复点击连接 HME 漏重登假活 `icloud_web`、原生 HME 通道无法建号时的无效撞墙及 `AUTO_CREATE_FAILED` 循环；在 `internal/apple/client.go` 中将 `flags.ShowGCBDTermsNotification` 精准归类为 `AccountAction.Reason = "terms_update"`（保持 `"terms_notice"` 与 `"repair_cookie"` 独立分类），并在 `internal/hmesync/connection.go` 新增 `isTermsUpdateProbeError` 精准分流（排除锁号/账户修复误判，真实条款置 `State = "action_required"`），非 `store.ErrNotFound` 读错直接透传不跳过实探。
+- **`auto` 模式会话过期自愈断点修复与前端诊断时间戳补齐**：
+  - 修复原生通道无 HME 入口而自动回退 `apple_account` / `icloud_web` 创建隐私邮箱时，在提交阶段 `HTTP 401`（`account_channel.go`）、`expireAutoSession`（`create_alias_stages.go`）以及准备阶段发现 `apple_account` 过期并降级给 `icloud_web`（`alias_creation_context.go`）三处漏登记 `demanded_at` 与漏唤醒后台自动重登的问题，并补齐端到端回归测试（`auto_channel_expiry_test.go`）。
+  - 在前端 `client.js`、`RequestAlert.vue` 与 `communityDiag.js` 补齐 `ApiError.occurredAt` 请求失败精确时间戳，消除 502 等错误诊断摘要的时间漂移。
+- **账号列表快捷筛选 & 一体化原地家庭组操作重构**：
+  - **零 N+1 后端组合筛选与 5 场景一键预设**：管理端列表接口新增 `alias_bucket`（`zero` / `under_740` / `full_740`）与 `family_status`（`not_joined` / `organizer_open` / `organizer_full` / `member`）单次查询过滤（`admin_api.go`、`accounts_family_filter_test.go`）；前端账号列表上线 5 个高频场景预设（「未入组 0 邮箱新号」「有空位组织者」「未入组未满 740」「满员 6/6 组织者」等）与独立「隐藏 ≥740」一键开关。
+  - **零切页原地家庭组操作闭环**：表格行内按家庭状态直出精准入口（`拉人(余N)` / `家庭6/6` / `入组` / `家庭`），勾选栏新增「批量入组」，统一唤起 `AccountFamilyQuickDialog.vue` 原地弹窗，在一个窗口内完成筛选并批量拉人（含可逆「全选可拉 ⇄ 取消本筛全选」）、移出满额成员腾位、建组/入组、原地退组换组与遇 2FA 原地核验（支持本机 6 位码一键填入/短信码/跳过继续），并通过 1440px / 1024px / 390px 全视口零溢出及视觉验收。
+
 ## v0.3.0-rc.14 - 2026-12-28
 
 - **App Store 实时余额刷新与真实 DOM / DSID 防串号解析根治**：

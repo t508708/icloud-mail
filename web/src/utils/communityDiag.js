@@ -103,6 +103,7 @@ export function buildRedactedDiagnosticText({
   diagnosticDetails = "",
   requestId = "",
   httpStatus = "",
+  occurredAt = "",
 } = {}) {
   const lines = ["[iCloud Mail Diagnostic Summary]"];
   const versionText = cleanLine(version, 48);
@@ -126,6 +127,8 @@ export function buildRedactedDiagnosticText({
   if (safeDetails) lines.push(`Details: ${safeDetails}`);
   const safeSummary = cleanLine(summary, 200, { redact: true });
   if (safeSummary) lines.push(`Message: ${safeSummary}`);
-  lines.push(`Time: ${new Date().toISOString()}`);
+  const parsedTime = occurredAt ? Date.parse(String(occurredAt)) : Number.NaN;
+  const safeTime = Number.isFinite(parsedTime) ? new Date(parsedTime).toISOString() : new Date().toISOString();
+  lines.push(`Time: ${safeTime}`);
   return lines.join("\n");
 }

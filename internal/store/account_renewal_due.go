@@ -47,9 +47,19 @@ func (s *Store) ListDueICloudWebKeepAliveIDs(ctx context.Context, staleBefore ti
 		FROM apple_web_sessions w
 		JOIN accounts a ON a.id=w.account_id
 		LEFT JOIN account_mailbox_settings ams ON ams.account_id=a.id
+		LEFT JOIN alias_creation_schedules acs ON acs.account_id=a.id
 		WHERE a.enabled=TRUE AND COALESCE(ams.mailbox_type,'icloud')='icloud'
 		AND w.authenticated=TRUE
 		AND COALESCE(w.last_validated_at, w.updated_at)<=?
+		AND (
+			LOWER(TRIM(COALESCE(a.receive_mode,'')))='webmail'
+			OR COALESCE(acs.enabled, FALSE)=TRUE
+			OR EXISTS (
+				SELECT 1 FROM account_auto_login_states als
+				JOIN account_auto_login_configs alc ON alc.account_id=als.account_id AND alc.revision=als.config_revision
+				WHERE als.account_id=a.id AND als.channel='icloud_web' AND alc.enabled=TRUE AND als.demanded_at IS NOT NULL
+			)
+		)
 		AND w.account_id>?
 		ORDER BY w.account_id LIMIT ?`, timestamp(staleBefore), after, limit)
 	if err != nil {
@@ -84,6 +94,7 @@ func (s *Store) ListStandbyWebHealCandidateIDs(ctx context.Context, now, staleBe
 		JOIN account_auto_login_configs c ON c.account_id=a.id
 		JOIN apple_native_sessions ns ON ns.account_id=a.id
 		LEFT JOIN account_mailbox_settings ams ON ams.account_id=a.id
+		LEFT JOIN alias_creation_schedules acs ON acs.account_id=a.id
 		LEFT JOIN apple_account_sessions m ON m.account_id=a.id
 		LEFT JOIN apple_web_sessions w ON w.account_id=a.id
 		LEFT JOIN capability_sessions cs_acc ON cs_acc.account_id=a.id AND cs_acc.capability='account_web'
@@ -92,6 +103,7 @@ func (s *Store) ListStandbyWebHealCandidateIDs(ctx context.Context, now, staleBe
 		LEFT JOIN account_auto_login_states als_web ON als_web.account_id=a.id AND als_web.channel='icloud_web' AND als_web.config_revision=c.revision
 		WHERE a.enabled=TRUE
 		AND COALESCE(ams.mailbox_type,'icloud')='icloud'
+		AND (LOWER(TRIM(COALESCE(a.receive_mode,'')))='webmail' OR COALESCE(acs.enabled, FALSE)=TRUE)
 		AND c.enabled=TRUE
 		AND c.code_source IN ('trusted_device_local','external_url')
 		AND c.credentials_ciphertext<>''
