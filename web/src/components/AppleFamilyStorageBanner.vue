@@ -6,7 +6,7 @@
       <el-tag v-if="snapshot?.member" :type="storageTagType" size="small" effect="plain" disable-transitions>{{ storageStatusLabel }}</el-tag>
       <el-tag v-if="overQuota" type="danger" size="small" effect="plain" disable-transitions>{{ tt("已超套餐容量", "Over Quota") }}</el-tag>
     </div>
-    <div class="apple-family-panel__actions">
+    <div v-if="!accountLocked" class="apple-family-panel__actions">
       <el-button v-if="!nativeAuthenticated" type="primary" size="small" :disabled="nativeLoginDisabled" @click="$emit('open-login')">{{ loginLabel }}</el-button>
       <el-button v-else size="small" plain :disabled="nativeLoginDisabled" @click="$emit('open-reauth')">{{ reauthLabel }}</el-button>
       <el-button size="small" :icon="Refresh" :loading="refreshLoading" :disabled="refreshDisabled" @click="$emit('refresh')">{{ refreshLabel }}</el-button>
@@ -48,6 +48,7 @@ defineProps({
   mode: { type: String, required: true },
   snapshot: { type: Object, default: null },
   nativeAuthenticated: { type: Boolean, default: false },
+  accountLocked: { type: Boolean, default: false },
   nativeStatusLabel: { type: String, default: "" },
   nativeStatusTagType: { type: String, default: "info" },
   roleSummaryLabel: { type: String, default: "" },

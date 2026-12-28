@@ -172,6 +172,9 @@ func (m *Manager) syncSharedWebMailReceiver(ctx context.Context, account domain.
 		if current.OwnerAccountID != nil && *current.OwnerAccountID == owner.ID {
 			trackedOwner = &owner
 		}
+		if m.accountLocked(ctx, owner.ID) {
+			return ErrAccountQuarantined
+		}
 		if !probingTarget && owner.ID != account.ID {
 			if err := m.allowSelfHealSync(ctx, owner.ID); err != nil {
 				return err
@@ -181,6 +184,7 @@ func (m *Manager) syncSharedWebMailReceiver(ctx context.Context, account domain.
 			return err
 		}
 		if err = m.prepareWebMailSession(ctx, owner.ID); err != nil {
+			err = m.reportLockedForAccount(ctx, owner.ID, err)
 			m.recordSharedReceiverFailure(ctx, accounts, trackedOwner, err)
 			return err
 		}
@@ -193,6 +197,7 @@ func (m *Manager) syncSharedWebMailReceiver(ctx context.Context, account domain.
 			}
 		}()
 		if err != nil {
+			err = m.reportLockedForAccount(ctx, owner.ID, err)
 			m.recordSharedReceiverFailure(ctx, accounts, trackedOwner, err)
 			return err
 		}

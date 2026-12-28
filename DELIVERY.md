@@ -1,6 +1,6 @@
 # 安装与交付
 
-官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.15**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
+官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.16**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
 ## 1. 标准镜像安装（GHCR / 私有镜像仓库）
 
@@ -82,8 +82,8 @@ docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-unzip icloud-mail-v0.3.0-rc.15-linux-amd64.zip
-cd icloud-mail-v0.3.0-rc.15
+unzip icloud-mail-v0.3.0-rc.16-linux-amd64.zip
+cd icloud-mail-v0.3.0-rc.16
 cp -n .env.example .env
 chmod 600 .env
 docker load -i images/linux-amd64.tar.gz
@@ -91,6 +91,11 @@ docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull n
 ```
 
 ## 发布记录
+
+### v0.3.0-rc.16（2026-12-28 · 预发布候选版）
+
+- **Apple 账号永久封禁全链路自净与前端止损去诱导**：封禁账号（`frozen_locked` / `APPLE_ACCOUNT_LOCKED`）在单事务内级联收敛原生/网页/账号/APS/商店/能力/自动登录/SLA 自愈/挑战/任务/排期全部 11 张状态表，启动自动自净存量封禁号，补齐全链路数据库写护栏与在途协程驱逐防复活，落实人工解封单调时间戳保护与共享收件精准归责；前端全页面统一呈现红危态「已封禁」并彻底移除一切登录/恢复/连通/自愈诱导入口。
+- **Docker `web-builder` 多架构构建稳定性根治**：补全 `web/package-lock.json` 中全部 12 处 Linux `@rolldown/binding` 与 `lightningcss` 的 `"libc"` 元数据，并在 `Dockerfile` `npm ci` 层加入重试与 `rolldown` 启动即检，根治 Alpine/多架构构建偶发缺失原生绑定导致的失败。
 
 ### v0.3.0-rc.15（2026-12-28 · 预发布候选版）
 

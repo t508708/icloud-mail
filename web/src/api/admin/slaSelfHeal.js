@@ -15,6 +15,7 @@ import {
   getSelfHealStateMeta,
   hasActiveSelfHealAttention,
   hasWindowExpiredAttentionAccounts,
+  isSelfHealAccountLocked,
   isSelfHealProbeActionableState,
   isSteadyIdleSlaSummary,
   normalizeSelfHealProbeResult,
@@ -121,6 +122,7 @@ export function createSlaSelfHealPanelState({
   function isActionableRow(row) {
     const accountId = resolveRowAccountId(row);
     if (accountId <= 0) return false;
+    if (isSelfHealAccountLocked(row)) return false;
     return isSelfHealProbeActionableState(resolveTransitionEffectiveState(row));
   }
 

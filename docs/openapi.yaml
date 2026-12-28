@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
-  title: 隐私邮箱外部取件与管理 API v2 (iCloud Mail v0.3.0-rc.15)
-  version: 0.3.0-rc.15
+  title: 隐私邮箱外部取件与管理 API v2 (iCloud Mail v0.3.0-rc.16)
+  version: 0.3.0-rc.16
   description: |
-    对应发行版：v0.3.0-rc.15（API v2 协议完全向后兼容）。
+    对应发行版：v0.3.0-rc.16（API v2 协议完全向后兼容）。
     本文档主要描述外部取件接口与管理端核心编排接口（含 Device-First 原生设备、家庭共享、iCloud+ 礼品卡兑换及系统版本更新中心）。服务提供两种
     取件能力：标准只读 IMAPS，以及使用 API Key 或派生取码 URL 读取验证码历史。
 
@@ -1331,7 +1331,7 @@ paths:
       summary: 当前操作员可见的全池账号健康概览
       description: |
         需要账号 view 权限。统计全部可见账号，不受列表分页、搜索词或角色筛选影响。
-        已停用账号优先归入 disabled；明确认证异常、有效待验证挑战或已过期凭据归入 auth_invalid；
+        永久锁定账号优先归入 locked，即使账号已停用；其余已停用账号归入 disabled；明确认证异常、有效待验证挑战或已过期凭据归入 auth_invalid；
         其余账号中生效的限流冷却或自愈隔离归入 throttled；其他同步异常归入 auth_invalid；
         其余账号中未来七天内到期归入 expiring，无上述信号归入 healthy。
         到期时间取持久化 Apple 账号会话 ExpiresAt 和已启用 APS 证书 CertNotAfter 的最早值；
@@ -7688,14 +7688,20 @@ components:
             items:
               type: array
               items: {$ref: "#/components/schemas/AccountPacing"}
+    AccountReadiness:
+      $ref: '#/components/schemas/DeviceFirstReadiness'
     DeviceFirstReadiness:
       type: object
-      required: [account_id, apple_login_id, receive_mode, lifecycle_state, device_generation, profile_revision, capabilities, repair_plan]
+      required: [account_id, account_locked, apple_login_id, receive_mode, lifecycle_state, device_generation, profile_revision, capabilities, repair_plan]
       properties:
+        account_locked: {type: boolean}
+        risk_state: {type: string}
+        risk_reason_code: {type: string}
+        risk_reason_detail: {type: string}
         account_id: {type: integer, format: int64}
         apple_login_id: {type: string}
-        receive_mode: {type: string, enum: [none, imap, webmail]}
-        lifecycle_state: {type: string, description: 设备接入和能力恢复进度}
+        receive_mode: {type: string, enum: [none, imap, webmail, apple_native]}
+        lifecycle_state: {type: string, enum: [operational, suspended, draft, activating, action_required, locked], description: 设备接入和能力恢复进度}
         device_generation: {type: integer, minimum: 0}
         profile_revision: {type: integer, minimum: 0}
         capabilities:
@@ -7705,7 +7711,8 @@ components:
             type: object
             required: [status, last_success_at, last_error_code, last_error_message]
             properties:
-              status: {type: string, enum: [not_configured, standby, ready, refreshing, backoff, action_required, revoked]}
+              status: {type: string, enum: [not_configured, standby, ready, refreshing, backoff, action_required, revoked, locked]}
+              detail: {type: string}
               last_success_at: {type: [string, 'null'], format: date-time}
               last_error_code: {type: string}
               last_error_message: {type: string}
@@ -7727,7 +7734,7 @@ components:
               restores: {type: array, items: {type: string}}
     AccountHealthBucket:
       type: string
-      enum: [healthy, expiring, throttled, auth_invalid, disabled]
+      enum: [healthy, expiring, throttled, auth_invalid, disabled, locked]
     AdminAccountHealthSummary:
       type: object
       additionalProperties: false
@@ -7741,12 +7748,13 @@ components:
         counts:
           type: object
           additionalProperties: false
-          required: [healthy, expiring, throttled, auth_invalid, disabled]
+          required: [healthy, expiring, throttled, auth_invalid, disabled, locked]
           properties:
             healthy: {type: integer, minimum: 0}
             expiring: {type: integer, minimum: 0}
             throttled: {type: integer, minimum: 0}
             auth_invalid: {type: integer, minimum: 0}
+            locked: {type: integer, minimum: 0}
             disabled: {type: integer, minimum: 0}
 
     AdminAccountListResponse:
@@ -7765,7 +7773,11 @@ components:
         configured: {type: boolean}
         anisette_ready: {type: boolean}
         provider: {type: string, enum: [remote_v3, sidecar_adi]}
-        status: {type: string, enum: [login_required, authenticated, delegate_failed, expired]}
+        status: {type: string, enum: [login_required, authenticated, delegate_failed, expired, locked]}
+        account_locked: {type: boolean}
+        risk_state: {type: string}
+        risk_reason_code: {type: string}
+        risk_reason_detail: {type: string}
         device_provisioned: {type: boolean}
         device_id_hash: {type: string}
         has_aps_credential: {type: boolean}
@@ -8714,7 +8726,7 @@ components:
             standby_degraded_count: {type: integer, minimum: 0, description: 备用能力中状态下降的数量}
             web_keepalive_active_count: {type: integer, minimum: 0}
             web_keepalive_total_count: {type: integer, minimum: 0, description: 仅统计已启用账号的网页会话。}
-            web_keepalive_status: {type: string, enum: [disabled, degraded, active, standby_ready, unavailable]}
+            web_keepalive_status: {type: string, enum: [disabled, degraded, active, standby_ready, unavailable, locked]}
             web_keepalive_pending_accounts:
               type: array
               description: 刷新到期、未认证或处于异常状态的已启用账号，按 account_id 排序。
@@ -9960,6 +9972,7 @@ components:
       type: object
       additionalProperties: false
       required:
+        - account_locked
         - account_role
         - id
         - name
@@ -9989,6 +10002,20 @@ components:
           description: 账号角色：`primary` 表示主号，`member` 表示家庭子号。
         health_bucket:
           $ref: "#/components/schemas/AccountHealthBucket"
+        account_locked: {type: boolean}
+        risk_state: {type: string}
+        risk_reason_code: {type: string}
+        risk_reason_detail: {type: string}
+        native_authenticated: {type: boolean}
+        native_session_status: {type: string, enum: [not_configured, login_required, authenticated, delegate_failed, expired, locked, error]}
+        web_keepalive:
+          type: object
+          properties:
+            web_keepalive_enabled: {type: boolean}
+            web_keepalive_status: {type: string, enum: [disabled, degraded, active, standby_ready, unavailable, locked]}
+            web_keepalive_via_device: {type: boolean}
+            last_keepalive_at: {type: string, format: date-time}
+            next_keepalive_at: {type: string, format: date-time}
         credential_expires_at:
           type: [string, 'null']
           format: date-time

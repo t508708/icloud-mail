@@ -16,6 +16,10 @@ import (
 )
 
 type AccountReadiness struct {
+	AccountLocked    bool                           `json:"account_locked"`
+	RiskState        string                         `json:"risk_state"`
+	RiskReasonCode   string                         `json:"risk_reason_code"`
+	RiskReasonDetail string                         `json:"risk_reason_detail"`
 	AccountID        int64                          `json:"account_id"`
 	AppleLoginID     string                         `json:"apple_login_id"`
 	ReceiveMode      string                         `json:"receive_mode"`
@@ -29,6 +33,7 @@ type AccountReadiness struct {
 }
 
 type CapabilityReadiness struct {
+	Detail           string     `json:"detail,omitempty"`
 	Status           string     `json:"status"`
 	LastSuccessAt    *time.Time `json:"last_success_at"`
 	LastErrorCode    string     `json:"last_error_code"`
@@ -79,6 +84,18 @@ func readinessRequired(code, message string) CapabilityReadiness {
 // GetAccountReadiness derives and saves readiness from local credential material.
 func (s *Service) GetAccountReadiness(ctx context.Context, accountID int64) (AccountReadiness, error) {
 	var result AccountReadiness
+	risk, riskErr := s.AccountRiskState(ctx, accountID)
+	if riskErr != nil {
+		return result, riskErr
+	}
+	if risk.State == domain.RiskStateFrozenLocked {
+		result = AccountReadiness{AccountID: accountID, AccountLocked: true, RiskState: risk.State, RiskReasonCode: risk.ReasonCode, RiskReasonDetail: risk.ReasonDetail, LifecycleState: "locked", RepairPlan: []RepairPlan{}, Capabilities: map[string]CapabilityReadiness{}, HMEConnection: domain.LockedHMEConnection(accountID)}
+		result.ReceiveMode = domain.ReceiveModeNone
+		for _, key := range readinessCapabilities {
+			result.Capabilities[key] = CapabilityReadiness{Status: "locked", Detail: domain.LockedAccountMessage, LastErrorCode: "APPLE_ACCOUNT_LOCKED", LastErrorMessage: domain.LockedAccountMessage}
+		}
+		return result, nil
+	}
 	// The connection reader also takes the account lock.
 	var connection *domain.HMEConnectionInfo
 	if reader, ok := s.forwarding.(interface {
@@ -236,6 +253,7 @@ func (s *Service) GetAccountReadiness(ctx context.Context, accountID int64) (Acc
 	if err != nil {
 		return AccountReadiness{}, err
 	}
+	result.RiskState, result.RiskReasonCode, result.RiskReasonDetail = risk.State, risk.ReasonCode, risk.ReasonDetail
 	return result, nil
 }
 
@@ -258,6 +276,8 @@ func (s *Service) fillReadyCommerceSuccess(capabilities map[string]CapabilityRea
 	}
 }
 
+var readinessCapabilities = [...]string{"device_aps", "gsa_native", "family", "icloud_plus", "store", "account_web", "icloud_web", "mail_receiver"}
+
 func (s *Service) deriveAccountReadiness(account domain.Account, device domain.NativeDevice, native domain.NativeSession,
 	aps store.AppleAPSDevice, commerce store.AppleStoreSession, web, managed domain.AppleWebSession, generation store.DeviceGeneration) AccountReadiness {
 	result := AccountReadiness{AccountID: account.ID, AppleLoginID: accountAppleLoginID(account),
@@ -265,7 +285,7 @@ func (s *Service) deriveAccountReadiness(account domain.Account, device domain.N
 		ProfileRevision: generation.ProfileRevision, Capabilities: make(map[string]CapabilityReadiness, 8), RepairPlan: []RepairPlan{},
 		HMEConnection: domain.HMEConnectionInfo{AccountID: account.ID, State: "not_configured"}}
 	caps := result.Capabilities
-	for _, name := range []string{"device_aps", "gsa_native", "family", "icloud_plus", "store", "account_web", "icloud_web", "mail_receiver"} {
+	for _, name := range readinessCapabilities {
 		caps[name] = CapabilityReadiness{Status: "not_configured"}
 	}
 	if account.AccountRole == domain.AccountRoleMember {

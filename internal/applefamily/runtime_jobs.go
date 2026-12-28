@@ -173,24 +173,58 @@ func (r *runtimeState) seedJobs(a *runtimeAccount) error {
 	first := r.now().Add(runtimeJobTakeoverDelay())
 	r.mu.Lock()
 	generation := max(r.planGeneration, 1)
-	if (a.seededPlanGeneration == generation && !a.planDirty) || a.seedingPlanGeneration == generation {
+	if a.seedingPlanGeneration == generation {
 		r.mu.Unlock()
 		return nil
+	}
+	if a.seededPlanGeneration == generation && !a.planDirty {
+		if !a.seededWhileLocked {
+			r.mu.Unlock()
+			return nil
+		}
+		accountID := a.lease.AccountID
+		r.mu.Unlock()
+		riskState, riskErr := r.service.AccountRiskState(a.ctx, accountID)
+		if riskErr != nil {
+			return riskErr
+		}
+		if riskState.State == domain.RiskStateFrozenLocked {
+			return nil
+		}
+		r.mu.Lock()
+		if a.seedingPlanGeneration == generation {
+			r.mu.Unlock()
+			return nil
+		}
+		a.seededWhileLocked = false
+		a.seededPlanGeneration = 0
 	}
 	a.seedingPlanGeneration = generation
 	a.planDirty = false
 	restored, lease, group := a.restored, a.lease, a.group
 	r.mu.Unlock()
 	seeded := false
+	lockedSkipped := false
+	var observedRiskUpdatedAt time.Time
 	defer func() {
+		reseedAgain := false
 		r.mu.Lock()
 		if a.seedingPlanGeneration == generation {
 			a.seedingPlanGeneration = 0
 		}
 		if seeded && !a.planDirty {
 			a.seededPlanGeneration = generation
+			a.seededWhileLocked = lockedSkipped
+			if !lockedSkipped && observedRiskUpdatedAt.After(a.seededRiskUpdatedAt) {
+				a.seededRiskUpdatedAt = observedRiskUpdatedAt
+			}
+		} else if a.planDirty && !a.draining && a.ctx.Err() == nil {
+			reseedAgain = true
 		}
 		r.mu.Unlock()
+		if reseedAgain {
+			r.wakeJobs()
+		}
 	}()
 	aps, err := r.apsEnabled(a.ctx, lease.AccountID)
 	if err != nil {
@@ -200,6 +234,16 @@ func (r *runtimeState) seedJobs(a *runtimeAccount) error {
 	if current, accErr := r.service.repo.GetAccount(a.ctx, a.lease.AccountID); accErr == nil {
 		accountEnabled = current.Enabled
 	}
+	riskState, riskErr := r.service.AccountRiskState(a.ctx, a.lease.AccountID)
+	if riskErr != nil {
+		return riskErr
+	}
+	if riskState.State == domain.RiskStateFrozenLocked {
+		seeded = true
+		lockedSkipped = true
+		return nil
+	}
+	observedRiskUpdatedAt = riskState.UpdatedAt.UTC()
 	sess, sessErr := r.service.repo.GetNativeSession(a.ctx, a.lease.AccountID)
 	if sessErr != nil && !readinessMissing(sessErr) {
 		return sessErr
@@ -277,11 +321,21 @@ func (r *runtimeState) seedJobs(a *runtimeAccount) error {
 		SeedRuntimeJobs(context.Context, store.AccountRuntimeLease, []store.AccountJob) ([]store.AccountJob, error)
 	}); ok {
 		if _, err := batch.SeedRuntimeJobs(ctx, lease, jobs); err != nil {
+			if errors.Is(err, store.ErrNativeAccountChanged) {
+				seeded = true
+				lockedSkipped = true
+				return nil
+			}
 			return err
 		}
 	} else {
 		for _, job := range jobs {
 			if _, err := r.repo.SeedRuntimeJob(ctx, lease, job); err != nil {
+				if errors.Is(err, store.ErrNativeAccountChanged) {
+					seeded = true
+					lockedSkipped = true
+					return nil
+				}
 				return err
 			}
 		}
@@ -603,6 +657,11 @@ func (r *runtimeState) finishJobContext(parent context.Context, a *runtimeAccoun
 	if jobErr != nil || job.JobType != RuntimeJobNativeRenewal || job.ResultJSON != store.RuntimeJobNativeRenewalCooldownResult {
 		job.ResultJSON = "{}"
 	}
+	lockedFrozen := false
+	if errors.Is(jobErr, ErrAccountRiskFrozen) {
+		var lockedErr interface{ IsAccountLocked() bool }
+		lockedFrozen = errors.As(jobErr, &lockedErr) && lockedErr.IsAccountLocked()
+	}
 	if jobErr != nil {
 		job.LastErrorCode = "APPLE_RUNTIME_JOB_RETRY"
 		if job.JobType == RuntimeJobDeviceRegistration {
@@ -613,6 +672,9 @@ func (r *runtimeState) finishJobContext(parent context.Context, a *runtimeAccoun
 		case errors.Is(jobErr, ErrAntiBanPanicStop):
 			job.LastErrorCode = ErrAntiBanPanicStop.Error()
 			job.LastErrorMessage = "全局防封熔断已启用，任务暂停"
+		case lockedFrozen:
+			job.LastErrorCode = "APPLE_ACCOUNT_LOCKED"
+			job.LastErrorMessage = "Apple 账号已被封禁或锁定，任务已取消"
 		case errors.Is(jobErr, ErrAccountRiskFrozen):
 			job.LastErrorCode = ErrAccountRiskFrozen.Error()
 			job.LastErrorMessage = "账号处于风控冻结期，任务暂停"
@@ -623,6 +685,11 @@ func (r *runtimeState) finishJobContext(parent context.Context, a *runtimeAccoun
 	}
 	var err error
 	switch {
+	case lockedFrozen:
+		err = r.repo.FinishAccountJob(ctx, lease, job, "cancelled", "{}")
+		if err == nil {
+			r.invalidateAccountSeed(job.AccountID)
+		}
 	case errors.Is(jobErr, ErrAntiBanPanicStop), errors.Is(jobErr, ErrAccountRiskFrozen):
 		job.NextRunAt = r.now().Add(max(delay, runtimeJobPauseCooldown))
 		var paused interface{ AccountRiskResumeAt() time.Time }

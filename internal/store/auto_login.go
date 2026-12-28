@@ -260,6 +260,7 @@ func (s *Store) RequestAccountAutoLoginDemand(ctx context.Context, accountID, re
 	if err := s.txQueryRowContext(ctx, tx, `SELECT EXISTS(SELECT 1 FROM account_auto_login_configs c
 		JOIN accounts a ON a.id = c.account_id WHERE c.account_id = ? AND c.revision = ?
 		AND c.enabled = TRUE AND a.enabled = TRUE
+  AND NOT EXISTS(SELECT 1 FROM account_risk_states rs WHERE rs.account_id=a.id AND rs.state='frozen_locked')
 		AND COALESCE((SELECT mailbox_type FROM account_mailbox_settings WHERE account_id = a.id), 'icloud') = 'icloud')`, accountID, revision).Scan(&eligible); err != nil {
 		return err
 	}
@@ -361,8 +362,9 @@ func (s *Store) SaveAccountAutoLoginState(ctx context.Context, state domain.Acco
 	if err := s.txQueryRowContext(ctx, tx, `SELECT EXISTS(SELECT 1 FROM account_auto_login_configs c
 		JOIN accounts a ON a.id = c.account_id WHERE c.account_id = ? AND c.revision = ?
 		AND c.enabled = TRUE AND a.enabled = TRUE
+  AND (EXISTS(SELECT 1 FROM account_risk_states rs WHERE rs.account_id=a.id AND rs.state='frozen_locked')) = ?
 		AND COALESCE((SELECT mailbox_type FROM account_mailbox_settings WHERE account_id = a.id), 'icloud') = 'icloud')`,
-		state.AccountID, state.ConfigRevision).Scan(&eligible); err != nil {
+		state.AccountID, state.ConfigRevision, state.LastErrorCode == "APPLE_ACCOUNT_LOCKED").Scan(&eligible); err != nil {
 		return err
 	}
 	if !eligible {
@@ -375,6 +377,7 @@ func (s *Store) SaveAccountAutoLoginState(ctx context.Context, state domain.Acco
 		status = excluded.status, failures = excluded.failures, last_error_code = excluded.last_error_code,
 		last_attempt_at = excluded.last_attempt_at, last_success_at = excluded.last_success_at, next_attempt_at = excluded.next_attempt_at,
 		demanded_at = CASE
+   WHEN excluded.last_error_code='APPLE_ACCOUNT_LOCKED' THEN NULL
 			WHEN excluded.demanded_at IS NOT NULL AND (account_auto_login_states.demanded_at IS NULL OR account_auto_login_states.demanded_at < excluded.demanded_at)
 			THEN excluded.demanded_at
 			WHEN excluded.demanded_at IS NULL AND excluded.status = 'authenticated'

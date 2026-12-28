@@ -394,6 +394,7 @@ func (r *ActiveReceiver) CancelAccount(accountID int64) {
 	}
 	r.invalidateAliasMetaByAccount(accountID)
 	r.mu.Lock()
+	delete(r.pendingArms, accountID)
 	w := r.workers[accountID]
 	if w != nil {
 		w.cancel()
@@ -406,7 +407,7 @@ func (r *ActiveReceiver) CancelAccount(accountID int64) {
 // arm is recorded (bounded to 90s TTL and 4096 entries) and adopted when the
 // worker first starts.
 func (r *ActiveReceiver) ArmAccount(accountID int64, window time.Duration) {
-	if r == nil || accountID < 1 {
+	if r == nil || accountID < 1 || r.manager.accountLocked(r.ctx, accountID) {
 		return
 	}
 	if window <= 0 {
@@ -528,7 +529,7 @@ func (r *ActiveReceiver) startWorkerLocked(
 // accountID when no worker is active yet. It never blocks the caller, deduplicates
 // concurrent prewarm requests per account, and bounds background lookups.
 func (r *ActiveReceiver) PrewarmAccount(accountID int64) {
-	if r == nil || accountID < 1 {
+	if r == nil || accountID < 1 || r.manager.accountLocked(r.ctx, accountID) {
 		return
 	}
 	r.mu.Lock()
@@ -716,6 +717,9 @@ func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 	versioner, hasVersioner := r.manager.repo.(mailboxScopeVersioner)
 	if hasVersioner {
 		if entry, hit := r.aliasMeta.get(aliasID); hit {
+			if r.manager.accountLocked(ctx, entry.accountID) {
+				return ErrAccountQuarantined
+			}
 			now := r.now()
 			if now.Sub(entry.verifiedAt) < aliasMetaCacheTTL &&
 				entry.enabled && entry.transport != store.MailTransportWebmail {
@@ -759,6 +763,9 @@ func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 	}
 	if hasVersioner {
 		preGlobal2, preAliasVer2, preAccountVer, preListening2 = versioner.MailboxScopeVersion(aliasID, a.AccountID)
+	}
+	if r.manager.accountLocked(ctx, a.AccountID) {
+		return ErrAccountQuarantined
 	}
 	account, err := r.manager.repo.GetAccount(ctx, a.AccountID)
 	if err != nil {
@@ -957,7 +964,7 @@ func (r *ActiveReceiver) watchAccount(w *activeReceiverWorker) {
 	if r.watch == nil || !isIMAPReceiveMode(w.account.ReceiveMode) {
 		return
 	}
-	if r.manager.isSelfHealIsolated(w.ctx, w.account.ID) {
+	if r.manager.accountLocked(w.ctx, w.account.ID) || r.manager.isSelfHealIsolated(w.ctx, w.account.ID) {
 		r.invalidateAliasMetaByAccount(w.account.ID)
 		r.invalidateRepoAccountScope(w.account.ID)
 		w.cancel()
@@ -984,7 +991,7 @@ func (r *ActiveReceiver) watchAccount(w *activeReceiverWorker) {
 	}
 	fastFailRetry := watchFastFailInitialRetry
 	for w.ctx.Err() == nil {
-		if r.manager.isSelfHealIsolated(w.ctx, w.account.ID) {
+		if r.manager.accountLocked(w.ctx, w.account.ID) || r.manager.isSelfHealIsolated(w.ctx, w.account.ID) {
 			r.invalidateAliasMetaByAccount(w.account.ID)
 			r.invalidateRepoAccountScope(w.account.ID)
 			w.cancel()
@@ -1004,6 +1011,10 @@ func (r *ActiveReceiver) watchAccount(w *activeReceiverWorker) {
 		started := r.now()
 		watchCtx := withNativeRoute(w.ctx, r.manager.repo, r.manager.cipher, w.account, nil)
 		err = r.watch(mailfetch.WithActiveMailboxWatch(watchCtx), w.account, password, func() { r.notify(w, true) })
+		if isAppleLock(err) {
+			r.manager.reportLocked(w.ctx, w.account.ID, err)
+			return
+		}
 		password = ""
 		sessionDuration := r.now().Sub(started)
 		if w.ctx.Err() != nil {
@@ -1056,6 +1067,10 @@ func (r *ActiveReceiver) run(w *activeReceiverWorker) {
 		close(w.done)
 		r.mu.Unlock()
 	}()
+	if r.manager.accountLocked(w.ctx, w.account.ID) {
+		w.cancel()
+		return
+	}
 	receiveCtx := w.ctx
 	if owner, ok := r.manager.fetcher.(interface {
 		OpenActiveAccount(context.Context, int64) (context.Context, func())

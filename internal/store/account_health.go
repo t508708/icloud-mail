@@ -8,6 +8,7 @@ import (
 // AccountHealthSignals is internal input for the authorized HTTP projection.
 // Ciphertexts never form part of the public account DTO.
 type AccountHealthSignals struct {
+	RiskState, RiskReasonCode, RiskReasonDetail         string
 	AccountID                                           int64
 	WebCiphertext, AccountCiphertext                    string
 	WebState, AccountState, NativeStatus, SelfHealState string
@@ -96,7 +97,9 @@ const accountHealthSignalsSelectPrefix = `SELECT a.id,
   WHERE als.account_id=a.id AND als.channel='apple_account' AND als.config_revision=al.revision),
  EXISTS(SELECT 1 FROM alias_creation_schedules acs WHERE acs.account_id=a.id AND acs.enabled=TRUE),
  (COALESCE(p.enabled, FALSE) AND COALESCE(p.device_registered, FALSE) AND COALESCE(p.cert_not_after, 0)>? AND COALESCE(p.encrypted_payload,'')<>'')
-	 FROM accounts a
+ , COALESCE(rs.state,''), COALESCE(rs.reason_code,''), COALESCE(rs.reason_detail,'')
+ FROM accounts a
+ LEFT JOIN account_risk_states rs ON rs.account_id=a.id
 	 LEFT JOIN apple_web_sessions w ON w.account_id=a.id
 	 LEFT JOIN apple_account_sessions m ON m.account_id=a.id
 	 LEFT JOIN apple_native_sessions n ON n.account_id=a.id
@@ -143,7 +146,7 @@ func (s *Store) listAccountHealthSignals(ctx context.Context, now time.Time, ids
 			&item.PendingChallenge, &item.Cooldown, &item.AutoLoginNeedsAction, &expiry, &item.CapabilityAbnormal,
 			&item.CoreCapabilityAbnormal, &item.CoreNonAccountWebCapabilityAbnormal, &archivedMax,
 			&item.AutoLoginEnabled, &item.AutoLoginCodeSource, &item.AutoLoginCredentialsCiphertext,
-			&demandedAt, &item.AliasCreationScheduleEnabled, &item.LocalDeviceReady); err != nil {
+			&demandedAt, &item.AliasCreationScheduleEnabled, &item.LocalDeviceReady, &item.RiskState, &item.RiskReasonCode, &item.RiskReasonDetail); err != nil {
 			return nil, err
 		}
 		if expiry != nil && *expiry > 0 {

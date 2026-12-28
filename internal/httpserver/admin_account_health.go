@@ -19,7 +19,11 @@ import (
 	"icloud-api/internal/store"
 )
 
-var accountHealthBuckets = []string{"healthy", "expiring", "throttled", "auth_invalid", "disabled"}
+var accountHealthBuckets = []string{"healthy", "expiring", "throttled", "auth_invalid", "disabled", "locked"}
+
+func (item adminAccountHealth) inspectable() bool {
+	return item.account.Enabled && item.bucket != "locked" && item.bucket != "healthy"
+}
 
 func (s *Server) markExplicitManagementDemand(accountID int64) {
 	if s == nil || accountID < 1 {
@@ -102,6 +106,11 @@ func validAccountHealthBucket(bucket string) bool {
 // Only actual expiry timestamps are projected; renewal schedules are not expiry.
 func (s *Server) accountHealth(account domain.Account, signals store.AccountHealthSignals, now time.Time) adminAccountHealth {
 	result := adminAccountHealth{account: account, bucket: "healthy", expiresAt: signals.APSCertNotAfter, apsCertNotAfter: signals.APSCertNotAfter}
+	if strings.EqualFold(signals.RiskState, domain.RiskStateFrozenLocked) {
+		result.bucket = "locked"
+		result.expiresAt = nil
+		return result
+	}
 	nativeAuthenticated := signals.NativeStatus == "authenticated"
 	receiveMode := domain.NormalizeReceiveMode(account.ReceiveMode)
 	webmailActive := receiveMode == domain.ReceiveModeWebmail
@@ -260,7 +269,7 @@ func (s *Server) adminAPIAccountHealthSummary(c *gin.Context) {
 			item := s.accountHealth(account, signals[account.ID], now)
 			res.Total++
 			res.Counts[item.bucket]++
-			if item.account.Enabled && item.bucket != "healthy" && grants.allows(item.account.ID, adminPermissionManageAccount) {
+			if item.inspectable() && grants.allows(item.account.ID, adminPermissionManageAccount) {
 				res.InspectableAccountIDs = append(res.InspectableAccountIDs, item.account.ID)
 			}
 		}
@@ -480,7 +489,7 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 	c.Header("Cache-Control", "no-store")
 	bucket := c.Query("health_bucket")
 	if _, present := c.GetQueryArray("health_bucket"); present && (len(c.QueryArray("health_bucket")) != 1 || !validAccountHealthBucket(bucket)) {
-		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "health_bucket must be healthy, expiring, throttled, auth_invalid or disabled")
+		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "health_bucket must be healthy, expiring, throttled, auth_invalid, disabled or locked")
 		return
 	}
 	aliasBucket, aliasBucketErr := parseAccountAliasBucketQuery(c)
@@ -558,6 +567,7 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 				item := s.accountHealth(a, signals[a.ID], now)
 				dto := s.accountMetadataFromSnapshot(a, domain.FamilySnapshot{})
 				dto.HealthBucket = item.bucket
+				dto.applyRiskSignals(signals[a.ID])
 				if a.Enabled && item.expiresAt != nil {
 					value := item.expiresAt.UTC().Format(time.RFC3339)
 					dto.CredentialExpiresAt = &value
@@ -629,6 +639,7 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 				item := s.accountHealth(a, signals[a.ID], now)
 				dto := s.accountMetadataFromSnapshot(a, domain.FamilySnapshot{})
 				dto.HealthBucket = item.bucket
+				dto.applyRiskSignals(signals[a.ID])
 				dto.CapabilityFocus = capByAccount[a.ID]
 				if a.Enabled && item.expiresAt != nil {
 					value := item.expiresAt.UTC().Format(time.RFC3339)
@@ -660,7 +671,7 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 				continue
 			}
 			if capability != "" {
-				if !accountSupportsCapabilities(a) || (!a.Enabled && bucket != "disabled") {
+				if !accountSupportsCapabilities(a) || (!a.Enabled && bucket != "disabled" && bucket != "locked") {
 					continue
 				}
 				sess, present := capSessions[a.ID][capability]
@@ -707,7 +718,7 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 			if bucket != "" && item.bucket != bucket {
 				continue
 			}
-			if apsExpiring && (!a.Enabled && bucket != "disabled" || item.apsCertNotAfter == nil || item.apsCertNotAfter.After(now.Add(30*24*time.Hour))) {
+			if apsExpiring && (!a.Enabled && bucket != "disabled" && bucket != "locked" || item.apsCertNotAfter == nil || item.apsCertNotAfter.After(now.Add(30*24*time.Hour))) {
 				continue
 			}
 			items = append(items, item)
@@ -725,6 +736,7 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 			dto := s.accountMetadataFromSnapshot(a, domain.FamilySnapshot{})
 			pageIDs = append(pageIDs, a.ID)
 			dto.HealthBucket = item.bucket
+			dto.applyRiskSignals(signals[a.ID])
 			dto.CapabilityFocus = capByAccount[a.ID]
 			if a.Enabled && item.expiresAt != nil {
 				value := item.expiresAt.UTC().Format(time.RFC3339)
@@ -745,6 +757,9 @@ func (s *Server) adminAPIListAccountsByHealth(c *gin.Context, role, mailboxType,
 	for i := range page {
 		state := states[page[i].ID]
 		applyAccountFamilyStorage(&page[i], state.Family)
+		if page[i].AccountLocked {
+			continue
+		}
 		if effectiveMailboxType(page[i].MailboxType) != domain.MailboxTypeCustom {
 			page[i].NativeAuthenticated = state.NativeAuthenticated
 			if state.NativeStatus != "" {

@@ -16,6 +16,8 @@ type selfHealTestHarness struct {
 	store            *Store
 	now              time.Time
 	accountEnabled   bool
+	accountLocked    bool
+	lastEnabledQuery string
 	receiveMode      string
 	hasRow           bool
 	row              AccountSelfHeal
@@ -44,8 +46,13 @@ func newSelfHealTestHarness(now time.Time) *selfHealTestHarness {
 			return &stubRows{cols: []string{"value"}}, nil
 		case strings.Contains(query, "SELECT updated_at FROM accounts"):
 			return &stubRows{cols: []string{"updated_at"}, data: [][]driver.Value{{timestamp(h.now)}}}, nil
-		case strings.Contains(query, "SELECT enabled FROM accounts"):
-			return &stubRows{cols: []string{"enabled"}, data: [][]driver.Value{{h.accountEnabled}}}, nil
+		case strings.Contains(query, "SELECT enabled") && strings.Contains(query, "FROM accounts"):
+			h.lastEnabledQuery = query
+			effective := h.accountEnabled
+			if strings.Contains(query, "frozen_locked") && h.accountLocked {
+				effective = false
+			}
+			return &stubRows{cols: []string{"enabled"}, data: [][]driver.Value{{effective}}}, nil
 		case strings.Contains(query, "SELECT receive_mode FROM accounts"):
 			return &stubRows{cols: []string{"receive_mode"}, data: [][]driver.Value{{h.receiveMode}}}, nil
 		case strings.Contains(query, "SELECT state FROM account_self_heal WHERE account_id"):
@@ -743,5 +750,22 @@ func TestSelfHealNetworkTimeoutsAndResetsEnterQuarantine(t *testing.T) {
 	}
 	if h.row.NextProbeAt == nil || !h.row.NextProbeAt.Equal(now.Add(5*time.Minute)) {
 		t.Fatalf("unexpected NextProbeAt after quarantine: %v", h.row.NextProbeAt)
+	}
+}
+
+func TestSelfHealLockedAccountBlocksProbe(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	h := newSelfHealTestHarness(now)
+	defer h.close()
+	h.accountEnabled = true
+	h.accountLocked = true
+	h.hasRow = true
+	h.row = AccountSelfHeal{AccountID: 91, AccountEmail: "locked@icloud.com", State: "manual_required", LastErrorCode: "APPLE_ACCOUNT_LOCKED", UpdatedAt: now}
+	if _, err := h.store.BeginSelfHealProbe(ctx, 91, true, now.Add(time.Minute)); !errors.Is(err, ErrAccountDisabled) {
+		t.Fatalf("BeginSelfHealProbe locked account err = %v, want %v", err, ErrAccountDisabled)
+	}
+	if !strings.Contains(h.lastEnabledQuery, "frozen_locked") {
+		t.Fatalf("BeginSelfHealProbe query did not check frozen_locked: %q", h.lastEnabledQuery)
 	}
 }

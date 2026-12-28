@@ -608,9 +608,15 @@ func (s *Server) adminAPIAccountDetailPage(
 	if err != nil {
 		return adminAPIAccountDetailDTO{}, err
 	}
+	risk, err := s.store.GetAccountRiskState(ctx, id)
+	if err != nil {
+		return adminAPIAccountDetailDTO{}, err
+	}
 	var appleSession *adminAPIAppleSessionDTO
 	var summaryInfo hmesync.SessionInfo
-	if len(contexts) > 0 && adminAPIAliasSummaryRequested(contexts[0]) {
+	if risk.State == domain.RiskStateFrozenLocked {
+		appleSession = adminAPIAppleSessionFromInfoAt(hmesync.SessionInfo{Status: "locked", Health: "locked"}, s.now())
+	} else if len(contexts) > 0 && adminAPIAliasSummaryRequested(contexts[0]) {
 		summaryInfo, err = s.summaryWebKeepaliveSessionInfo(ctx, id)
 		appleSession = adminAPIAppleSessionFromInfoAt(summaryInfo, s.now())
 	} else {
@@ -624,13 +630,16 @@ func (s *Server) adminAPIAccountDetailPage(
 		return adminAPIAccountDetailDTO{}, err
 	}
 	accountDTO := adminAPIAccountFromDomain(account)
-	if len(contexts) == 0 || !adminAPIAliasSummaryRequested(contexts[0]) {
+	if risk.State == domain.RiskStateFrozenLocked {
+		accountDTO = s.adminAPIAccountMetadata(ctx, account)
+	} else if len(contexts) == 0 || !adminAPIAliasSummaryRequested(contexts[0]) {
 		accountDTO = s.adminAPIAccountFromDomain(account)
 	} else {
 		accountDTO = s.adminAPIAccountMetadata(ctx, account)
 		keepalive := s.buildWebKeepaliveDTO(ctx, id, summaryInfo)
 		accountDTO.WebKeepalive = &keepalive
 	}
+	accountDTO.applyRiskSignals(store.AccountHealthSignals{RiskState: risk.State, RiskReasonCode: risk.ReasonCode, RiskReasonDetail: risk.ReasonDetail})
 	var warmupStatus *domain.AccountWarmupStatus
 	var egressProfile *domain.ProxyEgressProfile
 	var familyObserve *applefamily.FamilyRiskObservation

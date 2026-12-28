@@ -215,8 +215,8 @@ func TestAccountRiskStateStoreCRUD(t *testing.T) {
 			}
 		} else if strings.Contains(query, "UPDATE account_risk_states") {
 			cleared = true
-			if len(args) != 3 || args[0].Value != domain.RiskStateHealthy || args[2].Value != int64(7) {
-				t.Fatalf("unexpected clear args: %+v", args)
+			if len(args) != 4 || args[0].Value != domain.RiskStateHealthy || args[3].Value != int64(7) || !strings.Contains(query, "INTERVAL '1 microsecond'") {
+				t.Fatalf("unexpected clear args/query: %+v query=%s", args, query)
 			}
 		}
 		return driver.RowsAffected(1), nil
@@ -326,11 +326,17 @@ func TestUnfreezeAccountAndResumeParkedWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var risk, jobs, aliases bool
+	var lockedAccount, risk, jobs, aliases bool
 	conn := &stubConn{
 		queryFn: func(query string, args []driver.NamedValue) (driver.Rows, error) {
 			switch {
+			case strings.Contains(query, "SELECT updated_at FROM accounts"):
+				lockedAccount = true
+				return &stubRows{cols: []string{"updated_at"}, data: [][]driver.Value{{timestamp(now)}}}, nil
 			case strings.Contains(query, "SELECT state, frozen_until"):
+				if !lockedAccount {
+					t.Fatal("account row must be locked before account_risk_states")
+				}
 				return &stubRows{cols: []string{"state", "frozen_until"}, data: [][]driver.Value{{domain.RiskStateFrozenRestricted, until}}}, nil
 			case strings.Contains(query, "SELECT planned_at_json"):
 				if args[1].Value != timestamp(until) {

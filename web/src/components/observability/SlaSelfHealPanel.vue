@@ -170,7 +170,10 @@
                   <span v-if="resolveReadableAccountEmail(item) && item.account_id > 0" class="sla-account-cell__id">#{{ item.account_id }}</span>
                 </div>
               </td>
-              <td><span class="lg-badge sla-nowrap" :class="resolveStateMeta(item.state).badgeTone">{{ resolveStateMeta(item.state).label }}</span></td>
+              <td>
+                <span v-if="isLockedSlaRow(item)" class="lg-badge lg-badge--err sla-nowrap sla-badge--locked">{{ tt("账号已封禁（不可自愈）", "Account Locked (Unrecoverable)") }}</span>
+                <span v-else class="lg-badge sla-nowrap" :class="resolveStateMeta(item.state).badgeTone">{{ resolveStateMeta(item.state).label }}</span>
+              </td>
               <td class="sla-reason-cell"><div>{{ humanizeSlaReason(item) }}</div></td>
               <td>
                 <div class="sla-attempt-cell">
@@ -183,24 +186,36 @@
               <td>{{ item.cooldown_until ? formatTime(item.cooldown_until, { seconds: true }) : "-" }}</td>
               <td>
                 <div class="sla-row-actions">
-                  <el-button
-                    v-if="isActionableRow(item) && auth.canAccount(item.account_id, 'manage_account')"
-                    size="small"
-                    type="primary"
-                    plain
-                    class="lg-motion-press"
-                    :loading="isProbingAccount(item.account_id)"
-                    :disabled="loading || isProbingAccount(item.account_id)"
-                    @click="handleTriggerProbe(item)"
-                  >
-                    {{ tt("立即探测", "Probe Now") }}
-                  </el-button>
-                  <span v-else-if="isActionableRow(item)" class="sla-panel__readonly">{{ tt("仅查看", "View Only") }}</span>
-                  <span v-else class="sla-panel__readonly">{{ item.state === "probing" ? tt("探测中", "Probing") : "-" }}</span>
-                  <template v-if="item.account_id > 0 && auth.canAccount(item.account_id, 'view')">
-                    <router-link class="sla-jump-link" :to="{ name: 'account-detail', params: { id: item.account_id }, query: { action: 'connect_all' } }">{{ tt("修复连接 ↗", "Reconnect ↗") }}</router-link>
-                    <router-link class="sla-jump-link" :to="{ name: 'devices', query: { account: String(item.account_id), action: 'open_doctor' } }">{{ tt("设备诊断 ↗", "Diagnostics ↗") }}</router-link>
-                    <router-link v-if="item.state === 'manual_required'" class="sla-jump-link is-warn" :to="{ name: 'approvals', query: { account_id: String(item.account_id) } }">{{ tt("待办验证 ↗", "Verifications ↗") }}</router-link>
+                  <template v-if="isLockedSlaRow(item)">
+                    <span class="sla-panel__readonly sla-panel__readonly--locked">{{ tt("不可自愈", "Unrecoverable") }}</span>
+                    <router-link
+                      v-if="item.account_id > 0 && auth.canAccount(item.account_id, 'view')"
+                      class="sla-jump-link"
+                      :to="{ name: 'account-detail', params: { id: item.account_id } }"
+                    >
+                      {{ tt("查看账号详情 ↗", "View Account Details ↗") }}
+                    </router-link>
+                  </template>
+                  <template v-else>
+                    <el-button
+                      v-if="isActionableRow(item) && auth.canAccount(item.account_id, 'manage_account')"
+                      size="small"
+                      type="primary"
+                      plain
+                      class="lg-motion-press"
+                      :loading="isProbingAccount(item.account_id)"
+                      :disabled="loading || isProbingAccount(item.account_id)"
+                      @click="handleTriggerProbe(item)"
+                    >
+                      {{ tt("立即探测", "Probe Now") }}
+                    </el-button>
+                    <span v-else-if="isActionableRow(item)" class="sla-panel__readonly">{{ tt("仅查看", "View Only") }}</span>
+                    <span v-else class="sla-panel__readonly">{{ item.state === "probing" ? tt("探测中", "Probing") : "-" }}</span>
+                    <template v-if="item.account_id > 0 && auth.canAccount(item.account_id, 'view')">
+                      <router-link class="sla-jump-link" :to="{ name: 'account-detail', params: { id: item.account_id }, query: { action: 'connect_all' } }">{{ tt("修复连接 ↗", "Reconnect ↗") }}</router-link>
+                      <router-link class="sla-jump-link" :to="{ name: 'devices', query: { account: String(item.account_id), action: 'open_doctor' } }">{{ tt("设备诊断 ↗", "Diagnostics ↗") }}</router-link>
+                      <router-link v-if="item.state === 'manual_required'" class="sla-jump-link is-warn" :to="{ name: 'approvals', query: { account_id: String(item.account_id) } }">{{ tt("待办验证 ↗", "Verifications ↗") }}</router-link>
+                    </template>
                   </template>
                 </div>
               </td>
@@ -282,10 +297,13 @@
                       <span class="lg-badge sla-nowrap" :class="resolveStateMeta(row.from_state).badgeTone">{{ resolveStateMeta(row.from_state).shortLabel }}</span>
                       <span class="sla-transition-arrow" aria-hidden="true">→</span>
                     </template>
-                    <span class="lg-badge sla-nowrap" :class="resolveStateMeta(row.to_state).badgeTone">{{ resolveStateMeta(row.to_state).label }}</span>
-                    <span v-if="row.current_state && row.current_state !== row.to_state" class="lg-badge sla-nowrap" :class="resolveStateMeta(row.current_state).badgeTone">
-                      {{ tt("当前·", "Now: ") }}{{ resolveStateMeta(row.current_state).shortLabel }}
-                    </span>
+                    <span v-if="isLockedSlaRow(row)" class="lg-badge lg-badge--err sla-nowrap sla-badge--locked">{{ tt("账号已封禁（不可自愈）", "Account Locked (Unrecoverable)") }}</span>
+                    <template v-else>
+                      <span class="lg-badge sla-nowrap" :class="resolveStateMeta(row.to_state).badgeTone">{{ resolveStateMeta(row.to_state).label }}</span>
+                      <span v-if="row.current_state && row.current_state !== row.to_state" class="lg-badge sla-nowrap" :class="resolveStateMeta(row.current_state).badgeTone">
+                        {{ tt("当前·", "Now: ") }}{{ resolveStateMeta(row.current_state).shortLabel }}
+                      </span>
+                    </template>
                   </div>
                 </td>
                 <td class="sla-reason-cell">{{ humanizeSlaReason(row) }}</td>
@@ -300,23 +318,35 @@
                 <td>{{ row.occurred_at ? formatTime(row.occurred_at, { seconds: true }) : "-" }}</td>
                 <td>
                   <div class="sla-row-actions">
-                    <el-button
-                      v-if="isActionableRow(row) && auth.canAccount(row.account_id, 'manage_account')"
-                      size="small"
-                      type="primary"
-                      plain
-                      class="lg-motion-press"
-                      :loading="isProbingAccount(row.account_id)"
-                      :disabled="loading || isProbingAccount(row.account_id)"
-                      @click="handleTriggerProbe(row)"
-                    >
-                      {{ tt("立即探测", "Probe Now") }}
-                    </el-button>
-                    <span v-else-if="isActionableRow(row)" class="sla-panel__readonly">{{ tt("仅查看", "View Only") }}</span>
-                    <span v-else class="sla-panel__readonly">{{ resolveTransitionEffectiveState(row) === "probing" ? tt("探测中", "Probing") : "-" }}</span>
-                    <template v-if="row.account_id > 0 && auth.canAccount(row.account_id, 'view')">
-                      <router-link class="sla-jump-link" :to="{ name: 'account-detail', params: { id: row.account_id }, query: { action: 'connect_all' } }">{{ tt("修复连接 ↗", "Reconnect ↗") }}</router-link>
-                      <router-link class="sla-jump-link" :to="{ name: 'devices', query: { account: String(row.account_id), action: 'open_doctor' } }">{{ tt("设备诊断 ↗", "Diagnostics ↗") }}</router-link>
+                    <template v-if="isLockedSlaRow(row)">
+                      <span class="sla-panel__readonly sla-panel__readonly--locked">{{ tt("不可自愈", "Unrecoverable") }}</span>
+                      <router-link
+                        v-if="row.account_id > 0 && auth.canAccount(row.account_id, 'view')"
+                        class="sla-jump-link"
+                        :to="{ name: 'account-detail', params: { id: row.account_id } }"
+                      >
+                        {{ tt("查看账号详情 ↗", "View Account Details ↗") }}
+                      </router-link>
+                    </template>
+                    <template v-else>
+                      <el-button
+                        v-if="isActionableRow(row) && auth.canAccount(row.account_id, 'manage_account')"
+                        size="small"
+                        type="primary"
+                        plain
+                        class="lg-motion-press"
+                        :loading="isProbingAccount(row.account_id)"
+                        :disabled="loading || isProbingAccount(row.account_id)"
+                        @click="handleTriggerProbe(row)"
+                      >
+                        {{ tt("立即探测", "Probe Now") }}
+                      </el-button>
+                      <span v-else-if="isActionableRow(row)" class="sla-panel__readonly">{{ tt("仅查看", "View Only") }}</span>
+                      <span v-else class="sla-panel__readonly">{{ resolveTransitionEffectiveState(row) === "probing" ? tt("探测中", "Probing") : "-" }}</span>
+                      <template v-if="row.account_id > 0 && auth.canAccount(row.account_id, 'view')">
+                        <router-link class="sla-jump-link" :to="{ name: 'account-detail', params: { id: row.account_id }, query: { action: 'connect_all' } }">{{ tt("修复连接 ↗", "Reconnect ↗") }}</router-link>
+                        <router-link class="sla-jump-link" :to="{ name: 'devices', query: { account: String(row.account_id), action: 'open_doctor' } }">{{ tt("设备诊断 ↗", "Diagnostics ↗") }}</router-link>
+                      </template>
                     </template>
                   </div>
                 </td>
@@ -357,7 +387,7 @@ import {
   getSelfHealStateMeta,
   resolveTransitionEffectiveState,
 } from "../../api/admin.js";
-import { humanizeSlaReasonCode } from "../../api/admin/slaSelfHealModel.js";
+import { humanizeSlaReasonCode, isSelfHealAccountLocked } from "../../api/admin/slaSelfHealModel.js";
 import { useLiquidSegmented, useLiquidStagger, vLiquidSpecular } from "../../composables/useLiquidMotion.js";
 import { useI18n as _useI18n } from "../../i18n/index.js";
 import { useAuth } from "../../stores/auth.js";
@@ -405,6 +435,10 @@ const { thumbStyle } = useLiquidSegmented(segTrackRef, activeStateFilter);
 function resolveStateMeta(state) {
   void isEnglish.value;
   return getSelfHealStateMeta(state);
+}
+
+function isLockedSlaRow(row) {
+  return isSelfHealAccountLocked(row);
 }
 
 const localizedStateCards = computed(() => {
@@ -569,6 +603,8 @@ onBeforeUnmount(() => { dispose(); });
 .sla-table__row td:last-child { border-right: 1px solid var(--lg-row-border); border-radius: 0 var(--lg-radius-xs) var(--lg-radius-xs) 0; }
 .sla-account-cell { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
 .sla-account-cell__id, .sla-transition-arrow, .sla-attempt-cell__sub, .sla-panel__readonly { font-size: 12px; color: var(--lg-text-subtle); }
+.sla-panel__readonly--locked { color: var(--lg-err-fg, #dc2626); font-weight: 600; }
+.sla-badge--locked { font-weight: 650; }
 .sla-transition-badges { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .sla-reason-cell { max-width: 280px; word-break: break-word; }
 .sla-attempt-cell { display: grid; gap: 2px; }

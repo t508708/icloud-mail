@@ -233,6 +233,12 @@ func (s *Store) applyMailboxSyncOnce(
 	if err != nil {
 		return 0, false, fmt.Errorf("lock account for mailbox sync: %w", err)
 	}
+	if locked, lockErr := s.isAccountLockedTx(scopedCtx, tx, accountID); lockErr != nil {
+		return 0, false, fmt.Errorf("check account lock for mailbox sync: %w", lockErr)
+	} else if locked {
+		s.logMailboxSyncSkip(accountID, "account_locked", false)
+		return 0, false, nil
+	}
 	if observed != nil {
 		if err := s.checkMailboxObservationTx(scopedCtx, tx, *observed); err != nil {
 			return 0, false, err
@@ -682,6 +688,11 @@ func (s *Store) recordMailboxSyncFailure(ctx context.Context, accountID int64, e
 	accountVersion, err := s.lockAccountVersionForUpdate(scopedCtx, tx, accountID)
 	if err != nil {
 		return fmt.Errorf("lock account for mailbox sync failure: %w", err)
+	}
+	if locked, lockErr := s.isAccountLockedTx(scopedCtx, tx, accountID); lockErr != nil {
+		return fmt.Errorf("check account lock for mailbox sync failure: %w", lockErr)
+	} else if locked {
+		return nil
 	}
 	if observed != nil {
 		if err := s.checkMailboxObservationTx(scopedCtx, tx, *observed); err != nil {

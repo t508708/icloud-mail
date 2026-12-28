@@ -44,6 +44,11 @@ func (s *Store) SeedRuntimeJobs(ctx context.Context, lease AccountRuntimeLease, 
 	if err := s.fenceAccountLeaseTx(ctx, tx, lease); err != nil {
 		return nil, err
 	}
+	if locked, lockErr := s.isAccountLockedTx(ctx, tx, lease.AccountID); lockErr != nil {
+		return nil, lockErr
+	} else if locked {
+		return nil, ErrNativeAccountChanged
+	}
 	if _, err := s.txExecContext(ctx, tx, `UPDATE account_jobs SET status='cancelled',last_error_code='',last_error_message='',result_json='{}',updated_at=?
 		WHERE account_id=? AND status='pending' AND job_type IN ('commerce_maintenance','plus_snapshot')`, deviceFirstMillis(s.now()), lease.AccountID); err != nil {
 		return nil, err
@@ -119,13 +124,30 @@ func (s *Store) seedRuntimeJobTx(ctx context.Context, tx *sql.Tx, lease AccountR
 			job.NextRunAt.Before(nowTime.Add(nativeRenewalAdvanceHorizon)) &&
 			deviceFirstMillis(job.NextRunAt) < deviceFirstMillis(existing.NextRunAt)
 		deviceRegInCooldown := existing.JobType == "device_registration" &&
-			(existing.Status == "failed" || (existing.Status == "cancelled" && existing.LastErrorCode != "" && existing.LastErrorCode != "runtime_handover")) &&
+			(existing.Status == "failed" || (existing.Status == "cancelled" && existing.LastErrorCode != "" && existing.LastErrorCode != "runtime_handover" && existing.LastErrorCode != "APPLE_ACCOUNT_LOCKED")) &&
 			existing.NextRunAt.After(nowTime)
+		bootstrapSupersededByDuePeriodic := false
+		if job.JobType == "session_restore" && job.DedupeKey == bootstrap &&
+			existing.Status == "cancelled" && existing.LastErrorCode == "APPLE_ACCOUNT_LOCKED" {
+			periodicKey := fmt.Sprintf("runtime:%d:session_restore", job.AccountID)
+			var due int
+			dueErr := s.txQueryRowContext(ctx, tx, `SELECT 1 FROM account_jobs
+				WHERE account_id=? AND job_type='session_restore' AND dedupe_key=? AND owner_epoch=?
+				  AND (status='running' OR (status='pending' AND next_run_at<=?)) LIMIT 1`,
+				job.AccountID, periodicKey, lease.OwnerEpoch, now).Scan(&due)
+			if dueErr == nil {
+				bootstrapSupersededByDuePeriodic = true
+			} else if !errors.Is(dueErr, sql.ErrNoRows) {
+				return AccountJob{}, dueErr
+			}
+		}
 		if deviceRegInCooldown {
 			if existing.OwnerEpoch != lease.OwnerEpoch || existing.EgressGroup != job.EgressGroup || existing.Priority != job.Priority {
 				_, err = s.txExecContext(ctx, tx, `UPDATE account_jobs SET owner_epoch=?,egress_group=?,priority=?,updated_at=? WHERE id=? AND account_id=?`,
 					lease.OwnerEpoch, job.EgressGroup, job.Priority, now, existing.ID, job.AccountID)
 			}
+		} else if bootstrapSupersededByDuePeriodic {
+			return existing, nil
 		} else if existing.Status == "pending" && existing.DedupeKey == job.DedupeKey &&
 			!strings.HasPrefix(job.DedupeKey, "runtime-restore:") && existing.NextRunAt.After(nowTime) {
 			nextRunAt := existing.NextRunAt

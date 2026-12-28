@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"sync"
+	"time"
 
 	"icloud-api/internal/store"
 )
@@ -69,6 +70,13 @@ func (s *Service) beginRuntimeFlow(ctx context.Context, accountID int64) (contex
 			s.runtimeFlowMu.Unlock()
 		})
 	}, nil
+}
+
+func (s *Service) EvictLockedAccount(accountID int64) {
+	s.clearRuntimeChallenges(accountID)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = s.EvictRuntimeAccount(ctx, accountID)
 }
 
 // EvictRuntimeAccount cancels old account work and waits for its publication and
@@ -149,6 +157,23 @@ func (s *Service) EvictRuntimeAccount(ctx context.Context, accountID int64) erro
 		return result
 	}
 	defer release()
+	ids := s.clearRuntimeChallenges(accountID)
+	// 再次失效覆盖等待当前操作期间创建的自动认证。
+	s.invalidateAutomaticLogin(accountID)
+	s.EvictAccountTransport(accountID)
+	resolver, ok := s.localCodeCoordinator.(LocalCodeChallengeResolver)
+	if !ok {
+		return nil
+	}
+	for _, id := range ids {
+		if err := resolver.ResolveChallenge(ctx, accountID, id, "failed"); err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, sql.ErrNoRows) {
+			result = errors.Join(result, err)
+		}
+	}
+	return result
+}
+
+func (s *Service) clearRuntimeChallenges(accountID int64) []string {
 	s.challengeMu.Lock()
 	var ids []string
 	for id, flow := range s.challenges {
@@ -163,17 +188,5 @@ func (s *Service) EvictRuntimeAccount(ctx context.Context, accountID int64) erro
 		delete(s.accountAuthChallenges, accountID)
 	}
 	s.challengeMu.Unlock()
-	// 再次失效覆盖等待当前操作期间创建的自动认证。
-	s.invalidateAutomaticLogin(accountID)
-	s.EvictAccountTransport(accountID)
-	resolver, ok := s.localCodeCoordinator.(LocalCodeChallengeResolver)
-	if !ok {
-		return nil
-	}
-	for _, id := range ids {
-		if err := resolver.ResolveChallenge(ctx, accountID, id, "failed"); err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, sql.ErrNoRows) {
-			result = errors.Join(result, err)
-		}
-	}
-	return result
+	return ids
 }

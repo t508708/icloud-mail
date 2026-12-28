@@ -260,6 +260,10 @@ func New(repo Repository, cipher *secure.Cipher, cfg config.Config, headers Head
 }
 
 type NativeStatus struct {
+	AccountLocked     bool       `json:"account_locked"`
+	RiskState         string     `json:"risk_state,omitempty"`
+	RiskReasonCode    string     `json:"risk_reason_code,omitempty"`
+	RiskReasonDetail  string     `json:"risk_reason_detail,omitempty"`
 	Configured        bool       `json:"configured"`
 	AnisetteReady     bool       `json:"anisette_ready"`
 	Provider          string     `json:"provider"`
@@ -335,6 +339,10 @@ func nativeSessionHasDeviceCredentials(secrets domain.NativeSessionSecrets) bool
 }
 
 func (s *Service) GetAccountNativeStatus(ctx context.Context, accountID int64) (NativeStatus, error) {
+	risk, err := s.AccountRiskState(ctx, accountID)
+	if err != nil {
+		return NativeStatus{}, err
+	}
 	account, err := s.repo.GetAccount(ctx, accountID)
 	if err != nil {
 		return NativeStatus{}, err
@@ -345,12 +353,19 @@ func (s *Service) GetAccountNativeStatus(ctx context.Context, accountID int64) (
 		defaultProvider = "sidecar_adi"
 	}
 	status := NativeStatus{
-		Configured:       configured,
-		AnisetteReady:    configured && (s.headers != nil || s.sidecar != nil),
-		Status:           "login_required",
-		Provider:         defaultProvider,
-		HasSavedPassword: s.hasSavedAccountPassword(ctx, account),
+		RiskState: risk.State, RiskReasonCode: risk.ReasonCode, RiskReasonDetail: risk.ReasonDetail,
+		Configured:    configured,
+		AnisetteReady: configured && (s.headers != nil || s.sidecar != nil),
+		Status:        "login_required",
+		Provider:      defaultProvider,
 	}
+	if risk.State == domain.RiskStateFrozenLocked {
+		status.Status = "locked"
+		status.AccountLocked = true
+		status.LastErrorCode = "APPLE_ACCOUNT_LOCKED"
+		return status, nil
+	}
+	status.HasSavedPassword = s.hasSavedAccountPassword(ctx, account)
 	if device, err := s.repo.GetNativeDevice(ctx, accountID); err == nil {
 		status.Provider = device.Provider
 		status.DeviceIDHash = device.DeviceIDHash

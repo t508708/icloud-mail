@@ -21,16 +21,19 @@ export const ACCOUNT_HEALTH_BUCKETS = Object.freeze([
   defineBilingualHealthMeta({ key: "expiring", tone: "warn" }, "凭据临期", "Expiring Soon"),
   defineBilingualHealthMeta({ key: "throttled", tone: "warn" }, "限流或隔离", "Throttled"),
   defineBilingualHealthMeta({ key: "auth_invalid", tone: "err" }, "认证/收件待处理", "Auth Needed"),
+  defineBilingualHealthMeta({ key: "locked", tone: "err" }, "已封禁", "Locked"),
   defineBilingualHealthMeta({ key: "disabled", tone: "challenge" }, "已停用", "Disabled"),
 ]);
 
 export function normalizeAccountHealthBucket(value) {
-  return ACCOUNT_HEALTH_BUCKETS.some((item) => item.key === value) ? value : "all";
+  const key = String(value ?? "").trim().toLowerCase();
+  return ACCOUNT_HEALTH_BUCKETS.some((item) => item.key === key) ? key : "all";
 }
 
 export function accountHealthBucketLabel(value) {
   void locale.value;
-  return ACCOUNT_HEALTH_BUCKETS.find((item) => item.key === value)?.label || tt("状态待更新", "Pending");
+  const key = String(value ?? "").trim().toLowerCase();
+  return ACCOUNT_HEALTH_BUCKETS.find((item) => item.key === key)?.label || tt("状态待更新", "Pending");
 }
 
 export function normalizeAccountHealthSummary(raw) {

@@ -35,6 +35,9 @@ func (s *Store) upsertAppleSession(ctx context.Context, v domain.AppleWebSession
 	if _, err = s.lockAccountVersionForUpdate(ctx, tx, v.AccountID); err != nil {
 		return domain.AppleWebSession{}, fmt.Errorf("lock account for apple session upsert: %w", err)
 	}
+	if err = s.checkSessionWriteTx(ctx, tx, v.AccountID); err != nil {
+		return domain.AppleWebSession{}, err
+	}
 	state, err := s.readAccountMailboxStateTx(ctx, tx, v.AccountID)
 	if err != nil {
 		return domain.AppleWebSession{}, fmt.Errorf("read account for apple session upsert: %w", err)
@@ -187,7 +190,8 @@ func (s *Store) UpdateAppleSessionProjectionIfCurrent(ctx context.Context, chann
 		return false, err
 	}
 	result, err := s.execContext(ctx, `UPDATE `+table+` SET next_refresh_at=?, refresh_state=?, projection_source_updated_at=?
-		WHERE account_id=? AND updated_at=? AND session_ciphertext=?`,
+		WHERE account_id=? AND updated_at=? AND session_ciphertext=?
+		  AND NOT EXISTS (SELECT 1 FROM account_risk_states rs WHERE rs.account_id=`+table+`.account_id AND rs.state='frozen_locked')`,
 		nullableTimestamp(next), sanitizePostgresText(state), timestamp(expected.UpdatedAt), expected.AccountID, timestamp(expected.UpdatedAt), expected.Ciphertext)
 	if err != nil {
 		return false, fmt.Errorf("update Apple session projection: %w", err)

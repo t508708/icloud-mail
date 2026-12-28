@@ -19,6 +19,7 @@
           </el-tag>
           <el-tag v-if="regionBadgeLabel" size="small" type="info" effect="plain" disable-transitions>{{ regionBadgeLabel }}</el-tag>
           <strong>{{ account.mailboxType === "custom" ? `@${account.emailSuffix}` : account.email }}</strong>
+          <span v-if="isLocked" class="list-status-pill list-status-pill--locked">{{ tt("已封禁", "Locked") }}</span>
           <el-tag v-if="receiveModeLabel" size="small" type="success" effect="plain" disable-transitions>{{ receiveModeLabel }}</el-tag>
           <el-tag v-if="isDisabled" size="small" type="info" effect="plain" disable-transitions>{{ t("common.disabled", {}, "已停用") }}</el-tag>
         </div>
@@ -54,6 +55,27 @@
         </el-button>
       </div>
     </header>
+
+    <div
+      v-if="isLocked"
+      class="account-inline-expand__locked-banner"
+      role="alert"
+      data-testid="inline-expand-locked-banner"
+    >
+      <div class="account-inline-expand__locked-head">
+        <strong>{{ tt("Apple 账号已封禁", "Apple Account Locked") }}</strong>
+        <code v-if="lockReasonCode" class="account-inline-expand__locked-code">{{ lockReasonCode }}</code>
+      </div>
+      <p class="account-inline-expand__locked-desc">
+        {{
+          tt(
+            "该账号已被 Apple 永久封禁或锁定，后台全部通道会话已失效，无需尝试恢复连接。",
+            "This account has been permanently locked or banned by Apple. All background channel sessions have been invalidated; do not attempt to recover or reconnect.",
+          )
+        }}
+      </p>
+      <p v-if="lockReasonDetail" class="account-inline-expand__locked-detail">{{ lockReasonDetail }}</p>
+    </div>
 
     <div class="account-inline-expand__metrics lg-tabular">
       <div class="account-inline-expand__metric lg-crystal-subrow">
@@ -93,7 +115,7 @@
       <div class="account-inline-expand__metric lg-crystal-subrow">
         <span>{{ tt("网页自动保活", "Web Keepalive") }}</span>
         <strong>{{ keepaliveSummary }}</strong>
-        <small v-if="!isDisabled && keepaliveNextText">{{ tt("下次计划：{t}", "Next: {t}", { t: keepaliveNextText }) }}</small>
+        <small v-if="!isLocked && !isDisabled && keepaliveNextText">{{ tt("下次计划：{t}", "Next: {t}", { t: keepaliveNextText }) }}</small>
       </div>
       <div class="account-inline-expand__metric lg-crystal-subrow">
         <span>{{ tt("最近同步", "Last Sync") }}</span>
@@ -106,11 +128,12 @@
     <div class="account-inline-expand__readiness">
       <div class="account-inline-expand__readiness-head">
         <span>{{ tt("连接状态", "Connection Status") }}</span>
-        <small v-if="isDisabled">{{ tt("已停用，暂停自动保活与告警", "Disabled; keepalive & alerts paused") }}</small>
+        <small v-if="isLocked" class="account-inline-expand__locked-status">{{ tt("账号已封禁，所有后台通道会话已失效（只读）", "Account locked; all background sessions invalidated (read-only)") }}</small>
+        <small v-else-if="isDisabled">{{ tt("已停用，暂停自动保活与告警", "Disabled; keepalive & alerts paused") }}</small>
         <small v-else-if="readinessLoading">{{ t("common.loading", {}, "加载中…") }}</small>
         <small v-else-if="readinessError">{{ tt("暂无状态，可点详情查看", "Status unavailable; open details") }}</small>
       </div>
-      <div v-if="!isDisabled && readinessItems.length > 0" class="account-inline-expand__chips">
+      <div v-if="!isLocked && !isDisabled && readinessItems.length > 0" class="account-inline-expand__chips">
         <span
           v-for="item in readinessItems"
           :key="item.key"
@@ -124,7 +147,7 @@
       </div>
     </div>
 
-    <p v-if="!isDisabled && account.lastSyncError" class="account-inline-expand__error">
+    <p v-if="!isLocked && !isDisabled && account.lastSyncError" class="account-inline-expand__error">
       {{ tt("最近异常：", "Last error: ") }}{{ account.lastSyncError }}
     </p>
 
@@ -133,7 +156,7 @@
         {{ tt("进入完整详情", "Open Full Detail") }}
       </el-button>
       <el-button
-        v-if="!isDisabled && account.mailboxType !== 'custom' && familyQuickAction"
+        v-if="!isLocked && !isDisabled && account.mailboxType !== 'custom' && familyQuickAction"
         :type="familyQuickAction.type"
         plain
         size="small"
@@ -142,7 +165,7 @@
         {{ familyQuickAction.label }}
       </el-button>
       <el-button
-        v-if="!isDisabled && account.mailboxType !== 'custom' && (account.healthBucket === 'auth_invalid' || account.healthBucket === 'expiring')"
+        v-if="!isLocked && !isDisabled && account.mailboxType !== 'custom' && (account.healthBucket === 'auth_invalid' || account.healthBucket === 'expiring')"
         type="warning"
         plain
         size="small"
@@ -151,7 +174,7 @@
         {{ t("accountsSec.list.repairBtn", {}, "修复连接") }}
       </el-button>
       <el-button
-        v-if="!isDisabled && account.mailboxType !== 'custom'"
+        v-if="!isLocked && !isDisabled && account.mailboxType !== 'custom'"
         plain
         size="small"
         @click="$emit('open-doctor', account.id)"
@@ -185,6 +208,42 @@ defineEmits(["close", "navigate", "open-detail", "open-repair", "open-doctor", "
 
 const { t, tt } = useI18n();
 
+const isLocked = computed(() => {
+  const acc = props.account;
+  const rd = props.readiness;
+  const accRisk = String(acc?.riskState ?? acc?.risk_state ?? "").trim().toLowerCase();
+  const accBucket = String(acc?.healthBucket ?? acc?.health_bucket ?? "").trim().toLowerCase();
+  const rdRisk = String(rd?.riskState ?? rd?.risk_state ?? "").trim().toLowerCase();
+  const rdLifecycle = String(rd?.lifecycleState ?? rd?.lifecycle_state ?? "").trim().toLowerCase();
+  return Boolean(
+    acc?.accountLocked ||
+    acc?.account_locked ||
+    accRisk === "frozen_locked" ||
+    accBucket === "locked" ||
+    rd?.accountLocked ||
+    rd?.account_locked ||
+    rdRisk === "frozen_locked" ||
+    rdLifecycle === "locked",
+  );
+});
+const lockReasonCode = computed(() =>
+  String(
+    props.account?.riskReasonCode ||
+      props.account?.risk_reason_code ||
+      props.readiness?.riskReasonCode ||
+      props.readiness?.risk_reason_code ||
+      "APPLE_ACCOUNT_LOCKED",
+  ).trim(),
+);
+const lockReasonDetail = computed(() =>
+  String(
+    props.account?.riskReasonDetail ||
+      props.account?.risk_reason_detail ||
+      props.readiness?.riskReasonDetail ||
+      props.readiness?.risk_reason_detail ||
+      "",
+  ).trim(),
+);
 const isDisabled = computed(() => props.account?.enabled === false || props.account?.enabled === 0);
 const isFull740 = computed(() => isAliasCountFull(props.account));
 const regionBadgeLabel = computed(() => formatAccountRegionBadge(props.account));
@@ -208,6 +267,12 @@ const familySummaryText = computed(() => {
 });
 
 const familySubText = computed(() => {
+  if (isLocked.value) {
+    if (familyStatus.value === "member" && props.account?.familyOrganizerEmail) {
+      return tt("组织者：{email}", "Organizer: {email}", { email: props.account.familyOrganizerEmail });
+    }
+    return "";
+  }
   if (familyStatus.value === "member" && props.account?.familyOrganizerEmail) {
     return tt("组织者：{email}", "Organizer: {email}", { email: props.account.familyOrganizerEmail });
   }
@@ -220,7 +285,7 @@ const familySubText = computed(() => {
 });
 
 const familyQuickAction = computed(() => {
-  if (!props.account || props.account.mailboxType === "custom") return null;
+  if (!props.account || isLocked.value || isDisabled.value || props.account.mailboxType === "custom") return null;
   if (familyStatus.value === "organizer") {
     return familySeats.value.isFull
       ? { mode: "invite", type: "warning", label: tt("家庭成员管理 (6/6)", "Manage Members (6/6)") }
@@ -245,6 +310,7 @@ const receiveModeLabel = computed(() => {
 });
 
 const keepaliveSummary = computed(() => {
+  if (isLocked.value) return tt("已停止（已封禁）", "Stopped (Locked)");
   if (isDisabled.value) return tt("已停用", "Disabled");
   if (props.keepaliveLabel) return props.keepaliveLabel;
   if (props.account?.mailboxType === "custom") return tt("自定义域名无需保活", "Not required");
@@ -252,7 +318,7 @@ const keepaliveSummary = computed(() => {
 });
 
 const readinessItems = computed(() => {
-  if (isDisabled.value) return [];
+  if (isLocked.value || isDisabled.value) return [];
   const raw = props.readiness;
   if (!raw || typeof raw !== "object") return [];
   const statusMap = {
@@ -539,6 +605,51 @@ const readinessItems = computed(() => {
   background: rgba(239, 68, 68, 0.08);
 }
 
+.account-inline-expand__locked-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(220, 38, 38, 0.48);
+  background: rgba(220, 38, 38, 0.10);
+  color: #991b1b;
+}
+
+.account-inline-expand__locked-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.account-inline-expand__locked-code {
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(185, 28, 28, 0.16);
+  color: #991b1b;
+}
+
+.account-inline-expand__locked-desc,
+.account-inline-expand__locked-detail {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.account-inline-expand__locked-detail {
+  opacity: 0.9;
+  word-break: break-word;
+}
+
+.account-inline-expand__locked-status {
+  color: var(--el-color-danger);
+  font-weight: 600;
+}
+
 .account-inline-expand__actions {
   display: flex;
   align-items: center;
@@ -550,5 +661,18 @@ const readinessItems = computed(() => {
   .account-inline-expand__metrics {
     grid-template-columns: 1fr;
   }
+}
+</style>
+
+<style>
+html:is(.dark, [data-theme="dark"]) .account-inline-expand__locked-banner {
+  border-color: rgba(248, 113, 113, 0.56);
+  background: rgba(153, 27, 27, 0.34);
+  color: #fecaca;
+}
+
+html:is(.dark, [data-theme="dark"]) .account-inline-expand__locked-code {
+  background: rgba(248, 113, 113, 0.22);
+  color: #fee2e2;
 }
 </style>

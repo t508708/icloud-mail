@@ -8,6 +8,9 @@ import (
 )
 
 func (m *Manager) syncWebMailSelfHealProbeLocked(ctx context.Context, accountID int64) (syncErr error) {
+	if m.accountLocked(ctx, accountID) {
+		return ErrAccountQuarantined
+	}
 	base, err := m.prepareAccountSyncBase(ctx, accountID, nil, nil)
 	if err != nil {
 		return err

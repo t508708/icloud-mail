@@ -1,5 +1,5 @@
 <template>
-  <section class="status-strip lg-crystal-bar lg-conic-rim" v-if="readiness || loading || error">
+  <section class="status-strip lg-crystal-bar lg-conic-rim" :class="{ 'status-strip--locked': isLocked }" v-if="readiness || loading || error || isLocked">
     <div class="status-strip__row">
       <div class="status-strip__left">
         <span class="status-strip__badge" :class="`is-${lifecycleTone}`">
@@ -9,14 +9,15 @@
         <span class="status-strip__note">{{ headlineSummary }}</span>
       </div>
 
-      <div v-if="readiness" class="status-strip__steps" :aria-label="tt('核心能力就绪状态', 'Core capability readiness')">
+      <div v-if="readiness || isLocked" class="status-strip__steps" :aria-label="tt('核心能力就绪状态', 'Core capability readiness')">
         <button
           v-for="pill in stepPills"
           :key="pill.key"
           type="button"
           class="status-strip__pill status-strip__pill--btn"
           :class="`is-${pill.tone}`"
-          :title="`${pill.hint}${tt('（点击定位）', ' (click to view)')}`"
+          :disabled="isLocked"
+          :title="isLocked ? pill.hint : `${pill.hint}${tt('（点击定位）', ' (click to view)')}`"
           @click="handlePillClick(pill)"
         >
           <i class="status-strip__pill-dot" aria-hidden="true" />
@@ -26,7 +27,7 @@
 
       <div class="status-strip__actions">
         <el-button
-          v-if="primaryRepair"
+          v-if="!isLocked && primaryRepair"
           size="small"
           type="primary"
           :loading="isConnectingRepair"
@@ -36,7 +37,7 @@
           {{ isConnectingRepair ? tt("正在自动连接…", "Connecting…") : primaryActionLabel }}
         </el-button>
         <el-button
-          v-if="hasICloudMailSetupRequired && !isPrimaryICloudMailSetup"
+          v-if="!isLocked && hasICloudMailSetupRequired && !isPrimaryICloudMailSetup"
           size="small"
           type="warning"
           plain
@@ -46,7 +47,7 @@
           {{ tt("设置 @icloud.com 邮箱", "Set Up @icloud.com") }}
         </el-button>
         <el-button
-          v-if="readiness && !isDisabled"
+          v-if="readiness && !isDisabled && !isLocked"
           size="small"
           type="primary"
           plain
@@ -57,7 +58,7 @@
           {{ connectingAll ? tt("正在连通通道…", "Connecting…") : tt("一键连通全部通道", "Connect All Channels") }}
         </el-button>
         <el-button
-          v-if="readiness"
+          v-if="readiness && !isDisabled && !isLocked"
           size="small"
           plain
           @click="doctorOpen = true"
@@ -73,6 +74,7 @@
           {{ detailsExpanded ? tt("收起通道", "Hide Channels") : tt("全部通道", "All Channels") }}
         </el-button>
         <el-button
+          v-if="!isLocked"
           size="small"
           plain
           @click="$emit('open-codes')"
@@ -83,6 +85,27 @@
           {{ tt("刷新", "Refresh") }}
         </el-button>
       </div>
+    </div>
+
+    <div
+      v-if="isLocked"
+      class="status-strip__lock-banner"
+      role="alert"
+      data-testid="readiness-locked-banner"
+    >
+      <div class="status-strip__lock-head">
+        <strong>{{ tt("Apple 账号已封禁 / 永久锁定", "Apple Account Permanently Locked") }}</strong>
+        <code v-if="lockReasonCode" class="status-strip__lock-code">{{ lockReasonCode }}</code>
+      </div>
+      <p class="status-strip__lock-desc">
+        {{
+          tt(
+            "后台所有通道登录态已自动同步失效，请勿继续尝试恢复或连接。",
+            "All background channel sessions have been invalidated automatically. Do not attempt to recover or reconnect.",
+          )
+        }}
+      </p>
+      <p v-if="lockReasonDetail" class="status-strip__lock-detail">{{ lockReasonDetail }}</p>
     </div>
 
     <div v-if="detailsExpanded && capabilityMatrix.length" class="status-strip__matrix">
@@ -98,12 +121,12 @@
           <span class="status-strip__matrix-state">{{ item.stateText }}</span>
         </div>
         <p v-if="item.hint" class="status-strip__matrix-hint">{{ item.hint }}</p>
-        <div class="status-strip__matrix-actions">
+        <div v-if="!isLocked" class="status-strip__matrix-actions">
           <el-button link size="small" type="primary" @click="emit('repair-action', item.focusAction)">
             {{ item.focusLabel }}
           </el-button>
           <el-button
-            v-if="item.repairAction"
+            v-if="!isLocked && item.repairAction"
             link
             size="small"
             type="warning"
@@ -115,7 +138,7 @@
       </div>
     </div>
 
-    <RequestAlert v-if="error && !isDisabled" :error="error" closable @close="error = null">
+    <RequestAlert v-if="error && !isDisabled && !isLocked" :error="error" closable @close="error = null">
       <el-button
         v-if="isICloudMailSetupCode(error?.code)"
         size="small"
@@ -129,6 +152,7 @@
     </RequestAlert>
 
     <DeviceFidelityDrawer
+      v-if="!isLocked && !isDisabled"
       v-model="doctorOpen"
       :account-id="accountId"
       :csrf-token="csrfToken"
@@ -153,6 +177,8 @@ const tt = (zh, en, params = {}) => (_i18n ? _i18n.tt(zh, en, params) : String(z
 
 const props = defineProps({
   accountId: { type: [Number, String], required: true },
+  account: { type: Object, default: null },
+  accountLocked: { type: Boolean, default: undefined },
   accountEnabled: { type: Boolean, default: undefined },
   accountRole: { type: String, default: "" },
   connecting: { type: Boolean, default: false },
@@ -168,6 +194,44 @@ const detailsExpanded = ref(false);
 const doctorOpen = ref(false);
 let loadSeq = 0;
 let unmounted = false;
+
+const isLocked = computed(() => {
+  if (props.accountLocked === true) return true;
+  const rd = readiness.value;
+  const acc = props.account;
+  const rdRisk = String(rd?.riskState ?? rd?.risk_state ?? "").trim().toLowerCase();
+  const rdLifecycle = String(rd?.lifecycleState ?? rd?.lifecycle_state ?? "").trim().toLowerCase();
+  const accRisk = String(acc?.riskState ?? acc?.risk_state ?? "").trim().toLowerCase();
+  const accBucket = String(acc?.healthBucket ?? acc?.health_bucket ?? "").trim().toLowerCase();
+  return Boolean(
+    rd?.accountLocked ||
+    rd?.account_locked ||
+    rdLifecycle === "locked" ||
+    rdRisk === "frozen_locked" ||
+    acc?.accountLocked ||
+    acc?.account_locked ||
+    accRisk === "frozen_locked" ||
+    accBucket === "locked",
+  );
+});
+const lockReasonCode = computed(() =>
+  String(
+    readiness.value?.riskReasonCode ||
+      readiness.value?.risk_reason_code ||
+      props.account?.riskReasonCode ||
+      props.account?.risk_reason_code ||
+      "APPLE_ACCOUNT_LOCKED",
+  ).trim(),
+);
+const lockReasonDetail = computed(() =>
+  String(
+    readiness.value?.riskReasonDetail ||
+      readiness.value?.risk_reason_detail ||
+      props.account?.riskReasonDetail ||
+      props.account?.risk_reason_detail ||
+      "",
+  ).trim(),
+);
 
 const isDisabled = computed(
   () =>
@@ -220,7 +284,7 @@ function emitICloudMailSetupFocus() {
 }
 
 const actionableRepairs = computed(() => {
-  if (isDisabled.value) return [];
+  if (isLocked.value || isDisabled.value) return [];
   return (readiness.value?.repairPlan || []).filter((step) => {
     if (!step || (step.severity !== "error" && step.severity !== "warning")) return false;
     const capKey = String(step.capability || "").trim().toLowerCase();
@@ -248,7 +312,7 @@ const primaryRepair = computed(() => {
 const isPrimaryICloudMailSetup = computed(() => isICloudMailSetupStep(primaryRepair.value));
 
 const hasICloudMailSetupRequired = computed(() => {
-  if (isDisabled.value) return false;
+  if (isLocked.value || isDisabled.value) return false;
   if (isICloudMailSetupCode(error.value?.code)) return true;
   const reqCode = readiness.value?.hmeConnection?.requiredAction?.code;
   if (isICloudMailSetupCode(reqCode) || String(reqCode || "").trim().toLowerCase() === "icloud_mail_setup_required") {
@@ -263,7 +327,7 @@ const hasICloudMailSetupRequired = computed(() => {
 });
 
 function handlePrimaryRepairClick() {
-  if (!primaryRepair.value) return;
+  if (isLocked.value || !primaryRepair.value) return;
   if (isICloudMailSetupStep(primaryRepair.value)) {
     emitICloudMailSetupFocus();
     return;
@@ -273,13 +337,14 @@ function handlePrimaryRepairClick() {
 
 const isConnectingRepair = computed(
   () =>
+    !isLocked.value &&
     Boolean(props.connecting || readiness.value?.hmeConnection?.state === "connecting") &&
     (!primaryRepair.value || primaryRepair.value.actionKey === "connect_hme"),
 );
 
 function capTone(status) {
   if (status === "ready" || status === "authenticated" || status === "healthy") return "ok";
-  if (status === "revoked" || status === "failed" || status === "error") return "danger";
+  if (status === "locked" || status === "revoked" || status === "failed" || status === "error") return "danger";
   if (status === "refreshing" || status === "backoff" || status === "connecting") return "info";
   if (status === "action_required" || status === "expired" || status === "degraded") return "warn";
   return "idle";
@@ -296,6 +361,7 @@ function capStateLabel(status) {
     action_required: tt("待处理", "Action Needed"),
     expired: tt("已过期", "Expired"),
     degraded: tt("降级", "Degraded"),
+    locked: tt("已封禁", "Locked"),
     revoked: tt("已失效", "Expired"),
     not_configured: tt("未配置", "Not Configured"),
     login_required: tt("待登录", "Sign-In Needed"),
@@ -328,6 +394,21 @@ const capabilityMatrix = computed(() => {
   return defs
     .filter(([key]) => !(isMemberAccount.value && ON_DEMAND_BUSINESS_CAPS.has(key)))
     .map(([key, label, focusAction, focusLabel]) => {
+      const cap = caps[key] || {};
+      const status = String(cap.status || "").trim().toLowerCase();
+      if (isLocked.value || status === "locked") {
+        return {
+          key,
+          label,
+          tone: "danger",
+          stateText: tt("已封禁", "Locked"),
+          hint: sanitizeBackendHint(cap.lastErrorMessage || cap.reason) || tt("账号已封禁，通道会话已失效（只读）", "Account locked; channel session invalidated (read-only)"),
+          focusAction,
+          focusLabel,
+          repairAction: null,
+          repairLabel: "",
+        };
+      }
       if (isDisabled.value && (!isDisabledNativeOnline.value || (key !== "device_aps" && key !== "gsa_native"))) {
         const isNativeRow = key === "gsa_native";
         return {
@@ -342,8 +423,6 @@ const capabilityMatrix = computed(() => {
           repairLabel: isNativeRow ? tt("手动登录", "Sign In") : "",
         };
       }
-      const cap = caps[key] || {};
-      const status = String(cap.status || "").trim().toLowerCase();
       if (isDisabled.value && key === "device_aps") {
         // Disabled account: a kept-online device is shown neutral; never an alert light or repair button.
         return {
@@ -417,7 +496,7 @@ const capabilityMatrix = computed(() => {
 });
 
 function handlePillClick(pill) {
-  if (!pill) return;
+  if (!pill || isLocked.value) return;
   if (pill.key === "device") {
     emit("repair-action", { actionKey: "focus_section", section: "aps" });
   } else if (pill.key === "login") {
@@ -471,6 +550,14 @@ function handleDrawerRepair(payload) {
 }
 
 const stepPills = computed(() => {
+  if (isLocked.value) {
+    return [
+      { key: "device", label: tt("设备已失效", "Device Invalidated"), tone: "danger", hint: tt("账号已封禁，设备通道已失效", "Account locked; device channel invalidated") },
+      { key: "login", label: tt("登录已失效", "Session Invalidated"), tone: "danger", hint: tt("账号已封禁，无需尝试重新登录", "Account locked; do not re-authenticate") },
+      { key: "mail", label: tt("收件已停止", "Mail Stopped"), tone: "danger", hint: tt("账号已封禁，收件已停止", "Account locked; mail reception stopped") },
+      { key: "hme", label: tt("邮箱已停止", "Aliases Stopped"), tone: "danger", hint: tt("账号已封禁，隐私邮箱通道已停止", "Account locked; alias channel stopped") },
+    ];
+  }
   const caps = readiness.value?.capabilities || {};
   const devStatus = caps.device_aps?.status || "";
   const nativeStatus = caps.gsa_native?.status || caps.apple_native_auth?.status || "";
@@ -528,6 +615,7 @@ const stepPills = computed(() => {
 });
 
 const lifecycleTone = computed(() => {
+  if (isLocked.value) return "danger";
   if (isDisabled.value) return "muted";
   if (error.value && !readiness.value) return "warning";
   if (isConnectingRepair.value) return "info";
@@ -549,6 +637,7 @@ const lifecycleTone = computed(() => {
 });
 
 const headlineBadge = computed(() => {
+  if (isLocked.value) return tt("已封禁 / 永久锁定", "Locked / Banned");
   if (isDisabled.value) return tt("已停用", "Disabled");
   if (error.value && !readiness.value) return tt("读取失败", "Load Failed");
   if (isConnectingRepair.value) return tt("连接中", "Connecting");
@@ -570,6 +659,12 @@ const headlineBadge = computed(() => {
 });
 
 const headlineSummary = computed(() => {
+  if (isLocked.value) {
+    return tt(
+      "后台所有通道登录态已自动同步失效，请勿继续尝试恢复或连接。",
+      "All background channel sessions have been invalidated automatically. Do not attempt to recover or reconnect.",
+    );
+  }
   if (isDisabled.value) {
     return isDisabledNativeOnline.value
       ? tt("账号已停用，网页保活与邮箱业务已暂停；已登录成功的原生设备与登录验证保持在线。", "Account disabled; web keepalive and mail paused; signed-in trusted device and 2FA remain online.")
@@ -647,7 +742,10 @@ async function refreshReadiness() {
 watch(() => [props.accountId, props.accountEnabled], () => { load(); }, { immediate: true });
 defineExpose({
   reload: load,
-  openDoctor: () => { doctorOpen.value = true; },
+  openDoctor: () => {
+    if (isLocked.value || isDisabled.value) return;
+    doctorOpen.value = true;
+  },
 });
 </script>
 
@@ -659,18 +757,28 @@ defineExpose({
   flex-direction: column;
   gap: 8px;
 }
+.status-strip--locked {
+  border-color: rgba(220, 38, 38, 0.56);
+}
 .status-strip__row { display: flex; justify-content: space-between; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
 .status-strip__left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; flex: 1 1 240px; }
 .status-strip__badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; flex-shrink: 0; background: var(--el-fill-color); color: var(--el-text-color-regular); }
 .status-strip__badge.is-success { background: var(--el-color-success-light-9); color: var(--el-color-success-dark-2); }
 .status-strip__badge.is-warning { background: var(--el-color-warning-light-9); color: var(--el-color-warning-dark-2); }
+.status-strip__badge.is-danger { background: linear-gradient(180deg, #dc2626 0%, #b91c1c 100%); color: #ffffff; }
 .status-strip__badge.is-info { background: var(--el-color-primary-light-9); color: var(--el-color-primary); }
 .status-strip__dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .status-strip__note { font-size: 12px; color: var(--text-secondary); }
+.status-strip__lock-banner { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: 10px; border: 1px solid rgba(220, 38, 38, 0.45); background: rgba(220, 38, 38, 0.09); color: #991b1b; }
+.status-strip__lock-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 13px; }
+.status-strip__lock-code { padding: 1px 6px; border-radius: 6px; font-size: 11px; font-weight: 600; background: rgba(185, 28, 28, 0.16); color: #991b1b; }
+.status-strip__lock-desc, .status-strip__lock-detail { margin: 0; font-size: 12px; line-height: 1.45; }
+.status-strip__lock-detail { opacity: 0.9; word-break: break-word; }
 .status-strip__steps { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .status-strip__pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 560; border: 1px solid var(--border); background: var(--surface-subtle); color: var(--text-secondary); }
 .status-strip__pill--btn { cursor: pointer; font-family: inherit; transition: transform 0.12s ease, border-color 0.15s ease; }
-.status-strip__pill--btn:hover { border-color: var(--el-color-primary-light-5); }
+.status-strip__pill--btn:hover:not(:disabled) { border-color: var(--el-color-primary-light-5); }
+.status-strip__pill--btn:disabled { cursor: default; opacity: 0.92; }
 .status-strip__matrix-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
 .status-strip__pill-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); }
 .status-strip__pill.is-ok { color: var(--el-color-success-dark-2); border-color: var(--el-color-success-light-5); background: var(--el-color-success-light-9); }
@@ -695,4 +803,9 @@ defineExpose({
 .status-strip__matrix-state { margin-left: auto; font-size: 11px; color: var(--text-secondary); }
 .status-strip__matrix-hint { margin: 0; font-size: 11.5px; line-height: 1.4; color: var(--text-secondary); }
 .status-strip__actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+</style>
+
+<style>
+html:is(.dark, [data-theme="dark"]) .status-strip__lock-banner { border-color: rgba(248, 113, 113, 0.54); background: rgba(153, 27, 27, 0.34); color: #fecaca; }
+html:is(.dark, [data-theme="dark"]) .status-strip__lock-code { background: rgba(248, 113, 113, 0.22); color: #fee2e2; }
 </style>

@@ -73,10 +73,11 @@ func (s *Store) UpdateAppleAPSConnection(ctx context.Context, d AppleAPSDevice, 
 		if d.LastConnectedAt != nil {
 			connected = timestamp(*d.LastConnectedAt)
 		}
-		res, err := s.txExecContext(ctx, tx, `UPDATE apple_aps_devices SET enabled=?,push_token_fingerprint=?,
+		res, err := s.txExecContext(ctx, tx, `UPDATE apple_aps_devices SET push_token_fingerprint=?,
 			encrypted_payload=?,connection_state=?,last_connected_at=?,last_error_message=?,updated_at=?
-			WHERE account_id=? AND encrypted_payload=?`,
-			d.Enabled, d.Fingerprint, d.Ciphertext, d.State, connected, d.LastError, timestamp(s.now()), d.AccountID, previous)
+   WHERE account_id=? AND enabled=TRUE AND encrypted_payload=?
+   AND NOT EXISTS (SELECT 1 FROM account_risk_states rs WHERE rs.account_id=apple_aps_devices.account_id AND rs.state='frozen_locked')`,
+			d.Fingerprint, d.Ciphertext, d.State, connected, d.LastError, timestamp(s.now()), d.AccountID, previous)
 		if err != nil {
 			return err
 		}
@@ -98,6 +99,7 @@ func (s *Store) UpdateAppleAPSRegistration(ctx context.Context, accountID int64,
 		if requireRegisteredIntent {
 			query += ` AND (device_registered=TRUE OR rotation_reregister_pending=TRUE)`
 		}
+		query += ` AND NOT EXISTS (SELECT 1 FROM account_risk_states rs WHERE rs.account_id=apple_aps_devices.account_id AND rs.state='frozen_locked')`
 		res, err := s.txExecContext(ctx, tx, query,
 			strings.TrimSpace(deviceName), timestamp(registeredAt), timestamp(s.now()), accountID, expectedCiphertext)
 		if err != nil {

@@ -76,6 +76,9 @@ func (s *Store) SaveAppleWebSessionIfCurrent(ctx context.Context, account domain
 	if err != nil {
 		return domain.AppleWebSession{}, err
 	}
+	if err = s.checkSessionWriteTx(ctx, tx, account.ID); err != nil {
+		return domain.AppleWebSession{}, err
+	}
 	if version != timestamp(account.UpdatedAt) {
 		return domain.AppleWebSession{}, ErrNativeAccountChanged
 	}

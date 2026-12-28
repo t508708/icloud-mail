@@ -199,6 +199,14 @@ html[data-lg-reduced-transparency="1"] :is(.admin-shell, body) .list-sticky-tool
   background: rgba(254, 226, 226, 0.76);
 }
 
+.list-status-pill--locked {
+  color: #ffffff;
+  border-color: rgba(153, 27, 27, 0.92);
+  background: linear-gradient(180deg, #dc2626 0%, #b91c1c 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 1px 3px rgba(185, 28, 28, 0.28);
+  font-weight: 650;
+}
+
 html:is(.dark, [data-theme="dark"]) .list-status-pill--healthy {
   color: #86efac;
   border-color: rgba(134, 239, 172, 0.36);
@@ -216,6 +224,14 @@ html:is(.dark, [data-theme="dark"]) .list-status-pill--auth_invalid {
   color: #fca5a5;
   border-color: rgba(252, 165, 165, 0.40);
   background: rgba(127, 29, 29, 0.38);
+}
+
+html:is(.dark, [data-theme="dark"]) .list-status-pill--locked {
+  color: #fff1f2;
+  border-color: rgba(248, 113, 113, 0.72);
+  background: linear-gradient(180deg, rgba(185, 28, 28, 0.92) 0%, rgba(127, 29, 29, 0.96) 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 1px 4px rgba(127, 29, 29, 0.48);
+  font-weight: 650;
 }
 
 .list-row-actions {

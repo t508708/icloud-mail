@@ -1,6 +1,15 @@
 <template>
   <div class="apple-family-panel" :class="hideInternalTabs ? 'apple-family-panel--flat' : (activeTab === 'family' ? ['lg-crystal-panel', 'lg-conic-rim'] : 'lg-crystal-tray')">
-    <el-alert v-if="storageNotice && activeTab !== 'aps'" data-testid="family-storage-notice" :type="storageNotice.skipped ? 'info' : 'warning'" :title="storageNotice.title" show-icon @close="storageNotice = null">
+    <el-alert
+      v-if="isLocked"
+      data-testid="family-account-locked-banner"
+      type="error"
+      :closable="false"
+      show-icon
+      :title="tt('该 Apple ID 已被永久封禁，家庭共享 / APS / iCloud+ 入口已全部止损锁定', 'This Apple ID is permanently locked; Family Sharing, APS, and iCloud+ actions are disabled')"
+      :description="tt('账号已处于永久封禁终态，不可再发起原生登录、APS 注册、家庭共享操作或刷新探测。', 'Account is permanently locked. Native sign-in, APS registration, Family Sharing mutations, and refresh probes are blocked.')"
+    />
+    <el-alert v-if="storageNotice && !isLocked && activeTab !== 'aps'" data-testid="family-storage-notice" :type="storageNotice.skipped ? 'info' : 'warning'" :title="storageNotice.title" show-icon @close="storageNotice = null">
       <div class="apple-family-panel__actions">
         <span>{{ storageNotice.reason }}</span>
         <el-button size="small" plain :icon="Refresh" :loading="refreshLoading" :disabled="refreshDisabled" @click="refreshFamilyFromApple">{{ tt("刷新共享存储状态", "Refresh shared storage status") }}</el-button>
@@ -8,7 +17,7 @@
     </el-alert>
     <el-tabs v-model="activeTab" class="apple-family-tabs">
       <el-tab-pane :label="t('accountsSec.detail.tabAps')" name="aps" lazy>
-        <AppleAPSPanel :key="accountId" :account-id="accountId" :account-email="accountEmail" :account-enabled="accountEnabled" :panel-visible="panelVisible && activeTab === 'aps'" :native-authenticated="nativeAuthenticated" :csrf-token="csrfToken" :busy="actionsBlocked" @busy="childAPSBusy = $event" @updated="loadLocalState" @request-native-login="openLoginDialog($event)" />
+        <AppleAPSPanel :key="accountId" :account-id="accountId" :account-email="accountEmail" :account-enabled="accountEnabled && !isLocked" :panel-visible="panelVisible && activeTab === 'aps'" :native-authenticated="nativeAuthenticated" :csrf-token="csrfToken" :busy="actionsBlocked" @busy="childAPSBusy = $event" @updated="loadLocalState" @request-native-login="openLoginDialog($event)" />
       </el-tab-pane>
       <el-tab-pane :label="t('accountsSec.detail.tabFamily')" name="family" lazy>
         <RequestAlert v-if="panelError" :error="panelError" closable @close="panelError = null">
@@ -16,7 +25,7 @@
             {{ String(panelPrecondition.targetAccountId) === String(accountId) ? tt("前往激活并设置 iCloud 邮箱 ↗", "Activate & Set Up iCloud Mail ↗") : tt("前往子号 #{id} 激活并设置 iCloud 邮箱 ↗", "Go to Account #{id} to Set Up iCloud Mail ↗", { id: panelPrecondition.targetAccountId }) }}
           </el-button>
         </RequestAlert>
-        <div v-if="isColdStartWarmup || activeFamilyObserve" class="apple-family-panel__risk-notices">
+        <div v-if="(isColdStartWarmup || activeFamilyObserve) && !isLocked" class="apple-family-panel__risk-notices">
           <el-alert
             v-if="isColdStartWarmup"
             type="warning"
@@ -50,8 +59,8 @@
           <GlassSkeleton variant="detail" :rows="3" />
         </div>
         <template v-else>
-          <AppleFamilyStorageBanner mode="strip" :snapshot="snapshot" :native-authenticated="nativeAuthenticated" :native-status-label="nativeStatusLabel" :native-status-tag-type="nativeStatusTagType" :role-summary-label="roleSummaryLabel" :role-tag-type="roleTagType" :storage-status-label="storageStatusLabel" :storage-tag-type="storageTagType" :over-quota="isStorageOverQuota(snapshot)" :native-login-disabled="nativeLoginDisabled" :refresh-loading="refreshLoading" :refresh-disabled="refreshDisabled" :login-label="t('accountsSec.family.nativeLoginBtn')" :reauth-label="t('accountsSec.family.nativeReauthBtn')" :refresh-label="t('accountsSec.family.refreshAppleBtn')" @open-login="openLoginDialog()" @open-reauth="openLoginDialog({ forceReauth: true })" @refresh="refreshFamilyFromApple" />
-          <FamilyTabOperations :account-id="accountId" :account-role="accountRole" :account-enabled="accountEnabled" :csrf-token="csrfToken" :native-authenticated="nativeAuthenticated" :native-auth="nativeAuth" :family-state="familyState" :snapshot="snapshot" :invitations="invitations" :actions-blocked="actionsBlocked" :mutation-loading="mutationLoading" :logout-loading="logoutLoading" :can-logout-native="canLogoutNative" :is-organizer="isOrganizer" :can-create-family="canCreateFamily" :can-share-storage="canShareStorage" :can-join-storage="canJoinStorage" @create-family="confirmCreateFamily" @share-storage="confirmShareStorage" @join-storage="confirmJoinStorage" @open-icloud-plus="openIcloudPlusTab" @open-add-member="openAddMemberDialog" @open-invite="openInviteDialog" @open-remove="openRemoveMemberDialog" @open-join-organizer="openJoinOrganizerDialog" @open-accept-invite="openAcceptInviteDialog" @leave-family="confirmLeaveFamily" @logout-native="confirmLogoutNative" @family-updated="applyFamilyUpdate" @reload="loadLocalState" @error="panelError = $event">
+          <AppleFamilyStorageBanner mode="strip" :snapshot="snapshot" :account-locked="isLocked" :native-authenticated="nativeAuthenticated" :native-status-label="nativeStatusLabel" :native-status-tag-type="nativeStatusTagType" :role-summary-label="roleSummaryLabel" :role-tag-type="roleTagType" :storage-status-label="storageStatusLabel" :storage-tag-type="storageTagType" :over-quota="isStorageOverQuota(snapshot)" :native-login-disabled="nativeLoginDisabled" :refresh-loading="refreshLoading" :refresh-disabled="refreshDisabled" :login-label="t('accountsSec.family.nativeLoginBtn')" :reauth-label="t('accountsSec.family.nativeReauthBtn')" :refresh-label="t('accountsSec.family.refreshAppleBtn')" @open-login="openLoginDialog()" @open-reauth="openLoginDialog({ forceReauth: true })" @refresh="refreshFamilyFromApple" />
+          <FamilyTabOperations :account-id="accountId" :account-role="accountRole" :account-enabled="accountEnabled && !isLocked" :csrf-token="csrfToken" :native-authenticated="nativeAuthenticated" :native-auth="nativeAuth" :family-state="familyState" :snapshot="snapshot" :invitations="invitations" :actions-blocked="actionsBlocked" :mutation-loading="mutationLoading" :logout-loading="logoutLoading" :can-logout-native="canLogoutNative" :is-organizer="isOrganizer" :can-create-family="canCreateFamily" :can-share-storage="canShareStorage" :can-join-storage="canJoinStorage" @create-family="confirmCreateFamily" @share-storage="confirmShareStorage" @join-storage="confirmJoinStorage" @open-icloud-plus="openIcloudPlusTab" @open-add-member="openAddMemberDialog" @open-invite="openInviteDialog" @open-remove="openRemoveMemberDialog" @open-join-organizer="openJoinOrganizerDialog" @open-accept-invite="openAcceptInviteDialog" @leave-family="confirmLeaveFamily" @logout-native="confirmLogoutNative" @family-updated="applyFamilyUpdate" @reload="loadLocalState" @error="panelError = $event">
             <div v-if="snapshot && isPrimaryAccount" class="apple-family-panel__snapshot lg-crystal-subrow" data-member-scope="primary">
               <AppleFamilyStorageBanner mode="primary-summary" :snapshot="snapshot" :pool-total-label="t('accountsSec.family.poolTotalLabel', {}, '家庭共享池总额度：')" :formatted-storage-capacity="formatStorageCapacity(snapshot.storageBytes)" :self-remaining-text="selfRemainingText" :family-member-count="familyMemberCount" :checked-at-text="formatTime(snapshot.checkedAt, { seconds: true })" />
               <div v-if="showFamilyPoolMeter" class="apple-family-panel__pool-meter">
@@ -80,7 +89,7 @@
         </template>
       </el-tab-pane>
       <el-tab-pane :label="t('accountsSec.detail.tabIcloudPlus')" name="icloud-plus" lazy>
-        <AppleICloudPlusPanel :account-id="accountId" :account-email="accountEmail" :account-role="accountRole" :account-enabled="accountEnabled" :native-authenticated="nativeAuthenticated" :family-snapshot="snapshot" :refresh-seq="plusRefreshSeq" :csrf-token="csrfToken" :busy="actionsBlocked" :warmup="warmup" :family-observe="familyObserve" :warmup-action-loading="warmupActionLoading" :family-observe-loading="familyObserveLoading" @busy="childICloudPlusBusy = $event" @updated="loadLocalState" @changed="syncFamilyStatusAfterPlusChange" @family-updated="applyFamilyUpdate" @create-family="confirmCreateFamily" @open-add-member="openAddMemberDialog" @open-join-organizer="openJoinOrganizerDialog" @set-warmup-exempt="setWarmupExempt" @clear-family-observe="clearFamilyObserve" />
+        <AppleICloudPlusPanel :account-id="accountId" :account-email="accountEmail" :account-role="accountRole" :account-enabled="accountEnabled && !isLocked" :native-authenticated="nativeAuthenticated" :family-snapshot="snapshot" :refresh-seq="plusRefreshSeq" :csrf-token="csrfToken" :busy="actionsBlocked" :warmup="warmup" :family-observe="familyObserve" :warmup-action-loading="warmupActionLoading" :family-observe-loading="familyObserveLoading" @busy="childICloudPlusBusy = $event" @updated="loadLocalState" @changed="syncFamilyStatusAfterPlusChange" @family-updated="applyFamilyUpdate" @create-family="confirmCreateFamily" @open-add-member="openAddMemberDialog" @open-join-organizer="openJoinOrganizerDialog" @set-warmup-exempt="setWarmupExempt" @clear-family-observe="clearFamilyObserve" />
       </el-tab-pane>
     </el-tabs>
     <FamilyNativeLoginDialog :account-id="accountId" :account-email="accountEmail" :csrf-token="csrfToken" :ctx="loginDialogCtx" />
@@ -124,7 +133,7 @@ const tt = (zh, en, p = {}) => (typeof i18nMod !== "undefined" ? i18nMod.tt(zh, 
 const wrapAuthErr = (err, ctx) => (typeof twoFactorMod !== "undefined" && twoFactorMod.normalizeNativeAuthError ? twoFactorMod.normalizeNativeAuthError(err, ctx) : err);
 const props = defineProps({
   accountId: { type: [Number, String], required: true }, accountEmail: { type: String, default: "" }, accountRole: { type: String, default: "primary" },
-  accountEnabled: { type: Boolean, default: true }, csrfToken: { type: String, default: "" }, busy: { type: Boolean, default: false },
+  accountEnabled: { type: Boolean, default: true }, accountLocked: { type: Boolean, default: false }, csrfToken: { type: String, default: "" }, busy: { type: Boolean, default: false },
   hideInternalTabs: { type: Boolean, default: false }, requestedTab: { type: Object, default: null }, panelVisible: { type: Boolean, default: true },
   warmup: { type: Object, default: null }, familyObserve: { type: Object, default: null },
 });
@@ -171,8 +180,9 @@ function resetAddMemberState() {
 }
 const snapshot = computed(() => familyState.value?.snapshot || null);
 const resolvedNativeStatus = computed(() => nativeAuth.value?.status || familyState.value?.nativeStatus || "login_required");
-const nativeAuthenticated = computed(() => resolvedNativeStatus.value === "authenticated");
-const canLogoutNative = computed(() => resolvedNativeStatus.value !== "login_required");
+const isLocked = computed(() => Boolean(props.accountLocked || String(resolvedNativeStatus.value || "").trim().toLowerCase() === "locked"));
+const nativeAuthenticated = computed(() => !isLocked.value && resolvedNativeStatus.value === "authenticated");
+const canLogoutNative = computed(() => !isLocked.value && resolvedNativeStatus.value !== "login_required");
 const savedAccountRole = computed(() => normalizeSavedRole(props.accountRole));
 const isPrimaryAccount = computed(() => savedAccountRole.value === "primary");
 const isOrganizer = computed(() => Boolean(snapshot.value?.member && snapshot.value?.organizer));
@@ -207,16 +217,17 @@ const internalBusy = computed(() =>
   codeRequestLoading.value || addMemberLoading.value || joinOrganizerLoading.value || removeLoading.value ||
   childICloudPlusBusy.value || childAPSBusy.value || warmupActionLoading.value || familyObserveLoading.value,
 );
-const actionsBlocked = computed(() => props.busy || internalBusy.value);
-const nativeLoginDisabled = computed(() => actionsBlocked.value || !props.accountEnabled || (nativeAuth.value !== null && !nativeAuth.value.configured));
-const refreshDisabled = computed(() => actionsBlocked.value || !props.accountEnabled || !nativeAuthenticated.value || (nativeAuth.value !== null && !nativeAuth.value.configured));
-const nativeStatusLabel = computed(() => ({
+const actionsBlocked = computed(() => props.busy || internalBusy.value || isLocked.value);
+const nativeLoginDisabled = computed(() => actionsBlocked.value || !props.accountEnabled || isLocked.value || (nativeAuth.value !== null && !nativeAuth.value.configured));
+const refreshDisabled = computed(() => actionsBlocked.value || !props.accountEnabled || isLocked.value || !nativeAuthenticated.value || (nativeAuth.value !== null && !nativeAuth.value.configured));
+const nativeStatusLabel = computed(() => (isLocked.value ? tt("已封禁", "Locked") : ({
   authenticated: tt("已连接", "Connected"),
   delegate_failed: tt("需重新校验", "Verify Needed"),
   expired: tt("会话已过期", "Expired"),
+  locked: tt("已封禁", "Locked"),
   login_required: tt("未连接", "Offline"),
-}[resolvedNativeStatus.value] || tt("未连接", "Offline")));
-const nativeStatusTagType = computed(() => resolvedNativeStatus.value === "authenticated" ? "success" : (resolvedNativeStatus.value === "delegate_failed" || resolvedNativeStatus.value === "expired" ? "warning" : "info"));
+}[resolvedNativeStatus.value] || tt("未连接", "Offline"))));
+const nativeStatusTagType = computed(() => (isLocked.value ? "danger" : (resolvedNativeStatus.value === "authenticated" ? "success" : (resolvedNativeStatus.value === "delegate_failed" || resolvedNativeStatus.value === "expired" ? "warning" : "info"))));
 const panelCapabilities = computed(() => resolveAccountFamilyCapabilities({ accountRole: props.accountRole, snapshot: snapshot.value, nativeAuthenticated: nativeAuthenticated.value, serverCapabilities: familyState.value?.capabilities || null }));
 const rolePresentation = computed(() => resolveFamilyRolePresentation({ snapshot: snapshot.value, capabilities: panelCapabilities.value }));
 const roleSummaryLabel = computed(() => rolePresentation.value.label);
@@ -237,6 +248,20 @@ watch(verificationMethod, (next) => {
   if (next === "sms" && !selectedPhoneId.value && trustedPhones.value.length === 1) selectedPhoneId.value = trustedPhones.value[0]?.id ?? null;
 }, { flush: "sync" });
 watch(internalBusy, (value) => emit("busy", value), { flush: "sync" });
+watch(isLocked, (locked) => {
+  if (!locked) return;
+  dialogVisible.value = false;
+  addMemberVisible.value = false;
+  inviteDialogVisible.value = false;
+  acceptDialogVisible.value = false;
+  removeDialogVisible.value = false;
+  joinOrganizerVisible.value = false;
+  dialogStep.value = "login";
+  dialogError.value = null;
+  clearAuthSecrets();
+  resetAddMemberState();
+  resetJoinOrganizerState();
+}, { flush: "sync" });
 const formatStorageCapacity = (b) => (typeof famHelpers !== "undefined" ? famHelpers.formatCapacity(b) : `${b || 0} B`);
 const isStorageOverQuota = (snap) => (typeof famHelpers !== "undefined" ? famHelpers.isStorageOverQuota(snap) : false);
 const familyPoolQuotaState = computed(() => (
@@ -362,7 +387,7 @@ function applyChallenge(result) {
   trustedDeviceNames.value = Array.isArray(result.trustedDeviceNames) ? result.trustedDeviceNames : [];
 }
 function openLoginDialog(options = {}) {
-  if (nativeLoginDisabled.value) return;
+  if (isLocked.value || nativeLoginDisabled.value) return;
   clearAuthSecrets();
   const mode = options && typeof options === "object" ? options.mode : "";
   const force = Boolean(mode === "force_reauth" || (options && typeof options === "object" && options.forceReauth));
@@ -409,7 +434,7 @@ async function submitNativeLogin() {
   } finally { password.value = ""; if (valid()) dialogLoading.value = false; }
 }
 async function requestNativeVerificationCode() {
-  if (dialogLoading.value || codeRequestLoading.value || !challengeId.value) return;
+  if (isLocked.value || dialogLoading.value || codeRequestLoading.value || !challengeId.value) return;
   if (verificationMethod.value === "sms" && !selectedPhoneId.value) { dialogError.value = new Error(tt("请先选择受信任手机号", "Select a trusted phone number first")); return; }
   const valid = createGuard();
   codeRequestLoading.value = true; dialogError.value = null; verificationCode.value = "";
@@ -423,7 +448,7 @@ async function requestNativeVerificationCode() {
   } finally { if (valid()) codeRequestLoading.value = false; }
 }
 async function submitNativeVerification() {
-  if (dialogLoading.value || codeRequestLoading.value || !challengeId.value) return;
+  if (isLocked.value || dialogLoading.value || codeRequestLoading.value || !challengeId.value) return;
   if (verificationMethod.value === "sms" && !selectedPhoneId.value) { dialogError.value = new Error(tt("请先选择受信任手机号", "Select a trusted phone number first")); return; }
   const code = verificationCode.value.trim();
   if (!/^\d{6}$/.test(code)) { dialogError.value = new Error(tt("请输入 6 位数字验证码", "Enter a 6-digit verification code")); return; }
@@ -615,7 +640,7 @@ function syncMemberChallengeRefs(res, refs) {
 const addRefs = { challengeId: addChallengeId, targetEmail: addChallengeTargetEmail, phones: addTrustedPhones, owner: addVerificationOwner, localEligible: addLocalCodeEligible, devCount: addTrustedDeviceCount, devNames: addTrustedDeviceNames, noDevices: addNoTrustedDevices, reqAfter: addRequestAfter, method: addVerifyMethod, phoneId: addSelectedPhoneId };
 const joinRefs = { challengeId: joinOrganizerChallengeId, targetEmail: null, phones: joinTrustedPhones, owner: joinVerificationOwner, localEligible: joinLocalCodeEligible, devCount: joinTrustedDeviceCount, devNames: joinTrustedDeviceNames, noDevices: joinNoTrustedDevices, reqAfter: joinRequestAfter, method: joinVerifyMethod, phoneId: joinSelectedPhoneId };
 async function submitAddMember() {
-  if (addMemberLoading.value) return;
+  if (isLocked.value || addMemberLoading.value) return;
   if (!addTargetId.value) { addMemberError.value = new Error(tt("请选择待加入的子号", "Select an account to add")); return; }
   const valid = createGuard(); addMemberLoading.value = true; addMemberError.value = null; deferFamilyPublish = true;
   const pwd = addTargetPassword.value; addTargetPassword.value = "";
@@ -630,7 +655,7 @@ async function submitAddMember() {
   finally { addTargetPassword.value = ""; if (valid()) { addMemberLoading.value = false; deferFamilyPublish = false; flushFamilyPublish(); } }
 }
 async function submitAddMemberVerify() {
-  if (addMemberLoading.value) return;
+  if (isLocked.value || addMemberLoading.value) return;
   const code = addVerifyCode.value.trim();
   if (!/^\d{6}$/.test(code)) { addMemberError.value = new Error(tt("请输入 6 位数字验证码", "Enter a 6-digit verification code")); return; }
   const valid = createGuard(); addMemberLoading.value = true; addMemberError.value = null; addVerifyCode.value = ""; deferFamilyPublish = true;
@@ -655,6 +680,7 @@ function resetJoinOrganizerState() {
   joinTrustedPhones.value = []; joinSelectedPhoneId.value = null; joinRequestAfter.value = null;
 }
 async function openJoinOrganizerDialog() {
+  if (isLocked.value || actionsBlocked.value) return;
   resetJoinOrganizerState();
   joinOrganizerVisible.value = true;
   const dialogSeq = joinOrganizerSeq;
@@ -684,7 +710,7 @@ async function openJoinOrganizerDialog() {
   }
 }
 async function submitJoinOrganizer() {
-  if (joinOrganizerLoading.value) return;
+  if (isLocked.value || joinOrganizerLoading.value) return;
   const targetOrganizerId = selectedOrganizerId.value;
   if (!targetOrganizerId) {
     joinOrganizerError.value = new Error(tt("请选择目标主号", "Select an organizer account"));
@@ -716,7 +742,7 @@ async function submitJoinOrganizer() {
   }
 }
 async function fillSelfJoinDeviceCode() {
-  if (joinLocalCodeLoading.value || joinOrganizerLoading.value) return;
+  if (isLocked.value || joinLocalCodeLoading.value || joinOrganizerLoading.value) return;
   const dialogSeq = joinOrganizerSeq;
   const valid = createGuard();
   const isCurrent = () => valid() && dialogSeq === joinOrganizerSeq && joinOrganizerVisible.value;
@@ -736,7 +762,7 @@ async function fillSelfJoinDeviceCode() {
   }
 }
 async function submitJoinOrganizerVerify() {
-  if (joinOrganizerLoading.value) return;
+  if (isLocked.value || joinOrganizerLoading.value) return;
   const targetOrganizerId = joinChallengeOrganizerId.value;
   if (!targetOrganizerId || !joinOrganizerChallengeId.value) {
     joinOrganizerError.value = new Error(tt("验证会话已失效，请重试", "Verification session expired; please retry"));

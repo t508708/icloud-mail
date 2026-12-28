@@ -68,6 +68,9 @@ func (m *Manager) isSelfHealIsolated(ctx context.Context, id int64) bool {
 }
 
 func (m *Manager) allowSelfHealSync(ctx context.Context, id int64) error {
+	if m.accountLocked(ctx, id) {
+		return ErrAccountQuarantined
+	}
 	repo, ok := m.repo.(selfHealRepository)
 	if !ok {
 		return nil

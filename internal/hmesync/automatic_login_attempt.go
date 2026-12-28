@@ -903,7 +903,7 @@ func (s *Service) finishAutomaticLogin(ctx context.Context, attempt *automaticLo
 				if currentState.ConfigRevision > nextState.ConfigRevision {
 					return nil
 				}
-				if currentState.ConfigRevision == nextState.ConfigRevision {
+				if currentState.ConfigRevision == nextState.ConfigRevision && nextState.LastErrorCode != CodeAccountLocked {
 					// 已有更新一轮 attempt 启动，禁止陈旧回调覆盖。
 					if !attempt.started.IsZero() && currentState.LastAttemptAt != nil && currentState.LastAttemptAt.After(attempt.started) {
 						return nil
@@ -1045,7 +1045,10 @@ func (s *Service) finishAutomaticLogin(ctx context.Context, attempt *automaticLo
 				region = string(attempt.managed.Region)
 			}
 			s.recordAntiBanRisk(ctx, attempt.account, region, riskNormalized)
-			if deadline, _, riskErr := s.accountRiskSchedule(ctx, attempt.account.ID); riskErr == nil && !deadline.IsZero() {
+			deadline, permanent, riskErr := s.accountRiskSchedule(ctx, attempt.account.ID)
+			if permanent {
+				state.Status, state.LastErrorCode, state.NextAttemptAt, state.DemandedAt = "needs_action", CodeAccountLocked, nil, nil
+			} else if riskErr == nil && !deadline.IsZero() {
 				state.Status, state.NextAttemptAt = "retry_wait", nil
 				state.LastErrorCode = "ACCOUNT_RISK_FROZEN"
 			}

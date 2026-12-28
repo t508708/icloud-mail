@@ -41,6 +41,9 @@ func hmeRegion(region string) string {
 }
 
 func (s *Service) readHMEConnection(ctx context.Context, accountID int64) (hmeConnectionSnapshot, error) {
+	if s.isAccountPermanentlyLocked(ctx, accountID) {
+		return hmeConnectionSnapshot{info: domain.LockedHMEConnection(accountID)}, nil
+	}
 	x := hmeConnectionSnapshot{info: domain.HMEConnectionInfo{AccountID: accountID, State: "not_configured"},
 		states: make(map[string]domain.AccountAutoLoginState), actions: make(map[string]*domain.HMEConnectionAction), providers: make(map[string]bool)}
 	account, err := s.repo.GetAccount(ctx, accountID)

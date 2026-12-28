@@ -374,6 +374,15 @@ func run() error {
 	fetcher.SetEgressBreakerStateFunc(familyService.EgressBreakerRouteState)
 	seenWorker.SetEgressGuard(mailEgressGuard)
 	hmeService.SetAntiBanGuard(familyService)
+	manager.SetAccountLockGuard(familyService)
+	mailboxEvents.SetAccountLockManager(manager)
+	familyService.SetAccountLockedHook(func(id int64) {
+		manager.EvictLockedAccount(id)
+		hmeService.EvictLockedAccount(id)
+	})
+	if err := familyService.ReconcileLockedAccounts(workerContext); err != nil {
+		logger.Warn("locked account reconciliation failed", "error", err)
+	}
 	familyService.SetAccountRiskWake(hmeService.NotifyAutomaticLogin)
 	autoManager.SetEgressRouteResolver(hmeService.BackgroundEgressRoute)
 	autoManager.SetCreationGuard(func(ctx context.Context, accountID int64) error {

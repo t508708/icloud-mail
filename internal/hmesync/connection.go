@@ -81,6 +81,9 @@ func isTermsUpdateProbeError(err error) bool {
 }
 
 func (s *Service) requestHMEConnection(ctx context.Context, adminID, accountID int64, intent domain.HMEConnectionIntent, requiredChannel string, mode hmeConnectionRequestMode) (domain.HMEConnectionInfo, error) {
+	if s.isAccountPermanentlyLocked(ctx, accountID) {
+		return domain.LockedHMEConnection(accountID), ErrHMEConnectionActionRequired
+	}
 	if !domain.ValidHMEConnectionIntent(intent) {
 		return domain.HMEConnectionInfo{}, ErrHMEConnectionIntentInvalid
 	}
@@ -89,6 +92,9 @@ func (s *Service) requestHMEConnection(ctx context.Context, adminID, accountID i
 			x, readErr := s.readHMEConnection(ctx, accountID)
 			if readErr != nil {
 				return x.info, readErr
+			}
+			if x.info.State == "locked" {
+				return x.info, ErrHMEConnectionActionRequired
 			}
 			x.info.State = "action_required"
 			x.info.RequiredAction = &domain.HMEConnectionAction{Code: "terms_update", Message: "请先查看并确认 iCloud 条款，再重新连接隐藏邮箱"}
@@ -127,6 +133,9 @@ func (s *Service) requestHMEConnection(ctx context.Context, adminID, accountID i
 							if infoErr != nil {
 								return x.info, infoErr
 							}
+							if x.info.State == "locked" {
+								return x.info, ErrHMEConnectionActionRequired
+							}
 							x.info.State = "action_required"
 							x.info.RequiredAction = &domain.HMEConnectionAction{Code: "terms_update", Message: "请先查看并确认 iCloud 条款，再重新连接隐藏邮箱"}
 							return x.info, ErrHMEConnectionActionRequired
@@ -148,6 +157,9 @@ func (s *Service) requestHMEConnection(ctx context.Context, adminID, accountID i
 	err := s.WithAutoLoginSettingsLock(ctx, accountID, func() error {
 		x, err := s.readHMEConnection(ctx, accountID)
 		result = x.info
+		if result.State == "locked" {
+			return ErrHMEConnectionActionRequired
+		}
 		if err != nil {
 			return err
 		}
@@ -300,6 +312,9 @@ func (s *Service) requestHMEConnection(ctx context.Context, adminID, accountID i
 		}
 		return nil
 	})
+	if result.State == "locked" {
+		return result, ErrHMEConnectionActionRequired
+	}
 	if queued {
 		if highPriorityManual {
 			s.markManualAutoLoginPriority(accountID, queuedChannels)
@@ -309,7 +324,7 @@ func (s *Service) requestHMEConnection(ctx context.Context, adminID, accountID i
 	if err == nil && queued && mode == hmeExplicitReconnect && len(queuedChannels) > 0 {
 		result, err = s.waitForExplicitHMEConnection(ctx, accountID, intent, requiredChannel, queuedChannels, result)
 	}
-	if errors.Is(err, ErrHMEConnectionActionRequired) && result.State != "partial" {
+	if errors.Is(err, ErrHMEConnectionActionRequired) && result.State != "partial" && result.State != "locked" {
 		result.State = "action_required"
 	}
 	return result, err
@@ -361,6 +376,9 @@ func (s *Service) waitForExplicitHMEConnection(
 
 	evaluate := func(x hmeConnectionSnapshot) (domain.HMEConnectionInfo, bool, error) {
 		latest = x.info
+		if latest.State == "locked" {
+			return latest, true, ErrHMEConnectionActionRequired
+		}
 		if hmeChannelsAuthenticated(latest, channels) && s.hmeConnectionSatisfies(latest, intent, requiredChannel) {
 			return latest, true, nil
 		}

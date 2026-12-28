@@ -115,6 +115,9 @@ func (m *Manager) recordForwardDrainAuthPause(accountID int64, receiver domain.M
 // use the IMAP slot; Webmail old routes use WithAccountWebMailLock outside
 // imapLocks/syncSlots so EnsureHMEConnection cannot deadlock or starve slots.
 func (m *Manager) SyncForwardDrains(ctx context.Context, accountID int64) error {
+	if m.accountLocked(ctx, accountID) {
+		return ErrAccountQuarantined
+	}
 	repo, ok := m.repo.(forwardDrainRepository)
 	if !ok {
 		return nil

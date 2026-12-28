@@ -150,9 +150,17 @@ type syncFlowSnapshot struct {
 	batchStarted time.Time
 }
 
+type AccountLockGuard interface {
+	IsAccountLocked(context.Context, int64) bool
+	RecordAccountLocked(context.Context, int64, error)
+}
+
 type Manager struct {
-	repo   Repository
-	cipher CredentialCipher
+	lockGuard   AccountLockGuard
+	workMu      sync.Mutex
+	accountWork map[int64]map[*accountWork]struct{}
+	repo        Repository
+	cipher      CredentialCipher
 	// DecryptAccountPassword optionally binds account IMAP password decryption to accountID.
 	DecryptAccountPassword func(accountID int64, ct string) (string, error)
 	// DecryptReceiverPassword optionally binds mail_receivers IMAP password decryption to receiverID.
@@ -753,6 +761,9 @@ func (r *failureRecorder) update(operation func(context.Context) error) error {
 }
 
 func (r *failureRecorder) record(syncErr error) {
+	if isAppleLock(syncErr) || r.manager.accountLocked(r.parent, r.accountID) {
+		return
+	}
 	if r.manager.stopping.Load() || isEgressPacedError(syncErr) {
 		return
 	}

@@ -44,6 +44,7 @@ type mailboxWatchState struct {
 // MailboxEvents coordinates notifications per enabled account. The fetcher
 // lends its authenticated session to reads under the account/global limits.
 type MailboxEvents struct {
+	manager                 *Manager
 	repo                    MailboxEventRepository
 	cipher                  CredentialCipher
 	DecryptAccountPassword  func(accountID int64, ct string) (string, error)
@@ -60,6 +61,8 @@ type MailboxEvents struct {
 	nativeFallback          func(context.Context, domain.Account) bool
 	evictConnection         func(int64)
 }
+
+func (m *MailboxEvents) SetAccountLockManager(manager *Manager) { m.manager = manager }
 
 func (m *MailboxEvents) SetNativeMailFallback(fallback func(context.Context, domain.Account) bool) {
 	m.nativeFallback = fallback
@@ -226,7 +229,7 @@ func (m *MailboxEvents) Run(ctx context.Context) {
 		bindings := make(map[int64]int64, len(accounts))
 		nowIsolated := make(map[int64]struct{})
 		for _, account := range accounts {
-			if account.Enabled && isIMAPReceiveMode(account.ReceiveMode) {
+			if account.Enabled && isIMAPReceiveMode(account.ReceiveMode) && !m.manager.accountLocked(ctx, account.ID) {
 				if m.nativeFallback != nil && m.nativeFallback(ctx, account) {
 					continue
 				}
@@ -337,6 +340,11 @@ func (m *MailboxEvents) runAccount(ctx context.Context, account domain.Account, 
 
 func (m *MailboxEvents) runSource(ctx context.Context, source mailboxEventSource, state *mailboxWatchState) {
 	account := source.account
+	ctx, done := m.manager.trackAccountWork(ctx, account.ID)
+	defer done()
+	if m.manager.accountLocked(ctx, account.ID) {
+		return
+	}
 	isolated := func() bool {
 		return isAccountSelfHealIsolated(ctx, m.repo, account.ID) ||
 			source.receiver != nil && source.receiver.ReceiverType == domain.ReceiveModeNative &&
@@ -449,10 +457,17 @@ func (m *MailboxEvents) runSource(ctx context.Context, source mailboxEventSource
 		if source.receiver != nil && source.receiver.Shared {
 			watchAccount = source.owner
 		}
+		if m.manager.accountLocked(ctx, watchAccount.ID) || m.manager.accountLocked(ctx, account.ID) {
+			return
+		}
 		watchCtx := withNativeRoute(ctx, m.repo, m.cipher, watchAccount, source.receiver)
 		watchErr := m.watch(watchCtx, watchAccount, password, notifyConnected)
 		state.connected.Store(false)
 		password = ""
+		if isAppleLock(watchErr) {
+			m.manager.reportLocked(ctx, watchAccount.ID, watchErr)
+			return
+		}
 		if ctx.Err() != nil {
 			return
 		}

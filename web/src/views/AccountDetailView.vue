@@ -34,6 +34,7 @@
 
       <AccountReadinessCard
         v-if="!isCustomMailbox" ref="readinessCardRef" :account-id="account.id"
+        :account="account" :account-locked="isAccountLocked"
         :account-enabled="account.enabled !== false && account.enabled !== 0"
         :account-role="account.accountRole || ''"
         :csrf-token="auth.state.csrfToken" :connecting="hmeAutoConnecting" :connecting-all="connectAllLoading"
@@ -99,7 +100,7 @@
         <AppleFamilyPanel
           v-if="!isCustomMailbox && hasVisitedFamilySection" v-show="detailSection !== 'mail'"
           :panel-visible="detailSection !== 'mail'" :account-id="account.id" :account-email="account.email"
-          :account-role="account.accountRole || 'primary'" :account-enabled="account.enabled"
+          :account-role="account.accountRole || 'primary'" :account-enabled="account.enabled" :account-locked="isAccountLocked"
           :warmup="accountWarmup || account.warmup || null" :family-observe="account.familyObserve || null"
           :csrf-token="auth.state.csrfToken" :busy="loading" :hide-internal-tabs="true" :requested-tab="familyRequestedTab"
           @busy="(busy) => (appleFamilyLoading = busy)" @family-change="handleFamilyChange"
@@ -137,7 +138,8 @@
         <template #connection>
           <AppleConnectionPanel
             v-if="!isCustomMailbox" :class="{ 'is-focus-highlighted': highlightedAnchor === 'apple-connection-panel' }"
-            :account-id="account.id" :account="connectionAccountProp" :web-session="connectionWebSessionProp"
+            :account-id="account.id" :account="connectionAccountProp" :account-locked="isAccountLocked"
+            :web-session="connectionWebSessionProp"
             :focus-request="channelFocusRequest" :apple-id-hint="appleSession?.appleId || account.appleLoginId || account.email"
             :web-authenticated="appleSessionAuthenticated" :hme-connection="connectionHmeProp"
             :webmail-auth-required="isWebMailAuthRequired" :auto-connecting="hmeAutoConnecting"
@@ -313,11 +315,39 @@ const mailTabCountText = computed(() => {
 });
 watch([account, mailTabCountText], () => void nextTick(() => syncDetailNavThumb({ animateDroplet: false })), { flush: "post" });
 
+const isAccountLocked = computed(() => {
+  const acc = account.value;
+  const conn = hmeConnection.value;
+  const riskState = String(acc?.riskState ?? acc?.risk_state ?? "").trim().toLowerCase();
+  const bucket = String(acc?.healthBucket ?? acc?.health_bucket ?? "").trim().toLowerCase();
+  const connState = String(conn?.state ?? "").trim().toLowerCase();
+  const reqCode = String(conn?.requiredAction?.code ?? "").trim().toLowerCase();
+  return Boolean(
+    acc?.accountLocked ||
+    acc?.account_locked ||
+    riskState === "frozen_locked" ||
+    bucket === "locked" ||
+    connState === "locked" ||
+    reqCode === "account_locked" ||
+    reqCode === "apple_account_locked",
+  );
+});
+
+function notifyAccountLockedReadOnly() {
+  ElMessage.warning(
+    tt(
+      "该 Apple 账号已被永久封禁或锁定，当前仅支持只读查看与本地数据管理，已阻止自动连接或修复操作。",
+      "This Apple account is permanently locked. Only read-only inspection and local management are available; automatic connection or repair actions have been blocked.",
+    ),
+  );
+}
+
 const receiveBadgeLabel = computed(() =>
   !isCustomMailbox.value && account.value?.receiveMode === "apple_native" && !account.value?.receiverId
     ? tt("Apple 原生邮件直连", "Apple Native Direct Mail") : "",
 );
 const nativeHMEManaged = computed(() =>
+  !isAccountLocked.value &&
   !isCustomMailbox.value &&
   (hmeConnection.value?.channels?.appleNative?.status === "authenticated" ||
     (Boolean(hmeConnection.value?.localDeviceReady) &&
@@ -327,9 +357,10 @@ const nativeHMEManaged = computed(() =>
   !hmeConnection.value?.requiredAction,
 );
 const aliasCreationReady = computed(() =>
-  appleSessionAuthenticated.value || appleAccountAuthenticated.value ||
-  Boolean(hmeConnection.value?.operations?.create) ||
-  (Boolean(hmeConnection.value?.localDeviceReady) && Boolean(hmeConnection.value?.autoConnectCapable) && !hmeConnection.value?.requiredAction),
+  !isAccountLocked.value &&
+  (appleSessionAuthenticated.value || appleAccountAuthenticated.value ||
+    Boolean(hmeConnection.value?.operations?.create) ||
+    (Boolean(hmeConnection.value?.localDeviceReady) && Boolean(hmeConnection.value?.autoConnectCapable) && !hmeConnection.value?.requiredAction)),
 );
 
 function handleFamilyChange() {
@@ -406,6 +437,10 @@ function handleOpenICloudMailSetup(targetId) {
 
 function handleReadinessRepair(step) {
   if (!step || !account.value?.id) return;
+  if (isAccountLocked.value && step.actionKey !== "focus_section" && step.actionKey !== "edit_account") {
+    notifyAccountLockedReadOnly();
+    return;
+  }
   if (step.actionKey === "focus_icloud_mail_setup" || step.actionKey === "setup_icloud_mail" || step.capability === "icloud_mail_setup" || String(step.lastErrorCode || "").toUpperCase() === "ICLOUD_MAIL_SETUP_REQUIRED") {
     focusICloudMailSetupPanel();
     return;
@@ -483,6 +518,10 @@ function handleReadinessRepair(step) {
 async function toggleAutoCreation(enabled) {
   const desiredEnabled = Boolean(enabled);
   if (!account.value || autoCreationControlDisabled.value || Boolean(autoCreation.value?.enabled) === desiredEnabled) return;
+  if (desiredEnabled && isAccountLocked.value) {
+    notifyAccountLockedReadOnly();
+    return;
+  }
   if (desiredEnabled && !account.value.enabled) {
     ElMessage.warning(tt("主号已停用，不能开启自动创建。", "Primary account is disabled; cannot enable auto creation."));
     return;
@@ -593,6 +632,10 @@ watch([() => route.name, () => route.params.id, () => account.value?.id], () => 
 async function connectAllAppleServices(readinessSnapshot = null) {
   const accountId = account.value?.id;
   if (!accountId || !isCurrentAccount(accountId) || isCustomMailbox.value) return;
+  if (isAccountLocked.value || readinessSnapshot?.accountLocked || readinessSnapshot?.lifecycleState === "locked") {
+    notifyAccountLockedReadOnly();
+    return;
+  }
   const matchesAccount = (data) => data?.accountId == null || String(data.accountId) === String(accountId);
   if (!matchesAccount(readinessSnapshot)) return;
 
@@ -627,10 +670,19 @@ async function connectAllAppleServices(readinessSnapshot = null) {
   };
 
   try {
-    const snapshot = readinessSnapshot?.capabilities
-      ? readinessSnapshot
-      : await getAccountReadiness(accountId, { signal });
+    const snapshot = await getAccountReadiness(accountId, { signal, bypassCache: true });
     if (!current() || !matchesAccount(snapshot)) return;
+    const snapshotLocked = Boolean(
+      snapshot?.accountLocked ||
+      snapshot?.account_locked ||
+      String(snapshot?.lifecycleState || snapshot?.lifecycle_state || "").trim().toLowerCase() === "locked" ||
+      String(snapshot?.riskState || snapshot?.risk_state || "").trim().toLowerCase() === "frozen_locked",
+    );
+    if (snapshotLocked || isAccountLocked.value) {
+      publishReport("error", tt("该 Apple ID 已被封禁或永久锁定，后台会话已失效，已中止连接。", "This Apple ID is permanently locked. Connection aborted."));
+      ElMessage.warning(tt("该 Apple ID 已被封禁或永久锁定，后台会话已失效，已中止连接。", "This Apple ID is permanently locked. Connection aborted."));
+      return;
+    }
     const caps = snapshot.capabilities || {};
 
     // 1. Device APS push channel
@@ -1000,6 +1052,13 @@ watch(
       delete nextQuery.action;
       void router.replace({ name: route.name || "account-detail", params: route.params, query: nextQuery }).catch(() => {});
     };
+    if (isAccountLocked.value) {
+      stripActionQuery();
+      nextTick(() => {
+        if (isCurrentAccount(id)) notifyAccountLockedReadOnly();
+      });
+      return;
+    }
     if (act === "connect_all") {
       stripActionQuery();
       nextTick(() => {

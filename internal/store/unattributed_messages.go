@@ -350,6 +350,38 @@ func (s *Store) ApplySharedReceiverBatch(ctx context.Context, receiver domain.Ma
 		enabledHealthIDs = append(enabledHealthIDs, id)
 	}
 	if len(enabledHealthIDs) > 0 {
+		lockedRows, lErr := s.txQueryContext(ctx, tx, `SELECT account_id FROM account_risk_states WHERE account_id=ANY($1::bigint[]) AND state=$2`, enabledHealthIDs, domain.RiskStateFrozenLocked)
+		if lErr != nil {
+			return lErr
+		}
+		var lockedSet map[int64]struct{}
+		for lockedRows.Next() {
+			var lockedID int64
+			if scanErr := lockedRows.Scan(&lockedID); scanErr != nil {
+				_ = lockedRows.Close()
+				return scanErr
+			}
+			if lockedSet == nil {
+				lockedSet = make(map[int64]struct{})
+			}
+			lockedSet[lockedID] = struct{}{}
+		}
+		if rowsErr := lockedRows.Err(); rowsErr != nil {
+			_ = lockedRows.Close()
+			return rowsErr
+		}
+		_ = lockedRows.Close()
+		if len(lockedSet) > 0 {
+			filtered := enabledHealthIDs[:0]
+			for _, id := range enabledHealthIDs {
+				if _, isLocked := lockedSet[id]; !isLocked {
+					filtered = append(filtered, id)
+				}
+			}
+			enabledHealthIDs = filtered
+		}
+	}
+	if len(enabledHealthIDs) > 0 {
 		if _, err = s.txExecContext(ctx, tx, `UPDATE aliases
 			SET last_sync_status=$2,last_sync_error='',last_synced_at=$3,updated_at=$3
 			WHERE account_id=ANY($1::bigint[]) AND enabled=TRUE

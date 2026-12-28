@@ -104,6 +104,7 @@ func (s *Store) ConvergeStoreTransportBackoff(ctx context.Context, lease Account
 
 func (s *Store) accountJobClaimQuery() string {
 	query := `SELECT ` + accountJobColumns + ` FROM account_jobs WHERE account_id=? AND next_run_at<=? AND attempts<max_attempts
+		AND NOT EXISTS (SELECT 1 FROM account_risk_states rs WHERE rs.account_id=account_jobs.account_id AND rs.state='frozen_locked')
 		AND EXISTS (SELECT 1 FROM accounts a WHERE a.id=account_jobs.account_id AND (a.enabled=TRUE
 		 OR (job_type='aps_heartbeat' AND ` + runtimeAPSAccountSQL + ` AND d.cert_not_after>?))))
 		AND owner_epoch IN (0,?) AND (status='pending' OR (status='running' AND COALESCE(locked_until,0)<=?)) ORDER BY priority DESC,next_run_at,created_at,id LIMIT 1`
@@ -122,6 +123,7 @@ func (s *Store) SubscribeAccountJobs(wake chan struct{}) func() {
 const runtimeDueJobsSQL = ` FROM account_jobs j JOIN account_runtime_leases l ON l.account_id=j.account_id
 	JOIN accounts a ON a.id=j.account_id
 	WHERE j.account_id=ANY($1::bigint[]) AND (j.status IN ('pending','running') OR (j.status='failed' AND j.job_type='device_registration'))
+	AND NOT EXISTS (SELECT 1 FROM account_risk_states rs WHERE rs.account_id=j.account_id AND rs.state='frozen_locked')
 	AND (j.attempts<j.max_attempts OR j.status='running' OR j.dedupe_key LIKE 'runtime:%' OR j.dedupe_key LIKE 'runtime-restore:%')
 	AND j.owner_epoch IN (0,l.owner_epoch) AND NOT l.draining AND l.closed_ack_at IS NULL AND l.lease_until>$2
 	AND (a.enabled OR (j.job_type='aps_heartbeat' AND ` + runtimeAPSAccountSQL + ` AND d.cert_not_after>$3)))`
@@ -186,6 +188,11 @@ func (s *Store) EnqueueAccountJob(ctx context.Context, j AccountJob) (AccountJob
 		return AccountJob{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if locked, lockErr := s.isAccountLockedTx(ctx, tx, j.AccountID); lockErr != nil {
+		return AccountJob{}, lockErr
+	} else if locked {
+		return AccountJob{}, ErrNativeAccountChanged
+	}
 	if j.OwnerEpoch > 0 {
 		lease, e := s.accountLeaseTx(ctx, tx, j.AccountID)
 		if e != nil {
@@ -254,6 +261,11 @@ func (s *Store) EnqueueAccountJob(ctx context.Context, j AccountJob) (AccountJob
 	if err := tx.Commit(); err != nil {
 		return AccountJob{}, err
 	}
+	s.notifyAccountJobs()
+	return j, nil
+}
+
+func (s *Store) notifyAccountJobs() {
 	accountJobSubscribers.Range(func(key, value any) bool {
 		if value == s {
 			select {
@@ -263,7 +275,6 @@ func (s *Store) EnqueueAccountJob(ctx context.Context, j AccountJob) (AccountJob
 		}
 		return true
 	})
-	return j, nil
 }
 
 func (s *Store) ClaimAccountJob(ctx context.Context, lease AccountRuntimeLease, lockOwner string, ttl time.Duration) (AccountJob, error) {
@@ -277,6 +288,11 @@ func (s *Store) ClaimAccountJob(ctx context.Context, lease AccountRuntimeLease, 
 	defer func() { _ = tx.Rollback() }()
 	if err := s.fenceAccountLeaseTx(ctx, tx, lease); err != nil {
 		return AccountJob{}, err
+	}
+	if locked, lockErr := s.isAccountLockedTx(ctx, tx, lease.AccountID); lockErr != nil {
+		return AccountJob{}, lockErr
+	} else if locked {
+		return AccountJob{}, ErrNativeAccountChanged
 	}
 	now := s.now()
 	nowMs := deviceFirstMillis(now)
@@ -385,6 +401,21 @@ func (s *Store) changeAccountJob(ctx context.Context, lease AccountRuntimeLease,
 	if err := s.fenceAccountLeaseTx(ctx, tx, lease); err != nil {
 		return err
 	}
+	wakePeriodicRestore := false
+	if status == "pending" {
+		if locked, lockErr := s.isAccountLockedTx(ctx, tx, lease.AccountID); lockErr != nil {
+			return lockErr
+		} else if locked {
+			status = "cancelled"
+			code = "APPLE_ACCOUNT_LOCKED"
+		}
+	} else if status == "cancelled" && code == "APPLE_ACCOUNT_LOCKED" && j.JobType == "session_restore" && strings.HasPrefix(j.DedupeKey, "runtime-restore:") {
+		if locked, lockErr := s.isAccountLockedTx(ctx, tx, lease.AccountID); lockErr != nil {
+			return lockErr
+		} else if !locked {
+			wakePeriodicRestore = true
+		}
+	}
 	if status == "pending" && j.Attempts >= j.MaxAttempts {
 		status = "failed"
 	}
@@ -398,7 +429,22 @@ func (s *Store) changeAccountJob(ctx context.Context, lease AccountRuntimeLease,
 	if err := deviceFirstAffected(result, err, ErrNotFound); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if wakePeriodicRestore {
+		periodicKey := "runtime:" + strconv.FormatInt(lease.AccountID, 10) + ":session_restore"
+		if _, err := s.txExecContext(ctx, tx, `UPDATE account_jobs SET next_run_at=?,updated_at=?
+			WHERE account_id=? AND job_type='session_restore' AND dedupe_key=? AND status='pending' AND next_run_at>?
+			AND EXISTS (SELECT 1 FROM accounts WHERE id=? AND enabled=TRUE)`,
+			now, now, lease.AccountID, periodicKey, now, lease.AccountID); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if wakePeriodicRestore {
+		s.notifyAccountJobs()
+	}
+	return nil
 }
 
 func (s *Store) ClaimAccountJobs(ctx context.Context, ownerID string, limit int, ttl time.Duration) ([]AccountJob, error) {
@@ -415,6 +461,7 @@ func (s *Store) ClaimAccountJobs(ctx context.Context, ownerID string, limit int,
 	rows, err := s.queryContext(ctx, `SELECT l.account_id,l.owner_id,l.owner_epoch,l.lease_until,l.draining,l.closed_ack_at,l.created_at,l.updated_at
 		FROM account_runtime_leases l JOIN accounts a ON a.id=l.account_id AND a.enabled=TRUE
 		WHERE l.owner_id=? AND l.lease_until>? AND l.draining=FALSE AND l.closed_ack_at IS NULL
+		AND NOT EXISTS (SELECT 1 FROM account_risk_states rs WHERE rs.account_id=l.account_id AND rs.state='frozen_locked')
 		AND EXISTS (SELECT 1 FROM account_jobs j WHERE j.account_id=l.account_id
 		AND j.owner_epoch IN (0,l.owner_epoch) AND j.next_run_at<=? AND j.attempts<j.max_attempts
 		AND (j.status='pending' OR (j.status='running' AND COALESCE(j.locked_until,0)<=?)))
@@ -439,7 +486,7 @@ func (s *Store) ClaimAccountJobs(ctx context.Context, ownerID string, limit int,
 	jobs := []AccountJob{}
 	for _, lease := range leases {
 		job, e := s.ClaimAccountJob(ctx, lease, ownerID, ttl)
-		if errors.Is(e, ErrNotFound) || errors.Is(e, ErrAccountLeaseLost) {
+		if errors.Is(e, ErrNotFound) || errors.Is(e, ErrAccountLeaseLost) || errors.Is(e, ErrNativeAccountChanged) {
 			continue
 		}
 		if e != nil {
@@ -490,10 +537,22 @@ func (s *Store) rescheduleRuntimeJob(ctx context.Context, lease AccountRuntimeLe
 		return err
 	}
 	nowTime := s.now()
+	now := deviceFirstMillis(nowTime)
+	if locked, lockErr := s.isAccountLockedTx(ctx, tx, j.AccountID); lockErr != nil {
+		return lockErr
+	} else if locked {
+		result, err := s.txExecContext(ctx, tx, `UPDATE account_jobs SET status='cancelled',last_error_code='APPLE_ACCOUNT_LOCKED',last_error_message=?,
+			result_json='{}',locked_by='',locked_until=NULL,updated_at=?
+			WHERE id=? AND account_id=? AND status='running' AND owner_epoch=? AND locked_by=? AND attempts=? AND locked_until=? AND locked_until>?`,
+			message, now, j.ID, j.AccountID, j.OwnerEpoch, j.LockOwner, j.Attempts, deviceFirstMillis(j.LockUntil), now)
+		if err := deviceFirstAffected(result, err, ErrNotFound); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
 	if !skipped && code != "" && j.Attempts >= j.MaxAttempts && next.Before(nowTime.Add(15*time.Minute)) {
 		next = nowTime.Add(15 * time.Minute)
 	}
-	now := deviceFirstMillis(nowTime)
 	result, err := s.txExecContext(ctx, tx, `UPDATE account_jobs SET status='pending',next_run_at=?,last_error_code=?,last_error_message=?,
 		attempts=CASE WHEN ? AND attempts>0 THEN attempts-1 WHEN ?='' OR attempts>=max_attempts THEN 0 ELSE attempts END,result_json=?,locked_by='',locked_until=NULL,updated_at=?
 		WHERE id=? AND account_id=? AND status='running' AND owner_epoch=? AND locked_by=? AND attempts=? AND locked_until=? AND locked_until>?`,
@@ -528,9 +587,18 @@ func (s *Store) FailRuntimeJobCooldown(ctx context.Context, lease AccountRuntime
 		return err
 	}
 	now := deviceFirstMillis(s.now())
+	locked, lockErr := s.isAccountLockedTx(ctx, tx, lease.AccountID)
+	if lockErr != nil {
+		return lockErr
+	}
 	query := `UPDATE account_jobs SET status='failed',locked_by='',locked_until=NULL,next_run_at=?,last_error_code=?,last_error_message=?,updated_at=?
 		WHERE id=? AND account_id=? AND owner_epoch=? AND status='running'`
 	args := []any{deviceFirstMillis(nextRunAt), errCode, errMsg, now, job.ID, lease.AccountID, lease.OwnerEpoch}
+	if locked {
+		query = `UPDATE account_jobs SET status='cancelled',locked_by='',locked_until=NULL,result_json='{}',last_error_code='APPLE_ACCOUNT_LOCKED',last_error_message=?,updated_at=?
+			WHERE id=? AND account_id=? AND owner_epoch=? AND status='running'`
+		args = []any{errMsg, now, job.ID, lease.AccountID, lease.OwnerEpoch}
+	}
 	if job.LockOwner != "" {
 		query += ` AND locked_by=?`
 		args = append(args, job.LockOwner)

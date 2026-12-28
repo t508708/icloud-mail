@@ -2,6 +2,15 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.16 - 2026-12-28
+
+- **Apple 账号永久封禁 (`frozen_locked`) 全链路状态收敛、防复活与前端彻底去诱导止损**：
+  - **单事务级联自净 11 张会话/计划/任务表与启动存量自净**：新增 `internal/store/locked_account.go`（`LockAccountAndSyncSessions`、`ReconcileLockedAccountSessions`、`UnfreezeAccountAndResume`），账号触发永久封禁（`APPLE_ACCOUNT_LOCKED`）时在同一事务内同步收口原生设备会话（`status='locked'`）、`apple_account_sessions` / `apple_web_sessions`（撤销并清空凭据）、APS 推送（`disconnected` 并异步断开内存长连）、商店会话（`error`）、能力会话（`revoked`）、自动登录状态（`needs_action` 且清 `demanded_at` / `next_attempt_at`）、SLA 自愈（`manual_required`）、在途 2FA 挑战（`failed`）、待执行任务（`cancelled`）与自动创建排期（停泊至哨兵时间）；服务启动时自动执行存量封禁账号自净，确保历史残留假在线态与旧计划一次清干净。
+  - **全栈防 TOCTOU 在途 worker 复活与人工解封自洽**：为全部会话/APS/能力/投影/邮件同步写入路径补齐 `frozen_locked` 数据库写护栏与持锁复核；在 `writeRiskState` 落实「人工解封单调时间戳防旧冻结倒灌」与「冻结态永久封禁优先覆盖临时限制」双重保证；共享收件遇到主号封禁时精准按 `owner.ID` 归责并跳过无辜成员，健康度回写自动排除封禁账号；在 `fallbackSignInTrustToken` / `previousSession` 中严禁封禁或 `revoked` 会话泄露 `TrustToken`，同时保留未封禁过期账号的免 2FA 复用能力；新增 `EvictLockedAccount` 即时驱逐在途同步/收信协程。
+  - **接口契约与控制台全链路红危态「已封禁」止损**：管理端账号列表、健康度分桶与就绪度接口新增 `locked` 独立终态与 `account_locked` / `risk_state` / `risk_reason_code` / `risk_reason_detail` 字段，封禁账号 `repair_plan` 置空且不暴露恢复操作（同步更新 [docs/openapi.yaml](docs/openapi.yaml)）；前端账号列表（第 6 桶红态「已封禁」与筛选）、行内展开卡、就绪度卡片、Apple 连接面板、家庭/APS/iCloud+ 面板（含弹窗实时监听关闭与动作区隐藏）、SLA 自愈面板及详情页「一键连接」强制 `bypassCache: true` 实时鉴锁，全面移除一切恢复、登录、连通、探测或家庭操作诱导入口。
+- **Docker `web-builder` 跨架构可选原生依赖构建稳定性根治**：
+  - 补齐 `web/package-lock.json` 中全部 12 个 `@rolldown/binding-linux-*` 与 `lightningcss-linux-*` 可选依赖项的 `"libc"` 声明，并在 `Dockerfile` `web-builder` 阶段的 `npm ci` 层增加网络重试参数及 `import('rolldown')` fail-fast 校验，根治多架构/Alpine 构建偶发缺失 `@rolldown/binding-linux-*-musl` 导致 BuildKit 缓存毒化与前端构建失败的问题。
+
 ## v0.3.0-rc.15 - 2026-12-28
 
 - **三通道保活瘫痪、原生 HME 无效撞墙与自动创建未达标全面根治**：

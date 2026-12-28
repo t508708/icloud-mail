@@ -81,7 +81,7 @@ func (s *Service) ReactivateAlias(ctx context.Context, aliasID int64) error {
 func (s *Service) mutateNativeAlias(ctx context.Context, aliasID int64,
 	write func(context.Context, domain.Account, apple.Alias) error,
 	legacyWrite func(context.Context, apple.Session, apple.Alias) (apple.Session, error),
-	confirmed func(apple.Alias) bool, publish func(*domain.Alias)) error {
+	confirmed func(apple.Alias) bool, publish func(*domain.Alias)) (resultErr error) {
 	repo, ok := s.repo.(nativeAliasManagementRepository)
 	if !ok {
 		return errors.New("native alias management persistence is unavailable")
@@ -90,6 +90,7 @@ func (s *Service) mutateNativeAlias(ctx context.Context, aliasID int64,
 	if err != nil {
 		return err
 	}
+	defer func() { s.reportAccountLock(ctx, initial.AccountID, resultErr) }()
 	if native, err := s.nativeHMEForOperation(ctx, initial.AccountID); err != nil {
 		return err
 	} else if !native {

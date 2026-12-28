@@ -122,8 +122,12 @@ func (s *Store) checkNativeAccountTx(ctx context.Context, tx *sql.Tx, accountID 
 	var revision int64
 	if err := s.txQueryRowContext(ctx, tx, `SELECT a.email,a.apple_login_id,COALESCE(ams.mailbox_type,'icloud'),COALESCE(ap.revision,0)
 		FROM accounts a LEFT JOIN account_mailbox_settings ams ON ams.account_id=a.id
-		LEFT JOIN account_proxy_configs ap ON ap.account_id=a.id WHERE a.id=?`, accountID).
+  LEFT JOIN account_proxy_configs ap ON ap.account_id=a.id WHERE a.id=?
+  AND NOT EXISTS (SELECT 1 FROM account_risk_states rs WHERE rs.account_id=a.id AND rs.state='frozen_locked')`, accountID).
 		Scan(&account.Email, &account.AppleLoginID, &mailboxType, &revision); err != nil {
+		if err == sql.ErrNoRows {
+			return ErrNativeAccountChanged
+		}
 		return err
 	}
 	if domain.NormalizeMailboxType(mailboxType) != domain.MailboxTypeICloud ||

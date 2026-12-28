@@ -1,6 +1,30 @@
 package domain
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
+
+const LockedAccountMessage = "该 Apple ID 已被封禁或永久锁定，后台会话已全部失效"
+
+func LockedHMEConnection(id int64) HMEConnectionInfo {
+	info := HMEConnectionInfo{AccountID: id, State: "locked", RequiredAction: &HMEConnectionAction{Code: "account_locked", Message: LockedAccountMessage}}
+	info.Channels.AppleNative.Status = "locked"
+	info.Channels.AppleAccount.Status = "locked"
+	info.Channels.ICloudWeb.Status = "locked"
+	return info
+}
+
+func (info HMEConnectionInfo) MarshalJSON() ([]byte, error) {
+	type plain HMEConnectionInfo
+	if info.State != "locked" {
+		return json.Marshal(plain(info))
+	}
+	return json.Marshal(struct {
+		plain
+		Operations struct{} `json:"operations"`
+	}{plain: plain(info)})
+}
 
 type HMEConnectionIntent = string
 

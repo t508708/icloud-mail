@@ -152,6 +152,9 @@ func (s *Store) SaveCapabilitySession(ctx context.Context, session CapabilitySes
 }
 
 func (s *Store) saveCapabilitySessionTx(ctx context.Context, tx *sql.Tx, c CapabilitySession) error {
+	if err := s.checkSessionWriteTx(ctx, tx, c.AccountID); err != nil {
+		return err
+	}
 	if strings.TrimSpace(c.Capability) == "" || strings.TrimSpace(c.Status) == "" || c.SessionRevision < 0 || c.DeviceGeneration < 0 {
 		return ErrDeviceFirstInput
 	}

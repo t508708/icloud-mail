@@ -74,6 +74,9 @@ func (m *Manager) classifyCurrentMailRoute(ctx context.Context, accountID int64)
 }
 
 func (m *Manager) resetManualSelfHeal(ctx context.Context, accountID int64) {
+	if m.accountLocked(ctx, accountID) {
+		return
+	}
 	if resetter, ok := m.repo.(interface {
 		ResetAccountSelfHeal(context.Context, int64, string, time.Time) error
 	}); ok {
@@ -108,6 +111,9 @@ func (m *Manager) prepareAccountSyncBase(
 	prefetched *fallbackToNativeGatewayError,
 	onStage func(string),
 ) (*preparedAccountSyncBase, error) {
+	if m.accountLocked(ctx, accountID) {
+		return nil, ErrAccountQuarantined
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -296,6 +302,12 @@ func (m *Manager) executeAccountSync(
 	cancelWait func(),
 	useSyncTimeout bool,
 ) (retErr error) {
+	ctx, done := m.trackAccountWork(ctx, accountID)
+	defer done()
+	if m.accountLocked(ctx, accountID) {
+		return ErrAccountQuarantined
+	}
+	defer func() { m.reportLocked(ctx, accountID, retErr) }()
 	manual := trigger == domain.MailboxSyncTriggerManual && netproxy.ManualEgress(ctx)
 	if !manual {
 		if err := m.allowSelfHealSync(ctx, accountID); err != nil {
@@ -490,6 +502,9 @@ func (m *Manager) syncAccountWithTrigger(ctx context.Context, accountID int64, t
 // lifetime. Pending batches continue until the account catches up or the
 // worker context ends.
 func (m *Manager) QueueAccountSync(ctx context.Context, accountID int64) error {
+	if m.accountLocked(ctx, accountID) {
+		return ErrAccountQuarantined
+	}
 	if ctx == nil {
 		return errors.New("manual sync context must not be nil")
 	}
@@ -613,6 +628,9 @@ func (m *Manager) waitForManualJobs() {
 }
 
 func (m *Manager) SyncAccount(ctx context.Context, accountID int64) error {
+	if m.accountLocked(ctx, accountID) {
+		return ErrAccountQuarantined
+	}
 	seed := m.newSyncFlowSeed()
 	waiting := m.ensureProgress(
 		accountID,
@@ -669,6 +687,9 @@ func (m *Manager) syncAccountLocked(
 		var fbNative *fallbackToNativeGatewayError
 		var fbShared *fallbackToSharedWebMailError
 		return errors.As(err, &fbNative) || errors.As(err, &fbShared)
+	}
+	if m.accountLocked(ctx, accountID) {
+		return ErrAccountQuarantined
 	}
 	defer func() {
 		if !isHandoffError(syncErr) && !isEgressPacedError(syncErr) {

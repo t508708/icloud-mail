@@ -865,7 +865,7 @@ func (s *Service) recoverNativeSessionWithOptions(ctx context.Context, accountID
 		}
 		if err != nil {
 			if errors.Is(err, applenative.ErrAccountLocked) {
-				s.recordAccountLockedOnExpiredNativeSession(ctx, account)
+				s.RecordAccountRiskOutcome(ctx, account, "", err)
 			} else if errors.Is(err, applenative.ErrInvalidCredentials) {
 				row := current
 				row.Status, row.LastErrorCode = "expired", "NATIVE_CREDENTIALS_INVALID"

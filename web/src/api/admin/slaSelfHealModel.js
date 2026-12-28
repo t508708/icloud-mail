@@ -32,6 +32,7 @@ const SELF_HEAL_REASON_PAIRS = Object.freeze({
   auth_invalid: ["认证凭据已失效需重新验证", "Credentials expired; re-authentication required"],
   invalid_credentials: ["账号密码或会话令牌未通过核验", "Password or session token rejected"],
   two_factor_required: ["需要完成二次安全验证", "Two-factor verification required"],
+  apple_account_locked: ["Apple 账号已封禁或永久锁定（不可自愈）", "Apple account permanently locked or banned (unrecoverable)"],
   account_locked: ["账号触发 Apple 安全保护限制", "Account locked by Apple security protection"],
   onboarding_incomplete: ["托管设备首次绑定尚未完成", "Managed device onboarding incomplete"],
   aps_not_registered: ["Apple 推送通道尚未注册就绪", "Apple push channel not registered"],
@@ -142,6 +143,19 @@ export function isSelfHealProbeActionableState(state) {
   return normalized === "quarantined" || normalized === "manual_required";
 }
 
+export function isSelfHealAccountLocked(row) {
+  if (!row || typeof row !== "object") return false;
+  if (row.account_locked === true || row.accountLocked === true) return true;
+  const riskState = String(row.risk_state ?? row.riskState ?? "").trim().toLowerCase();
+  if (riskState === "frozen_locked") return true;
+  const healthBucket = String(row.health_bucket ?? row.healthBucket ?? "").trim().toLowerCase();
+  if (healthBucket === "locked") return true;
+  const lastErr = String(row.last_error_code ?? row.lastErrorCode ?? "").trim().toUpperCase();
+  if (lastErr === "APPLE_ACCOUNT_LOCKED") return true;
+  const reasonCode = String(row.reason_code ?? row.reasonCode ?? "").trim().toUpperCase();
+  return reasonCode === "APPLE_ACCOUNT_LOCKED";
+}
+
 export function resolveTransitionEffectiveState(row) {
   if (!row || typeof row !== "object") return "";
   return normalizeSelfHealState(row.current_state || row.state || row.to_state || row.status, "");
@@ -176,8 +190,21 @@ export function normalizeAccountSelfHealItem(raw = {}, index = 0) {
     explicitReasonCode: F.trim("", "reason_code"),
     last_error_code: F.trim("", "last_error_code", "error_code", "reason_code"),
     explicitReason: F.trim("", "reason", "trigger_reason", "detail", "message"),
+    risk_state: F.lower("", "risk_state", "riskState"),
+    health_bucket: F.lower("", "health_bucket", "healthBucket"),
+    explicitAccountLocked: (src) => {
+      const explicit = firstDefined(src, "account_locked", "accountLocked", "AccountLocked");
+      return typeof explicit === "boolean" ? explicit : null;
+    },
   });
   const reasonCode = rec.explicitReasonCode || rec.last_error_code;
+  const accountLocked =
+    rec.explicitAccountLocked !== null
+      ? rec.explicitAccountLocked
+      : rec.risk_state === "frozen_locked" ||
+        rec.health_bucket === "locked" ||
+        rec.last_error_code.toUpperCase() === "APPLE_ACCOUNT_LOCKED" ||
+        reasonCode.toUpperCase() === "APPLE_ACCOUNT_LOCKED";
   return {
     uid: rec.account_id > 0 ? `acc-${rec.account_id}` : `acc-idx-${index}`,
     account_id: rec.account_id,
@@ -186,6 +213,9 @@ export function normalizeAccountSelfHealItem(raw = {}, index = 0) {
     get account_label() { return rec.account_email || formatFallbackAccountLabel(rec.account_id); },
     state: rec.state,
     current_state: rec.state,
+    risk_state: rec.risk_state,
+    health_bucket: rec.health_bucket,
+    account_locked: accountLocked,
     reason_code: reasonCode,
     last_error_code: rec.last_error_code,
     get reason() { return formatEffectiveReason(reasonCode, rec.explicitReason); },
@@ -213,13 +243,31 @@ export function normalizeSelfHealTransition(raw = {}, index = 0, accountSnapshot
     occurred_at: F.ts("occurred_at", "transitioned_at", "created_at", "updated_at", "timestamp"),
     rowNextProbe: F.ts("next_probe_at", "cooldown_until"),
     reason_code: F.trim(""),
+    last_error_code: F.trim("", "last_error_code", "error_code"),
     explicitReason: F.trim("", "reason", "trigger_reason", "detail", "message", "error_code"),
+    risk_state: F.lower("", "risk_state", "riskState"),
+    health_bucket: F.lower("", "health_bucket", "healthBucket"),
+    explicitAccountLocked: (rawSrc) => {
+      const explicit = firstDefined(rawSrc, "account_locked", "accountLocked", "AccountLocked");
+      return typeof explicit === "boolean" ? explicit : null;
+    },
     rawRowAttempts: F.int(0, "probe_attempts", "attempt_count", "attempts", "self_heal_attempts", "retry_count"),
   });
   const rawEmail = rec.rawEmail || String(accountSnapshot?.account_email ?? "").trim();
   const explicitCurrent = (accountSnapshot ? normalizeSelfHealState(accountSnapshot.state, "") : "") || rec.explicitCurrent;
   const nextProbeAt = accountSnapshot ? accountSnapshot.next_probe_at : rec.rowNextProbe;
   const probeAttempts = accountSnapshot ? integerAtLeast(accountSnapshot.probe_attempts, 0, rec.rawRowAttempts) : rec.rawRowAttempts;
+  const lastErrorCode = accountSnapshot?.last_error_code || rec.last_error_code || "";
+  const riskState = accountSnapshot?.risk_state || rec.risk_state || "";
+  const healthBucket = accountSnapshot?.health_bucket || rec.health_bucket || "";
+  const accountLocked =
+    rec.explicitAccountLocked !== null
+      ? rec.explicitAccountLocked
+      : Boolean(accountSnapshot?.account_locked) ||
+        riskState === "frozen_locked" ||
+        healthBucket === "locked" ||
+        lastErrorCode.toUpperCase() === "APPLE_ACCOUNT_LOCKED" ||
+        rec.reason_code.toUpperCase() === "APPLE_ACCOUNT_LOCKED";
 
   return {
     id: rec.id,
@@ -230,13 +278,16 @@ export function normalizeSelfHealTransition(raw = {}, index = 0, accountSnapshot
     to_state: rec.to_state,
     current_state: explicitCurrent,
     state: explicitCurrent || rec.to_state,
+    risk_state: riskState,
+    health_bucket: healthBucket,
+    account_locked: accountLocked,
     reason_code: rec.reason_code,
     get reason() { return formatEffectiveReason(rec.reason_code, rec.explicitReason); },
     probe_attempts: probeAttempts,
     attempt_count: probeAttempts,
     next_probe_at: nextProbeAt,
     cooldown_until: nextProbeAt,
-    last_error_code: accountSnapshot?.last_error_code || "",
+    last_error_code: lastErrorCode,
     occurred_at: rec.occurred_at,
   };
 }

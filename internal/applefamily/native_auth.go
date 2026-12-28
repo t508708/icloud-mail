@@ -485,7 +485,7 @@ func (s *Service) startNativeLoginWithID(ctx context.Context, accountID, adminID
 		}
 		if err != nil {
 			if errors.Is(err, applenative.ErrAccountLocked) {
-				s.recordAccountLockedOnExpiredNativeSession(ctx, account)
+				s.RecordAccountRiskOutcome(ctx, account, "", err)
 			}
 			return err
 		}
@@ -1121,7 +1121,7 @@ func (s *Service) verifyNativeCode(ctx context.Context, accountID, adminID int64
 				clear(plainPassword)
 				if err != nil {
 					if errors.Is(err, applenative.ErrAccountLocked) {
-						s.recordAccountLockedOnExpiredNativeSession(ctx, ch.account)
+						s.RecordAccountRiskOutcome(ctx, ch.account, "", err)
 					}
 					s.removeChallenge(accountID)
 					return err

@@ -203,6 +203,9 @@ func (m *Manager) syncAliasDemand(ctx context.Context, aliasID int64) (retErr er
 		return store.ErrAccountDisabled
 	}
 	accountID = alias.AccountID
+	ctx, done := m.trackAccountWork(ctx, accountID)
+	defer done()
+	defer func() { m.reportLocked(ctx, accountID, retErr) }()
 	sensitive = append(sensitive, alias.Address, alias.CredentialCiphertext, alias.APIKeyPrefix)
 	failedOperation = "wait_for_account"
 	ctx, cancel := context.WithTimeout(ctx, m.syncTimeout)

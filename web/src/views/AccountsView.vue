@@ -351,9 +351,9 @@
               <template v-else-if="column.key === 'status'">
                 <div class="list-status-cell" :title="rowStatusTooltip(row)">
                   <div class="list-badge-group">
-                    <SyncStatus :item="row" />
-                    <span v-if="shouldShowHealthBucketPill(row)" class="list-status-pill" :class="`list-status-pill--${row.healthBucket || 'default'}`">{{ resolveHealthBucketText(row) }}</span>
-                    <el-tag v-if="!isRowDisabled(row) && row.capabilityFocus" :type="row.capabilityFocus.tagType" size="small" effect="plain">
+                    <SyncStatus v-if="!isRowLocked(row)" :item="row" />
+                    <span v-if="shouldShowHealthBucketPill(row)" class="list-status-pill" :class="`list-status-pill--${isRowLocked(row) ? 'locked' : (row.healthBucket || 'default')}`">{{ resolveHealthBucketText(row) }}</span>
+                    <el-tag v-if="!isRowLocked(row) && !isRowDisabled(row) && row.capabilityFocus" :type="row.capabilityFocus.tagType" size="small" effect="plain">
                       {{ formatCapabilityFocusChip(row) }}
                     </el-tag>
                     <el-tag v-if="resolveRowKeepaliveLabel(row)" type="success" size="small" effect="plain" disable-transitions>
@@ -390,9 +390,9 @@
                   >
                     {{ resolveRowFamilyQuickAction(row).label }}
                   </el-button>
-                  <el-button v-if="!isRowDisabled(row) && row.mailboxType !== 'custom' && row.capabilityFocus" link :type="capabilityActionTarget(row).buttonType" @click="openCapabilityTarget(row)">{{ capabilityActionTarget(row).label }}</el-button>
-                  <el-button v-if="!isRowDisabled(row) && row.mailboxType !== 'custom' && (row.healthBucket === 'auth_invalid' || row.healthBucket === 'expiring')" link type="warning" @click="openAccountRepair(row.id)">{{ t("accountsSec.list.repairBtn", {}, "修复连接") }}</el-button>
-                  <el-button v-if="!isRowDisabled(row) && row.mailboxType !== 'custom' && (row.healthBucket === 'auth_invalid' || row.healthBucket === 'expiring')" link type="info" @click="openAccountDeviceDoctor(row.id)">{{ t("accountsSec.list.doctorBtn", {}, "设备诊断") }}</el-button>
+                  <el-button v-if="!isRowLocked(row) && !isRowDisabled(row) && row.mailboxType !== 'custom' && row.capabilityFocus" link :type="capabilityActionTarget(row).buttonType" @click="openCapabilityTarget(row)">{{ capabilityActionTarget(row).label }}</el-button>
+                  <el-button v-if="!isRowLocked(row) && !isRowDisabled(row) && row.mailboxType !== 'custom' && (row.healthBucket === 'auth_invalid' || row.healthBucket === 'expiring')" link type="warning" @click="openAccountRepair(row.id)">{{ t("accountsSec.list.repairBtn", {}, "修复连接") }}</el-button>
+                  <el-button v-if="!isRowLocked(row) && !isRowDisabled(row) && row.mailboxType !== 'custom' && (row.healthBucket === 'auth_invalid' || row.healthBucket === 'expiring')" link type="info" @click="openAccountDeviceDoctor(row.id)">{{ t("accountsSec.list.doctorBtn", {}, "设备诊断") }}</el-button>
                   <el-button link type="primary" :icon="Setting" @click="openAccount(row.id, $event)">{{ t("accountsSec.list.manageBtn", {}, "管理") }}</el-button>
                 </div>
               </template>
@@ -439,9 +439,9 @@
               </div>
               <div class="list-status-cell list-status-cell--end" :title="rowStatusTooltip(account)">
                 <div class="list-badge-group">
-                  <SyncStatus :item="account" />
-                  <span v-if="shouldShowHealthBucketPill(account)" class="list-status-pill" :class="`list-status-pill--${account.healthBucket || 'default'}`">{{ resolveHealthBucketText(account) }}</span>
-                  <el-tag v-if="!isRowDisabled(account) && account.capabilityFocus" :type="account.capabilityFocus.tagType" size="small" effect="plain">
+                  <SyncStatus v-if="!isRowLocked(account)" :item="account" />
+                  <span v-if="shouldShowHealthBucketPill(account)" class="list-status-pill" :class="`list-status-pill--${isRowLocked(account) ? 'locked' : (account.healthBucket || 'default')}`">{{ resolveHealthBucketText(account) }}</span>
+                  <el-tag v-if="!isRowLocked(account) && !isRowDisabled(account) && account.capabilityFocus" :type="account.capabilityFocus.tagType" size="small" effect="plain">
                     {{ formatCapabilityFocusChip(account) }}
                   </el-tag>
                   <el-tag v-if="resolveRowKeepaliveLabel(account)" type="success" size="small" effect="plain" disable-transitions>
@@ -481,8 +481,8 @@
               >
                 {{ resolveRowFamilyQuickAction(account).mobileLabel || resolveRowFamilyQuickAction(account).label }}
               </el-button>
-              <el-button v-if="!isRowDisabled(account) && account.mailboxType !== 'custom' && account.capabilityFocus" :type="capabilityActionTarget(account).buttonType" plain @click="openCapabilityTarget(account)">{{ capabilityActionTarget(account).label }}</el-button>
-              <el-button v-if="!isRowDisabled(account) && account.mailboxType !== 'custom' && (account.healthBucket === 'auth_invalid' || account.healthBucket === 'expiring')" type="warning" plain @click="openAccountRepair(account.id)">{{ t("accountsSec.list.repairBtn", {}, "修复连接") }}</el-button>
+              <el-button v-if="!isRowLocked(account) && !isRowDisabled(account) && account.mailboxType !== 'custom' && account.capabilityFocus" :type="capabilityActionTarget(account).buttonType" plain @click="openCapabilityTarget(account)">{{ capabilityActionTarget(account).label }}</el-button>
+              <el-button v-if="!isRowLocked(account) && !isRowDisabled(account) && account.mailboxType !== 'custom' && (account.healthBucket === 'auth_invalid' || account.healthBucket === 'expiring')" type="warning" plain @click="openAccountRepair(account.id)">{{ t("accountsSec.list.repairBtn", {}, "修复连接") }}</el-button>
               <el-button :icon="Setting" @click="openAccount(account.id, $event)">{{ t("accountsSec.list.manageAccountBtn", {}, "管理账号") }}</el-button>
             </footer>
             <Transition name="lg-inline-expand"><AccountInlineExpandCard v-if="expandedAccountId === account.id" :account="account" mode="mobile" :keepalive-label="resolveRowKeepaliveLabel(account)" :keepalive-next-text="resolveRowKeepaliveNextText(account)" :readiness="expandedReadiness" :readiness-loading="expandedReadinessLoading" :readiness-error="expandedReadinessError" :can-prev="false" :can-next="false" @close="closeInlineExpand" @open-detail="openAccount" @open-repair="openAccountRepair" @open-doctor="openAccountDeviceDoctor" @open-family-quick="handleInlineFamilyQuick" /></Transition>
@@ -657,7 +657,7 @@ function resolveRowFamilySeatTag(row) {
 }
 
 function resolveRowFamilyQuickAction(row) {
-  if (!row || isRowDisabled(row) || row.mailboxType === "custom") return null;
+  if (!row || isRowLocked(row) || isRowDisabled(row) || row.mailboxType === "custom") return null;
   const status = resolveAccountFamilyStatus(row);
   if (status === "organizer") {
     const seats = resolveFamilySeats(row);
@@ -676,11 +676,19 @@ function formatRowIdentity(row) {
   return row.mailboxType === "custom" ? `@${row.emailSuffix || ""}` : String(row.email || `#${row.id || ""}`);
 }
 
+function isRowLocked(row) {
+  if (!row) return false;
+  const riskState = String(row.riskState ?? row.risk_state ?? "").trim().toLowerCase();
+  const bucket = String(row.healthBucket ?? row.health_bucket ?? "").trim().toLowerCase();
+  return Boolean(row.accountLocked || row.account_locked || riskState === "frozen_locked" || bucket === "locked");
+}
+
 function isRowDisabled(row) {
   return Boolean(row && (row.enabled === false || row.enabled === 0));
 }
 
 function shouldShowHealthBucketPill(row) {
+  if (isRowLocked(row)) return true;
   if (isRowDisabled(row)) return false;
   const bucket = String(row?.healthBucket || "").trim();
   if (!bucket || bucket === "healthy" || bucket === "disabled") return false;
@@ -689,6 +697,7 @@ function shouldShowHealthBucketPill(row) {
 
 function resolveHealthBucketText(row) {
   void currentLocale();
+  if (isRowLocked(row)) return healthPoolMod.accountHealthBucketLabel("locked");
   return healthPoolMod.accountHealthBucketLabel(row?.healthBucket);
 }
 
@@ -706,7 +715,7 @@ function formatCapabilityFocusChip(row) {
 }
 
 function resolveRowKeepaliveMeta(row) {
-  if (!row || isRowDisabled(row) || row.mailboxType === "custom") {
+  if (!row || isRowLocked(row) || isRowDisabled(row) || row.mailboxType === "custom") {
     return { enabled: false, isHealthyActive: false, lastAt: "", nextAt: "" };
   }
   return keepaliveScheduleMod.extractKeepaliveScheduleMeta(row);
@@ -714,7 +723,7 @@ function resolveRowKeepaliveMeta(row) {
 
 function resolveRowKeepaliveNextText(row) {
   void currentLocale();
-  if (isRowDisabled(row)) return "";
+  if (isRowLocked(row) || isRowDisabled(row)) return "";
   const meta = resolveRowKeepaliveMeta(row);
   if (!meta?.enabled && !meta?.lastAt && !meta?.nextAt) return "";
   return keepaliveScheduleMod.resolveDisplayNextKeepalive(meta);
@@ -723,7 +732,7 @@ function resolveRowKeepaliveNextText(row) {
 const hasKeepaliveBadge = (meta) => Boolean(meta?.enabled || meta?.lastAt);
 function resolveRowKeepaliveLabel(row) {
   void currentLocale();
-  if (isRowDisabled(row)) return "";
+  if (isRowLocked(row) || isRowDisabled(row)) return "";
   const meta = resolveRowKeepaliveMeta(row);
   if (!hasKeepaliveBadge(meta)) return "";
   if (meta.lastAt) {
@@ -741,11 +750,20 @@ function isMemberRoleBadge(row) {
 }
 
 function isAutoCreateManuallyPaused(row) {
-  if (!row || row.mailboxType === "custom" || isRowDisabled(row)) return false;
+  if (!row || row.mailboxType === "custom" || isRowLocked(row) || isRowDisabled(row)) return false;
   return Boolean(row.autoCreatePaused || row.auto_create_paused || row.autoCreateAliasesEnabled === false || row.auto_create_enabled === false);
 }
 
 function rowStatusTooltip(row) {
+  if (isRowLocked(row)) {
+    const code = String(row?.riskReasonCode || row?.risk_reason_code || "").trim();
+    const detail = String(row?.riskReasonDetail || row?.risk_reason_detail || "").trim();
+    const base = tt(
+      "Apple 账号已封禁或永久锁定，后台通道会话已失效，无需尝试恢复连接",
+      "Apple account permanently locked or banned; all background channel sessions invalidated",
+    );
+    return [code, detail || base].filter(Boolean).join(" · ");
+  }
   if (isRowDisabled(row)) {
     return tt("账号已停用，已暂停保活与异常检测", "Account disabled; keepalive and alerts paused");
   }
@@ -757,7 +775,7 @@ function rowStatusTooltip(row) {
   return notes.length ? notes.join(" · ") : undefined;
 }
 
-const VALID_HEALTH_FILTERS = new Set(["all", "healthy", "expiring", "throttled", "auth_invalid", "disabled"]);
+const VALID_HEALTH_FILTERS = new Set(["all", "healthy", "expiring", "throttled", "auth_invalid", "locked", "disabled"]);
 function resolveHealthFilter(raw) {
   const clean = String(raw ?? "").trim();
   if (clean === "rate_limited") return "throttled";
@@ -785,7 +803,7 @@ const displayedAccounts = computed(() => (pagedTree.value ? pagedTree.value.visi
 const paginationTotal = computed(() => (pagedTree.value ? pagedTree.value.totalGroups : total.value));
 const { expandedAccountId, expandedAccountIndex, expandedAccount, expandedReadiness, expandedReadinessLoading, expandedReadinessError, expandOriginStyle, toggleInlineExpand, closeInlineExpand, navigateInlineExpand, invalidateReadinessCache } = useAccountInlineExpand(displayedAccounts);
 const hasDenseBadgeRow = computed(() => displayedAccounts.value.some((row) => {
-  if (isRowDisabled(row)) return false;
+  if (isRowLocked(row) || isRowDisabled(row)) return false;
   const extraBadges = Number(shouldShowHealthBucketPill(row)) +
     Number(Boolean(row?.capabilityFocus)) + Number(isAutoCreateManuallyPaused(row));
   return extraBadges === 1 ? hasKeepaliveBadge(resolveRowKeepaliveMeta(row)) : extraBadges >= 2;

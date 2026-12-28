@@ -39,6 +39,9 @@ func (s *Service) attachManagementForWebLogin(ctx context.Context, id int64, web
 // Older installations kept management cookies inside the Web envelope.
 // Prefer the newest matching checkpoint without requiring a working Web login.
 func (s *Service) readAccountManagementSession(ctx context.Context, id int64) (*apple.AccountSession, error) {
+	if s.isAccountPermanentlyLocked(ctx, id) {
+		return nil, store.ErrNotFound
+	}
 	var managed *apple.AccountSession
 	var current domain.AppleWebSession
 	if repo, ok := s.repo.(accountSessionRepository); ok {
@@ -47,7 +50,7 @@ func (s *Service) readAccountManagementSession(ctx context.Context, id int64) (*
 			return nil, err
 		}
 		if err == nil {
-			if !record.Authenticated {
+			if !record.Authenticated || record.RefreshState == "revoked" {
 				return nil, store.ErrNotFound
 			}
 			envelope, err := s.decryptSessionForChannel(ctx, record, LocalCodePurposeAccountWeb)
@@ -61,7 +64,7 @@ func (s *Service) readAccountManagementSession(ctx context.Context, id int64) (*
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
-	if err == nil {
+	if err == nil && record.Authenticated && record.RefreshState != "revoked" {
 		web, decodeErr := s.decryptSessionForChannel(ctx, record, LocalCodePurposeICloudWeb)
 		newer := record.UpdatedAt.After(current.UpdatedAt)
 		if managed != nil && web.Account != nil && (!managed.UpdatedAt.IsZero() || !web.Account.UpdatedAt.IsZero()) {
@@ -84,6 +87,9 @@ func (s *Service) readAccountManagementSession(ctx context.Context, id int64) (*
 // expired/unauthenticated apple_account or apple_web records so re-login can
 // skip 2FA instead of discarding trust on store.ErrNotFound.
 func (s *Service) readAccountManagementSessionForSignIn(ctx context.Context, id int64, appleID string) (*apple.AccountSession, error) {
+	if s.isAccountPermanentlyLocked(ctx, id) {
+		return nil, store.ErrNotFound
+	}
 	managed, err := s.readAccountManagementSession(ctx, id)
 	if err == nil && managed != nil {
 		if strings.TrimSpace(managed.TrustToken) == "" {
@@ -106,7 +112,7 @@ func (s *Service) readAccountManagementSessionForSignIn(ctx context.Context, id 
 	}
 	if repo, ok := s.repo.(accountSessionRepository); ok {
 		record, recErr := repo.GetAppleAccountSession(ctx, id)
-		if recErr == nil && strings.TrimSpace(record.Ciphertext) != "" {
+		if recErr == nil && record.RefreshState != "revoked" && strings.TrimSpace(record.Ciphertext) != "" {
 			if envelope, decErr := s.decryptSessionForChannel(ctx, record, LocalCodePurposeAccountWeb); decErr == nil && envelope.Account != nil {
 				acc := envelope.Account
 				if (appleID == "" || sameEmail(acc.AppleID, appleID)) && strings.TrimSpace(acc.TrustToken) != "" {
@@ -132,7 +138,10 @@ func (s *Service) readAccountManagementSessionForSignIn(ctx context.Context, id 
 }
 
 func (s *Service) fallbackSignInTrustToken(ctx context.Context, id int64, appleID string) (trustToken, countryCode string, region apple.Region) {
-	if record, err := s.repo.GetAppleWebSession(ctx, id); err == nil && strings.TrimSpace(record.Ciphertext) != "" {
+	if s.isAccountPermanentlyLocked(ctx, id) {
+		return "", "", ""
+	}
+	if record, err := s.repo.GetAppleWebSession(ctx, id); err == nil && record.RefreshState != "revoked" && strings.TrimSpace(record.Ciphertext) != "" {
 		if web, decErr := s.decryptSessionForChannel(ctx, record, LocalCodePurposeICloudWeb); decErr == nil {
 			if appleID == "" || sameEmail(web.AppleID, appleID) {
 				if web.Account != nil && strings.TrimSpace(web.Account.TrustToken) != "" {
@@ -145,7 +154,7 @@ func (s *Service) fallbackSignInTrustToken(ctx context.Context, id int64, appleI
 		}
 	}
 	if repo, ok := s.repo.(accountSessionRepository); ok {
-		if record, err := repo.GetAppleAccountSession(ctx, id); err == nil && strings.TrimSpace(record.Ciphertext) != "" {
+		if record, err := repo.GetAppleAccountSession(ctx, id); err == nil && record.RefreshState != "revoked" && strings.TrimSpace(record.Ciphertext) != "" {
 			if envelope, decErr := s.decryptSessionForChannel(ctx, record, LocalCodePurposeAccountWeb); decErr == nil && envelope.Account != nil {
 				if (appleID == "" || sameEmail(envelope.Account.AppleID, appleID)) && strings.TrimSpace(envelope.Account.TrustToken) != "" {
 					return envelope.Account.TrustToken, envelope.Account.CountryCode, envelope.Account.Region

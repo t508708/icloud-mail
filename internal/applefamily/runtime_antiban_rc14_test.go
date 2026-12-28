@@ -205,13 +205,31 @@ func TestRuntimeAntiBanOneRiskAndRedactedAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := s.breaker.circuits[egressAccountKey(id.Fingerprint(), a.account.ID)]
-	// When device_registration triggers account risk freeze (ErrAccountLocked),
-	// the long risk freeze reschedule must take precedence over 6h FailRuntimeJobCooldown.
-	if c == nil || c.riskFailures != 1 || repo.upserts != 2 || repo.cooldowns != 0 || repo.rescheduled == 0 || len(repo.audits) != 2 {
-		t.Fatalf("risk accounting: circuit=%+v upserts=%d cooldowns=%d rescheduled=%d audits=%d", c, repo.upserts, repo.cooldowns, repo.rescheduled, len(repo.audits))
+	// When device_registration triggers permanent lock (ErrAccountLocked),
+	// the job must be cancelled immediately rather than entering 6h cooldown or remaining pending.
+	if c == nil || c.riskFailures != 1 || repo.upserts != 2 || repo.cooldowns != 0 || repo.rescheduled != 0 || len(repo.finished) != 1 || repo.finished[0] != "cancelled" || len(repo.audits) != 2 {
+		t.Fatalf("risk accounting: circuit=%+v upserts=%d cooldowns=%d rescheduled=%d finished=%v audits=%d", c, repo.upserts, repo.cooldowns, repo.rescheduled, repo.finished, len(repo.audits))
 	}
-	if repo.lastRescheduleCode != ErrAccountRiskFrozen.Error() || !repo.lastRescheduleAt.After(r.now().Add(12*time.Hour)) {
-		t.Fatalf("expected long risk freeze reschedule, got code=%q next=%v", repo.lastRescheduleCode, repo.lastRescheduleAt)
+	// Temporary risk freeze (ErrSignInRestricted) must still reschedule beyond 12h rather than cancelling.
+	// Use the same account #14 matching a.lease so the test reflects real Store lease fencing.
+	tempUntil := r.now().Add(72 * time.Hour)
+	repo.riskStates[a.account.ID] = domain.AccountRiskState{
+		AccountID:   a.account.ID,
+		State:       domain.RiskStateFrozenRestricted,
+		ReasonCode:  "APPLE_RISK_BLOCKED",
+		FrozenUntil: &tempUntil,
+		UpdatedAt:   r.now(),
+	}
+	r.finishJob(a, store.AccountJob{
+		ID:          "job-14-restricted",
+		AccountID:   a.account.ID,
+		JobType:     RuntimeJobDeviceRegistration,
+		DedupeKey:   fmt.Sprintf("runtime:%d:device_registration", a.account.ID),
+		OwnerEpoch:  a.lease.OwnerEpoch,
+		MaxAttempts: 8,
+	}, r.service.accountRiskPause(t.Context(), a.account.ID), time.Minute)
+	if repo.rescheduled != 1 || repo.lastRescheduleCode != ErrAccountRiskFrozen.Error() || !repo.lastRescheduleAt.After(r.now().Add(12*time.Hour)) {
+		t.Fatalf("expected long temporary risk freeze reschedule, got rescheduled=%d code=%q next=%v", repo.rescheduled, repo.lastRescheduleCode, repo.lastRescheduleAt)
 	}
 	want := map[string]string{"14": domain.RiskStateFrozenLocked, "15": domain.RiskStateFrozenRestricted}
 	for _, entry := range repo.audits {

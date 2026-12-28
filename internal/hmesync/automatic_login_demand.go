@@ -678,6 +678,9 @@ func (s *Service) accountChannelDemanded(ctx context.Context, accountID int64) (
 
 // The caller holds the account operation lock, including during alias creation.
 func (s *Service) markAutomaticChannelDemandedOnExpiry(ctx context.Context, id int64, channel string) bool {
+	if s.isAccountPermanentlyLocked(ctx, id) {
+		return false
+	}
 	repo, ok := s.repo.(automaticLoginRepository)
 	if !ok {
 		return false

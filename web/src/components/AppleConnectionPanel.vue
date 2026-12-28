@@ -1,5 +1,22 @@
 <template>
-  <div id="apple-connection-panel" class="apple-connection-panel lg-crystal-panel lg-conic-rim">
+  <div id="apple-connection-panel" class="apple-connection-panel lg-crystal-panel lg-conic-rim" :class="{ 'apple-connection-panel--locked': isAccountLocked }">
+    <div v-if="isAccountLocked" class="apple-connection-panel__locked-banner" role="alert" data-testid="apple-connection-locked-banner">
+      <div class="apple-connection-panel__locked-head">
+        <span class="list-status-pill list-status-pill--locked">{{ tt("已封禁", "Locked") }}</span>
+        <strong>{{ tt("Apple 账号已封禁或永久锁定（只读）", "Apple Account Permanently Locked (Read-Only)") }}</strong>
+        <code v-if="lockReasonCode" class="apple-connection-panel__locked-code">{{ lockReasonCode }}</code>
+      </div>
+      <p class="apple-connection-panel__locked-desc">
+        {{
+          tt(
+            "后台所有 Apple 连接、登录与网页保活通道已自动失效，不支持连接、重连、保活或 2FA 操作。",
+            "All background Apple connection, sign-in, and keepalive channels have been invalidated. Connecting, reconnecting, keepalive, and 2FA actions are disabled.",
+          )
+        }}
+      </p>
+      <p v-if="lockReasonDetail" class="apple-connection-panel__locked-detail">{{ lockReasonDetail }}</p>
+    </div>
+    <template v-else>
     <div class="apple-connection-panel__summary">
       <el-tag :type="unifiedBadgeType" effect="plain">{{ unifiedStatusText }}</el-tag>
       <el-tag v-if="nativeAuthenticated" size="small" type="success" effect="plain">{{ tt("原生设备在线", "Native Device Online") }}</el-tag>
@@ -136,6 +153,7 @@
         <el-button v-if="step !== 'manage'" type="primary" :disabled="busy" :loading="loading" @click="step === 'login' ? login() : verify()">{{ step === 'login' ? tt('登录并连接', 'Sign In & Connect') : tt('验证并连接', 'Verify & Connect') }}</el-button>
       </template>
     </el-dialog>
+    </template>
   </div>
 </template>
 
@@ -156,20 +174,55 @@ const currentLocale = () => (_i18n && _i18n.locale ? _i18n.locale.value : "zh-CN
 const tt = (zh, en, params = {}) => (_i18n ? _i18n.tt(zh, en, params) : String(zh || "").replace(/\{(\w+)\}/g, (_, k) => params[k] ?? ""));
 const fmtTime = (v, opts) => (typeof formatMod !== "undefined" && typeof formatMod.formatTime === "function" ? formatMod.formatTime(v, opts) : (v ? String(v) : "-"));
 
-const props = defineProps({ accountId: { type: [Number, String], required: true }, account: { type: Object, default: null }, webSession: { type: Object, default: null }, appleIdHint: { type: String, default: "" }, webAuthenticated: Boolean, webmailAuthRequired: Boolean, hmeConnection: { type: Object, default: null }, autoConnecting: Boolean, csrfToken: { type: String, default: "" }, busy: Boolean, focusRequest: { type: Object, default: null } });
+const props = defineProps({ accountId: { type: [Number, String], required: true }, account: { type: Object, default: null }, accountLocked: { type: Boolean, default: undefined }, webSession: { type: Object, default: null }, appleIdHint: { type: String, default: "" }, webAuthenticated: Boolean, webmailAuthRequired: Boolean, hmeConnection: { type: Object, default: null }, autoConnecting: Boolean, csrfToken: { type: String, default: "" }, busy: Boolean, focusRequest: { type: Object, default: null } });
 const emit = defineEmits(["busy", "session-change", "open-web-login", "disconnect-web", "auto-connect"]);
 const visible = ref(false), loading = ref(false), localCodeLoading = ref(false), keepaliveLoading = ref(false), localKeepalive = ref(null), error = ref(null), session = ref(null), sessionLoaded = ref(false), step = ref("manage");
 const focusedChannel = ref(""), advancedExpanded = ref(false);
 const appleId = ref(""), password = ref(""), region = ref("global"), code = ref(""), challengeId = ref(""), useLocalDeviceCode = ref(true);
 const verification = ref(null), verificationMethod = ref("device"), verificationPhoneId = ref(null);
 const accountAuthenticated = computed(() => session.value?.status === "authenticated");
+const isAccountLocked = computed(() => {
+  if (props.accountLocked === true) return true;
+  const acc = props.account;
+  const conn = props.hmeConnection;
+  const accRisk = String(acc?.riskState ?? acc?.risk_state ?? "").trim().toLowerCase();
+  const accBucket = String(acc?.healthBucket ?? acc?.health_bucket ?? "").trim().toLowerCase();
+  const connState = String(conn?.state ?? "").trim().toLowerCase();
+  const reqCode = String(conn?.requiredAction?.code ?? "").trim().toLowerCase();
+  return Boolean(
+    acc?.accountLocked ||
+    acc?.account_locked ||
+    accRisk === "frozen_locked" ||
+    accBucket === "locked" ||
+    connState === "locked" ||
+    reqCode === "account_locked" ||
+    reqCode === "apple_account_locked",
+  );
+});
+const lockReasonCode = computed(() =>
+  String(
+    props.account?.riskReasonCode ||
+      props.account?.risk_reason_code ||
+      props.hmeConnection?.requiredAction?.code ||
+      "APPLE_ACCOUNT_LOCKED",
+  ).trim(),
+);
+const lockReasonDetail = computed(() =>
+  String(
+    props.account?.riskReasonDetail ||
+      props.account?.risk_reason_detail ||
+      props.hmeConnection?.requiredAction?.message ||
+      "",
+  ).trim(),
+);
 const isAccountDisabled = computed(() => props.account?.enabled === false || props.account?.enabled === 0);
 const isWebmailReceiveMode = computed(() => String(props.account?.receiveMode || props.account?.receive_mode || "").trim().toLowerCase() === "webmail");
-const nativeAuthenticated = computed(() => props.hmeConnection?.channels?.appleNative?.status === "authenticated");
-const webmailNeedsReconnect = computed(() => Boolean(props.webmailAuthRequired || props.hmeConnection?.requiredAction?.code === "webmail_auth_required"));
+const nativeAuthenticated = computed(() => !isAccountLocked.value && props.hmeConnection?.channels?.appleNative?.status === "authenticated");
+const webmailNeedsReconnect = computed(() => !isAccountLocked.value && Boolean(props.webmailAuthRequired || props.hmeConnection?.requiredAction?.code === "webmail_auth_required"));
 const statusLabel = computed(() => session.value?.health === "retry_wait" ? tt("等待续期重试", "Waiting to retry renewal") : ({ authenticated: tt("已登录", "Signed in"), expired: tt("需重新登录", "Sign-in required"), verification_required: tt("待验证", "Verification required") }[session.value?.status] || tt("未登录", "Not signed in")));
 
 const canManualKeepalive = computed(() =>
+  !isAccountLocked.value &&
   !isAccountDisabled.value &&
   Boolean(
     props.csrfToken &&
@@ -233,10 +286,10 @@ const hasAuthoritativeKeepaliveSource = computed(() => {
   return false;
 });
 
-const keepaliveHydrating = computed(() => !isAccountDisabled.value && !sessionLoaded.value && !hasAuthoritativeKeepaliveSource.value);
+const keepaliveHydrating = computed(() => !isAccountLocked.value && !isAccountDisabled.value && !sessionLoaded.value && !hasAuthoritativeKeepaliveSource.value);
 
 const keepaliveMeta = computed(() => {
-  if (isAccountDisabled.value || keepaliveHydrating.value) {
+  if (isAccountLocked.value || isAccountDisabled.value || keepaliveHydrating.value) {
     return { enabled: false, isHealthyActive: false, lastAt: "", nextAt: "" };
   }
   const sources = [
@@ -305,6 +358,7 @@ const sessionNextRefreshText = computed(() => {
 });
 
 const unifiedBadgeType = computed(() => {
+  if (isAccountLocked.value) return "danger";
   if (isAccountDisabled.value) return "info";
   if (props.autoConnecting || props.hmeConnection?.state === "connecting") return "primary";
   if (webmailNeedsReconnect.value || session.value?.health === "retry_wait" || props.hmeConnection?.state === "retry_wait" || props.hmeConnection?.state === "action_required") return "warning";
@@ -312,6 +366,7 @@ const unifiedBadgeType = computed(() => {
   return "info";
 });
 const unifiedShortState = computed(() => {
+  if (isAccountLocked.value) return tt("已封禁", "Locked");
   if (isAccountDisabled.value) return tt("已停用", "Disabled");
   if (props.autoConnecting || props.hmeConnection?.state === "connecting") return tt("正在自动连接", "Connecting…");
   if (webmailNeedsReconnect.value) return tt("网页收件待重连", "Webmail Reconnect Needed");
@@ -323,6 +378,7 @@ const unifiedShortState = computed(() => {
 });
 const unifiedStatusText = computed(() => {
   const prefix = tt("隐私邮箱：", "Hide My Email: ");
+  if (isAccountLocked.value) return `${prefix}${tt("账号已封禁", "Account Locked")}`;
   if (isAccountDisabled.value) return `${prefix}${tt("账号已停用", "Account Disabled")}`;
   if (props.autoConnecting || props.hmeConnection?.state === "connecting") return `${prefix}${tt("正在自动连接…", "Connecting…")}`;
   if (webmailNeedsReconnect.value) return `${prefix}${tt("目录正常，网页收件需重连", "Directory OK · Webmail needs reconnect")}`;
@@ -357,6 +413,7 @@ const unifiedSubHint = computed(() => {
 });
 const showAutoConnectButton = computed(
   () =>
+    !isAccountLocked.value &&
     !isAccountDisabled.value &&
     Boolean(props.hmeConnection?.autoConnectCapable || props.hmeConnection?.localDeviceReady) &&
     (webmailNeedsReconnect.value || !props.webAuthenticated || (!nativeAuthenticated.value && !accountAuthenticated.value)),
@@ -369,11 +426,11 @@ const autoConnectButtonLabel = computed(() => {
   return accountAuthenticated.value || props.webAuthenticated || nativeAuthenticated.value ? tt("一键补齐网页连接", "Connect Web Session") : tt("本机设备一键连接", "Connect via Local Device");
 });
 function triggerAutoConnect() {
-  if (isAccountDisabled.value || blocked.value) return;
+  if (isAccountLocked.value || isAccountDisabled.value || blocked.value) return;
   emit("auto-connect", webmailNeedsReconnect.value ? "webmail" : "connect");
 }
 async function triggerKeepalive() {
-  if (isAccountDisabled.value || blocked.value || keepaliveLoading.value || typeof keepaliveAccountWebSession !== "function") return;
+  if (isAccountLocked.value || isAccountDisabled.value || blocked.value || keepaliveLoading.value || typeof keepaliveAccountWebSession !== "function") return;
   const targetAccountId = props.accountId;
   const current = guard();
   keepaliveLoading.value = true;
@@ -433,7 +490,7 @@ function onAdvancedToggle(event) {
   advancedExpanded.value = Boolean(event?.target?.open);
 }
 function openManager() {
-  if (blocked.value) return;
+  if (isAccountLocked.value || blocked.value) return;
   clearSecrets(); step.value = "manage"; visible.value = true;
   load();
 }
@@ -443,7 +500,7 @@ function scrollToFocusedChannel() {
   document.getElementById(targetId)?.scrollIntoView?.({ behavior: "smooth", block: "center" });
 }
 function openForChannel(channelKey = "channels") {
-  if (loading.value) return;
+  if (isAccountLocked.value || loading.value) return;
   focusedChannel.value = String(channelKey || "channels");
   advancedExpanded.value = true;
   clearSecrets();
@@ -462,18 +519,18 @@ function backToManager() {
   clearSecrets(); error.value = null; step.value = "manage";
 }
 function openLogin() {
-  if (blocked.value) return;
+  if (isAccountLocked.value || blocked.value) return;
   ++sessionRequest; clearSecrets(); error.value = null;
   appleId.value = session.value?.appleId || props.appleIdHint;
   region.value = normalizeAutoLoginRegion(session.value?.region || props.account?.region || "global");
   step.value = "login";
 }
 function manageWeb(event) {
-  if (blocked.value) return;
+  if (isAccountLocked.value || blocked.value) return;
   clearSecrets(); visible.value = false; emit(event);
 }
 async function login() {
-  if (blocked.value) return;
+  if (isAccountLocked.value || blocked.value) return;
   if (!appleId.value.trim() || !password.value) { error.value = new Error(tt("请填写 Apple ID 和账户密码", "Enter Apple ID and password")); return; }
   const current = guard(); ++sessionRequest; loading.value = true; error.value = null;
   try {
@@ -586,8 +643,14 @@ async function logoutAccount() {
   } catch (e) { if (current()) error.value = e; }
   finally { if (current()) loading.value = false; }
 }
+watch(isAccountLocked, (locked) => {
+  if (locked) {
+    visible.value = false;
+    clearSecrets();
+  }
+});
 watch(() => props.focusRequest?.seq, (seq) => {
-  if (!seq) return;
+  if (!seq || isAccountLocked.value) return;
   openForChannel(props.focusRequest?.channel || "channels");
 });
 watch(
@@ -613,6 +676,12 @@ onBeforeUnmount(() => { alive = false; generation++; clearSecrets(); emit("busy"
 
 <style scoped>
 .apple-connection-panel { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; min-width: 0; padding: 12px 16px; border-radius: 16px; }
+.apple-connection-panel--locked { border-color: rgba(220, 38, 38, 0.52); }
+.apple-connection-panel__locked-banner { width: 100%; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 12px; border: 1px solid rgba(220, 38, 38, 0.44); background: rgba(220, 38, 38, 0.09); color: #991b1b; }
+.apple-connection-panel__locked-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 13px; }
+.apple-connection-panel__locked-code { padding: 1px 6px; border-radius: 6px; font-size: 11px; font-weight: 600; background: rgba(185, 28, 28, 0.16); color: #991b1b; }
+.apple-connection-panel__locked-desc, .apple-connection-panel__locked-detail { margin: 0; font-size: 12px; line-height: 1.45; }
+.apple-connection-panel__locked-detail { opacity: 0.9; word-break: break-word; }
 .apple-connection-panel__summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-width: 0; }
 .apple-connection-panel__hint { font-size: 12px; color: var(--text-secondary); }
 .apple-connection-panel__keepalive { color: var(--el-color-success-dark-2); font-weight: 500; }
@@ -629,4 +698,9 @@ onBeforeUnmount(() => { alive = false; generation++; clearSecrets(); emit("busy"
 .apple-connection-panel__actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .apple-connection-panel__actions :deep(.el-button + .el-button) { margin-left: 0; }
 .apple-connection-panel .field-help { overflow-wrap: anywhere; }
+</style>
+
+<style>
+html:is(.dark, [data-theme="dark"]) .apple-connection-panel__locked-banner { border-color: rgba(248, 113, 113, 0.54); background: rgba(153, 27, 27, 0.34); color: #fecaca; }
+html:is(.dark, [data-theme="dark"]) .apple-connection-panel__locked-code { background: rgba(248, 113, 113, 0.22); color: #fee2e2; }
 </style>

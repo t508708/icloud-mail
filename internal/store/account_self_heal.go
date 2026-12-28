@@ -274,7 +274,7 @@ func (s *Store) BeginSelfHealProbe(ctx context.Context, id int64, manual bool, a
 		return v, ErrSelfHealCooldown
 	}
 	var enabled bool
-	if err = s.txQueryRowContext(ctx, tx, `SELECT enabled FROM accounts WHERE id=?`, id).Scan(&enabled); err != nil {
+	if err = s.txQueryRowContext(ctx, tx, `SELECT enabled AND NOT EXISTS(SELECT 1 FROM account_risk_states rs WHERE rs.account_id=accounts.id AND rs.state='frozen_locked') FROM accounts WHERE id=?`, id).Scan(&enabled); err != nil {
 		return v, err
 	}
 	if !enabled {
@@ -427,7 +427,7 @@ func (s *Store) resetSelfHealTx(ctx context.Context, tx *sql.Tx, id int64, reaso
 	if err != nil {
 		return err
 	}
-	if v.State == "probing" {
+	if v.State == "probing" || v.LastErrorCode == "APPLE_ACCOUNT_LOCKED" {
 		return nil
 	}
 	if v.State == "healthy" && v.ConsecutiveErrors == 0 && v.ProbeAttempts == 0 && v.AuthRiskProbeAttempts == 0 && v.LastErrorCode == "" && v.NextProbeAt == nil {

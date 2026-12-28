@@ -29,7 +29,8 @@ ARG NPM_REGISTRY=https://registry.npmjs.org
 WORKDIR /src/web
 
 COPY web/package.json web/package-lock.json ./
-RUN npm ci --no-audit --no-fund --registry="${NPM_REGISTRY}"
+RUN npm ci --no-audit --no-fund --fetch-retries=5 --fetch-retry-mintimeout=2000 --registry="${NPM_REGISTRY}" \
+    && node -e "import('rolldown').catch((err) => { console.error(err); process.exit(1); })"
 
 COPY web/ ./
 ARG WEB_BUILD_MAX_OLD_SPACE_SIZE=1024

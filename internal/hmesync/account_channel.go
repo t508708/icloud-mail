@@ -134,6 +134,9 @@ func accountRootSessionRefreshable(session *apple.AccountSession, now time.Time)
 }
 
 func (s *Service) GetAccountSession(ctx context.Context, id int64) (SessionInfo, error) {
+	if s.isAccountPermanentlyLocked(ctx, id) {
+		return SessionInfo{}, store.ErrNotFound
+	}
 	session, err := s.readAccountManagementSession(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
 		return SessionInfo{Status: StatusLoginRequired, Health: "login_required"}, nil
@@ -586,6 +589,7 @@ func (s *Service) StartAccountAuthWithOptions(ctx context.Context, owner, id int
 		}
 		return nil
 	})
+	s.reportAccountLock(ctx, id, err)
 	return result, err
 }
 
@@ -714,6 +718,7 @@ func (s *Service) verifyAccountAuth(ctx context.Context, owner, id int64, challe
 		result, err = s.verifyAccountAuthCode(ctx, owner, id, challengeID, code, method, phoneID)
 		return err
 	})
+	s.reportAccountLock(ctx, id, err)
 	return result, err
 }
 

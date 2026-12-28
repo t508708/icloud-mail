@@ -84,11 +84,13 @@ func TestW3A2ListAccountHealthSignalsByIDsAndNoCorrelatedSubquery(t *testing.T) 
 					"id", "wct", "mct", "ws", "ms", "ns", "hs",
 					"pc", "cd", "alna", "exp", "ca", "cca", "cnawca",
 					"amax", "ale", "alcs", "alct", "dem", "acs", "ldr",
+					"risk_state", "risk_code", "risk_detail",
 				},
 				data: [][]driver.Value{{
 					int64(42), "web-ct", "acct-ct", "expired", "auth_required", "authenticated", "healthy",
 					false, false, false, timestamp(certExpiry), true, false, false,
 					timestamp(lastArchived), true, "url", "al-ct", timestamp(demandedAt), false, true,
+					"frozen_locked", "APPLE_ACCOUNT_LOCKED", "locked",
 				}},
 			}, nil
 		},
@@ -119,6 +121,9 @@ func TestW3A2ListAccountHealthSignalsByIDsAndNoCorrelatedSubquery(t *testing.T) 
 		t.Fatalf("captured IDs = %v, want [42 7]", capturedID)
 	}
 	sig := got[42]
+	if sig.RiskState != "frozen_locked" || sig.RiskReasonCode != "APPLE_ACCOUNT_LOCKED" || sig.RiskReasonDetail != "locked" {
+		t.Fatalf("risk signals missing: %+v", sig)
+	}
 	if sig.AccountID != 42 || sig.NativeStatus != "authenticated" || !sig.CapabilityAbnormal || sig.CoreCapabilityAbnormal || sig.CoreNonAccountWebCapabilityAbnormal {
 		t.Fatalf("unexpected scanned signal: %+v", sig)
 	}
