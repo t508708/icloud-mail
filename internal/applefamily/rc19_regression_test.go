@@ -3,6 +3,10 @@ package applefamily
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
@@ -286,4 +290,147 @@ func TestRC19_RefreshLatestStoreSessionClearsStaleSubscriptionOnRotation(t *test
 	if len(overviewSame.AvailableActions) != 1 || overviewSame.AvailableActions[0] != "downgrade_free" {
 		t.Fatalf("expected downgrade_free action preserved, got %v", overviewSame.AvailableActions)
 	}
+}
+
+type gsaStubRoundTripper struct {
+	server *httptest.Server
+	base   http.RoundTripper
+}
+
+func (rt gsaStubRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	target, err := url.Parse(rt.server.URL)
+	if err != nil {
+		return nil, err
+	}
+	clone.URL.Scheme = target.Scheme
+	clone.URL.Host = target.Host
+	return rt.base.RoundTrip(clone)
+}
+
+type rc19PhoneDiscoveryRepo struct {
+	Repository
+}
+
+func (r *rc19PhoneDiscoveryRepo) GetAppleAPSDevice(_ context.Context, _ int64) (store.AppleAPSDevice, error) {
+	return store.AppleAPSDevice{}, store.ErrNotFound
+}
+
+func TestSecondaryAuthPhoneDiscovery28248Fallback(t *testing.T) {
+	var mode string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/auth" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("scnt", "scnt-test")
+		w.Header().Set("X-Apple-ID-Session-Id", "sess-test")
+		w.WriteHeader(http.StatusInternalServerError)
+		switch mode {
+		case "28248_with_phone":
+			_, _ = io.WriteString(w, `{
+				"direct": {
+					"twoSV": {
+						"phoneNumberVerification": {
+							"noTrustedDevices": true,
+							"phoneNumber": {
+								"id": 1,
+								"numberWithDialCode": "+86 138••••01",
+								"lastTwoDigits": "01",
+								"pushMode": "sms"
+							}
+						}
+					}
+				},
+				"serviceErrors": [{"code": "-28248", "message": "Verification codes can't be sent"}]
+			}`)
+		case "28248_empty":
+			_, _ = io.WriteString(w, `{"serviceErrors": [{"code": "-28248", "message": "Verification codes can't be sent"}]}`)
+		case "non_28248_500":
+			_, _ = io.WriteString(w, `{"serviceErrors": [{"code": "-20101", "message": "Other upstream failure"}]}`)
+		}
+	}))
+	defer srv.Close()
+
+	newChallenge := func(continuation string) *nativeChallenge {
+		client := applenative.NewGSAClient(
+			gsaStubRoundTripper{server: srv, base: srv.Client().Transport},
+			5*time.Second,
+			func(context.Context) (map[string]string, error) {
+				return map[string]string{
+					"X-Mme-Client-Info": "<Mac15,12> <Mac OS X;15.4.1;24E263> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+				}, nil
+			},
+		)
+		return &nativeChallenge{
+			account: domain.Account{ID: 88, Email: "sms@icloud.com", AppleLoginID: "sms@icloud.com"},
+			client:  client,
+			state: &applenative.GSALogin{
+				ADSID:        "12345",
+				Continuation: continuation,
+			},
+		}
+	}
+
+	svc := &Service{
+		repo: &rc19PhoneDiscoveryRepo{},
+		now:  func() time.Time { return time.Unix(1700000000, 0).UTC() },
+	}
+
+	t.Run("secondaryAuth -28248 with phone metadata degrades cleanly", func(t *testing.T) {
+		mode = "28248_with_phone"
+		ch := newChallenge("secondaryAuth")
+		if err := svc.populateChallengePhonesFromGSA(context.Background(), ch); err != nil {
+			t.Fatalf("populateChallengePhonesFromGSA: %v", err)
+		}
+		if !ch.phoneDiscoveryDegraded || !ch.noTrustedDevices {
+			t.Fatalf("expected degraded sms challenge, got degraded=%v noTrustedDevices=%v", ch.phoneDiscoveryDegraded, ch.noTrustedDevices)
+		}
+		if ch.method != applenative.MethodSMS || ch.phoneID != 1 {
+			t.Fatalf("expected sms phoneID=1, got method=%s phoneID=%d", ch.method, ch.phoneID)
+		}
+		if len(ch.phones) != 1 || ch.phones[0].LastTwoDigits != "01" {
+			t.Fatalf("expected parsed phone ending in 01, got %+v", ch.phones)
+		}
+		if !ch.requestAfter.IsZero() {
+			t.Fatalf("expected requestAfter zero when AutoSent=false, got %v", ch.requestAfter)
+		}
+	})
+
+	t.Run("secondaryAuth -28248 with empty body synthesizes fallback phone", func(t *testing.T) {
+		mode = "28248_empty"
+		ch := newChallenge("secondaryAuth")
+		if err := svc.populateChallengePhonesFromGSA(context.Background(), ch); err != nil {
+			t.Fatalf("populateChallengePhonesFromGSA: %v", err)
+		}
+		if !ch.phoneDiscoveryDegraded || !ch.noTrustedDevices {
+			t.Fatalf("expected degraded sms challenge, got degraded=%v noTrustedDevices=%v", ch.phoneDiscoveryDegraded, ch.noTrustedDevices)
+		}
+		if ch.method != applenative.MethodSMS || ch.phoneID != 1 {
+			t.Fatalf("expected sms phoneID=1, got method=%s phoneID=%d", ch.method, ch.phoneID)
+		}
+		if len(ch.phones) != 1 || ch.phones[0].ID != 1 || ch.phones[0].Label != "SMS Phone #1" {
+			t.Fatalf("expected synthetic phone #1, got %+v", ch.phones)
+		}
+	})
+
+	t.Run("secondaryAuth non-28248 500 fails closed", func(t *testing.T) {
+		mode = "non_28248_500"
+		ch := newChallenge("secondaryAuth")
+		if err := svc.populateChallengePhonesFromGSA(context.Background(), ch); !errors.Is(err, applenative.ErrUpstreamService) {
+			t.Fatalf("expected ErrUpstreamService, got %v", err)
+		}
+	})
+
+	t.Run("trustedDeviceSecondaryAuth non-28248 500 preserves degraded fallback", func(t *testing.T) {
+		mode = "non_28248_500"
+		ch := newChallenge("trustedDeviceSecondaryAuth")
+		if err := svc.populateChallengePhonesFromGSA(context.Background(), ch); err != nil {
+			t.Fatalf("expected degraded nil error, got %v", err)
+		}
+		if !ch.phoneDiscoveryDegraded || ch.method != applenative.MethodTrustedDevice {
+			t.Fatalf("expected degraded trusted_device challenge, got degraded=%v method=%s", ch.phoneDiscoveryDegraded, ch.method)
+		}
+	})
 }
