@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
 	"strings"
 	"time"
 
@@ -246,8 +247,14 @@ func (s *Service) executeLoginChannel(ctx context.Context, config domain.Account
 	})
 	if !manual {
 		s.finishAutomaticLogin(ctx, attempt, err, logger)
-	} else if risk, ok := classifyAutoLoginRiskError(err); ok {
-		s.recordAntiBanRisk(ctx, attempt.account, attempt.config.Region, risk)
+	} else {
+		risk, isRisk := classifyAutoLoginRiskError(err)
+		if isRisk {
+			s.recordAntiBanRisk(ctx, attempt.account, attempt.config.Region, risk)
+		}
+		if !isUnknownSignInAuthRejection(err, isRisk) {
+			s.clearUnknownAuthRejection(attempt.account.ID, attempt.channel)
+		}
 	}
 	return err
 }
@@ -880,6 +887,88 @@ func automaticCodeFresh(result, baseline autologincode.Result, started, now time
 	return true
 }
 
+func shouldDeferTransientBadCredentials(attempt automaticLoginAttempt, state domain.AccountAutoLoginState, result error, isRiskError bool) bool {
+	if isRiskError || result == nil {
+		return false
+	}
+	if !errors.Is(result, ErrCredentialsInvalid) {
+		return false
+	}
+	if errors.Is(result, apple.ErrAccountLocked) ||
+		errors.Is(result, applenative.ErrAccountLocked) ||
+		errors.Is(result, apple.ErrSignInRestricted) ||
+		errors.Is(result, applenative.ErrSignInRestricted) ||
+		isSignInRestricted(result) ||
+		errors.Is(result, apple.ErrSecurityQuestionsPaused) ||
+		errors.Is(result, ErrAccountActionRequired) ||
+		errors.Is(result, ErrAccountMismatch) ||
+		errors.Is(result, apple.ErrTermsRequired) ||
+		errors.Is(result, applenative.ErrGSALoginReview) {
+		return false
+	}
+	var upstream *apple.Error
+	if !errors.As(result, &upstream) || upstream == nil || strings.TrimSpace(upstream.ServiceCode) != "-20101" {
+		return false
+	}
+	if attempt.previousState.ConfigRevision != attempt.config.Revision ||
+		attempt.previousState.LastSuccessAt == nil ||
+		attempt.previousState.LastSuccessAt.IsZero() {
+		return false
+	}
+	return state.Failures == 1
+}
+
+func isSignInCompleteAuthRejectionOp(op string) bool {
+	trimmed := strings.TrimSpace(op)
+	if trimmed == "" {
+		return false
+	}
+	return trimmed == "complete SRP sign in" ||
+		trimmed == "account API" ||
+		strings.Contains(trimmed, "/signin/complete")
+}
+
+func isUnknownSignInAuthRejection(err error, isRiskError bool) bool {
+	if err == nil || isRiskError {
+		return false
+	}
+	var upstream *apple.Error
+	return errors.As(err, &upstream) && upstream != nil &&
+		errors.Is(upstream, apple.ErrService) &&
+		(upstream.StatusCode == http.StatusUnauthorized || upstream.StatusCode == http.StatusForbidden) &&
+		isSignInCompleteAuthRejectionOp(upstream.Op) &&
+		apple.ClassifyServiceCode(upstream.ServiceCode) == apple.ServiceCodeUnknown
+}
+
+func (s *Service) recordUnknownAuthRejection(accountID int64, channel string, revision int64) int {
+	if s == nil || accountID <= 0 || channel == "" {
+		return 1
+	}
+	key := unknownAuthRejectKey{accountID: accountID, channel: channel}
+	s.unknownAuthRejectMu.Lock()
+	defer s.unknownAuthRejectMu.Unlock()
+	if s.unknownAuthRejections == nil {
+		s.unknownAuthRejections = make(map[unknownAuthRejectKey]unknownAuthRejectStreak)
+	}
+	cur := s.unknownAuthRejections[key]
+	if cur.revision != revision {
+		cur = unknownAuthRejectStreak{revision: revision, count: 0}
+	}
+	cur.count++
+	s.unknownAuthRejections[key] = cur
+	return cur.count
+}
+
+func (s *Service) clearUnknownAuthRejection(accountID int64, channel string) {
+	if s == nil || accountID <= 0 || channel == "" {
+		return
+	}
+	key := unknownAuthRejectKey{accountID: accountID, channel: channel}
+	s.unknownAuthRejectMu.Lock()
+	delete(s.unknownAuthRejections, key)
+	s.unknownAuthRejectMu.Unlock()
+}
+
 func (s *Service) finishAutomaticLogin(ctx context.Context, attempt *automaticLoginAttempt, result error, logger *slog.Logger) {
 	if ctx.Err() != nil {
 		return // The reserved retry deadline remains durable after interruption.
@@ -967,6 +1056,7 @@ func (s *Service) finishAutomaticLogin(ctx context.Context, attempt *automaticLo
 		})
 	}
 	if !attempt.remoteStarted && Code(result) == codeAutoLoginNoProvider {
+		s.clearUnknownAuthRejection(attempt.account.ID, attempt.channel)
 		state = attempt.previousState
 		state.AccountID, state.Channel, state.ConfigRevision = attempt.account.ID, attempt.channel, attempt.config.Revision
 		state.Status, state.LastErrorCode, state.NextAttemptAt = "needs_action", codeAutoLoginNoProvider, nil
@@ -977,6 +1067,7 @@ func (s *Service) finishAutomaticLogin(ctx context.Context, attempt *automaticLo
 		now := s.now()
 		state.Status, state.Failures, state.LastErrorCode, state.LastSuccessAt, state.NextAttemptAt = "authenticated", 0, "", &now, nil
 		state.DemandedAt = nil
+		s.clearUnknownAuthRejection(attempt.account.ID, attempt.channel)
 	} else {
 		var rateErr *apple.Error
 		if errors.As(result, &rateErr) && rateErr.StatusCode == 429 {
@@ -1027,12 +1118,17 @@ func (s *Service) finishAutomaticLogin(ctx context.Context, attempt *automaticLo
 		if state.Status == "needs_action" {
 			state.NextAttemptAt = nil
 		}
-		if errors.Is(result, ErrCredentialsInvalid) || errors.Is(result, ErrAccountActionRequired) || errors.Is(result, ErrAccountMismatch) ||
+		riskNormalized, isRiskError := classifyAutoLoginRiskError(result)
+		if shouldDeferTransientBadCredentials(*attempt, state, result, isRiskError) {
+			state.Status = "retry_wait"
+			state.LastErrorCode = CodeCredentialsInvalid
+			deferNext := s.now().Add(max(delay, 15*time.Minute))
+			state.NextAttemptAt = &deferNext
+		} else if errors.Is(result, ErrCredentialsInvalid) || errors.Is(result, ErrAccountActionRequired) || errors.Is(result, ErrAccountMismatch) ||
 			errors.Is(result, apple.ErrTermsRequired) ||
 			(state.Failures >= 8 && errors.Is(result, ErrVerificationInvalid)) {
 			state.Status, state.NextAttemptAt = "needs_action", nil
 		}
-		riskNormalized, isRiskError := classifyAutoLoginRiskError(result)
 		if errors.Is(result, applenative.ErrGSALoginReview) {
 			state.Status, state.NextAttemptAt = "needs_action", nil
 			state.LastErrorCode = applenative.ErrGSALoginReview.Error()
@@ -1051,6 +1147,20 @@ func (s *Service) finishAutomaticLogin(ctx context.Context, attempt *automaticLo
 			} else if riskErr == nil && !deadline.IsZero() {
 				state.Status, state.NextAttemptAt = "retry_wait", nil
 				state.LastErrorCode = "ACCOUNT_RISK_FROZEN"
+			}
+		}
+		if isUnknownSignInAuthRejection(result, isRiskError) {
+			streak := s.recordUnknownAuthRejection(attempt.account.ID, attempt.channel, attempt.config.Revision)
+			if state.Status != "needs_action" && streak >= 3 {
+				state.Status, state.NextAttemptAt = "needs_action", nil
+			}
+		} else {
+			s.clearUnknownAuthRejection(attempt.account.ID, attempt.channel)
+		}
+		if !isRiskError && state.Status != "needs_action" {
+			var conflictErr *apple.Error
+			if errors.As(result, &conflictErr) && conflictErr != nil && apple.IsSessionConflictServiceCode(conflictErr.ServiceCode) && state.Failures >= 4 {
+				state.Status, state.NextAttemptAt = "needs_action", nil
 			}
 		}
 	}

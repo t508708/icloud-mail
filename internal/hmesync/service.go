@@ -259,6 +259,16 @@ type operationLock struct {
 	refs  int
 }
 
+type unknownAuthRejectKey struct {
+	accountID int64
+	channel   string
+}
+
+type unknownAuthRejectStreak struct {
+	revision int64
+	count    int
+}
+
 type Service struct {
 	repo                 Repository
 	cipher               SessionCipher
@@ -306,6 +316,8 @@ type Service struct {
 	bgAutoLoginMinSpacing        time.Duration
 	manualAutoLoginPriority      map[keepAliveRecoveryKey]time.Time
 	manualAutoLoginWake          map[int64]*bgAutoLoginWake
+	unknownAuthRejectMu          sync.Mutex
+	unknownAuthRejections        map[unknownAuthRejectKey]unknownAuthRejectStreak
 	antiBanMu                    sync.RWMutex
 	antiBanGuard                 AntiBanGuard
 	explicitManageDemandMu       sync.Mutex

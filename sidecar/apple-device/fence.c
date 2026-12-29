@@ -38,6 +38,10 @@ struct fence_state {
     size_t allow_v4_count;
     struct in6_addr allow_v6[FENCE_MAX_ALLOW_ADDRS];
     size_t allow_v6_count;
+    struct in_addr allow_dns_v4[FENCE_MAX_ALLOW_ADDRS];
+    size_t allow_dns_v4_count;
+    struct in6_addr allow_dns_v6[FENCE_MAX_ALLOW_ADDRS];
+    size_t allow_dns_v6_count;
 };
 
 static struct fence_state g_fence;
@@ -109,13 +113,19 @@ static void fence_parse_tunnel_auth_env(void) {
     memcpy(g_fence.tunnel_auth, val, len + 1);
 }
 
-static void fence_parse_allow_addrs_env(void) {
-    const char *raw = getenv("SIDECAR_FENCE_ALLOW_ADDRS");
+static void fence_parse_ip_list_env(
+    const char *env_name,
+    struct in_addr *v4_list,
+    size_t *v4_count,
+    struct in6_addr *v6_list,
+    size_t *v6_count
+) {
+    const char *raw = getenv(env_name);
     char *copy;
     char *cursor;
     char *token;
-    g_fence.allow_v4_count = 0;
-    g_fence.allow_v6_count = 0;
+    *v4_count = 0;
+    *v6_count = 0;
     if (!raw || !raw[0]) {
         return;
     }
@@ -140,16 +150,33 @@ static void fence_parse_allow_addrs_env(void) {
             continue;
         }
         if (inet_pton(AF_INET, token, &v4) == 1) {
-            if (g_fence.allow_v4_count < FENCE_MAX_ALLOW_ADDRS) {
-                g_fence.allow_v4[g_fence.allow_v4_count++] = v4;
+            if (*v4_count < FENCE_MAX_ALLOW_ADDRS) {
+                v4_list[(*v4_count)++] = v4;
             }
         } else if (inet_pton(AF_INET6, token, &v6) == 1) {
-            if (g_fence.allow_v6_count < FENCE_MAX_ALLOW_ADDRS) {
-                g_fence.allow_v6[g_fence.allow_v6_count++] = v6;
+            if (*v6_count < FENCE_MAX_ALLOW_ADDRS) {
+                v6_list[(*v6_count)++] = v6;
             }
         }
     }
     free(copy);
+}
+
+static void fence_parse_allow_addrs_env(void) {
+    fence_parse_ip_list_env(
+        "SIDECAR_FENCE_ALLOW_ADDRS",
+        g_fence.allow_v4,
+        &g_fence.allow_v4_count,
+        g_fence.allow_v6,
+        &g_fence.allow_v6_count
+    );
+    fence_parse_ip_list_env(
+        "SIDECAR_FENCE_ALLOW_DNS_ADDRS",
+        g_fence.allow_dns_v4,
+        &g_fence.allow_dns_v4_count,
+        g_fence.allow_dns_v6,
+        &g_fence.allow_dns_v6_count
+    );
 }
 
 static void fence_init_once(void) {
@@ -235,15 +262,22 @@ static int fence_addr_is_loopback(const struct sockaddr *addr, socklen_t addrlen
     return 0;
 }
 
-static int fence_addr_is_explicitly_allowed(const struct sockaddr *addr, socklen_t addrlen) {
+static int fence_addr_in_ip_list(
+    const struct sockaddr *addr,
+    socklen_t addrlen,
+    const struct in_addr *v4_list,
+    size_t v4_count,
+    const struct in6_addr *v6_list,
+    size_t v6_count
+) {
     size_t i;
     if (!addr || addrlen < (socklen_t)sizeof(sa_family_t)) {
         return 0;
     }
     if (addr->sa_family == AF_INET && addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
         const struct in_addr *target = &((const struct sockaddr_in *)addr)->sin_addr;
-        for (i = 0; i < g_fence.allow_v4_count; i++) {
-            if (memcmp(&g_fence.allow_v4[i], target, sizeof(struct in_addr)) == 0) {
+        for (i = 0; i < v4_count; i++) {
+            if (memcmp(&v4_list[i], target, sizeof(struct in_addr)) == 0) {
                 return 1;
             }
         }
@@ -251,20 +285,42 @@ static int fence_addr_is_explicitly_allowed(const struct sockaddr *addr, socklen
     }
     if (addr->sa_family == AF_INET6 && addrlen >= (socklen_t)sizeof(struct sockaddr_in6)) {
         const struct in6_addr *target = &((const struct sockaddr_in6 *)addr)->sin6_addr;
-        for (i = 0; i < g_fence.allow_v6_count; i++) {
-            if (memcmp(&g_fence.allow_v6[i], target, sizeof(struct in6_addr)) == 0) {
+        for (i = 0; i < v6_count; i++) {
+            if (memcmp(&v6_list[i], target, sizeof(struct in6_addr)) == 0) {
                 return 1;
             }
         }
         if (IN6_IS_ADDR_V4MAPPED(target)) {
-            for (i = 0; i < g_fence.allow_v4_count; i++) {
-                if (memcmp(&g_fence.allow_v4[i], &target->s6_addr[12], sizeof(struct in_addr)) == 0) {
+            for (i = 0; i < v4_count; i++) {
+                if (memcmp(&v4_list[i], &target->s6_addr[12], sizeof(struct in_addr)) == 0) {
                     return 1;
                 }
             }
         }
     }
     return 0;
+}
+
+static int fence_addr_is_explicitly_allowed(const struct sockaddr *addr, socklen_t addrlen) {
+    return fence_addr_in_ip_list(
+        addr,
+        addrlen,
+        g_fence.allow_v4,
+        g_fence.allow_v4_count,
+        g_fence.allow_v6,
+        g_fence.allow_v6_count
+    );
+}
+
+static int fence_addr_is_allowed_dns(const struct sockaddr *addr, socklen_t addrlen) {
+    return fence_addr_in_ip_list(
+        addr,
+        addrlen,
+        g_fence.allow_dns_v4,
+        g_fence.allow_dns_v4_count,
+        g_fence.allow_dns_v6,
+        g_fence.allow_dns_v6_count
+    );
 }
 
 static int fence_addr_is_apple_apns(const struct sockaddr *addr, socklen_t addrlen) {
@@ -633,6 +689,11 @@ static int fence_should_block(const struct sockaddr *addr, socklen_t addrlen) {
        the loopback HTTP CONNECT proxy tunnel handled in fence_do_connect(). */
     if (port == 5223) {
         return 1;
+    }
+    /* Allow port 53 strictly to explicitly configured system DNS resolvers so
+       fenced workers can resolve courier hostnames in non-loopback DNS setups. */
+    if (port == 53 && fence_addr_is_allowed_dns(addr, addrlen)) {
+        return 0;
     }
     /* Do not bypass non-loopback enforcement on port==0 or unknown address families. */
     return g_fence.block_non_loopback &&

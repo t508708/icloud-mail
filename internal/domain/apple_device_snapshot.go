@@ -7,6 +7,8 @@ type TrustedDeviceSnapshotItem struct {
 	ID                        string `json:"id"`
 	Name                      string `json:"name"`
 	ModelName                 string `json:"model_name"`
+	DeviceClass               string `json:"device_class,omitempty"`
+	IconURL                   string `json:"icon_url,omitempty"`
 	OSVersion                 string `json:"os_version,omitempty"`
 	LastUpdated               string `json:"last_updated,omitempty"`
 	DeviceFingerprint         string `json:"device_fingerprint,omitempty"`

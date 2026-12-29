@@ -1169,7 +1169,7 @@ func (s *Service) autoApproveLocalSignInAPSWithSource(w *apsWorker, handle, sour
 			lastErr = err
 			slog.Warn("APS_AUTO_APPROVE_FAILED", "account_id", w.account.ID, "handle", handle, "source", source, "attempt", attempt, "max_attempts", maxAttempts, "error", err)
 			if errors.Is(err, ErrAPSEventUnavailable) || errors.Is(err, ErrAPSAction) || errors.Is(err, ErrAPSHeartbeat) ||
-				errors.Is(err, ErrAuthRequired) || errors.Is(err, context.Canceled) {
+				errors.Is(err, ErrAuthRequired) || errors.Is(err, store.ErrNativeAccountChanged) || errors.Is(err, context.Canceled) {
 				break
 			}
 			if attempt < maxAttempts {

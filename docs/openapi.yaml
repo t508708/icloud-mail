@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
-  title: 隐私邮箱外部取件与管理 API v2 (iCloud Mail v0.3.0-rc.19)
-  version: 0.3.0-rc.19
+  title: 隐私邮箱外部取件与管理 API v2 (iCloud Mail v0.3.0-rc.20)
+  version: 0.3.0-rc.20
   description: |
-    对应发行版：v0.3.0-rc.19（API v2 协议完全向后兼容）。
+    对应发行版：v0.3.0-rc.20（API v2 协议完全向后兼容）。
     本文档主要描述外部取件接口与管理端核心编排接口（含 Device-First 原生设备、家庭共享、iCloud+ 礼品卡兑换及系统版本更新中心）。服务提供两种
     取件能力：标准只读 IMAPS，以及使用 API Key 或派生取码 URL 读取验证码历史。
 
@@ -10343,7 +10343,7 @@ components:
           items:
             type: string
             format: date-time
-          description: 当前剩余计划的全部 UTC 时间点，最多 23 个。完整小时计划含新通道 19 槽、旧通道 4 槽；滚动额度分别计数，实际成功量以 Apple 返回为准。
+          description: 当前剩余计划的全部 UTC 时间点。成熟默认策略为 30 槽/小时（Account 26 槽 + Web 4 槽），新号或保守/退避模式为 23 槽/小时（Account 19 槽 + Web 4 槽）；滚动额度分别计数，实际成功量以 Apple 返回为准。
         next_run_at:
           type:
             - string
@@ -10370,6 +10370,29 @@ components:
         pending_auto_created_key_count:
           type: integer
           minimum: 0
+        hourly_limit:
+          type: integer
+          minimum: 1
+          description: 当前主号生效的小时自动创建目标上限（如成熟默认 30、保守/新号 23）。
+        daily_limit:
+          type: integer
+          minimum: 1
+          description: 当前主号生效的单日自动创建目标上限。
+        account_hourly_limit:
+          type: integer
+          minimum: 0
+          description: 当前生效策略中分配给 apple_account 通道的小时槽位数。
+        web_hourly_limit:
+          type: integer
+          minimum: 0
+          description: 当前生效策略中分配给 icloud_web 通道的小时槽位数。
+        min_interval_seconds:
+          type: integer
+          minimum: 1
+          description: 当前生效策略的最小相邻槽位间隔秒数。
+        policy_tier:
+          type: string
+          description: 当前生效的自动创建速率档位标识（如 mature_optimal_26_4、conservative_23 等）。
 
     OTPRecord:
       type: object

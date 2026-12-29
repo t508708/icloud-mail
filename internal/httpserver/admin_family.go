@@ -358,6 +358,15 @@ func (s *Server) writeNativeAuthResult(c *gin.Context, id int64, action string, 
 				s.logger.Warn("重置主号自愈状态失败", "account_id", id, "request_id", requestID(c))
 			}
 		}
+		if result.VerifiedAutoLoginConfigRevision > 0 {
+			if healer, ok := s.hmeSyncSnapshot().(interface {
+				HealAutoLoginStatesOnNativeAuth(context.Context, int64, int64) error
+			}); ok {
+				if healErr := healer.HealAutoLoginStatesOnNativeAuth(c.Request.Context(), id, result.VerifiedAutoLoginConfigRevision); healErr != nil && s.logger != nil {
+					s.logger.Warn("原生认证后自愈自动登录状态失败", "account_id", id, "request_id", requestID(c))
+				}
+			}
+		}
 	}
 	outcome := result.Status
 	if action == "apple_native_code_request" {

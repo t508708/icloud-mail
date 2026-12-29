@@ -53,24 +53,25 @@ func logGSAAuthFailure(ctx context.Context, event string, accountID int64, err e
 }
 
 type NativeAuthResult struct {
-	Status                  string                     `json:"status,omitempty"`
-	Session                 *NativeStatus              `json:"session,omitempty"`
-	ChallengeID             string                     `json:"challenge_id,omitempty"`
-	Method                  string                     `json:"method"`
-	SelectedPhoneID         *int                       `json:"selected_phone_id"`
-	TrustedPhones           []applenative.TrustedPhone `json:"trusted_phones"`
-	RequestAfter            *time.Time                 `json:"request_after"`
-	ExpiresAt               *time.Time                 `json:"expires_at,omitempty"`
-	AutoVerified            bool                       `json:"auto_verified"`
-	VerificationOwner       string                     `json:"verification_owner"`
-	LocalCodeEligible       bool                       `json:"local_code_eligible"`
-	TrustedDeviceCount      int                        `json:"trusted_device_count"`
-	NoTrustedDevices        bool                       `json:"no_trusted_devices"`
-	TrustedDeviceNames      []string                   `json:"trusted_device_names"`
-	PhoneDiscoveryDegraded  bool                       `json:"phone_discovery_degraded,omitempty"`
-	DeviceCredentialsSynced bool                       `json:"device_credentials_synced"`
-	DeviceSyncWarning       string                     `json:"device_sync_warning,omitempty"`
-	MailboxBootstrapWarning string                     `json:"mailbox_bootstrap_warning,omitempty"`
+	Status                          string                     `json:"status,omitempty"`
+	Session                         *NativeStatus              `json:"session,omitempty"`
+	ChallengeID                     string                     `json:"challenge_id,omitempty"`
+	Method                          string                     `json:"method"`
+	SelectedPhoneID                 *int                       `json:"selected_phone_id"`
+	TrustedPhones                   []applenative.TrustedPhone `json:"trusted_phones"`
+	RequestAfter                    *time.Time                 `json:"request_after"`
+	ExpiresAt                       *time.Time                 `json:"expires_at,omitempty"`
+	AutoVerified                    bool                       `json:"auto_verified"`
+	VerificationOwner               string                     `json:"verification_owner"`
+	LocalCodeEligible               bool                       `json:"local_code_eligible"`
+	TrustedDeviceCount              int                        `json:"trusted_device_count"`
+	NoTrustedDevices                bool                       `json:"no_trusted_devices"`
+	TrustedDeviceNames              []string                   `json:"trusted_device_names"`
+	PhoneDiscoveryDegraded          bool                       `json:"phone_discovery_degraded,omitempty"`
+	DeviceCredentialsSynced         bool                       `json:"device_credentials_synced"`
+	DeviceSyncWarning               string                     `json:"device_sync_warning,omitempty"`
+	MailboxBootstrapWarning         string                     `json:"mailbox_bootstrap_warning,omitempty"`
+	VerifiedAutoLoginConfigRevision int64                      `json:"-"`
 }
 
 type NativeLoginOptions struct {

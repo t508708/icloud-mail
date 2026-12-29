@@ -294,7 +294,9 @@ func (s *Service) requestHMEConnection(ctx context.Context, adminID, accountID i
 			})
 		}
 		if err := repo.RequestAccountAutoLoginDemand(ctx, accountID, x.config.Revision, requests, now); err != nil {
-			if errors.Is(err, store.ErrAutoLoginConfigChanged) || errors.Is(err, store.ErrAutoLoginStateChanged) {
+			if errors.Is(err, store.ErrAutoLoginConfigChanged) ||
+				errors.Is(err, store.ErrAutoLoginStateChanged) ||
+				errors.Is(err, store.ErrInvalidAutoLoginState) {
 				return wrapError(CodeAccountChanged, ErrAccountChanged, err)
 			}
 			return err

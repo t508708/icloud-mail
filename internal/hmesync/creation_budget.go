@@ -3,6 +3,7 @@ package hmesync
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -57,6 +58,90 @@ func (s *Service) claimBackgroundCreationBudget(
 type appleChannelCreationBudgetRepository interface {
 	ClaimAppleChannelCreationAttempt(context.Context, int64, string, time.Time) error
 	PauseAppleChannelCreation(context.Context, int64, string, time.Time) error
+}
+
+type observedAppleCreationBudgetRepository interface {
+	ObserveAppleCreationAttempt(context.Context, int64, time.Time) error
+}
+
+type observedAppleChannelCreationBudgetRepository interface {
+	ObserveAppleChannelCreationAttempt(context.Context, int64, string, time.Time) error
+	RecordObservedAppleChannelCooldown(context.Context, int64, string, time.Time) error
+}
+
+func (s *Service) observeManualCreationAttempt(ctx context.Context, accountID int64, now time.Time) {
+	if s == nil || accountID < 1 {
+		return
+	}
+	repo, ok := s.repo.(observedAppleCreationBudgetRepository)
+	if !ok {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
+	defer cancel()
+	if err := repo.ObserveAppleCreationAttempt(persistCtx, accountID, now.UTC()); err != nil {
+		slog.Warn("observe manual apple creation attempt failed", "account_id", accountID, "error", err)
+	}
+}
+
+func (s *Service) observeManualChannelCreationAttempt(ctx context.Context, accountID int64, channel string, now time.Time) {
+	if s == nil || accountID < 1 || channel == "" {
+		return
+	}
+	repo, ok := s.repo.(observedAppleChannelCreationBudgetRepository)
+	if !ok {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
+	defer cancel()
+	if err := repo.ObserveAppleChannelCreationAttempt(persistCtx, accountID, channel, now.UTC()); err != nil {
+		slog.Warn("observe manual apple channel creation attempt failed", "account_id", accountID, "channel", channel, "error", err)
+	}
+}
+
+// recordObservedManualChannelCooldown records a channel-level cooldown observed
+// from a manual probe rate-limit response without mutating automatic pacing or
+// blocking/rewriting the manual probe error.
+func (s *Service) recordObservedManualChannelCooldown(ctx context.Context, accountID int64, channel string, err error) {
+	if s == nil || accountID < 1 || channel == "" || err == nil {
+		return
+	}
+	if !apple.IsRateLimited(err) {
+		return
+	}
+	var possible interface{ RemoteSideEffectPossible() bool }
+	if errors.As(err, &possible) && possible.RemoteSideEffectPossible() {
+		return
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	now := time.Now().UTC()
+	if s.now != nil {
+		now = s.now().UTC()
+	}
+	until := now.Add(max(domain.AppleCreationRateLimitCooldown, apple.RetryDelay(err)))
+	s.operationMu.Lock()
+	s.rememberCreationCooldownLocked(accountID, channel, until)
+	s.operationMu.Unlock()
+	repo, ok := s.repo.(observedAppleChannelCreationBudgetRepository)
+	if !ok {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
+	defer cancel()
+	if persistErr := repo.RecordObservedAppleChannelCooldown(persistCtx, accountID, channel, until); persistErr != nil {
+		slog.Warn("record observed manual apple channel cooldown failed", "account_id", accountID, "channel", channel, "error", persistErr)
+	}
 }
 
 type creationChannelWaitError struct{ cause error }

@@ -10,6 +10,7 @@ import (
 	"icloud-api/internal/apple"
 	"icloud-api/internal/applenative"
 	"icloud-api/internal/domain"
+	"icloud-api/internal/netproxy"
 )
 
 func (s *Service) accountDeviceHeaders(ctx context.Context, accountID int64, identity domain.NativeDeviceSecrets, headers map[string]string) map[string]string {
@@ -348,7 +349,16 @@ func (s *Service) accountDeviceHeadersMode(ctx context.Context, accountID int64,
 		if strings.TrimSpace(lookupHeader(headers, "X-Mme-Device-Id")) == "" {
 			set("X-Mme-Device-Id", persona.DeviceID)
 		}
-		if strings.TrimSpace(lookupHeader(headers, "X-Apple-I-SRL-NO")) == "" {
+		remoteModel := remoteClientInfoModel(clientInfo)
+		localModel := strings.TrimSpace(persona.HardwareProfile.ModelIdentifier)
+		curSerial := strings.TrimSpace(lookupHeader(headers, "X-Apple-I-SRL-NO"))
+		if remoteModel != "" && !strings.EqualFold(remoteModel, localModel) {
+			if curSerial != "" &&
+				((strings.TrimSpace(identity.SerialNumber) != "" && strings.EqualFold(curSerial, strings.TrimSpace(identity.SerialNumber))) ||
+					(strings.TrimSpace(persona.SerialNumber) != "" && strings.EqualFold(curSerial, strings.TrimSpace(persona.SerialNumber)))) {
+				del("X-Apple-I-SRL-NO")
+			}
+		} else if curSerial == "" {
 			set("X-Apple-I-SRL-NO", persona.SerialNumber)
 		}
 		effectiveTZ := strings.TrimSpace(lookupHeader(headers, "X-Apple-I-TimeZone"))
@@ -374,6 +384,22 @@ func (s *Service) accountDeviceHeadersMode(ctx context.Context, accountID int64,
 	return applenative.ApplyDevicePersonaHeaders(headers, persona)
 }
 
+func remoteClientInfoModel(clientInfo string) string {
+	trimmed := strings.TrimSpace(clientInfo)
+	if !strings.HasPrefix(trimmed, "<") {
+		return ""
+	}
+	end := strings.IndexByte(trimmed, '>')
+	if end <= 1 {
+		return ""
+	}
+	model := strings.TrimSpace(trimmed[1:end])
+	if model == "" || strings.ContainsAny(model, "<>; \t\r\n") {
+		return ""
+	}
+	return model
+}
+
 func lookupHeader(headers map[string]string, name string) string {
 	for key, value := range headers {
 		if strings.EqualFold(key, name) {
@@ -381,6 +407,18 @@ func lookupHeader(headers map[string]string, name string) string {
 		}
 	}
 	return ""
+}
+
+func normalizeSidecarProxyChain(proxy netproxy.Config) (string, string, error) {
+	proxyURL, err := netproxy.NormalizeURL(proxy.Endpoint)
+	if err != nil {
+		return "", "", ErrAccountUnavailable
+	}
+	upstreamURL, err := netproxy.NormalizeURL(proxy.Upstream)
+	if err != nil {
+		return "", "", ErrAccountUnavailable
+	}
+	return proxyURL, upstreamURL, nil
 }
 
 func (s *Service) accountSidecar(ctx context.Context, account domain.Account, identity domain.NativeDeviceSecrets) (*applenative.DeviceSidecarClient, error) {
@@ -395,14 +433,18 @@ func (s *Service) accountSidecar(ctx context.Context, account domain.Account, id
 	if requireProxy && strings.TrimSpace(proxy.Endpoint) == "" {
 		return nil, applenative.ErrSidecarProxyRequired
 	}
+	proxyURL, upstreamProxyURL, err := normalizeSidecarProxyChain(proxy)
+	if err != nil {
+		return nil, err
+	}
 	mac, err := s.persistentDeviceMAC(ctx, account.ID, identity)
 	if err != nil {
 		return nil, err
 	}
 	hwProfile := applenative.ResolveDeviceHardwareProfile(identity)
 	return client.WithDeviceOptions(applenative.SidecarDeviceOptions{
-		ProxyURL:         proxy.Endpoint,
-		UpstreamProxyURL: proxy.Upstream,
+		ProxyURL:         proxyURL,
+		UpstreamProxyURL: upstreamProxyURL,
 		UserAgent:        hwProfile.AKDUserAgent,
 		OSVersion:        hwProfile.OSVersion,
 		RequireProxy:     requireProxy,

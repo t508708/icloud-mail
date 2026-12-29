@@ -352,11 +352,11 @@ func (c *Client) AcceptPendingICloudTermsPre2FA(ctx context.Context, appleID, pa
 	}
 	frameID, err := c.newUUID()
 	if err != nil {
-		return false, operationError("sign in", ErrAuthentication, 0, err)
+		return false, operationError("sign in", ErrService, 0, err)
 	}
 	clientID, err := c.newUUID()
 	if err != nil {
-		return false, operationError("sign in", ErrAuthentication, 0, err)
+		return false, operationError("sign in", ErrService, 0, err)
 	}
 	session := Session{
 		Region:   preferredRegion,

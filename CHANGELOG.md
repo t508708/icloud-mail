@@ -2,6 +2,26 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.20 - 2026-12-29
+
+- **成熟账号默认 HME 创建提速至 30 个/小时（`26+4@90s`），同步建立 5 道防封安全门禁与零 N+1 策略透出**：
+  - **两阶段实证摸底与最优稳态策略默认化**：基于多号分级摸底实测，将成熟主号默认自动创建策略升级为 `mature_optimal_26_4`（`apple_account` 26 槽/小时 + `icloud_web` 4 槽/小时，半小时窗 `14/2`，同通道最小间隔 `90s`，有效产能较 `23/h` 提升 ~30%），同时保留通过 `APPLE_CREATION_OPTIMAL_DEFAULT` 开关回退至 `23/h` 保守档以及环境变量级策略覆盖能力（`internal/domain/apple_creation_policy.go`、`internal/config/config.go`、`internal/store/apple_creation_policy_resolver.go`）。
+  - **5 道自动降级防封门禁**：对建号 `<72h` 新号、处于 `frozen_locked` / 临时风控态、近 72h 触发上游限流（`429` / `412` / 封禁信号）、手动钉住谨慎档（`pinned_cautious`）或显式关闭提速开关的账号，自动锁定在 `23/h` 保守档并保持 `412` 停机止损；单通道触发限流冷却时自动降档退避并在到期后无感回升。
+  - **管理端与前端真实生效配额透出**：在账号自动创建与节律接口（`admin_api_dto.go`、`admin_pacing.go`、`account_pacing.go`）新增批处理策略富化，零 N+1 透出 `hourly_limit`、`daily_limit`、`account_hourly_limit`、`web_hourly_limit`、`min_interval_seconds` 与 `policy_tier`，同步更新前端展示与 [docs/openapi.yaml](docs/openapi.yaml)。
+- **彻底修复自动创建通道预算预检空转（消除高频 `APPLE_CREATION_BUDGET_WAIT`）与半小时窗口排期对齐**：
+  - **无锁只读本地预算预检**：新增 `store.NextAppleCreationBudgetReadyAt`（`internal/store/apple_creation_budget.go`、`internal/store/apple_creation_channel_budget.go`）并接入 `autocreate.processDue`（`internal/autocreate/process_due.go`），在消耗排期槽位与发起任何 Apple 请求前先检查全局/单通道小时窗、半小时窗与同通道 `ChannelMinGap`（精确豁免在途 `hme_creation_intents` 与同路径 `pending_alias_api_keys`，并在 `icloud_web` 显式冷却且 `apple_account` 无 pending 时允许回退放行）；未到窗口时平滑推迟当前槽位至 `readyAt+1s`（零 Apple 请求、零 `last_error` 污染、零日志噪音）。
+  - **排期生成器通道间隔与半小时窗严格对齐**：强化 `autocreate.generatePlanForPolicy`（`internal/autocreate/manager.go`），在生成计划时对齐同通道最小间隔（含跨小时首尾环绕）、纳秒级周期守恒与对偶半周期段均衡（支持标准 `26+4@90s` 及非对称紧约束配置如 `27+4@111s`、`25+4@120s`），确保任一连续半小时滚动窗严格满足 `>= 30m`。
+- **修复原生设备 Sidecar 在启用代理时登录返回 `502`（「原生设备 Sidecar 调用失败」）**：
+  - 统一 Sidecar 与主服务代理 URL 规范化（`internal/netproxy/netproxy.go`、`internal/applefamily/sidecar_pool.go`、`internal/applenative/device_sidecar.go`、`internal/applenative/device_sidecar_nac.go`），放行通过配置代理访问合法上游路径并在 `sidecar/apple-device/fence.c`、`server.py`、`store_http.py` 中完善代理连接、SOCKS/HTTP 透传与错误传播处理，同步补齐 Go 与 Python 双端回归测试。
+- **根治 `APPLE_CREDENTIALS_INVALID` 误判要求重输密码与自动登录状态假死，补齐认证后自愈闭环**：
+  - **严区分真密码错误与瞬态/风控/条款/网页鉴权异常**：重构 `internal/apple/account_protocol.go`、`client.go`、`errors.go`、`icloud_mail_setup.go` 与 `internal/hmesync/automatic_login_attempt.go`、`signin_restricted.go`，仅在 Apple 明确返回凭据错误码时归类为 `APPLE_CREDENTIALS_INVALID`，杜绝网络抖动、上游 5xx 或登录受限误标密码失效；完善按需/主动保活触发与并发收口（`automatic_login_events.go`、`proactive_session.go`、`connection.go`）。
+  - **人工或原生认证成功后自动自愈遗留告警**：在 `internal/applefamily/native_auth.go`、`native_auth_finish.go`、`internal/store/auto_login.go` 与 `internal/httpserver/admin_family.go`、`account_auto_login.go` 中打通 `VerifiedAutoLoginConfigRevision` 校验与 `HealAutoLoginStatesOnNativeAuth` 自愈闭环，成功认证且已存密码版本一致时自动清除残留的误报失败态，避免界面重复索要未变更的密码。
+- **修复虚拟设备在手机端「Apple 账户设备列表」图标丢失，并新增虚拟设备图标体检提示**：
+  - **全量验证可加载 Apple CDN 图标的安全预设池**：更新 `internal/applenative/device_presets.go`、`gsa_device.go` 与 `internal/applefamily/device_identity_generate.go`、`device_persona.go`，为新建虚拟设备自动分配具备真实有效 Apple 设备图标的硬件预设（严格不静默篡改存量账号的已锁定虚拟设备身份）。
+  - **设备体检与抽屉可视化提示**：在 `internal/applefamily/device_snapshot.go`、`internal/domain/apple_device_snapshot.go`、`internal/httpserver/admin_device_doctor.go` 与前端 `DeviceFidelityDrawer.vue` 中透出 `device_class`、`icon_url`、`preset_id`、`icon_status` 与非侵入式 `advisories` 体检提示，便于识别旧版混合档案或无 CDN 图标设备。
+- **运行时数据库与调度稳态微调**：
+  - 完善 `internal/store/device_first_lease.go`、`pool.go`、`perf_indexes.go` 与 `wave3_migrate.go` 中的并发租约、池状态与索引健壮性，清理运行期潜在热点与 `APS` / `HME` 边界缺陷，新增覆盖策略解析、预算预检、Sidecar 代理、认证自愈与设备图标池的全套单元测试。
+
 ## v0.3.0-rc.19 - 2026-12-28
 
 - **新增 iCloud 空间满（`ICLOUD_STORAGE_FULL`）全链路检测、精准告警与长连接稳态加固**：

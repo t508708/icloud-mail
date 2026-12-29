@@ -282,7 +282,12 @@ def _tunnel_http_connect(
 
     status_line = raw_headers.split(b"\r\n", 1)[0].decode("iso-8859-1", errors="replace")
     parts = status_line.split()
-    if len(parts) < 2 or not parts[1].isdigit() or not (200 <= int(parts[1]) < 300):
+    if len(parts) < 2 or not parts[1].isdigit():
+        raise StoreTransportError("proxy_connect_rejected")
+    status_code = int(parts[1])
+    if status_code == 407:
+        raise StoreTransportError("proxy_auth_required")
+    if not (200 <= status_code < 300):
         raise StoreTransportError("proxy_connect_rejected")
     return leftover
 
@@ -645,6 +650,86 @@ def _dial_tcp_via_proxies(
                 raw_sock.close()
             except Exception:
                 pass
+        if isinstance(exc, StoreTransportError):
+            raise
+        raise StoreTransportError("store_dial_failed") from exc
+
+
+def _dial_http_proxy_forward_socket(
+    proxy_specs: list[ProxySpec],
+    timeout_sec: float,
+    *,
+    proxy_tls_context_factory: Callable[[], ssl.SSLContext] = _default_proxy_tls_context,
+    deadline: float | None = None,
+    relay_idle_timeout: float = 75.0,
+) -> tuple[socket.socket, ProxySpec]:
+    """Open a stream to the final HTTP/HTTPS proxy hop for absolute-form HTTP forwarding."""
+    if not proxy_specs:
+        raise StoreTransportError("store_dial_failed")
+    effective_deadline = deadline if deadline is not None else (time.monotonic() + timeout_sec)
+    prefix = proxy_specs[:-1]
+    last_spec = proxy_specs[-1]
+    scheme, last_host, last_port, _user, _pwd = last_spec
+    raw_sock: socket.socket | None = None
+    tls_proxy_sock: ssl.SSLSocket | None = None
+    inner_raw: socket.socket | None = None
+    relay_sock: socket.socket | None = None
+    try:
+        if prefix:
+            raw_sock = _dial_tcp_via_proxies(
+                last_host,
+                last_port,
+                prefix,
+                timeout_sec,
+                proxy_tls_context_factory=proxy_tls_context_factory,
+                deadline=effective_deadline,
+                relay_idle_timeout=relay_idle_timeout,
+            )
+        else:
+            conn_timeout = _remaining_seconds(effective_deadline, timeout_sec)
+            raw_sock = socket.create_connection((last_host, last_port), timeout=conn_timeout)
+        raw_sock.settimeout(_remaining_seconds(effective_deadline, timeout_sec))
+        if scheme == "https":
+            proxy_ctx = proxy_tls_context_factory()
+            tls_proxy_sock = proxy_ctx.wrap_socket(raw_sock, server_hostname=last_host)
+            raw_sock = None
+            tls_proxy_sock.settimeout(_remaining_seconds(effective_deadline, timeout_sec))
+            inner_raw, relay_sock = socket.socketpair()
+            pump_deadline = max(effective_deadline, time.monotonic() + max(1.0, relay_idle_timeout))
+            pump = threading.Thread(
+                target=_pump_socketpair_tls_tunnel,
+                args=(relay_sock, tls_proxy_sock, pump_deadline, b"", relay_idle_timeout),
+                name="https-proxy-http-forward-relay",
+                daemon=True,
+            )
+            pump.start()
+            return inner_raw, last_spec
+        return raw_sock, last_spec
+    except (StoreTimeoutError, socket.timeout, TimeoutError) as exc:
+        for sock_obj in (inner_raw, relay_sock, tls_proxy_sock, raw_sock):
+            if sock_obj is not None:
+                try:
+                    sock_obj.close()
+                except Exception:
+                    pass
+        if isinstance(exc, StoreTimeoutError):
+            raise
+        raise StoreTimeoutError("store_transport_timeout") from exc
+    except StoreRequestRejectedError:
+        for sock_obj in (inner_raw, relay_sock, tls_proxy_sock, raw_sock):
+            if sock_obj is not None:
+                try:
+                    sock_obj.close()
+                except Exception:
+                    pass
+        raise
+    except Exception as exc:
+        for sock_obj in (inner_raw, relay_sock, tls_proxy_sock, raw_sock):
+            if sock_obj is not None:
+                try:
+                    sock_obj.close()
+                except Exception:
+                    pass
         if isinstance(exc, StoreTransportError):
             raise
         raise StoreTransportError("store_dial_failed") from exc
@@ -1245,6 +1330,229 @@ _BRIDGE_HOP_BY_HOP_HEADERS = frozenset(
         "upgrade",
     }
 )
+_BRIDGE_PROTECTED_HEADERS = frozenset({"host", "content-length"})
+_BRIDGE_PLAIN_HTTP_MAX_BODY_BYTES = 16 * 1024 * 1024
+_BRIDGE_RESPONSE_STRIP_HEADERS = frozenset({"connection", "keep-alive", "proxy-connection"})
+
+
+def _parse_plain_http_headers(
+    header_lines: list[bytes],
+    *,
+    method: str,
+) -> tuple[list[tuple[str, bytes]], int, bool, int] | None:
+    """Validate and sanitize plain HTTP request headers.
+
+    Returns (filtered_headers, content_length, expect_100_continue, reject_status)
+    where reject_status == 0 means valid, 417 means unsupported Expect, and None means 400.
+    """
+    parsed_headers: list[tuple[str, bytes]] = []
+    extra_hop_headers: set[str] = set()
+    content_length: int | None = None
+    expect_100_continue = False
+
+    for hline in header_lines:
+        if not hline:
+            continue
+        if b"\r" in hline or b"\n" in hline or b"\x00" in hline or b":" not in hline:
+            return None
+        hname_raw, hval_raw = hline.split(b":", 1)
+        try:
+            hname_str = hname_raw.decode("iso-8859-1", errors="strict")
+            hval_str = hval_raw.decode("iso-8859-1", errors="strict")
+        except UnicodeDecodeError:
+            return None
+        if not hname_str or not HEADER_NAME_RE.fullmatch(hname_str):
+            return None
+        hname_lower = hname_str.lower()
+        if hname_lower == "transfer-encoding":
+            return None
+        if hname_lower == "expect":
+            exp_val = hval_str.strip().lower()
+            if exp_val == "100-continue":
+                expect_100_continue = True
+                continue
+            return ([], 0, False, 417)
+        if hname_lower == "content-length":
+            val = hval_str.strip()
+            if not val or not val.isascii() or not val.isdigit():
+                return None
+            cl = int(val)
+            if cl < 0 or cl > _BRIDGE_PLAIN_HTTP_MAX_BODY_BYTES:
+                return None
+            if content_length is not None:
+                return None
+            content_length = cl
+        elif hname_lower == "connection":
+            for tok in hval_str.split(","):
+                tok_clean = tok.strip().lower()
+                if tok_clean and tok_clean not in _BRIDGE_PROTECTED_HEADERS:
+                    extra_hop_headers.add(tok_clean)
+        parsed_headers.append((hname_lower, hline))
+
+    eff_content_length = content_length or 0
+    if method.upper() in ("GET", "HEAD") and eff_content_length > 0:
+        return None
+
+    filtered: list[tuple[str, bytes]] = []
+    for hname_lower, hline in parsed_headers:
+        if hname_lower == "host":
+            continue
+        if hname_lower in _BRIDGE_HOP_BY_HOP_HEADERS or hname_lower in extra_hop_headers:
+            continue
+        filtered.append((hname_lower, hline))
+    return filtered, eff_content_length, expect_100_continue, 0
+
+
+def _relay_chunked_http_body(
+    upstream: socket.socket,
+    client: socket.socket,
+    initial: bytes,
+) -> None:
+    """Relay a single HTTP/1.1 chunked body and stop right after the terminating 0-chunk + trailers."""
+    buf = bytearray(initial)
+
+    def _fill() -> bool:
+        chunk = upstream.recv(16384)
+        if not chunk:
+            return False
+        buf.extend(chunk)
+        return True
+
+    while True:
+        while b"\r\n" not in buf:
+            if len(buf) > 16384 or not _fill():
+                if buf:
+                    client.sendall(bytes(buf))
+                return
+        line_end = buf.index(b"\r\n")
+        size_line = bytes(buf[: line_end + 2])
+        del buf[: line_end + 2]
+        client.sendall(size_line)
+
+        size_tok = size_line[:-2].split(b";", 1)[0].strip()
+        try:
+            chunk_size = int(size_tok, 16)
+        except ValueError:
+            if buf:
+                client.sendall(bytes(buf))
+            return
+        if chunk_size < 0:
+            return
+
+        if chunk_size == 0:
+            # Relay optional trailer headers until terminating CRLF.
+            while True:
+                while b"\r\n" not in buf:
+                    if len(buf) > 65536 or not _fill():
+                        if buf:
+                            client.sendall(bytes(buf))
+                        return
+                t_end = buf.index(b"\r\n")
+                t_line = bytes(buf[: t_end + 2])
+                del buf[: t_end + 2]
+                client.sendall(t_line)
+                if t_end == 0:
+                    return
+
+        # Forward exact chunk_size bytes + trailing CRLF.
+        need = chunk_size + 2
+        while need > 0:
+            if not buf and not _fill():
+                return
+            take = min(need, len(buf))
+            client.sendall(bytes(buf[:take]))
+            del buf[:take]
+            need -= take
+
+
+def _relay_single_http_response(
+    upstream: socket.socket,
+    client: socket.socket,
+    *,
+    method: str,
+    idle_timeout: float,
+) -> None:
+    """Relay a single upstream HTTP response back to client with forced Connection: close and no client read."""
+    upstream.settimeout(idle_timeout)
+    client.settimeout(idle_timeout)
+    buf = bytearray()
+    while True:
+        while b"\r\n\r\n" not in buf:
+            chunk = upstream.recv(8192)
+            if not chunk:
+                if buf:
+                    client.sendall(bytes(buf))
+                return
+            buf.extend(chunk)
+            if len(buf) > 65536:
+                raise StoreTransportError("proxy_response_header_too_large")
+        header_end = buf.index(b"\r\n\r\n") + 4
+        raw_head = bytes(buf[: header_end - 4])
+        rest = bytes(buf[header_end:])
+        buf.clear()
+        head_lines = raw_head.split(b"\r\n")
+        if not head_lines:
+            raise StoreTransportError("proxy_empty_response")
+        status_parts = head_lines[0].decode("iso-8859-1", errors="replace").split(" ", 2)
+        status_code = 0
+        if len(status_parts) >= 2 and status_parts[1].isdigit():
+            status_code = int(status_parts[1])
+        # Skip interim 1xx informational responses (e.g. 100 Continue) before final response.
+        if 100 <= status_code <= 199 and status_code != 101:
+            if rest:
+                buf.extend(rest)
+            continue
+        break
+
+    resp_content_length: int | None = None
+    is_chunked = False
+    out_head = [head_lines[0]]
+    for hline in head_lines[1:]:
+        if not hline:
+            continue
+        if b":" in hline:
+            hname_raw, hval_raw = hline.split(b":", 1)
+            hname_lower = hname_raw.strip().decode("iso-8859-1", errors="replace").lower()
+            if hname_lower in _BRIDGE_RESPONSE_STRIP_HEADERS:
+                continue
+            if hname_lower == "transfer-encoding":
+                if "chunked" in hval_raw.decode("iso-8859-1", errors="replace").lower():
+                    is_chunked = True
+            elif hname_lower == "content-length":
+                val = hval_raw.strip().decode("iso-8859-1", errors="replace")
+                if val.isascii() and val.isdigit():
+                    resp_content_length = int(val)
+        out_head.append(hline)
+    out_head.append(b"Connection: close")
+    client.sendall(b"\r\n".join(out_head) + b"\r\n\r\n")
+
+    if method.upper() == "HEAD" or status_code in (204, 304) or (100 <= status_code <= 199):
+        return
+
+    if is_chunked:
+        _relay_chunked_http_body(upstream, client, rest)
+        return
+
+    if resp_content_length is not None:
+        to_send = rest[:resp_content_length]
+        if to_send:
+            client.sendall(to_send)
+        remaining = resp_content_length - len(to_send)
+        while remaining > 0:
+            chunk = upstream.recv(min(16384, remaining))
+            if not chunk:
+                break
+            client.sendall(chunk)
+            remaining -= len(chunk)
+        return
+
+    if rest:
+        client.sendall(rest)
+    while True:
+        chunk = upstream.recv(16384)
+        if not chunk:
+            break
+        client.sendall(chunk)
 
 
 def _is_apple_apns_connect_target(host: str) -> bool:
@@ -1470,15 +1778,53 @@ def _start_proxy_http_bridge_pair(
                         # the caller's event loop.
                         client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                         tunnel_established = True
-                    upstream = _dial_tcp_via_proxies(
-                        target_host,
-                        target_port,
-                        chain,
-                        timeout_sec=15.0,
-                        proxy_tls_context_factory=proxy_tls_context_factory,
-                        deadline=time.monotonic() + 20.0,
-                        relay_idle_timeout=effective_idle,
+                    apns_5223_fallback = (
+                        target_port == 5223
+                        and allow_5223
+                        and _is_apple_apns_connect_target(target_host)
                     )
+                    if apns_5223_fallback:
+                        total_deadline = time.monotonic() + 18.0
+                        first_deadline = min(total_deadline, time.monotonic() + 8.0)
+                        try:
+                            upstream = _dial_tcp_via_proxies(
+                                target_host,
+                                target_port,
+                                chain,
+                                timeout_sec=8.0,
+                                proxy_tls_context_factory=proxy_tls_context_factory,
+                                deadline=first_deadline,
+                                relay_idle_timeout=effective_idle,
+                            )
+                        except (StoreTransportError, StoreTimeoutError) as exc:
+                            if isinstance(exc, StoreTransportError) and str(exc) in (
+                                "proxy_auth_required",
+                                "socks5_auth_failed",
+                                "socks5_auth_required",
+                                "socks5_method_rejected",
+                            ):
+                                raise
+                            if total_deadline - time.monotonic() <= 1.0:
+                                raise
+                            upstream = _dial_tcp_via_proxies(
+                                target_host,
+                                443,
+                                chain,
+                                timeout_sec=10.0,
+                                proxy_tls_context_factory=proxy_tls_context_factory,
+                                deadline=total_deadline,
+                                relay_idle_timeout=effective_idle,
+                            )
+                    else:
+                        upstream = _dial_tcp_via_proxies(
+                            target_host,
+                            target_port,
+                            chain,
+                            timeout_sec=15.0,
+                            proxy_tls_context_factory=proxy_tls_context_factory,
+                            deadline=time.monotonic() + 20.0,
+                            relay_idle_timeout=effective_idle,
+                        )
                     upstream.settimeout(effective_idle)
                     if not tunnel_established:
                         client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -1488,12 +1834,30 @@ def _start_proxy_http_bridge_pair(
                     _pump_bidirectional(client, upstream, idle_timeout=effective_idle)
                     return
 
+                if (
+                    b"\r" in lines[0]
+                    or b"\n" in lines[0]
+                    or b"\x00" in lines[0]
+                    or not HEADER_NAME_RE.fullmatch(method)
+                    or version not in ("HTTP/1.0", "HTTP/1.1")
+                    or any(ch in target for ch in ("\r", "\n", "\x00"))
+                ):
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                    return
                 parsed = urlsplit(target)
-                if parsed.scheme.lower() != "http" or not parsed.hostname:
+                if parsed.scheme.lower() != "http" or not parsed.hostname or parsed.username is not None or parsed.password is not None:
                     client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
                     return
                 target_host = parsed.hostname
-                target_port = parsed.port or 80
+                try:
+                    raw_port = parsed.port
+                except ValueError:
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                    return
+                target_port = 80 if raw_port is None else raw_port
+                if not (1 <= target_port <= 65535):
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                    return
                 if not _is_allowed_bridge_target(
                     target_host,
                     target_port,
@@ -1503,8 +1867,68 @@ def _start_proxy_http_bridge_pair(
                     client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     return
                 origin_path = parsed.path or "/"
+                if not origin_path.startswith("/") or any(ch in origin_path for ch in ("\r", "\n", " ", "\x00")):
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                    return
                 if parsed.query:
+                    if any(ch in parsed.query for ch in ("\r", "\n", " ", "\x00")):
+                        client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                        return
                     origin_path = f"{origin_path}?{parsed.query}"
+
+                sanitized = _parse_plain_http_headers(lines[1:], method=method)
+                if sanitized is None:
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                    return
+                filtered_headers, req_content_length, expect_100_continue, reject_status = sanitized
+                if reject_status == 417:
+                    client.sendall(b"HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    return
+                if len(leftover) > req_content_length:
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                    return
+
+                req_body = bytearray(leftover)
+                body_remaining = req_content_length - len(req_body)
+                if body_remaining > 0 and expect_100_continue:
+                    client.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+                while body_remaining > 0:
+                    chunk = client.recv(min(16384, body_remaining))
+                    if not chunk:
+                        client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                        return
+                    req_body.extend(chunk)
+                    body_remaining -= len(chunk)
+
+                host_hdr = f"[{target_host}]" if ":" in target_host else target_host
+                authority = host_hdr if target_port == 80 else f"{host_hdr}:{target_port}"
+
+                if chain and chain[-1][0] in ("http", "https"):
+                    upstream, last_spec = _dial_http_proxy_forward_socket(
+                        chain,
+                        timeout_sec=15.0,
+                        proxy_tls_context_factory=proxy_tls_context_factory,
+                        deadline=time.monotonic() + 20.0,
+                        relay_idle_timeout=effective_idle,
+                    )
+                    upstream.settimeout(effective_idle)
+                    abs_target = f"http://{authority}{origin_path}"
+                    out_lines = [
+                        f"{method} {abs_target} {version}".encode("iso-8859-1"),
+                        f"Host: {authority}".encode("iso-8859-1"),
+                    ]
+                    out_lines.extend(hline for _hname, hline in filtered_headers)
+                    _last_scheme, _last_host, _last_port, last_user, last_pass = last_spec
+                    if last_user or last_pass:
+                        up_token = base64.b64encode(f"{last_user}:{last_pass}".encode("utf-8")).decode("ascii")
+                        out_lines.append(f"Proxy-Authorization: Basic {up_token}".encode("ascii"))
+                    out_lines.append(b"Proxy-Connection: close")
+                    out_lines.append(b"Connection: close")
+                    upstream.sendall(b"\r\n".join(out_lines) + b"\r\n\r\n" + bytes(req_body))
+                    tunnel_established = True
+                    _relay_single_http_response(upstream, client, method=method, idle_timeout=effective_idle)
+                    return
+
                 upstream = _dial_tcp_via_proxies(
                     target_host,
                     target_port,
@@ -1515,18 +1939,15 @@ def _start_proxy_http_bridge_pair(
                     relay_idle_timeout=effective_idle,
                 )
                 upstream.settimeout(effective_idle)
-                out_lines = [f"{method} {origin_path} {version}".encode("iso-8859-1")]
-                for hline in lines[1:]:
-                    if not hline:
-                        continue
-                    if b":" in hline:
-                        hname_lower = hline.split(b":", 1)[0].strip().decode("iso-8859-1", errors="replace").lower()
-                        if hname_lower in _BRIDGE_HOP_BY_HOP_HEADERS:
-                            continue
-                    out_lines.append(hline)
+                out_lines = [
+                    f"{method} {origin_path} {version}".encode("iso-8859-1"),
+                    f"Host: {authority}".encode("iso-8859-1"),
+                ]
+                out_lines.extend(hline for _hname, hline in filtered_headers)
                 out_lines.append(b"Connection: close")
-                upstream.sendall(b"\r\n".join(out_lines) + b"\r\n\r\n" + leftover)
-                _pump_bidirectional(client, upstream, idle_timeout=effective_idle)
+                upstream.sendall(b"\r\n".join(out_lines) + b"\r\n\r\n" + bytes(req_body))
+                tunnel_established = True
+                _relay_single_http_response(upstream, client, method=method, idle_timeout=effective_idle)
             except Exception:
                 if not tunnel_established:
                     try:

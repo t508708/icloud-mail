@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"icloud-api/internal/domain"
 	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 )
@@ -102,6 +103,10 @@ type Config struct {
 	NativeTimeout              time.Duration
 	CodeReplayWindow           time.Duration
 	LocalCodePollInterval      time.Duration
+	CreationMatureSpecRaw      string
+	CreationMaturePolicy       *domain.CreationCadencePolicy
+	CreationCanarySpecsRaw     string
+	CreationCanaryPolicies     map[int64]domain.CreationCadencePolicy
 }
 
 // HasBroadPrivateTrustedProxies reports whether trusted-proxy configuration
@@ -473,6 +478,35 @@ func Load() (Config, error) {
 	}
 	if cfg.NativeTimeout < 5*time.Second || cfg.NativeTimeout > 2*time.Minute {
 		return Config{}, fmt.Errorf("ICLOUD_API_NATIVE_TIMEOUT 必须在 5s 到 2m 之间")
+	}
+	cfg.CreationMatureSpecRaw = strings.TrimSpace(os.Getenv("ICLOUD_API_CREATION_MATURE_SPEC"))
+	switch strings.ToLower(cfg.CreationMatureSpecRaw) {
+	case "":
+		mature := domain.DefaultMatureCreationCadencePolicy()
+		cfg.CreationMaturePolicy = &mature
+	case "off", "disabled", "none", "conservative", "false":
+		cfg.CreationMaturePolicy = nil
+	default:
+		mature, parseErr := domain.ParseCreationPolicySpec(cfg.CreationMatureSpecRaw, false)
+		if parseErr != nil {
+			// Fail closed: invalid override falls back to conservative 23/h policy.
+			slog.Error("invalid ICLOUD_API_CREATION_MATURE_SPEC; failing closed to conservative 23/h policy", "error", parseErr)
+			cfg.CreationMaturePolicy = nil
+		} else {
+			cfg.CreationMaturePolicy = &mature
+		}
+	}
+	cfg.CreationCanarySpecsRaw = strings.TrimSpace(os.Getenv("ICLOUD_API_CREATION_CANARY_SPECS"))
+	if cfg.CreationCanarySpecsRaw != "" {
+		policies, parseErr := domain.ParseCreationCanarySpecs(cfg.CreationCanarySpecsRaw)
+		if parseErr != nil {
+			// Fail closed: malformed or out-of-bounds canary specs also disable
+			// default mature acceleration so all accounts stay on conservative 23/h.
+			slog.Error("invalid ICLOUD_API_CREATION_CANARY_SPECS; failing closed to conservative 23/h policy", "error", parseErr)
+			cfg.CreationMaturePolicy = nil
+		} else {
+			cfg.CreationCanaryPolicies = policies
+		}
 	}
 
 	if strings.TrimSpace(cfg.AdminUsername) == "" {

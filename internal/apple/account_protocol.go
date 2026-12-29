@@ -244,10 +244,8 @@ func isDeterministicBadCredentialsError(err error) bool {
 	}
 	var appleErr *Error
 	if errors.As(err, &appleErr) && appleErr != nil {
-		switch strings.TrimSpace(appleErr.ServiceCode) {
-		case "-20101", "-22406", "-20209", "-20283", "-20751":
-			return true
-		}
+		return IsInvalidCredentialsServiceCode(appleErr.ServiceCode) ||
+			IsAccountLockedServiceCode(appleErr.ServiceCode) || strings.TrimSpace(appleErr.ServiceCode) == "-20283"
 	}
 	return false
 }
@@ -730,7 +728,7 @@ func (c *Client) signInAccountAttempt(ctx context.Context, appleID, password str
 	}
 	if err != nil {
 		if r.status == 401 || r.status == 403 {
-			return s, false, accountResponseError(r, ErrAuthentication)
+			return s, false, accountResponseError(r, completeSignInAuthKind(r.body))
 		}
 		return s, false, err
 	}

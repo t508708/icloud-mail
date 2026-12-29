@@ -48,14 +48,22 @@ func (m *Manager) getWarmupProvider() WarmupLimitProvider {
 }
 
 func warmupGapForStatus(status domain.AccountWarmupStatus) (hourlyLimit int, gap time.Duration, active bool) {
-	if status.Exempt || status.HourlyLimit <= 0 || status.HourlyLimit >= CreationsPerCycle {
+	return warmupGapForStatusForPolicy(status, domain.DefaultCreationCadencePolicy())
+}
+
+func warmupGapForStatusForPolicy(status domain.AccountWarmupStatus, policy domain.CreationCadencePolicy) (hourlyLimit int, gap time.Duration, active bool) {
+	if status.Exempt || status.HourlyLimit <= 0 || status.HourlyLimit >= policy.HourlyLimit() {
 		return 0, 0, false
 	}
-	gap = max(MinimumInterval, time.Hour/time.Duration(status.HourlyLimit))
+	gap = max(policy.EffectiveMinInterval(), time.Hour/time.Duration(status.HourlyLimit))
 	return status.HourlyLimit, gap, true
 }
 
 func (m *Manager) resolveWarmupLimit(ctx context.Context, accountID int64) (hourlyLimit int, gap time.Duration, active bool) {
+	return m.resolveWarmupLimitForPolicy(ctx, accountID, m.effectivePolicy(ctx, accountID, m.now()))
+}
+
+func (m *Manager) resolveWarmupLimitForPolicy(ctx context.Context, accountID int64, policy domain.CreationCadencePolicy) (hourlyLimit int, gap time.Duration, active bool) {
 	provider := m.getWarmupProvider()
 	if provider == nil {
 		return 0, 0, false
@@ -70,7 +78,7 @@ func (m *Manager) resolveWarmupLimit(ctx context.Context, accountID int64) (hour
 		}
 		return 0, 0, false
 	}
-	return warmupGapForStatus(status)
+	return warmupGapForStatusForPolicy(status, policy)
 }
 
 func (m *Manager) clearWarmupWindow(accountID int64) {
@@ -137,11 +145,15 @@ func (m *Manager) recentWarmupWindow(accountID int64, now time.Time) (count int,
 // spacing of remaining slots so graduation/exemption restores full speed
 // immediately without a stretched tail.
 func (m *Manager) applyWarmupToPlan(ctx context.Context, accountID int64, planned []time.Time, attemptedAt time.Time) {
+	m.applyWarmupToPlanForPolicy(ctx, accountID, planned, attemptedAt, m.effectivePolicy(ctx, accountID, attemptedAt))
+}
+
+func (m *Manager) applyWarmupToPlanForPolicy(ctx context.Context, accountID int64, planned []time.Time, attemptedAt time.Time, policy domain.CreationCadencePolicy) {
 	if len(planned) == 0 {
 		return
 	}
-	_, gap, active := m.resolveWarmupLimit(ctx, accountID)
-	if !active || gap <= MinimumInterval {
+	_, gap, active := m.resolveWarmupLimitForPolicy(ctx, accountID, policy)
+	if !active || gap <= policy.EffectiveMinInterval() {
 		return
 	}
 	earliest := attemptedAt.UTC().Add(gap)
@@ -154,7 +166,11 @@ func (m *Manager) applyWarmupToPlan(ctx context.Context, accountID int64, planne
 }
 
 func (m *Manager) deferForWarmup(ctx context.Context, schedule domain.AliasCreationSchedule, now time.Time) (bool, error) {
-	hourlyLimit, gap, active := m.resolveWarmupLimit(ctx, schedule.AccountID)
+	return m.deferForWarmupForPolicy(ctx, schedule, now, m.effectivePolicy(ctx, schedule.AccountID, now))
+}
+
+func (m *Manager) deferForWarmupForPolicy(ctx context.Context, schedule domain.AliasCreationSchedule, now time.Time, policy domain.CreationCadencePolicy) (bool, error) {
+	hourlyLimit, gap, active := m.resolveWarmupLimitForPolicy(ctx, schedule.AccountID, policy)
 	if !active {
 		m.clearWarmupWindow(schedule.AccountID)
 		return false, nil
@@ -198,7 +214,7 @@ func (m *Manager) deferForWarmup(ctx context.Context, schedule domain.AliasCreat
 		return false, nil
 	}
 	expected := schedule.NextRunAt.UTC()
-	planned, err := m.shiftCurrentPlan(schedule, expected, earliest)
+	planned, err := m.shiftCurrentPlanFor(schedule, expected, earliest, policy)
 	if err != nil {
 		return true, err
 	}

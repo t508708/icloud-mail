@@ -751,6 +751,7 @@ func (s *Server) adminAPIAutoCreation(ctx context.Context, accountID int64, appl
 		return nil, err
 	}
 	result := adminAPIAutoCreationFromSchedule(schedule, appleStatus, pending)
+	s.applyEffectiveCreationPolicyToDTO(ctx, accountID, result)
 	result.RecentCreatedCount = recent
 	result.RecentCreatedSince = adminAPITime(recentSince)
 	result.TodayCreatedCount = today

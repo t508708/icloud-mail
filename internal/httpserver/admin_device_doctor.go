@@ -84,11 +84,27 @@ func doctorOptionalIdle(key, status, receiveMode string) bool {
 	return false
 }
 
+type deviceDoctorStore interface {
+	GetAccount(ctx context.Context, id int64) (domain.Account, error)
+	GetActiveDeviceGeneration(ctx context.Context, accountID int64) (store.DeviceGeneration, error)
+	GetNativeDevice(ctx context.Context, accountID int64) (domain.NativeDevice, error)
+	GetAppleAPSDevice(ctx context.Context, accountID int64) (store.AppleAPSDevice, error)
+	GetNativeSession(ctx context.Context, accountID int64) (domain.NativeSession, error)
+	GetAppleWebSession(ctx context.Context, id int64) (domain.AppleWebSession, error)
+	GetAppleAccountSession(ctx context.Context, id int64) (domain.AppleWebSession, error)
+	GetAccountAutoLoginConfig(ctx context.Context, accountID int64) (domain.AccountAutoLoginConfig, error)
+	LastTrusted2FASuccessAt(ctx context.Context, accountID int64) (*time.Time, error)
+}
+
 func (s *Server) accountDeviceDoctor(ctx context.Context, id int64, autoHeal bool) (gin.H, error) {
-	if s.familyService == nil {
+	return s.accountDeviceDoctorWithStore(ctx, s.store, id, autoHeal)
+}
+
+func (s *Server) accountDeviceDoctorWithStore(ctx context.Context, st deviceDoctorStore, id int64, autoHeal bool) (gin.H, error) {
+	if s.familyService == nil || st == nil {
 		return nil, errors.New("device service unavailable")
 	}
-	account, err := s.store.GetAccount(ctx, id)
+	account, err := st.GetAccount(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -112,34 +128,44 @@ func (s *Server) accountDeviceDoctor(ctx context.Context, id int64, autoHeal boo
 		}
 	}
 	nativeStatus, _ := s.familyService.GetAccountNativeStatus(ctx, id)
-	generation, genErr := s.store.GetActiveDeviceGeneration(ctx, id)
+	generation, genErr := st.GetActiveDeviceGeneration(ctx, id)
 	hasActiveGen := genErr == nil && generation.Status == "active"
 
-	nativeDevice, devErr := s.store.GetNativeDevice(ctx, id)
+	nativeDevice, devErr := st.GetNativeDevice(ctx, id)
 	hasNativeDevice := devErr == nil && strings.TrimSpace(nativeDevice.DeviceCiphertext) != ""
-	apsDevice, apsErr := s.store.GetAppleAPSDevice(ctx, id)
+	apsDevice, apsErr := st.GetAppleAPSDevice(ctx, id)
 	hasAPSDevice := apsErr == nil && strings.TrimSpace(apsDevice.Ciphertext) != ""
 
 	var secrets domain.NativeDeviceSecrets
-	if hasNativeDevice {
+	hasDecryptedSecrets := false
+	if hasNativeDevice && s.cipher != nil {
 		loginID := strings.TrimSpace(account.AppleLoginID)
 		if loginID == "" {
 			loginID = account.Email
 		}
 		if dec, decErr := s.cipher.DecryptNativeDevice(id, nativeDevice.DeviceCiphertext, loginID); decErr == nil {
 			secrets = dec
+			hasDecryptedSecrets = true
 		}
 	}
 	profile := applenative.ResolveDeviceHardwareProfile(secrets)
+	iconStatus, iconAdvisory := "unknown", ""
+	if hasDecryptedSecrets {
+		iconStatus, iconAdvisory = applenative.DeviceProfileIconHealth(profile.ModelIdentifier, profile.BoardID)
+	}
+	advisories := []string{}
+	if (iconStatus == "missing_cdn_icon" || iconStatus == "legacy_mixed_profile") && iconAdvisory != "" {
+		advisories = append(advisories, iconAdvisory)
+	}
 	identityVersion := secrets.IdentityVersion
 	if identityVersion < 1 {
 		identityVersion = 1
 	}
 
-	nativeSess, nativeErr := s.store.GetNativeSession(ctx, id)
-	webSess, webErr := s.store.GetAppleWebSession(ctx, id)
-	acctSess, acctErr := s.store.GetAppleAccountSession(ctx, id)
-	autoCfg, autoErr := s.store.GetAccountAutoLoginConfig(ctx, id)
+	nativeSess, nativeErr := st.GetNativeSession(ctx, id)
+	webSess, webErr := st.GetAppleWebSession(ctx, id)
+	acctSess, acctErr := st.GetAppleAccountSession(ctx, id)
+	autoCfg, autoErr := st.GetAccountAutoLoginConfig(ctx, id)
 	region := ""
 	if webErr == nil && webSess.Authenticated {
 		region = domain.NormalizeAuthoritativeRegion(webSess.Region)
@@ -236,7 +262,7 @@ func (s *Server) accountDeviceDoctor(ctx context.Context, id int64, autoHeal boo
 		layer3Evidence = "已锁定设备序列号 " + maskSerialNumber(secrets.SerialNumber) + " 用于精确匹配校验"
 	}
 
-	trusted2FATime, _ := s.store.LastTrusted2FASuccessAt(ctx, id)
+	trusted2FATime, _ := st.LastTrusted2FASuccessAt(ctx, id)
 	layer4Status := "not_configured"
 	layer4Evidence := "尚未完成本机 6 位安全码生成或登录审批验证"
 	layer4Observed := genTime
@@ -305,7 +331,7 @@ func (s *Server) accountDeviceDoctor(ctx context.Context, id int64, autoHeal boo
 		layer5Fail = "未完全就绪能力：" + strings.Join(degradedCaps, ", ")
 	}
 
-	autoLoginCfg, autoLoginErr := s.store.GetAccountAutoLoginConfig(ctx, id)
+	autoLoginCfg, autoLoginErr := st.GetAccountAutoLoginConfig(ctx, id)
 	hasSavedAutoPassword := autoLoginErr == nil && autoLoginCfg.Enabled && strings.TrimSpace(autoLoginCfg.CredentialsCiphertext) != ""
 	localChannelReady := localStatus.LocalCodeEligible || readiness.HMEConnection.LocalDeviceReady
 	layer6Status := "healthy"
@@ -414,6 +440,9 @@ func (s *Server) accountDeviceDoctor(ctx context.Context, id int64, autoHeal boo
 			"identity_version":       identityVersion,
 			"identity_frozen":        hasActiveGen || hasNativeDevice,
 			"device_name":            profile.ModelIdentifier,
+			"preset_id":              strings.TrimSpace(profile.PresetID),
+			"icon_status":            iconStatus,
+			"icon_advisory":          iconAdvisory,
 			"registered_device_name": strings.TrimSpace(apsDevice.DeviceName),
 			"display_label":          profile.ModelIdentifier,
 			"product_type":           profile.ModelIdentifier,
@@ -435,6 +464,7 @@ func (s *Server) accountDeviceDoctor(ctx context.Context, id int64, autoHeal boo
 		},
 		"layers":     layers,
 		"goals":      goals,
+		"advisories": advisories,
 		"checked_at": nowStr,
 	}, nil
 }

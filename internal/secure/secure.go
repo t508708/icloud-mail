@@ -785,6 +785,13 @@ func (c *Cipher) decryptBytes(expectedVersion, aad, value string) ([]byte, error
 	return plaintext, nil
 }
 
+func LoadMasterKey(path string) ([]byte, error) {
+	if value := strings.TrimSpace(os.Getenv("ICLOUD_API_MASTER_KEY")); value != "" {
+		return decodeKey(value)
+	}
+	return readMasterKey(path)
+}
+
 func LoadOrCreateMasterKey(path string) ([]byte, bool, error) {
 	if value := strings.TrimSpace(os.Getenv("ICLOUD_API_MASTER_KEY")); value != "" {
 		key, err := decodeKey(value)

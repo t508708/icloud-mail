@@ -42,16 +42,19 @@ func TestPoolEnrollDirtyGatingFastBailAndReconcileFallback(t *testing.T) {
 	conn := &stubConn{
 		queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
 			switch {
-			case strings.Contains(q, "FROM pool_accounts p") && !strings.Contains(q, "WITH eligible_accounts"):
+			case strings.Contains(q, "FROM pool_accounts p") && !strings.Contains(q, "FROM aliases al"):
 				poolAccountChecks.Add(1)
 				if failPoolAccount.Load() {
 					return nil, errors.New("transient db error")
 				}
 				return &stubRows{cols: []string{"exists"}, data: [][]driver.Value{{hasAutoEnroll.Load()}}}, nil
-			case strings.Contains(q, "WITH eligible_accounts") && strings.Contains(q, "candidate_ids") && strings.Contains(q, "pool_members"):
+			case strings.Contains(q, "SELECT al.id FROM aliases al") && strings.Contains(q, "NOT EXISTS (SELECT 1 FROM pool_members"):
 				poolMemberScans.Add(1)
 				lastCandidateSQL.Store(q)
-				return &stubRows{cols: []string{"exists"}, data: [][]driver.Value{{hasPending.Load()}}}, nil
+				if hasPending.Load() {
+					return &stubRows{cols: []string{"id"}, data: [][]driver.Value{{int64(101)}, {int64(102)}}}, nil
+				}
+				return &stubRows{cols: []string{"id"}}, nil
 			case strings.Contains(q, "FROM pool_leases"):
 				return &stubRows{cols: []string{"id"}}, nil
 			default:
@@ -111,11 +114,7 @@ func TestPoolEnrollDirtyGatingFastBailAndReconcileFallback(t *testing.T) {
 	candSQL, _ := lastCandidateSQL.Load().(string)
 	insertSQL, _ := lastInsertSQL.Load().(string)
 	for _, want := range []string{
-		"WITH eligible_accounts AS MATERIALIZED",
-		"candidate_ids AS",
-		"EXCEPT",
-		"COALESCE((SELECT MIN(enroll_after) FROM eligible_accounts), 0)",
-		"FROM candidate_ids c",
+		"FROM aliases al",
 		"JOIN pool_accounts p ON p.account_id=al.account_id",
 		"JOIN accounts a ON a.id=al.account_id",
 		"LEFT JOIN account_mailbox_settings ms ON ms.account_id=a.id",
@@ -124,6 +123,9 @@ func TestPoolEnrollDirtyGatingFastBailAndReconcileFallback(t *testing.T) {
 		"al.credential_mode='v2'",
 		"al.credential_version>0",
 		"al.id>p.enroll_after",
+		"NOT EXISTS (SELECT 1 FROM pool_members pm WHERE pm.alias_id = al.id)",
+		poolUnconsumedAliasSQL,
+		poolUnsharedAliasSQL,
 	} {
 		if !strings.Contains(candSQL, want) {
 			t.Fatalf("candidate SQL missing predicate %q: %s", want, candSQL)
@@ -132,8 +134,13 @@ func TestPoolEnrollDirtyGatingFastBailAndReconcileFallback(t *testing.T) {
 			t.Fatalf("insert SQL missing predicate %q: %s", want, insertSQL)
 		}
 	}
-	if !strings.Contains(insertSQL, "ORDER BY al.id FOR SHARE OF a,p SKIP LOCKED") || !strings.Contains(insertSQL, "ON CONFLICT(alias_id) DO NOTHING") {
-		t.Fatalf("insert SQL missing lock/conflict clauses: %s", insertSQL)
+	if !strings.Contains(candSQL, "AND al.id > $1 ORDER BY al.id LIMIT 500") {
+		t.Fatalf("candidate SQL missing cursor pagination: %s", candSQL)
+	}
+	if !strings.Contains(insertSQL, "AND al.id = ANY($2::bigint[])") ||
+		!strings.Contains(insertSQL, "ORDER BY al.id FOR SHARE OF a,p SKIP LOCKED") ||
+		!strings.Contains(insertSQL, "ON CONFLICT(alias_id) DO NOTHING") {
+		t.Fatalf("insert SQL missing batch/lock/conflict clauses: %s", insertSQL)
 	}
 
 	// 4. Error restores dirty flag and does not advance lastFullAt, so retry runs immediately.

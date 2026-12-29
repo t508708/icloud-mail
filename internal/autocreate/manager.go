@@ -103,6 +103,68 @@ type ChannelRecovery func(context.Context, int64, domain.CreationChannelAvailabi
 // state before claiming or executing an automatic alias creation slot.
 type CreationGuard func(context.Context, int64) error
 
+// CreationPolicyResolver resolves the effective per-account alias creation
+// cadence policy. Failures or invalid policies fail closed to
+// domain.DefaultCreationCadencePolicy().
+type CreationPolicyResolver func(ctx context.Context, accountID int64, now time.Time) (domain.CreationCadencePolicy, error)
+
+func WithCreationPolicyResolver(resolver CreationPolicyResolver) Option {
+	return func(m *Manager) error {
+		m.SetCreationPolicyResolver(resolver)
+		return nil
+	}
+}
+
+func (m *Manager) SetCreationPolicyResolver(resolver CreationPolicyResolver) {
+	if m == nil {
+		return
+	}
+	m.policyMu.Lock()
+	m.policyResolver = resolver
+	m.policyMu.Unlock()
+}
+
+func (m *Manager) getCreationPolicyResolver() CreationPolicyResolver {
+	if m == nil {
+		return nil
+	}
+	m.policyMu.RLock()
+	resolver := m.policyResolver
+	m.policyMu.RUnlock()
+	return resolver
+}
+
+func (m *Manager) effectivePolicy(ctx context.Context, accountID int64, now time.Time) domain.CreationCadencePolicy {
+	def := domain.DefaultCreationCadencePolicy()
+	resolver := m.getCreationPolicyResolver()
+	if resolver == nil || accountID < 1 {
+		return def
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	policy, err := resolver(ctx, accountID, now.UTC())
+	if err != nil {
+		if m.logger != nil {
+			m.logger.Warn("resolve account creation cadence policy failed, falling back to default policy",
+				"account_id", accountID,
+				"error", err,
+			)
+		}
+		return def
+	}
+	if err := policy.Validate(); err != nil {
+		if m.logger != nil {
+			m.logger.Warn("invalid account creation cadence policy, falling back to default policy",
+				"account_id", accountID,
+				"error", err,
+			)
+		}
+		return def
+	}
+	return policy
+}
+
 func WithChannelAvailability(read ChannelAvailability) Option {
 	return func(m *Manager) error {
 		if read == nil {
@@ -188,6 +250,8 @@ type Manager struct {
 	channelRecovery     ChannelRecovery
 	creationGuard       CreationGuard
 	egressRoute         func(context.Context, int64) (string, error)
+	policyMu            sync.RWMutex
+	policyResolver      CreationPolicyResolver
 	warmupMu            sync.RWMutex
 	warmupProvider      WarmupLimitProvider
 	warmupRecent        map[int64][]time.Time
@@ -381,6 +445,282 @@ func (m *Manager) UpgradeCadence(ctx context.Context) error {
 	return upgrader.UpgradeAliasCreationCadence(ctx, ScheduleCadenceVersion, m.now(), m.newInitialPlan)
 }
 
+// RefreshEffectiveSchedules smoothly aligns all enabled persisted schedules
+// with their current effective per-account cadence policy at startup (e.g.
+// migrating legacy 23/h plans to 30/h mature optimal or back to conservative
+// 23/h) while strictly skipping accounts in active cooldown/error pauses and
+// never shortening existing next_run_at or minimum-interval floors.
+func (m *Manager) RefreshEffectiveSchedules(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	if ctx == nil {
+		return errors.New("context is required")
+	}
+	if lister, ok := m.repo.(interface {
+		ListAliasCreationSchedules(context.Context) ([]domain.AliasCreationSchedule, error)
+	}); ok {
+		schedules, err := lister.ListAliasCreationSchedules(ctx)
+		if err != nil {
+			return fmt.Errorf("list alias creation schedules: %w", err)
+		}
+		return m.refreshSchedules(ctx, schedules)
+	}
+	if lister, ok := m.repo.(interface {
+		ListEnabledAliasCreationSchedules(context.Context) ([]domain.AliasCreationSchedule, error)
+	}); ok {
+		schedules, err := lister.ListEnabledAliasCreationSchedules(ctx)
+		if err != nil {
+			return fmt.Errorf("list enabled alias creation schedules: %w", err)
+		}
+		return m.refreshSchedules(ctx, schedules)
+	}
+	if accountLister, ok := m.repo.(interface {
+		ListEnabledAccounts(context.Context) ([]domain.Account, error)
+	}); ok {
+		accounts, err := accountLister.ListEnabledAccounts(ctx)
+		if err != nil {
+			return fmt.Errorf("list enabled accounts for schedule refresh: %w", err)
+		}
+		ids := make([]int64, 0, len(accounts))
+		for _, account := range accounts {
+			if account.Enabled && account.ID > 0 {
+				ids = append(ids, account.ID)
+			}
+		}
+		return m.refreshSchedulesForAccounts(ctx, ids)
+	}
+	if accountLister, ok := m.repo.(interface {
+		ListAccounts(context.Context) ([]domain.Account, error)
+	}); ok {
+		accounts, err := accountLister.ListAccounts(ctx)
+		if err != nil {
+			return fmt.Errorf("list accounts for schedule refresh: %w", err)
+		}
+		ids := make([]int64, 0, len(accounts))
+		for _, account := range accounts {
+			if account.Enabled && account.ID > 0 {
+				ids = append(ids, account.ID)
+			}
+		}
+		return m.refreshSchedulesForAccounts(ctx, ids)
+	}
+	return nil
+}
+
+// RefreshCanarySchedules smoothly aligns persisted schedules for the given
+// account IDs with their effective per-account cadence policy at startup.
+// Accounts not in accountIDs and ScheduleCadenceVersion are untouched.
+func (m *Manager) RefreshCanarySchedules(ctx context.Context, accountIDs []int64) error {
+	return m.refreshSchedulesForAccounts(ctx, accountIDs)
+}
+
+func (m *Manager) refreshSchedulesForAccounts(ctx context.Context, accountIDs []int64) error {
+	if m == nil || len(accountIDs) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		return errors.New("context is required")
+	}
+	seen := make(map[int64]struct{}, len(accountIDs))
+	ids := make([]int64, 0, len(accountIDs))
+	for _, accountID := range accountIDs {
+		if accountID < 1 {
+			continue
+		}
+		if _, ok := seen[accountID]; ok {
+			continue
+		}
+		seen[accountID] = struct{}{}
+		ids = append(ids, accountID)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	if batchRepo, ok := m.repo.(interface {
+		ListAliasCreationSchedulesByAccountIDs(context.Context, []int64) (map[int64]domain.AliasCreationSchedule, error)
+	}); ok {
+		rows, err := batchRepo.ListAliasCreationSchedulesByAccountIDs(ctx, ids)
+		if err != nil {
+			return fmt.Errorf("read alias creation schedules: %w", err)
+		}
+		schedules := make([]domain.AliasCreationSchedule, 0, len(rows))
+		for _, accountID := range ids {
+			if schedule, exists := rows[accountID]; exists {
+				schedules = append(schedules, schedule)
+			}
+		}
+		return m.refreshSchedules(ctx, schedules)
+	}
+	refreshed := false
+	for _, accountID := range ids {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		schedule, err := m.repo.GetAliasCreationSchedule(ctx, accountID)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("read alias creation schedule for account %d: %w", accountID, err)
+		}
+		changed, err := m.refreshSchedule(ctx, schedule)
+		if err != nil {
+			return err
+		}
+		if changed {
+			refreshed = true
+		}
+	}
+	if refreshed {
+		m.Wake()
+	}
+	return nil
+}
+
+func (m *Manager) refreshSchedules(ctx context.Context, schedules []domain.AliasCreationSchedule) error {
+	if m == nil || len(schedules) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		return errors.New("context is required")
+	}
+	seen := make(map[int64]struct{}, len(schedules))
+	refreshed := false
+	for _, schedule := range schedules {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if schedule.AccountID < 1 {
+			continue
+		}
+		if _, ok := seen[schedule.AccountID]; ok {
+			continue
+		}
+		seen[schedule.AccountID] = struct{}{}
+		changed, err := m.refreshSchedule(ctx, schedule)
+		if err != nil {
+			return err
+		}
+		if changed {
+			refreshed = true
+		}
+	}
+	if refreshed {
+		m.Wake()
+	}
+	return nil
+}
+
+func (m *Manager) refreshSchedule(ctx context.Context, schedule domain.AliasCreationSchedule) (bool, error) {
+	if !schedule.Enabled || schedule.NextRunAt == nil || schedule.AccountID < 1 {
+		return false, nil
+	}
+	accountID := schedule.AccountID
+	now := m.now()
+	expected := schedule.NextRunAt.UTC()
+
+	// Preserve active rate-limit/budget cooldowns and recorded error/risk
+	// backoff windows untouched.
+	if IsRateLimitStatus(schedule.LastError) {
+		return false, nil
+	}
+	if strings.TrimSpace(schedule.LastError) != "" && expected.After(now) {
+		return false, nil
+	}
+	// Let processDue's overdue rebuild path handle deeply overdue schedules so
+	// restarts after downtime do not bunch accounts at `now`.
+	if m.overdueGrace > 0 && now.Sub(expected) > m.overdueGrace {
+		return false, nil
+	}
+	if reader, ok := m.repo.(interface {
+		GetAccountSelfHealState(context.Context, int64) (string, error)
+	}); ok {
+		if state, stateErr := reader.GetAccountSelfHealState(ctx, accountID); stateErr == nil {
+			switch state {
+			case "quarantined", "probing", "manual_required":
+				return false, nil
+			}
+		}
+	}
+
+	policy := m.effectivePolicy(ctx, accountID, now)
+	minInterval := policy.EffectiveMinInterval()
+	effectiveGap := minInterval
+	if _, hasPacing := m.repo.(pacingRepository); hasPacing {
+		interval, cooldownUntil, err := m.pacingIntervalForPolicy(ctx, accountID, now, policy)
+		if err != nil {
+			if m.logger != nil {
+				m.logger.Warn("read account pacing during schedule refresh failed, skipping account",
+					"account_id", accountID,
+					"error", err,
+				)
+			}
+			return false, nil
+		}
+		if cooldownUntil != nil && cooldownUntil.After(now) {
+			return false, nil
+		}
+		if interval > effectiveGap {
+			effectiveGap = interval
+		}
+	}
+
+	future := futurePlanIncludingCurrent(schedule.PlannedAt, expected)
+	if !scheduleNeedsPolicyRefresh(future, policy, schedule.LastAttemptedAt, effectiveGap) {
+		return false, nil
+	}
+
+	first := expected
+	if first.Before(now) {
+		first = now
+	}
+	if schedule.LastAttemptedAt != nil {
+		if earliest := schedule.LastAttemptedAt.UTC().Add(effectiveGap); first.Before(earliest) {
+			first = earliest
+		}
+	}
+	planned, err := m.newPlanStartingAtFor(first, policy)
+	if err != nil {
+		return false, fmt.Errorf("build schedule for account %d: %w", accountID, err)
+	}
+	changed, err := m.repo.RescheduleAliasCreation(ctx, accountID, expected, planned, now)
+	if err != nil {
+		return false, fmt.Errorf("refresh schedule for account %d: %w", accountID, err)
+	}
+	return changed, nil
+}
+
+// scheduleNeedsPolicyRefresh decides whether a remaining persisted plan must be
+// rebuilt on startup/policy refresh without disturbing an in-progress cycle
+// already running under the same effective cadence policy.
+func scheduleNeedsPolicyRefresh(future []time.Time, policy domain.CreationCadencePolicy, lastAttempted *time.Time, effectiveGap time.Duration) bool {
+	if len(future) == 0 {
+		return false
+	}
+	minInterval := policy.EffectiveMinInterval()
+	if !validPlanFor(future, minInterval) {
+		return true
+	}
+	if lastAttempted != nil && future[0].Before(lastAttempted.UTC().Add(effectiveGap)) {
+		return true
+	}
+	targetSlots := policy.HourlyLimit()
+	// More remaining slots than the target hourly limit clearly belongs to a faster legacy plan.
+	if len(future) > targetSlots {
+		return true
+	}
+	// A single remaining slot will finish shortly and naturally rebuild via planAfterClaimFor.
+	if len(future) < 2 {
+		return false
+	}
+	// Detect a slower legacy plan (e.g. 23/h ~156.5s avg gap when upgrading to 30/h ~120s avg gap)
+	// without resetting a healthy in-progress cycle of the current policy.
+	avgGap := future[len(future)-1].Sub(future[0]) / time.Duration(len(future)-1)
+	targetAvg := time.Hour / time.Duration(targetSlots)
+	return avgGap > targetAvg+targetAvg/6
+}
+
 // GetSchedule returns a persisted schedule. An absent row means the feature
 // has never been enabled and is represented as a disabled default.
 func (m *Manager) GetSchedule(ctx context.Context, accountID int64) (domain.AliasCreationSchedule, error) {
@@ -471,7 +811,7 @@ func (m *Manager) SetEnabled(ctx context.Context, accountID int64, enabled bool)
 	}
 	now := m.now()
 	if enabled {
-		planned, planErr := m.newInitialPlan(now)
+		planned, planErr := m.newInitialPlanFor(now, m.effectivePolicy(ctx, accountID, now))
 		if planErr != nil {
 			return domain.AliasCreationSchedule{}, planErr
 		}
@@ -659,14 +999,21 @@ func creationSessionError(err error) bool {
 }
 
 func enforceMinIntervalInPlace(planned []time.Time, firstEarliest time.Time) {
+	enforceMinIntervalInPlaceFor(planned, firstEarliest, MinimumInterval)
+}
+
+func enforceMinIntervalInPlaceFor(planned []time.Time, firstEarliest time.Time, minInterval time.Duration) {
 	if len(planned) == 0 {
 		return
+	}
+	if minInterval <= 0 {
+		minInterval = MinimumInterval
 	}
 	if planned[0].Before(firstEarliest) {
 		planned[0] = firstEarliest.UTC()
 	}
 	for i := 1; i < len(planned); i++ {
-		minNext := planned[i-1].Add(MinimumInterval)
+		minNext := planned[i-1].Add(minInterval)
 		if planned[i].Before(minNext) {
 			planned[i] = minNext
 		} else {
@@ -681,15 +1028,26 @@ func (m *Manager) correctPlanAfterClaim(
 	planned []time.Time,
 	actualAt time.Time,
 ) (bool, []time.Time, error) {
+	return m.correctPlanAfterClaimFor(ctx, accountID, planned, actualAt, m.effectivePolicy(ctx, accountID, actualAt))
+}
+
+func (m *Manager) correctPlanAfterClaimFor(
+	ctx context.Context,
+	accountID int64,
+	planned []time.Time,
+	actualAt time.Time,
+	policy domain.CreationCadencePolicy,
+) (bool, []time.Time, error) {
 	if len(planned) == 0 {
 		return true, nil, nil
 	}
-	earliest := actualAt.Add(MinimumInterval)
+	minInterval := policy.EffectiveMinInterval()
+	earliest := actualAt.Add(minInterval)
 	if !planned[0].Before(earliest) {
 		return true, append([]time.Time(nil), planned...), nil
 	}
 	adjusted := append([]time.Time(nil), planned...)
-	enforceMinIntervalInPlace(adjusted, earliest)
+	enforceMinIntervalInPlaceFor(adjusted, earliest, minInterval)
 	changed, err := m.repo.RescheduleAliasCreation(ctx, accountID, planned[0], adjusted, actualAt)
 	if err != nil || !changed {
 		return changed, nil, err
@@ -698,8 +1056,18 @@ func (m *Manager) correctPlanAfterClaim(
 }
 
 func (m *Manager) planAfterClaim(ctx context.Context, schedule domain.AliasCreationSchedule, expected, attemptedAt time.Time) ([]time.Time, error) {
+	return m.planAfterClaimFor(ctx, schedule, expected, attemptedAt, m.effectivePolicy(ctx, schedule.AccountID, attemptedAt))
+}
+
+func (m *Manager) planAfterClaimFor(
+	ctx context.Context,
+	schedule domain.AliasCreationSchedule,
+	expected, attemptedAt time.Time,
+	policy domain.CreationCadencePolicy,
+) ([]time.Time, error) {
+	minInterval := policy.EffectiveMinInterval()
 	remaining := futurePlan(schedule.PlannedAt, expected)
-	if len(remaining) > CreationsPerCycle-1 || !validPlan(remaining) {
+	if len(remaining) > policy.HourlyLimit()-1 || !validPlanFor(remaining, minInterval) {
 		remaining = nil
 	}
 	if len(remaining) == 0 {
@@ -709,16 +1077,16 @@ func (m *Manager) planAfterClaim(ctx context.Context, schedule domain.AliasCreat
 		if attemptedAt.After(anchor) && attemptedAt.Sub(anchor) > m.overdueGrace {
 			anchor = attemptedAt
 		}
-		planned, err := m.newPlan(anchor)
+		planned, err := m.newPlanFor(anchor, policy)
 		if err != nil {
 			return nil, err
 		}
-		enforceMinIntervalInPlace(planned, attemptedAt.Add(MinimumInterval))
-		m.applyWarmupToPlan(ctx, schedule.AccountID, planned, attemptedAt)
+		enforceMinIntervalInPlaceFor(planned, attemptedAt.Add(minInterval), minInterval)
+		m.applyWarmupToPlanForPolicy(ctx, schedule.AccountID, planned, attemptedAt, policy)
 		return planned, nil
 	}
 	baseGap := remaining[0].Sub(expected)
-	interval, _, err := m.pacingIntervalForBase(ctx, schedule.AccountID, baseGap, attemptedAt)
+	interval, _, err := m.pacingIntervalForBasePolicy(ctx, schedule.AccountID, baseGap, attemptedAt, policy)
 	if err != nil {
 		return nil, err
 	}
@@ -734,9 +1102,9 @@ func (m *Manager) planAfterClaim(ctx context.Context, schedule domain.AliasCreat
 			}
 		case interval < baseGap:
 			// Accelerated pacing shortens the gap anchored on expected without
-			// violating MinimumInterval from attemptedAt.
+			// violating minInterval from attemptedAt.
 			target := expected.Add(interval)
-			if floor := attemptedAt.Add(MinimumInterval); target.Before(floor) {
+			if floor := attemptedAt.Add(minInterval); target.Before(floor) {
 				target = floor
 			}
 			if shift := target.Sub(remaining[0]); shift != 0 {
@@ -747,25 +1115,30 @@ func (m *Manager) planAfterClaim(ctx context.Context, schedule domain.AliasCreat
 		default:
 			// Standard 1.0x pacing keeps remaining slots anchored to their
 			// absolute cycle timestamps, only nudging slot 0 if needed to honor
-			// MinimumInterval from attemptedAt (zero cumulative forward drift).
-			enforceMinIntervalInPlace(remaining, attemptedAt.Add(MinimumInterval))
+			// minInterval from attemptedAt (zero cumulative forward drift).
+			enforceMinIntervalInPlaceFor(remaining, attemptedAt.Add(minInterval), minInterval)
 		}
-		m.applyWarmupToPlan(ctx, schedule.AccountID, remaining, attemptedAt)
+		m.applyWarmupToPlanForPolicy(ctx, schedule.AccountID, remaining, attemptedAt, policy)
 		return remaining, nil
 	}
-	enforceMinIntervalInPlace(remaining, attemptedAt.Add(MinimumInterval))
-	m.applyWarmupToPlan(ctx, schedule.AccountID, remaining, attemptedAt)
+	enforceMinIntervalInPlaceFor(remaining, attemptedAt.Add(minInterval), minInterval)
+	m.applyWarmupToPlanForPolicy(ctx, schedule.AccountID, remaining, attemptedAt, policy)
 	return remaining, nil
 }
 
 func (m *Manager) shiftCurrentPlan(schedule domain.AliasCreationSchedule, expected, earliest time.Time) ([]time.Time, error) {
+	return m.shiftCurrentPlanFor(schedule, expected, earliest, domain.DefaultCreationCadencePolicy())
+}
+
+func (m *Manager) shiftCurrentPlanFor(schedule domain.AliasCreationSchedule, expected, earliest time.Time, policy domain.CreationCadencePolicy) ([]time.Time, error) {
+	minInterval := policy.EffectiveMinInterval()
 	planned := append([]time.Time(nil), schedule.PlannedAt...)
 	if len(planned) == 0 {
-		return m.newPlan(earliest.Add(-MinimumInterval))
+		return m.newPlanFor(earliest.Add(-minInterval), policy)
 	}
 	planned = futurePlanIncludingCurrent(planned, expected)
-	if len(planned) == 0 || len(planned) > CreationsPerCycle || !validPlan(planned) {
-		return m.newPlan(earliest.Add(-MinimumInterval))
+	if len(planned) == 0 || len(planned) > policy.HourlyLimit() || !validPlanFor(planned, minInterval) {
+		return m.newPlanFor(earliest.Add(-minInterval), policy)
 	}
 	if planned[0].Before(earliest) {
 		shift := earliest.Sub(planned[0])
@@ -780,15 +1153,20 @@ func (m *Manager) shiftCurrentPlan(schedule domain.AliasCreationSchedule, expect
 // shifting later slots unless MinimumInterval requires it, preventing small
 // budget waits from accumulating drift across hourly cycles.
 func (m *Manager) deferCurrentSlotTo(schedule domain.AliasCreationSchedule, expected, earliest time.Time) ([]time.Time, error) {
+	return m.deferCurrentSlotToFor(schedule, expected, earliest, domain.DefaultCreationCadencePolicy())
+}
+
+func (m *Manager) deferCurrentSlotToFor(schedule domain.AliasCreationSchedule, expected, earliest time.Time, policy domain.CreationCadencePolicy) ([]time.Time, error) {
+	minInterval := policy.EffectiveMinInterval()
 	planned := append([]time.Time(nil), schedule.PlannedAt...)
 	if len(planned) == 0 {
-		return m.newPlanStartingAt(earliest)
+		return m.newPlanStartingAtFor(earliest, policy)
 	}
 	planned = futurePlanIncludingCurrent(planned, expected)
-	if len(planned) == 0 || len(planned) > CreationsPerCycle || !validPlan(planned) {
-		return m.newPlanStartingAt(earliest)
+	if len(planned) == 0 || len(planned) > policy.HourlyLimit() || !validPlanFor(planned, minInterval) {
+		return m.newPlanStartingAtFor(earliest, policy)
 	}
-	enforceMinIntervalInPlace(planned, earliest)
+	enforceMinIntervalInPlaceFor(planned, earliest, minInterval)
 	return planned, nil
 }
 
@@ -817,11 +1195,18 @@ func futurePlanIncludingCurrent(planned []time.Time, expected time.Time) []time.
 }
 
 func validPlan(planned []time.Time) bool {
+	return validPlanFor(planned, MinimumInterval)
+}
+
+func validPlanFor(planned []time.Time, minInterval time.Duration) bool {
 	if len(planned) == 0 {
 		return true
 	}
+	if minInterval <= 0 {
+		minInterval = MinimumInterval
+	}
 	for index := 1; index < len(planned); index++ {
-		if planned[index].Sub(planned[index-1]) < MinimumInterval {
+		if planned[index].Sub(planned[index-1]) < minInterval {
 			return false
 		}
 	}
@@ -829,21 +1214,29 @@ func validPlan(planned []time.Time) bool {
 }
 
 func (m *Manager) newPlan(anchor time.Time) ([]time.Time, error) {
+	return m.newPlanFor(anchor, domain.DefaultCreationCadencePolicy())
+}
+
+func (m *Manager) newPlanFor(anchor time.Time, policy domain.CreationCadencePolicy) ([]time.Time, error) {
 	m.randomMu.Lock()
 	defer m.randomMu.Unlock()
-	return generatePlan(anchor, m.random)
+	return generatePlanForPolicy(anchor, m.random, policy)
 }
 
 // newInitialPlan seeds a fresh cycle whose first deadline runs ~30s earlier
-// (still strictly > MinimumInterval) so the 23rd slot completes ~30s before
+// (still strictly > MinimumInterval) so the last slot completes ~30s before
 // the 60-minute boundary while every subsequent cycle spans a full 3600s.
 func (m *Manager) newInitialPlan(anchor time.Time) ([]time.Time, error) {
-	planned, err := m.newPlan(anchor)
+	return m.newInitialPlanFor(anchor, domain.DefaultCreationCadencePolicy())
+}
+
+func (m *Manager) newInitialPlanFor(anchor time.Time, policy domain.CreationCadencePolicy) ([]time.Time, error) {
+	planned, err := m.newPlanFor(anchor, policy)
 	if err != nil {
 		return nil, err
 	}
 	lead := initialPlanLead
-	minFirst := anchor.UTC().Add(MinimumInterval + 4*time.Second)
+	minFirst := anchor.UTC().Add(policy.EffectiveMinInterval() + 4*time.Second)
 	if maxLead := planned[0].Sub(minFirst); maxLead < lead {
 		lead = maxLead
 	}
@@ -856,7 +1249,11 @@ func (m *Manager) newInitialPlan(anchor time.Time) ([]time.Time, error) {
 }
 
 func (m *Manager) newPlanStartingAt(first time.Time) ([]time.Time, error) {
-	planned, err := m.newPlan(first)
+	return m.newPlanStartingAtFor(first, domain.DefaultCreationCadencePolicy())
+}
+
+func (m *Manager) newPlanStartingAtFor(first time.Time, policy domain.CreationCadencePolicy) ([]time.Time, error) {
+	planned, err := m.newPlanFor(first, policy)
 	if err != nil {
 		return nil, err
 	}
@@ -871,16 +1268,31 @@ func (m *Manager) newPlanStartingAt(first time.Time) ([]time.Time, error) {
 // follow a natural human-like wide distribution (~122s..230s for 23/h) while
 // strictly keeping every gap >= MinimumInterval and summing to CycleDuration.
 func generatePlan(anchor time.Time, random RandomSource) ([]time.Time, error) {
+	return generatePlanForPolicy(anchor, random, domain.DefaultCreationCadencePolicy())
+}
+
+// generatePlanForPolicy spreads the policy's configured hourly deadlines across
+// an hour using multi-round paired zero-sum random redistribution so
+// consecutive intervals follow a natural human-like distribution while strictly
+// keeping every gap >= policy.EffectiveMinInterval() (and respecting per-channel
+// ChannelMinGap and half-hour sub-window limits when configured) and summing to
+// CycleDuration.
+func generatePlanForPolicy(anchor time.Time, random RandomSource, policy domain.CreationCadencePolicy) ([]time.Time, error) {
 	if random == nil {
 		return nil, errors.New("random source is required")
 	}
-	if CycleDuration < minimumCycleDuration {
+	if err := policy.Validate(); err != nil {
+		return nil, err
+	}
+	count := policy.HourlyLimit()
+	minInterval := policy.EffectiveMinInterval()
+	if CycleDuration < time.Duration(count)*minInterval {
 		return nil, errors.New("cycle duration is shorter than minimum intervals")
 	}
 	totalSeconds := int(CycleDuration / time.Second)
-	baseSeconds := totalSeconds / CreationsPerCycle
-	extraSeconds := totalSeconds - baseSeconds*CreationsPerCycle
-	gaps := [CreationsPerCycle]time.Duration{}
+	baseSeconds := totalSeconds / count
+	extraSeconds := totalSeconds - baseSeconds*count
+	gaps := make([]time.Duration, count)
 	for index := range gaps {
 		sec := baseSeconds
 		if index < extraSeconds {
@@ -888,28 +1300,85 @@ func generatePlan(anchor time.Time, random RandomSource) ([]time.Time, error) {
 		}
 		gaps[index] = time.Duration(sec) * time.Second
 	}
-	minGap := MinimumInterval + 2*time.Second
+	minGap := minInterval + 2*time.Second
 	maxGap := 230 * time.Second
-	if maxGap < time.Duration(baseSeconds+1)*time.Second {
+	if count > CreationsPerCycle {
+		maxGap = max(
+			time.Duration(baseSeconds+1)*time.Second,
+			min(230*time.Second, time.Duration(baseSeconds*3/2)*time.Second),
+		)
+	} else if maxGap < time.Duration(baseSeconds+1)*time.Second {
 		maxGap = time.Duration(baseSeconds+1) * time.Second
 	}
-	if minGap <= time.Duration(baseSeconds)*time.Second && CreationsPerCycle > 1 {
+	channelConstrained := policy.ChannelMinGap > 0 || policy.AccountHalfHour > 0 || policy.WebHalfHour > 0
+	var slotChannels []string
+	var minGaps []time.Duration
+	var acctHalfHourMinSpan, webHalfHourMinSpan time.Duration
+	if channelConstrained {
+		slotChannels = scheduledSlotChannels(policy)
+		minGaps = computeSlotMinGaps(slotChannels, minGap, policy.ChannelMinGap, baseSeconds)
+		if err := ensureInitialGapsRespectMinGaps(gaps, minGaps); err != nil {
+			return nil, err
+		}
+		if policy.WebHalfHour > 0 && policy.WebHalfHour*2 == policy.WebHourly {
+			rebalanceEqualChannelSegments(
+				gaps,
+				minGaps,
+				slotChannels,
+				domain.AutoLoginChannelICloudWeb,
+				minInterval,
+				policy.ChannelMinGap,
+				maxGap,
+			)
+		}
+		const halfHourWindow = 30 * time.Minute
+		const halfHourSlack = 15 * time.Second
+		if policy.AccountHalfHour > 0 {
+			if baseSpan, ok := channelHalfHourMinSpan(gaps, slotChannels, domain.AutoLoginChannelAppleAccount, policy.AccountHalfHour); ok {
+				target := halfHourWindow
+				if policy.AccountHalfHour*2 > policy.AccountHourly {
+					target = halfHourWindow + halfHourSlack
+				}
+				if baseSpan < target {
+					target = baseSpan
+				}
+				acctHalfHourMinSpan = target
+			}
+		}
+		if policy.WebHalfHour > 0 {
+			if baseSpan, ok := channelHalfHourMinSpan(gaps, slotChannels, domain.AutoLoginChannelICloudWeb, policy.WebHalfHour); ok {
+				target := halfHourWindow
+				if policy.WebHalfHour*2 > policy.WebHourly {
+					target = halfHourWindow + halfHourSlack
+				}
+				if baseSpan < target {
+					target = baseSpan
+				}
+				webHalfHourMinSpan = target
+			}
+		}
+	}
+	if minGap <= time.Duration(baseSeconds)*time.Second && count > 1 {
 		const maxStepSeconds = 35
-		rounds := CreationsPerCycle * 4
+		rounds := count * 4
 		for round := 0; round < rounds; round++ {
-			src := random.IntN(CreationsPerCycle)
-			if src < 0 || src >= CreationsPerCycle {
+			src := random.IntN(count)
+			if src < 0 || src >= count {
 				return nil, fmt.Errorf("%w: %d", errInvalidRandom, src)
 			}
-			dstPick := random.IntN(CreationsPerCycle - 1)
-			if dstPick < 0 || dstPick >= CreationsPerCycle-1 {
+			dstPick := random.IntN(count - 1)
+			if dstPick < 0 || dstPick >= count-1 {
 				return nil, fmt.Errorf("%w: %d", errInvalidRandom, dstPick)
 			}
 			dst := dstPick
 			if dst >= src {
 				dst++
 			}
-			canGive := int((gaps[src] - minGap) / time.Second)
+			srcFloor := minGap
+			if len(minGaps) == count {
+				srcFloor = minGaps[src]
+			}
+			canGive := int((gaps[src] - srcFloor) / time.Second)
 			canTake := int((maxGap - gaps[dst]) / time.Second)
 			transferMax := min(canGive, canTake, maxStepSeconds)
 			if transferMax <= 0 {
@@ -922,15 +1391,387 @@ func generatePlan(anchor time.Time, random RandomSource) ([]time.Time, error) {
 			delta := time.Duration(pick+1) * time.Second
 			gaps[src] -= delta
 			gaps[dst] += delta
+			if channelConstrained {
+				if acctHalfHourMinSpan > 0 {
+					if span, ok := channelHalfHourMinSpan(gaps, slotChannels, domain.AutoLoginChannelAppleAccount, policy.AccountHalfHour); ok && span < acctHalfHourMinSpan {
+						gaps[src] += delta
+						gaps[dst] -= delta
+						continue
+					}
+				}
+				if webHalfHourMinSpan > 0 {
+					if span, ok := channelHalfHourMinSpan(gaps, slotChannels, domain.AutoLoginChannelICloudWeb, policy.WebHalfHour); ok && span < webHalfHourMinSpan {
+						gaps[src] += delta
+						gaps[dst] -= delta
+						continue
+					}
+				}
+			}
 		}
 	}
-	planned := make([]time.Time, CreationsPerCycle)
+	planned := make([]time.Time, count)
 	next := anchor.UTC()
 	for index, gap := range gaps {
 		next = next.Add(gap)
 		planned[index] = next
 	}
 	return planned, nil
+}
+
+func scheduledSlotChannels(policy domain.CreationCadencePolicy) []string {
+	count := policy.HourlyLimit()
+	channels := make([]string, count)
+	baseCtx := context.Background()
+	for slot := 0; slot < count; slot++ {
+		channels[slot] = domain.ScheduledCreationChannel(domain.WithScheduledCreationSlotPolicy(baseCtx, slot, policy))
+	}
+	return channels
+}
+
+// computeSlotMinGaps derives per-slot minimum intervals so consecutive slots
+// assigned to the same channel (including cross-cycle slot 0 following slot
+// count-1) stay above ChannelMinGap plus execution phase headroom.
+func computeSlotMinGaps(slotChannels []string, baseMinGap, channelMinGap time.Duration, baseSeconds int) []time.Duration {
+	count := len(slotChannels)
+	floors := make([]time.Duration, count)
+	for i := range floors {
+		floors[i] = baseMinGap
+	}
+	if channelMinGap <= 0 || count == 0 {
+		return floors
+	}
+	const channelExecutionHeadroom = 4 * time.Second
+	sameChannelFloor := max(baseMinGap, channelMinGap+channelExecutionHeadroom)
+	assign := func(floor time.Duration) time.Duration {
+		var total time.Duration
+		for i := 0; i < count; i++ {
+			prev := (i - 1 + count) % count
+			if slotChannels[i] == slotChannels[prev] {
+				floors[i] = floor
+			} else {
+				floors[i] = baseMinGap
+			}
+			total += floors[i]
+		}
+		return total
+	}
+	if assign(sameChannelFloor) > CycleDuration {
+		clamped := max(baseMinGap, time.Duration(baseSeconds)*time.Second)
+		if assign(clamped) > CycleDuration {
+			assign(baseMinGap)
+		}
+	}
+	return floors
+}
+
+func ensureInitialGapsRespectMinGaps(gaps, minGaps []time.Duration) error {
+	if len(gaps) == 0 || len(gaps) != len(minGaps) {
+		return nil
+	}
+	needsAdjust := false
+	var floorSum time.Duration
+	for i := range gaps {
+		floorSum += minGaps[i]
+		if gaps[i] < minGaps[i] {
+			needsAdjust = true
+		}
+	}
+	if !needsAdjust {
+		return nil
+	}
+	if floorSum > CycleDuration {
+		return errors.New("cycle duration is shorter than per-channel minimum intervals")
+	}
+	spare := CycleDuration - floorSum
+	perSlot := spare / time.Duration(len(gaps))
+	rem := spare - perSlot*time.Duration(len(gaps))
+	for i := range gaps {
+		gaps[i] = minGaps[i] + perSlot
+	}
+	if rem > 0 {
+		// Distribute remaining nanoseconds (sub-second + remainder) exactly so
+		// sum(gaps) == CycleDuration even when minInterval has fractional seconds.
+		wholeRemSec := int(rem / time.Second)
+		subSec := rem - time.Duration(wholeRemSec)*time.Second
+		for i := 0; i < wholeRemSec; i++ {
+			gaps[i%len(gaps)] += time.Second
+		}
+		if subSec > 0 {
+			gaps[len(gaps)-1] += subSec
+		}
+	}
+	return nil
+}
+
+// rebalanceEqualChannelSegments balances inter-slot segments for channel (such
+// as 4 icloud_web slots with WebHalfHour=2 over an odd slot count like 31 or
+// 29) so every rolling half-hour window spans >= 30m while preserving
+// sum(gaps) == CycleDuration and hard minInterval/ChannelMinGap bounds. Equal
+// segments are chosen whenever feasible; when an asymmetric slot segment
+// exceeds CycleDuration/segCount (for example 25+4@120s with 8/7/7/7 segments),
+// paired half-cycle targets (960/840/960/840s) keep every consecutive pair at
+// exactly 1800s. When soft headroom (+2s/+4s) is infeasible, it relaxes only
+// the extra headroom down to the hard minInterval/ChannelMinGap floors and
+// clamps minGaps accordingly.
+func rebalanceEqualChannelSegments(
+	gaps, minGaps []time.Duration,
+	channels []string,
+	channel string,
+	hardMinInterval, hardChannelMinGap, maxGap time.Duration,
+) {
+	n := len(gaps)
+	if n == 0 || len(minGaps) != n || len(channels) != n {
+		return
+	}
+	var positions []int
+	for i, ch := range channels {
+		if ch == channel {
+			positions = append(positions, i)
+		}
+	}
+	segCount := len(positions)
+	if segCount < 2 {
+		return
+	}
+	// Each segment k covers indices from (positions[k-1]+1)%n .. positions[k]
+	// inclusive (wrapping around from the last channel slot to the first).
+	segments := make([][]int, segCount)
+	for k, end := range positions {
+		start := (positions[(k-1+segCount)%segCount] + 1) % n
+		idx := start
+		for {
+			segments[k] = append(segments[k], idx)
+			if idx == end {
+				break
+			}
+			idx = (idx + 1) % n
+		}
+	}
+	computeSegmentTargets := func(floors []time.Duration) ([]time.Duration, bool) {
+		segFloors := make([]time.Duration, segCount)
+		segCaps := make([]time.Duration, segCount)
+		for k, seg := range segments {
+			for _, idx := range seg {
+				segFloors[k] += floors[idx]
+				segCaps[k] += maxGap
+			}
+			if segFloors[k] > segCaps[k] {
+				return nil, false
+			}
+		}
+		if segCount%2 != 0 {
+			baseSeg := CycleDuration / time.Duration(segCount)
+			remSeg := CycleDuration - baseSeg*time.Duration(segCount)
+			targets := make([]time.Duration, segCount)
+			for k := range targets {
+				target := baseSeg
+				if k == segCount-1 {
+					target += remSeg
+				}
+				if target < segFloors[k] || target > segCaps[k] {
+					return nil, false
+				}
+				targets[k] = target
+			}
+			return targets, true
+		}
+		// For even segCount == 2*h, every consecutive h-segment rolling window
+		// spans >= CycleDuration/2 iff opposite segments match (T[g] == T[g+h])
+		// and sum(T[0..h-1]) == CycleDuration/2. Water-filling from paired floors
+		// yields equal segments whenever feasible and minimally skewed paired
+		// targets when an asymmetric segment floor exceeds CycleDuration/segCount.
+		h := segCount / 2
+		halfCycle := CycleDuration / 2
+		gFloor := make([]time.Duration, h)
+		gCap := make([]time.Duration, h)
+		var sumFloor, sumCap time.Duration
+		for g := 0; g < h; g++ {
+			gFloor[g] = max(segFloors[g], segFloors[g+h])
+			gCap[g] = min(segCaps[g], segCaps[g+h])
+			if gFloor[g] > gCap[g] {
+				return nil, false
+			}
+			sumFloor += gFloor[g]
+			sumCap += gCap[g]
+		}
+		if sumFloor > halfCycle || sumCap < halfCycle {
+			return nil, false
+		}
+		gTarget := make([]time.Duration, h)
+		copy(gTarget, gFloor)
+		spare := halfCycle - sumFloor
+		const maxDur = time.Duration(1<<63 - 1)
+		for spare > 0 {
+			minVal := maxDur
+			nextLevel := maxDur
+			for g := 0; g < h; g++ {
+				if gTarget[g] >= gCap[g] {
+					continue
+				}
+				if gTarget[g] < minVal {
+					nextLevel = minVal
+					minVal = gTarget[g]
+				} else if gTarget[g] > minVal && gTarget[g] < nextLevel {
+					nextLevel = gTarget[g]
+				}
+			}
+			if minVal == maxDur {
+				return nil, false
+			}
+			active := make([]int, 0, h)
+			stepLimit := nextLevel
+			for g := 0; g < h; g++ {
+				if gTarget[g] == minVal && gTarget[g] < gCap[g] {
+					active = append(active, g)
+					if gCap[g] < stepLimit {
+						stepLimit = gCap[g]
+					}
+				}
+			}
+			activeCount := time.Duration(len(active))
+			maxRaise := stepLimit - minVal
+			if stepLimit != maxDur && maxRaise <= spare/activeCount {
+				for _, g := range active {
+					gTarget[g] += maxRaise
+				}
+				spare -= maxRaise * activeCount
+			} else {
+				each := spare / activeCount
+				rem := spare - each*activeCount
+				for idx, g := range active {
+					gTarget[g] += each
+					if time.Duration(idx) < rem {
+						gTarget[g]++
+					}
+				}
+				spare = 0
+			}
+		}
+		targets := make([]time.Duration, segCount)
+		for g := 0; g < h; g++ {
+			targets[g] = gTarget[g]
+			targets[g+h] = gTarget[g]
+		}
+		return targets, true
+	}
+	buildCandidate := func(floors []time.Duration) ([]time.Duration, bool) {
+		targets, ok := computeSegmentTargets(floors)
+		if !ok {
+			return nil, false
+		}
+		candidate := make([]time.Duration, n)
+		for k, seg := range segments {
+			target := targets[k]
+			var floorSum, capSum time.Duration
+			for _, idx := range seg {
+				floorSum += floors[idx]
+				capSum += maxGap
+			}
+			if target < floorSum || target > capSum {
+				return nil, false
+			}
+			for _, idx := range seg {
+				candidate[idx] = floors[idx]
+			}
+			spare := target - floorSum
+			// First distribute whole seconds evenly without exceeding maxGap.
+			wholeSec := int(spare / time.Second)
+			subSec := spare - time.Duration(wholeSec)*time.Second
+			for wholeSec > 0 {
+				progressed := false
+				for _, idx := range seg {
+					if wholeSec == 0 {
+						break
+					}
+					if candidate[idx]+time.Second <= maxGap {
+						candidate[idx] += time.Second
+						wholeSec--
+						progressed = true
+					}
+				}
+				if !progressed {
+					break
+				}
+			}
+			remaining := time.Duration(wholeSec)*time.Second + subSec
+			for remaining > 0 {
+				progressed := false
+				for _, idx := range seg {
+					if remaining == 0 {
+						break
+					}
+					room := maxGap - candidate[idx]
+					if room <= 0 {
+						continue
+					}
+					add := min(room, remaining)
+					candidate[idx] += add
+					remaining -= add
+					progressed = true
+				}
+				if !progressed {
+					return nil, false
+				}
+			}
+		}
+		return candidate, true
+	}
+
+	if candidate, ok := buildCandidate(minGaps); ok {
+		copy(gaps, candidate)
+		return
+	}
+	// Soft headroom (+2s/+4s) exceeded a segment target; retry using hard
+	// policy floors (minInterval / ChannelMinGap) and clamp minGaps to match.
+	hardFloors := make([]time.Duration, n)
+	for i := 0; i < n; i++ {
+		floor := hardMinInterval
+		prev := (i - 1 + n) % n
+		if hardChannelMinGap > 0 && channels[i] == channels[prev] && hardChannelMinGap > floor {
+			floor = hardChannelMinGap
+		}
+		if floor > minGaps[i] {
+			floor = minGaps[i]
+		}
+		hardFloors[i] = floor
+	}
+	if candidate, ok := buildCandidate(hardFloors); ok {
+		copy(gaps, candidate)
+		for i := range minGaps {
+			if candidate[i] < minGaps[i] {
+				minGaps[i] = candidate[i]
+			}
+		}
+	}
+}
+
+func channelHalfHourMinSpan(gaps []time.Duration, channels []string, channel string, halfHourLimit int) (time.Duration, bool) {
+	if halfHourLimit <= 0 || len(gaps) == 0 || len(gaps) != len(channels) {
+		return 0, false
+	}
+	n := len(gaps)
+	times := make([]time.Duration, 0, n*2)
+	var cursor time.Duration
+	for pass := 0; pass < 2; pass++ {
+		for i := 0; i < n; i++ {
+			cursor += gaps[i]
+			if channels[i] == channel {
+				times = append(times, cursor)
+			}
+		}
+	}
+	perCycle := len(times) / 2
+	if perCycle < halfHourLimit {
+		return 0, false
+	}
+	var minSpan time.Duration
+	for i := 0; i < perCycle; i++ {
+		span := times[i+halfHourLimit] - times[i]
+		if i == 0 || span < minSpan {
+			minSpan = span
+		}
+	}
+	return minSpan, true
 }
 
 type defaultRandom struct{}

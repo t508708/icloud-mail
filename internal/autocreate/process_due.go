@@ -78,6 +78,7 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 		m.clearPrecheckBackoff(schedule.AccountID)
 		return
 	}
+	policy := m.effectivePolicy(ctx, schedule.AccountID, now)
 	guardErr := error(nil)
 	if m.creationGuard != nil {
 		guardErr = m.creationGuard(ctx, schedule.AccountID)
@@ -99,7 +100,7 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 		if resume.IsZero() {
 			resume = now.Add(creationGuardDeferDelay)
 		}
-		planned, planErr := m.deferCurrentSlotTo(schedule, expected, resume)
+		planned, planErr := m.deferCurrentSlotToFor(schedule, expected, resume, policy)
 		if planErr == nil {
 			_, planErr = m.repo.RescheduleAliasCreation(ctx, schedule.AccountID, expected, planned, now)
 		}
@@ -116,7 +117,7 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 		}
 		return
 	}
-	if deferred, err := m.deferForPacing(ctx, schedule, now); deferred {
+	if deferred, err := m.deferForPacingForPolicy(ctx, schedule, now, policy); deferred {
 		if err != nil {
 			if ctx.Err() == nil {
 				m.recordPrecheckBackoff(schedule.AccountID, m.now())
@@ -127,7 +128,7 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 		}
 		return
 	}
-	if deferred, err := m.deferForWarmup(ctx, schedule, now); deferred {
+	if deferred, err := m.deferForWarmupForPolicy(ctx, schedule, now, policy); deferred {
 		if err != nil {
 			if ctx.Err() != nil {
 				m.logAutomaticScheduleCancellation(ctx, schedule.AccountID, expected, now)
@@ -141,7 +142,7 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 		return
 	}
 	if now.Sub(expected) > m.overdueGrace {
-		planned, err := m.newPlan(now)
+		planned, err := m.newPlanFor(now, policy)
 		if err != nil {
 			if ctx.Err() == nil {
 				m.recordPrecheckBackoff(schedule.AccountID, m.now())
@@ -163,9 +164,9 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 	}
 
 	if schedule.LastAttemptedAt != nil {
-		earliest := schedule.LastAttemptedAt.UTC().Add(MinimumInterval)
+		earliest := schedule.LastAttemptedAt.UTC().Add(policy.EffectiveMinInterval())
 		if now.Before(earliest) {
-			planned, err := m.shiftCurrentPlan(schedule, expected, earliest)
+			planned, err := m.shiftCurrentPlanFor(schedule, expected, earliest, policy)
 			if err != nil {
 				if ctx.Err() == nil {
 					m.recordPrecheckBackoff(schedule.AccountID, m.now())
@@ -199,7 +200,7 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 			return
 		}
 		if !allowed {
-			planned, err := m.planAfterClaim(ctx, schedule, expected, now)
+			planned, err := m.planAfterClaimFor(ctx, schedule, expected, now, policy)
 			if err == nil {
 				_, err = m.repo.RescheduleAliasCreation(ctx, schedule.AccountID, expected, planned, now)
 			}
@@ -226,15 +227,12 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 			return
 		}
 	}
-	slot := CreationsPerCycle - len(futurePlanIncludingCurrent(schedule.PlannedAt, expected))
-	claimAt := now
-	planned, err := m.planAfterClaim(ctx, schedule, expected, claimAt)
-	if err != nil {
-		if ctx.Err() == nil {
-			m.recordPrecheckBackoff(schedule.AccountID, m.now())
-		}
-		m.logAutomaticScheduleError(ctx, schedule.AccountID, "build_next_schedule", domain.AliasCreationPhasePreparing, expected, err)
-		return
+	hourlyLimit := policy.HourlyLimit()
+	slot := hourlyLimit - len(futurePlanIncludingCurrent(schedule.PlannedAt, expected))
+	if slot < 0 {
+		slot = 0
+	} else if slot >= hourlyLimit {
+		slot = hourlyLimit - 1
 	}
 	// Select once so the claim and the creator use the same channel. Account
 	// slots can create and confirm through the Account directory without Web.
@@ -243,14 +241,66 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 	switch {
 	case channels.AppleNative:
 		// Preserve slot-level channel selection so a legacy fallback after native
-		// HME fails still balances across apple_account (19/h) and icloud_web (4/h).
-		creatorContext = domain.WithNativeCreation(domain.WithScheduledCreationSlot(ctx, slot))
+		// HME fails still balances across apple_account and icloud_web per policy.
+		creatorContext = domain.WithNativeCreation(domain.WithScheduledCreationSlotPolicy(ctx, slot, policy))
 	case channels.AppleAccount:
-		creatorContext = domain.WithScheduledCreationSlot(ctx, slot)
+		creatorContext = domain.WithScheduledCreationSlotPolicy(ctx, slot, policy)
 		skipped = !channels.ICloudWeb && domain.ScheduledCreationChannel(creatorContext) == domain.AutoLoginChannelICloudWeb
 	default:
 		creatorContext = domain.WithWebOnlyCreation(ctx)
-		skipped = !channels.ICloudWeb || !domain.WebOnlyCreationSlot(slot)
+		skipped = !channels.ICloudWeb || !domain.WebOnlyCreationSlotPolicy(slot, policy)
+	}
+	creatorContext = domain.WithEffectiveCreationPolicy(creatorContext, policy)
+	// Lock-free local budget precheck avoids claiming slots, sending Apple API
+	// requests, and polluting schedule.LastError with APPLE_CREATION_BUDGET_WAIT
+	// when rolling hourly/half-hour/per-channel windows only need a brief wait.
+	if !skipped {
+		if budgetReader, ok := m.repo.(interface {
+			NextAppleCreationBudgetReadyAt(context.Context, int64, domain.CreationChannelAvailability, string, bool, time.Time) (time.Time, error)
+		}); ok {
+			readyAt, budgetErr := budgetReader.NextAppleCreationBudgetReadyAt(
+				ctx,
+				schedule.AccountID,
+				channels,
+				domain.ScheduledCreationChannel(creatorContext),
+				domain.WebOnlyCreation(creatorContext),
+				now,
+			)
+			if budgetErr != nil {
+				if ctx.Err() == nil {
+					m.recordPrecheckBackoff(schedule.AccountID, m.now())
+				}
+				m.logAutomaticScheduleError(ctx, schedule.AccountID, "read_creation_budget", domain.AliasCreationPhasePreparing, expected, budgetErr)
+				return
+			}
+			if readyAt.After(now) {
+				resume := readyAt.Add(time.Second)
+				delayed, delayErr := m.deferCurrentSlotToFor(schedule, expected, resume, policy)
+				if delayErr == nil {
+					_, delayErr = m.repo.RescheduleAliasCreation(ctx, schedule.AccountID, expected, delayed, now)
+				}
+				if delayErr != nil {
+					if ctx.Err() != nil {
+						m.logAutomaticScheduleCancellation(ctx, schedule.AccountID, expected, now)
+					} else {
+						m.recordPrecheckBackoff(schedule.AccountID, m.now())
+						m.logAutomaticScheduleError(ctx, schedule.AccountID, "defer_creation_budget", domain.AliasCreationPhasePreparing, expected, delayErr)
+					}
+				} else {
+					m.clearPrecheckBackoff(schedule.AccountID)
+					if m.logger != nil {
+						m.logger.Debug("自动创建隐私邮箱等待本地预算窗口就绪",
+							"account_id", schedule.AccountID,
+							"expected_at", expected.UTC().Format(time.RFC3339),
+							"ready_at", readyAt.UTC().Format(time.RFC3339),
+							"resume_at", resume.UTC().Format(time.RFC3339),
+							"channel", domain.ScheduledCreationChannel(creatorContext),
+						)
+					}
+				}
+				return
+			}
+		}
 	}
 	if !skipped && m.egressRoute != nil {
 		key, routeErr := m.egressRoute(ctx, schedule.AccountID)
@@ -264,7 +314,7 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 		spacing := time.Duration(rand.Int64N(int64(2*time.Second) + 1))
 		if release, wait := netproxy.BackgroundEgress.TryStart(ctx, key, time.Now(), spacing, false); release == nil {
 			resume := m.now().Add(min(wait, 2*time.Second))
-			delayed, delayErr := m.deferCurrentSlotTo(schedule, expected, resume)
+			delayed, delayErr := m.deferCurrentSlotToFor(schedule, expected, resume, policy)
 			if delayErr == nil {
 				_, delayErr = m.repo.RescheduleAliasCreation(ctx, schedule.AccountID, expected, delayed, m.now())
 			}
@@ -278,6 +328,15 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 			}
 			return
 		}
+	}
+	claimAt := now
+	planned, err := m.planAfterClaimFor(ctx, schedule, expected, claimAt, policy)
+	if err != nil {
+		if ctx.Err() == nil {
+			m.recordPrecheckBackoff(schedule.AccountID, m.now())
+		}
+		m.logAutomaticScheduleError(ctx, schedule.AccountID, "build_next_schedule", domain.AliasCreationPhasePreparing, expected, err)
+		return
 	}
 	var claimed bool
 	if skipped {
@@ -347,7 +406,7 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 		return
 	}
 	if actualAt.After(attemptedAt) {
-		corrected, correctedPlan, correctionErr := m.correctPlanAfterClaim(ctx, schedule.AccountID, planned, actualAt)
+		corrected, correctedPlan, correctionErr := m.correctPlanAfterClaimFor(ctx, schedule.AccountID, planned, actualAt, policy)
 		if correctionErr != nil || !corrected {
 			if ctx.Err() != nil {
 				m.logAliasCreationCancellationWithError(
@@ -511,13 +570,13 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 			if isBudgetWait || waitingForIntent || isGuardWait {
 				// Preserve the current cycle's remaining slots and anchor by moving
 				// only the current slot to earliest (pushing later slots only if
-				// needed to keep MinimumInterval), avoiding cumulative hourly drift.
+				// needed to keep policy.EffectiveMinInterval()), avoiding cumulative hourly drift.
 				if resume.IsZero() {
 					resume = m.now().Add(delay)
 				}
-				cooldownPlan, cooldownPlanErr = m.deferCurrentSlotTo(schedule, expected, resume)
+				cooldownPlan, cooldownPlanErr = m.deferCurrentSlotToFor(schedule, expected, resume, policy)
 			} else {
-				cooldownPlan, cooldownPlanErr = m.newPlanStartingAt(m.now().Add(delay))
+				cooldownPlan, cooldownPlanErr = m.newPlanStartingAtFor(m.now().Add(delay), policy)
 			}
 			if cooldownPlanErr == nil {
 				expectedNext := nextRunAt.UTC()

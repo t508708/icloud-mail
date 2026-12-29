@@ -12,7 +12,7 @@ import (
 
 const (
 	schemaRuntimeGuardSlug       = "schema_runtime_guard_v1"
-	currentSchemaContentRevision = "rc14-2026-12-28-v1"
+	currentSchemaContentRevision = "rc20-2026-12-29-v1"
 )
 
 type schemaRevision struct {
@@ -204,6 +204,8 @@ func (s *Store) migrateSchemaRuntimeGuardV1(ctx context.Context, tx *sql.Tx) err
 		{"apple_purchase_attempts", "resolved_by_admin_id", "ALTER TABLE apple_purchase_attempts ADD COLUMN IF NOT EXISTS resolved_by_admin_id BIGINT NOT NULL DEFAULT 0"},
 		{"apple_purchase_attempts", "resolved_at", "ALTER TABLE apple_purchase_attempts ADD COLUMN IF NOT EXISTS resolved_at BIGINT"},
 		{"alias_deletion_jobs", "started_at", alterAliasDeletionJobsAddStartedAt},
+		{"apple_creation_cooldowns", "last_observed_at", "ALTER TABLE apple_creation_cooldowns ADD COLUMN IF NOT EXISTS last_observed_at BIGINT NOT NULL DEFAULT 0"},
+		{"apple_creation_channel_cooldowns", "last_observed_at", "ALTER TABLE apple_creation_channel_cooldowns ADD COLUMN IF NOT EXISTS last_observed_at BIGINT NOT NULL DEFAULT 0"},
 	}
 	for _, item := range columns {
 		tableExists, err := s.pgTableExists(ctx, tx, item.table)

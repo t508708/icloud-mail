@@ -214,7 +214,7 @@ type accountLock struct {
 	users int
 }
 
-func New(repo Repository, cipher *secure.Cipher, cfg config.Config, headers HeadersProvider) *Service {
+func newService(repo Repository, cipher *secure.Cipher, cfg config.Config, headers HeadersProvider) *Service {
 	var sidecar *applenative.DeviceSidecarClient
 	if cfg.DeviceSidecarURL != "" {
 		sidecar = applenative.NewDeviceSidecarClient(cfg.DeviceSidecarURL, cfg.DeviceSidecarToken, nil, max(cfg.NativeTimeout, 60*time.Second))
@@ -240,7 +240,7 @@ func New(repo Repository, cipher *secure.Cipher, cfg config.Config, headers Head
 			}
 		}
 	}
-	svc := &Service{repo: repo, cipher: cipher, cfg: cfg, headers: headers, sidecar: sidecar, sidecarPool: pool,
+	return &Service{repo: repo, cipher: cipher, cfg: cfg, headers: headers, sidecar: sidecar, sidecarPool: pool,
 		breaker: NewEgressBreakerWithOptions(nil, EgressBreakerOptions{
 			FailureThreshold: cfg.NativeBreakerThreshold,
 			FailureWindow:    cfg.NativeBreakerWindow,
@@ -253,10 +253,20 @@ func New(repo Repository, cipher *secure.Cipher, cfg config.Config, headers Head
 		apsListen:        applenative.ListenAPS,
 		circleRequesters: make(map[string]*circleRequester),
 		circleResponders: make(map[string]*circleResponder)}
+}
+
+func New(repo Repository, cipher *secure.Cipher, cfg config.Config, headers HeadersProvider) *Service {
+	svc := newService(repo, cipher, cfg, headers)
 	initCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	svc.ensureAntiBanPersistenceWired(initCtx)
 	cancel()
 	return svc
+}
+
+// NewReadOnly constructs a Service without wiring background persistence or
+// startup session reconciliation, intended for strictly read-only CLI probes.
+func NewReadOnly(repo Repository, cipher *secure.Cipher, cfg config.Config, headers HeadersProvider) *Service {
+	return newService(repo, cipher, cfg, headers)
 }
 
 type NativeStatus struct {

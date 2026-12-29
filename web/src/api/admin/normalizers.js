@@ -277,6 +277,12 @@ const AUTO_CREATION_SCHEMA = {
   lastCreatedAt: F.isoDate(null),
   lastAliasAddress: F.str(""),
   lastError: F.str(""),
+  hourlyLimit: F.posIntOrNull("hourly_limit"),
+  dailyLimit: F.posIntOrNull("daily_limit"),
+  accountHourlyLimit: F.posIntOrNull("account_hourly_limit"),
+  webHourlyLimit: F.posIntOrNull("web_hourly_limit"),
+  minIntervalSeconds: F.posIntOrNull("min_interval_seconds"),
+  policyTier: F.trim("", "policy_tier"),
 };
 
 export function normalizeAutoCreation(raw = {}) {

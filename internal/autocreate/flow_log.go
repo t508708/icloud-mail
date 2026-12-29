@@ -79,13 +79,52 @@ func (flow aliasCreationFlow) hasRecordedRemoteSideEffect() bool {
 }
 
 func (flow aliasCreationFlow) hasRemoteSideEffectPossibleForError(stage domain.AliasCreationPhase, err error) bool {
-	if stage == domain.AliasCreationPhaseReserving && explicitRateLimitRejection(err) {
-		// A known HME throttle in a definitive HTTP response rejects the
-		// business operation. Preserve an earlier forwarding mutation marker, but
-		// do not infer an alias mutation from the reserve stage alone.
+	if stage == domain.AliasCreationPhaseReserving &&
+		(explicitRateLimitRejection(err) || isLocalCreationBudgetWaitError(err)) {
+		// A known HME throttle in a definitive HTTP response or a pure local
+		// creation budget rejection never mutates Apple's alias directory.
+		// Preserve an earlier forwarding mutation marker, but do not infer an
+		// alias mutation from the reserve stage alone.
 		return flow.hasRecordedRemoteSideEffect()
 	}
 	return flow.hasRemoteSideEffectPossible(stage)
+}
+
+func explicitRemoteSideEffect(err error) bool {
+	if err == nil {
+		return false
+	}
+	var remote remoteSideEffectProvider
+	if errors.As(err, &remote) && remote.RemoteSideEffectPossible() {
+		return true
+	}
+	var visit func(error) bool
+	visit = func(current error) bool {
+		if current == nil {
+			return false
+		}
+		if provider, ok := current.(remoteSideEffectProvider); ok && provider.RemoteSideEffectPossible() {
+			return true
+		}
+		switch unwrapped := current.(type) {
+		case interface{ Unwrap() []error }:
+			for _, child := range unwrapped.Unwrap() {
+				if visit(child) {
+					return true
+				}
+			}
+		case interface{ Unwrap() error }:
+			return visit(unwrapped.Unwrap())
+		}
+		return false
+	}
+	return visit(err)
+}
+
+func isLocalCreationBudgetWaitError(err error) bool {
+	return err != nil &&
+		!explicitRemoteSideEffect(err) &&
+		diagnoseAliasCreationError(err).code == "APPLE_CREATION_BUDGET_WAIT"
 }
 
 func explicitRateLimitRejection(err error) bool {

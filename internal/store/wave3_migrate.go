@@ -13,8 +13,10 @@ func (s *Store) migrateWave3(ctx context.Context, tx *sql.Tx) error {
 		{"admins", "pool_client_id", "TEXT NOT NULL DEFAULT ''"},
 		{"apple_creation_cooldowns", "throttle_count", "BIGINT NOT NULL DEFAULT 0"},
 		{"apple_creation_cooldowns", "last_throttled_at", "BIGINT NOT NULL DEFAULT 0"},
+		{"apple_creation_cooldowns", "last_observed_at", "BIGINT NOT NULL DEFAULT 0"},
 		{"apple_creation_channel_cooldowns", "throttle_count", "BIGINT NOT NULL DEFAULT 0"},
 		{"apple_creation_channel_cooldowns", "last_throttled_at", "BIGINT NOT NULL DEFAULT 0"},
+		{"apple_creation_channel_cooldowns", "last_observed_at", "BIGINT NOT NULL DEFAULT 0"},
 	} {
 		has, err := s.hasSourceColumnTx(ctx, tx, col.table, col.name)
 		if err != nil {

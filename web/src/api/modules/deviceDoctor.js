@@ -83,6 +83,9 @@ export function normalizeDeviceDoctor(raw = {}) {
       identityVersion: integerAtLeast(firstDefined(deviceRaw, "identity_version", "identityVersion", "schema_version"), 1, 1),
       identityFrozen: Boolean(firstDefined(deviceRaw, "identity_frozen", "identityFrozen", "frozen") ?? true),
       deviceName: String(firstDefined(deviceRaw, "device_name", "deviceName", "name") || ""),
+      presetId: String(firstDefined(deviceRaw, "preset_id", "presetId") || ""),
+      iconStatus: String(firstDefined(deviceRaw, "icon_status", "iconStatus") || "unknown"),
+      iconAdvisory: String(firstDefined(deviceRaw, "icon_advisory", "iconAdvisory") || ""),
       modelLabel: String(firstDefined(deviceRaw, "display_label", "displayLabel", "model_label", "model") || personaRaw.model || ""),
       productType: String(firstDefined(deviceRaw, "product_type", "productType", "model_id") || ""),
       osVersion: String(firstDefined(deviceRaw, "os_version", "osVersion") || personaRaw.os_version || ""),
@@ -107,6 +110,7 @@ export function normalizeDeviceDoctor(raw = {}) {
     },
     layers,
     goals,
+    advisories: Array.isArray(src.advisories) ? src.advisories.map(String) : [],
     checkedAt: firstDefined(src, "checked_at", "checkedAt", "generated_at", "generatedAt") || null,
   };
 }

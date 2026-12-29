@@ -15,12 +15,13 @@ func TestAccountLeaseBatchBindings(t *testing.T) {
 	calls := 0
 	s := newStubStore(&stubConn{queryFn: func(q string, args []driver.NamedValue) (driver.Rows, error) {
 		calls++
-		for _, fragment := range []string{"lease_until=$1", "updated_at=$2", "jsonb_to_recordset($3::jsonb)", "l.owner_id=$4", "d.cert_not_after>$5", "l.owner_epoch=b.epoch", "COALESCE(c.revision,0)=b.login_revision"} {
+		for _, fragment := range []string{"WITH locked AS", "ANY($6::bigint[])", "ORDER BY l.account_id FOR UPDATE OF l", "lease_until=$1", "updated_at=$2", "jsonb_to_recordset($3::jsonb)", "l.owner_id=$4", "d.cert_not_after>$5", "l.owner_epoch=b.epoch", "COALESCE(c.revision,0)=b.login_revision"} {
 			if !strings.Contains(q, fragment) {
 				t.Fatal(fragment)
 			}
 		}
-		if len(args) != 5 || args[0].Value != until || args[1].Value != now.UnixMilli() || args[3].Value != "worker" || args[4].Value != now.UnixNano() {
+		ids, ok := args[5].Value.([]int64)
+		if len(args) != 6 || args[0].Value != until || args[1].Value != now.UnixMilli() || args[3].Value != "worker" || args[4].Value != now.UnixNano() || !ok || len(ids) != 2 || ids[0] != 1 || ids[1] != 2 {
 			t.Fatalf("bad arguments %v", args)
 		}
 		var batch []AccountLeaseRenewal

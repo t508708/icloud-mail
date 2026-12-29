@@ -246,6 +246,21 @@ func (s *Service) nextAutomaticLogin(ctx context.Context, id int64) (domain.Acco
 	var next time.Time
 	var readinessErr error
 	for _, channel := range []string{domain.AutoLoginChannelAppleAccount, domain.AutoLoginChannelICloudWeb} {
+		preState, preErr := repo.GetAccountAutoLoginState(ctx, id, channel)
+		if preErr != nil && !errors.Is(preErr, store.ErrNotFound) {
+			return config, time.Time{}, preErr
+		}
+		if preErr == nil && preState.ConfigRevision == config.Revision &&
+			preState.Status != "authenticated" &&
+			preState.LastErrorCode != CodeAccountLocked &&
+			preState.LastErrorCode != CodeSignInRestricted &&
+			preState.LastAttemptAt != nil {
+			if preInfo, sessErr := s.automaticChannelSession(ctx, id, channel); sessErr == nil && preInfo.Status == StatusAuthenticated {
+				if _, healErr := s.reconcileStaleChannelFailure(ctx, config, channel, preInfo); healErr != nil && !errors.Is(healErr, store.ErrNotFound) {
+					return config, time.Time{}, healErr
+				}
+			}
+		}
 		enabled, err := s.automaticWebChannelEnabled(ctx, account, config, channel)
 		if err != nil {
 			return config, time.Time{}, err

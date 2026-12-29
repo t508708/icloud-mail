@@ -792,6 +792,9 @@ func (s *Service) createNativeAlias(ctx context.Context, id int64, channel strin
 				return markPendingConfirmation(wrapPersistenceError(err))
 			}
 			nativeRemoteStarted = true
+			if probe {
+				s.observeManualCreationAttempt(ctx, id, s.now())
+			}
 			remoteCtx, cancelRemote := creationIntentRemoteContext(ctx, intent)
 			generated, err = s.nativeHME.NativeHMEGenerate(remoteCtx, id)
 			cancelRemote()

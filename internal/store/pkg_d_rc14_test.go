@@ -257,6 +257,48 @@ func TestMigrateSchemaRuntimeGuardV1RepairsMissingRotationColumn(t *testing.T) {
 	}
 }
 
+func TestMigrateSchemaRuntimeGuardV1RepairsCooldownLastObservedAtColumns(t *testing.T) {
+	now := time.Date(2026, 12, 29, 17, 0, 0, 0, time.UTC)
+	var executed []string
+	conn := &stubConn{
+		queryFn: func(q string, args []driver.NamedValue) (driver.Rows, error) {
+			if strings.Contains(q, "FROM information_schema.tables") {
+				return &stubRows{cols: []string{"exists"}, data: [][]driver.Value{{true}}}, nil
+			}
+			if strings.Contains(q, "FROM information_schema.columns") {
+				missing := len(args) >= 2 &&
+					(args[0].Value == "apple_creation_cooldowns" || args[0].Value == "apple_creation_channel_cooldowns") &&
+					args[1].Value == "last_observed_at"
+				return &stubRows{cols: []string{"exists"}, data: [][]driver.Value{{!missing}}}, nil
+			}
+			return &stubRows{}, nil
+		},
+		execFn: func(q string, _ []driver.NamedValue) (driver.Result, error) {
+			executed = append(executed, q)
+			return driver.RowsAffected(0), nil
+		},
+	}
+	s := newStubStore(conn, now)
+	defer s.db.Close()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	if err := s.migrateSchemaRuntimeGuardV1(context.Background(), tx); err != nil {
+		t.Fatalf("migrateSchemaRuntimeGuardV1: %v", err)
+	}
+	if len(executed) != 2 ||
+		!strings.Contains(executed[0], "apple_creation_cooldowns") ||
+		!strings.Contains(executed[0], "last_observed_at") ||
+		!strings.Contains(executed[1], "apple_creation_channel_cooldowns") ||
+		!strings.Contains(executed[1], "last_observed_at") {
+		t.Fatalf("expected two repair DDLs for cooldown last_observed_at columns, got %v", executed)
+	}
+}
+
 func TestSpreadClusteredRuntimeJobs(t *testing.T) {
 	now := time.Date(2026, 12, 28, 2, 0, 0, 0, time.UTC)
 

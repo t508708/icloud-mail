@@ -75,63 +75,66 @@ type Store struct {
 		aliasID, version int64,
 		credentialCiphertext, apiKey string,
 	) (domain.AliasCredentialMaterial, error)
-	rowCipher                  RowCipher
-	mailArchiveDir             string
-	mailArchivePolicyMu        sync.Mutex
-	mailArchiveDefaults        atomic.Pointer[domain.MailArchivePolicy]
-	mailArchivePolicy          atomic.Pointer[domain.MailArchivePolicy]
-	archiveEvictPolicyMu       sync.RWMutex
-	mailArchivePolicyGen       atomic.Uint64
-	orphanArchiveCursorMu      sync.Mutex
-	orphanArchiveCursor        string
-	mailArchiveLocksMu         sync.Mutex
-	unattributedArchiveMu      sync.Mutex
-	mailArchiveAccountLocks    map[int64]*archiveAccountLock
-	archiveDirs                sync.Map
-	archiveRevMu               sync.Mutex
-	archiveRevNext             int64
-	archiveRevMax              int64
-	archiveUsageMu             sync.Mutex
-	archiveUsageKnown          atomic.Bool
-	archiveUsedBytes           atomic.Int64
-	archiveMaintenanceGate     chan struct{}
-	archiveMaintenanceInit     sync.Once
-	archiveMaintenanceRounds   atomic.Int64
-	archiveHashMu              sync.Mutex
-	archiveHashCache           map[string]archiveHashCacheEntry
-	archiveHashOrder           []string
-	archiveDirSync             sync.Map
-	webhookActivity            atomic.Pointer[webhookActivity]
-	mailboxCache               mailboxHotCache
-	pubGenFlightMu             sync.Mutex
-	pubGenFlight               *pubGenCall
-	aliasAccess                aliasAccessWriter
-	slowQueryThresholdNS       atomic.Int64
-	slowQueryLogger            atomic.Pointer[slog.Logger]
-	mailboxChangesMu           sync.Mutex
-	mailboxChanges             map[int64]chan struct{}
-	mailJourneyMu              sync.Mutex
-	mailJourneyQueue           chan func(context.Context)
-	mailJourneyDone            chan struct{}
-	mailJourneyCancel          context.CancelFunc
-	mailJourneyClosed          bool
-	poolEnrollDirty            atomic.Bool
-	poolEnrollLastFullAt       atomic.Int64
-	poolWakeMu                 sync.Mutex
-	poolWake                   chan struct{}
-	aliasScheduleWakeMu        sync.Mutex
-	aliasScheduleWake          chan struct{}
-	webhookDeliveryWakeMu      sync.Mutex
-	webhookDeliveryWake        chan struct{}
-	archiveCleanupMu           sync.Mutex
-	archiveCleanupWake         chan struct{}
-	archiveCleanupClose        chan struct{}
-	archiveCleanupCancel       context.CancelFunc
-	archiveCleanupDone         chan struct{}
-	archiveCleanupClosed       bool
-	archiveCleanupPendingBytes atomic.Int64
-	analyzeCancel              context.CancelFunc
-	analyzeDone                chan struct{}
+	rowCipher                   RowCipher
+	mailArchiveDir              string
+	mailArchivePolicyMu         sync.Mutex
+	mailArchiveDefaults         atomic.Pointer[domain.MailArchivePolicy]
+	mailArchivePolicy           atomic.Pointer[domain.MailArchivePolicy]
+	archiveEvictPolicyMu        sync.RWMutex
+	mailArchivePolicyGen        atomic.Uint64
+	orphanArchiveCursorMu       sync.Mutex
+	orphanArchiveCursor         string
+	mailArchiveLocksMu          sync.Mutex
+	unattributedArchiveMu       sync.Mutex
+	mailArchiveAccountLocks     map[int64]*archiveAccountLock
+	archiveDirs                 sync.Map
+	archiveRevMu                sync.Mutex
+	archiveRevNext              int64
+	archiveRevMax               int64
+	archiveUsageMu              sync.Mutex
+	archiveUsageKnown           atomic.Bool
+	archiveUsedBytes            atomic.Int64
+	archiveMaintenanceGate      chan struct{}
+	archiveMaintenanceInit      sync.Once
+	archiveMaintenanceRounds    atomic.Int64
+	archiveHashMu               sync.Mutex
+	archiveHashCache            map[string]archiveHashCacheEntry
+	archiveHashOrder            []string
+	archiveDirSync              sync.Map
+	webhookActivity             atomic.Pointer[webhookActivity]
+	mailboxCache                mailboxHotCache
+	pubGenFlightMu              sync.Mutex
+	pubGenFlight                *pubGenCall
+	aliasAccess                 aliasAccessWriter
+	slowQueryThresholdNS        atomic.Int64
+	slowQueryLogger             atomic.Pointer[slog.Logger]
+	mailboxChangesMu            sync.Mutex
+	mailboxChanges              map[int64]chan struct{}
+	mailJourneyMu               sync.Mutex
+	mailJourneyQueue            chan func(context.Context)
+	mailJourneyDone             chan struct{}
+	mailJourneyCancel           context.CancelFunc
+	mailJourneyClosed           bool
+	poolEnrollDirty             atomic.Bool
+	poolEnrollLastFullAt        atomic.Int64
+	poolWakeMu                  sync.Mutex
+	poolWake                    chan struct{}
+	aliasScheduleWakeMu         sync.Mutex
+	aliasScheduleWake           chan struct{}
+	webhookDeliveryWakeMu       sync.Mutex
+	webhookDeliveryWake         chan struct{}
+	archiveCleanupMu            sync.Mutex
+	archiveCleanupWake          chan struct{}
+	archiveCleanupClose         chan struct{}
+	archiveCleanupCancel        context.CancelFunc
+	archiveCleanupDone          chan struct{}
+	archiveCleanupClosed        bool
+	archiveCleanupPendingBytes  atomic.Int64
+	analyzeCancel               context.CancelFunc
+	analyzeDone                 chan struct{}
+	creationCanaryMu            sync.RWMutex
+	creationCanaryPolicies      map[int64]domain.CreationCadencePolicy
+	defaultMatureCreationPolicy *domain.CreationCadencePolicy
 }
 
 // Open opens a PostgreSQL database and applies all migrations.
@@ -157,6 +160,41 @@ func OpenContextWithMaxConns(ctx context.Context, dataSource string, maxOpenConn
 		return nil, err
 	}
 	return openPostgres(ctx, postgresURL, maxOpenConns)
+}
+
+// OpenReadOnlyContext opens a strictly read-only PostgreSQL store for manual
+// diagnostic CLIs. Every session enforces default_transaction_read_only=on and
+// skips migrations, runtime heartbeats, background ANALYZE, and LISTEN hubs.
+func OpenReadOnlyContext(ctx context.Context, dataSource string) (*Store, error) {
+	dataSource = strings.TrimSpace(dataSource)
+	if !hasPostgresScheme(dataSource) {
+		return nil, errors.New("postgres data source URL is required")
+	}
+	postgresURL, err := normalizePostgresURL(dataSource)
+	if err != nil {
+		return nil, err
+	}
+	pgxCfg, err := pgx.ParseConfig(postgresURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse read-only postgres config: %w", err)
+	}
+	if pgxCfg.RuntimeParams == nil {
+		pgxCfg.RuntimeParams = make(map[string]string)
+	}
+	pgxCfg.RuntimeParams["default_transaction_read_only"] = "on"
+	if _, explicitJIT := pgxCfg.RuntimeParams["jit"]; !explicitJIT {
+		pgxCfg.RuntimeParams["jit"] = "off"
+	}
+	db := stdlib.OpenDB(*pgxCfg)
+	db.SetMaxOpenConns(minDBMaxOpenConns)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(5 * time.Minute)
+	db.SetConnMaxIdleTime(time.Minute)
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping read-only postgres: %w", err)
+	}
+	return newStore(db), nil
 }
 
 func resolveDBMaxOpenConns(explicit int) int {

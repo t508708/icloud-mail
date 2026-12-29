@@ -264,6 +264,23 @@ func (s *Server) prepareAccountAutoLogin(ctx context.Context, input *adminAPIAut
 
 var autoLoginPublicCode = regexp.MustCompile(`^[A-Z0-9_]{1,80}$`)
 
+func isAutoLoginChannelSupersededByNative(channel string, webmailMode, nativeActive bool, nativeSess domain.NativeSession, state domain.AccountAutoLoginState) bool {
+	if !nativeActive {
+		return false
+	}
+	if channel == domain.AutoLoginChannelICloudWeb && webmailMode {
+		return false
+	}
+	if state.DemandedAt == nil {
+		return true
+	}
+	if nativeSess.AuthenticatedAt == nil || nativeSess.AuthenticatedAt.IsZero() {
+		return false
+	}
+	nativeAuthTime := *nativeSess.AuthenticatedAt
+	return !state.DemandedAt.After(nativeAuthTime) && (state.LastAttemptAt == nil || !state.LastAttemptAt.After(nativeAuthTime))
+}
+
 func (s *Server) adminAPIGetAccountAutoLogin(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	id, ok := adminAPIParseID(c)
@@ -300,7 +317,7 @@ func (s *Server) adminAPIGetAccountAutoLogin(c *gin.Context) {
 			s.writeAdminAPIInternalError(c, err)
 			return
 		}
-		supersededByNative := nativeActive && state.DemandedAt == nil && (channel != domain.AutoLoginChannelICloudWeb || !webmailMode)
+		supersededByNative := isAutoLoginChannelSupersededByNative(channel, webmailMode, nativeActive, nativeSess, state)
 		status := "idle"
 		if !config.Enabled {
 			status = "disabled"

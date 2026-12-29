@@ -36,6 +36,87 @@ func (s *Service) automaticLoginDormant(ctx context.Context, account domain.Acco
 	return !allowed, err
 }
 
+func (s *Service) reconcileStaleChannelFailure(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, info SessionInfo) (domain.AccountAutoLoginState, error) {
+	repo, ok := s.repo.(automaticLoginRepository)
+	if !ok {
+		return domain.AccountAutoLoginState{}, nil
+	}
+	state, err := repo.GetAccountAutoLoginState(ctx, config.AccountID, channel)
+	if err != nil {
+		return state, err
+	}
+	if !config.Enabled || state.ConfigRevision != config.Revision ||
+		state.Status == "authenticated" ||
+		state.LastErrorCode == CodeAccountLocked ||
+		state.LastErrorCode == CodeSignInRestricted ||
+		state.LastAttemptAt == nil ||
+		info.Status != StatusAuthenticated ||
+		info.AuthenticatedAt == nil || info.AuthenticatedAt.IsZero() ||
+		!info.AuthenticatedAt.After(*state.LastAttemptAt) {
+		return state, nil
+	}
+	healed := state
+	healed.Status = "authenticated"
+	healed.Failures = 0
+	healed.LastErrorCode = ""
+	healed.NextAttemptAt = nil
+	if state.DemandedAt != nil && state.DemandedAt.After(*info.AuthenticatedAt) {
+		healed.DemandedAt = cloneTime(state.DemandedAt)
+	} else {
+		healed.DemandedAt = nil
+	}
+	healed.LastSuccessAt = cloneTime(info.AuthenticatedAt)
+	if healer, ok := s.repo.(automaticLoginStateHealer); ok {
+		updated, healErr := healer.HealAccountAutoLoginStateIfMatched(ctx, state, healed)
+		if healErr != nil {
+			return state, healErr
+		}
+		if updated {
+			s.clearUnknownAuthRejection(config.AccountID, channel)
+			return healed, nil
+		}
+		latest, readErr := repo.GetAccountAutoLoginState(ctx, config.AccountID, channel)
+		if readErr == nil {
+			return latest, nil
+		}
+		return state, nil
+	}
+	resultState := state
+	lockErr := s.WithAutoLoginSettingsLock(ctx, config.AccountID, func() error {
+		currentCfg, cfgErr := repo.GetAccountAutoLoginConfig(ctx, config.AccountID)
+		if errors.Is(cfgErr, store.ErrNotFound) || (cfgErr == nil && (!currentCfg.Enabled || currentCfg.Revision != config.Revision)) {
+			return nil
+		}
+		if cfgErr != nil {
+			return cfgErr
+		}
+		latest, latestErr := repo.GetAccountAutoLoginState(ctx, config.AccountID, channel)
+		if errors.Is(latestErr, store.ErrNotFound) {
+			return nil
+		}
+		if latestErr != nil {
+			return latestErr
+		}
+		if !sameAutoLoginStateSnapshot(latest, state) {
+			resultState = latest
+			return nil
+		}
+		if saveErr := repo.SaveAccountAutoLoginState(ctx, healed); saveErr != nil {
+			if errors.Is(saveErr, store.ErrAutoLoginConfigChanged) {
+				return nil
+			}
+			return saveErr
+		}
+		s.clearUnknownAuthRejection(config.AccountID, channel)
+		resultState = healed
+		return nil
+	})
+	if lockErr != nil {
+		return state, lockErr
+	}
+	return resultState, nil
+}
+
 func (s *Service) nextAutomaticLoginWake(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, info SessionInfo) time.Time {
 	account, err := s.repo.GetAccount(ctx, config.AccountID)
 	if err != nil {
@@ -74,14 +155,12 @@ func (s *Service) nextAutomaticLoginWake(ctx context.Context, config domain.Acco
 		return next
 	}
 	// Only a newer completed login may clear a failed proactive attempt.
-	if err == nil && state.ConfigRevision == config.Revision && state.Status != "authenticated" &&
-		state.LastAttemptAt != nil && info.AuthenticatedAt.After(*state.LastAttemptAt) &&
-		state.LastErrorCode != CodeCredentialsInvalid && state.LastErrorCode != codeAutoLoginCredentials {
-		state.Status, state.Failures, state.LastErrorCode, state.NextAttemptAt = "authenticated", 0, "", nil
-		state.LastSuccessAt = cloneTime(info.AuthenticatedAt)
-		if err := s.repo.(automaticLoginRepository).SaveAccountAutoLoginState(ctx, state); err != nil {
+	if err == nil {
+		reconciled, reconcileErr := s.reconcileStaleChannelFailure(ctx, config, channel, info)
+		if reconcileErr != nil {
 			return next
 		}
+		state = reconciled
 	}
 	if err != nil && !errors.Is(err, store.ErrNotFound) || err == nil &&
 		(state.ConfigRevision != config.Revision || state.Status == "needs_action") {

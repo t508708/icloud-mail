@@ -184,6 +184,7 @@ func (s *Server) adminAPISetAliasAutoCreation(c *gin.Context) {
 		}
 	}
 	dto := adminAPIAutoCreationFromSchedule(schedule, appleStatus, pending)
+	s.applyEffectiveCreationPolicyToDTO(c.Request.Context(), accountID, dto)
 	recent, recentSince, today, todaySince, countErr := s.adminAPIAutoCreationCounts(c.Request.Context(), accountID)
 	dto.RecentCreatedCount, dto.RecentCreatedSince = recent, adminAPITime(recentSince)
 	dto.TodayCreatedCount, dto.TodayCreatedSince = today, adminAPITime(todaySince)

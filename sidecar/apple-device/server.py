@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import contextmanager
 import gzip
 import hashlib
 import hmac
 import io
+import ipaddress
 import json
 import os
 import pathlib
@@ -398,6 +400,38 @@ def _proxy_target_addresses(proxy_url: str) -> str:
         if address and address not in addresses:
             addresses.append(address)
     return ",".join(addresses[:32])
+
+
+def _system_dns_nameserver_addresses(resolv_path: str = "/etc/resolv.conf") -> str:
+    """Extract non-loopback resolver IPs from /etc/resolv.conf for port-53-only fence allowlisting."""
+    try:
+        content = pathlib.Path(resolv_path).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    addresses: list[str] = []
+    for raw_line in content.splitlines():
+        line = raw_line.split("#", 1)[0].split(";", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 2 or parts[0].lower() != "nameserver":
+            continue
+        candidate = parts[1].split("%", 1)[0].strip()
+        try:
+            ip = ipaddress.ip_address(candidate)
+        except ValueError:
+            continue
+        if ip.is_loopback or ip.is_unspecified:
+            continue
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None and (mapped.is_loopback or mapped.is_unspecified):
+            continue
+        normalized = str(ip)
+        if normalized not in addresses:
+            addresses.append(normalized)
+        if len(addresses) >= 16:
+            break
+    return ",".join(addresses)
 
 
 _NAC_VALID_MODES = ("pure", "native", "auto")
@@ -1040,6 +1074,35 @@ class NACSignerPool:
 NAC_WORKER_POOL = NACSignerPool()
 
 
+def _acquire_bridge_with_reclaim(
+    pool: SocksBridgePool,
+    raw_proxy: str,
+    *,
+    upstream_proxy_url: str | None = None,
+    allow_5223: bool = False,
+    force_bridge: bool = True,
+    reclaim_bridge_capacity: Callable[[], int] | None = None,
+    max_reclaim_rounds: int = 64,
+) -> SocksBridgeLease | None:
+    """Acquire a bridge lease, evicting idle ADI workers on saturation before retrying."""
+    rounds = 0
+    while True:
+        try:
+            return pool.acquire(
+                raw_proxy,
+                upstream_proxy_url=upstream_proxy_url,
+                allow_5223=allow_5223,
+                force_bridge=force_bridge,
+            )
+        except StoreBusyError:
+            if reclaim_bridge_capacity is None or rounds >= max_reclaim_rounds:
+                raise
+            evicted = reclaim_bridge_capacity()
+            if evicted <= 0:
+                raise
+            rounds += 1
+
+
 def generate_account_nac(
     account_key: str,
     body: dict | None = None,
@@ -1047,6 +1110,7 @@ def generate_account_nac(
     timeout: float | None = None,
     bridge_pool: SocksBridgePool | None = None,
     nac_pool: NACSignerPool | None = None,
+    reclaim_bridge_capacity: Callable[[], int] | None = None,
 ) -> dict:
     """Optional NAC attestation hook supporting pure Go and native IMDAppleServices modes."""
     if not ACCOUNT_KEY_RE.match(account_key):
@@ -1130,10 +1194,12 @@ def generate_account_nac(
                 if raw_proxy or raw_upstream:
                     pool = bridge_pool or DEFAULT_SOCKS_BRIDGE_POOL
                     try:
-                        bridge_lease = pool.acquire(
+                        bridge_lease = _acquire_bridge_with_reclaim(
+                            pool,
                             raw_proxy,
                             upstream_proxy_url=raw_upstream or None,
-                            force_bridge=use_worker_pool,
+                            force_bridge=True,
+                            reclaim_bridge_capacity=reclaim_bridge_capacity,
                         )
                     except StoreBusyError as exc:
                         raise PoolBusyError(str(exc)) from exc
@@ -1149,10 +1215,12 @@ def generate_account_nac(
                         bridge_lease = None
                     pool = bridge_pool or DEFAULT_SOCKS_BRIDGE_POOL
                     try:
-                        bridge_lease = pool.acquire(
+                        bridge_lease = _acquire_bridge_with_reclaim(
+                            pool,
                             raw_proxy,
                             upstream_proxy_url=raw_upstream or None,
                             force_bridge=True,
+                            reclaim_bridge_capacity=reclaim_bridge_capacity,
                         )
                     except StoreBusyError as exc:
                         raise PoolBusyError(str(exc)) from exc
@@ -1375,6 +1443,9 @@ def build_worker_env(
             allowed_proxy_addresses = _proxy_target_addresses(proxy_url)
             if allowed_proxy_addresses:
                 env["SIDECAR_FENCE_ALLOW_ADDRS"] = allowed_proxy_addresses
+            allowed_dns_addresses = _system_dns_nameserver_addresses()
+            if allowed_dns_addresses:
+                env["SIDECAR_FENCE_ALLOW_DNS_ADDRS"] = allowed_dns_addresses
     if proxy_url:
         env["HTTP_PROXY"] = proxy_url
         env["HTTPS_PROXY"] = proxy_url
@@ -1488,6 +1559,7 @@ class ADIWorkerProcess:
         *,
         bridge_pool: SocksBridgePool | None = None,
         deadline: float | None = None,
+        reclaim_bridge_capacity: Callable[[], int] | None = None,
     ):
         raw_proxy = str(init_payload.get("proxy_url") or "").strip()
         raw_upstream = str(init_payload.get("upstream_proxy_url") or "").strip()
@@ -1497,25 +1569,17 @@ class ADIWorkerProcess:
         os_version = str(init_payload.get("os_version") or "").strip()
         pool = bridge_pool or DEFAULT_SOCKS_BRIDGE_POOL
         self._bridge_lease: SocksBridgeLease | None = (
-            pool.acquire(raw_proxy, upstream_proxy_url=raw_upstream or None)
+            _acquire_bridge_with_reclaim(
+                pool,
+                raw_proxy,
+                upstream_proxy_url=raw_upstream or None,
+                force_bridge=True,
+                reclaim_bridge_capacity=reclaim_bridge_capacity,
+            )
             if (raw_proxy or raw_upstream)
             else None
         )
         effective_proxy = self._bridge_lease.proxy_url if self._bridge_lease is not None else ""
-        if (
-            effective_proxy
-            and not _is_loopback_proxy_url(effective_proxy)
-            and not _proxy_target_addresses(effective_proxy)
-        ):
-            if self._bridge_lease is not None:
-                self._bridge_lease.release()
-                self._bridge_lease = None
-            self._bridge_lease = pool.acquire(
-                raw_proxy,
-                upstream_proxy_url=raw_upstream or None,
-                force_bridge=True,
-            )
-            effective_proxy = self._bridge_lease.proxy_url if self._bridge_lease is not None else ""
         # Enforce non-loopback egress blocking whenever ANY proxy (single-hop or bridged) is configured.
         block_non_loopback = bool(effective_proxy)
         self._close_lock = threading.Lock()
@@ -2555,7 +2619,14 @@ class SidecarManager:
         self._reaper = threading.Thread(target=self._reap_loop, daemon=True)
         self._reaper.start()
 
-    def _create_worker(self, profile_dir: pathlib.Path, body: dict, deadline: float | None = None):
+    def _create_worker(
+        self,
+        profile_dir: pathlib.Path,
+        body: dict,
+        deadline: float | None = None,
+        *,
+        exclude_key: str = "",
+    ):
         if self._custom_worker_factory is not None:
             return self._custom_worker_factory(profile_dir, body)
         return ADIWorkerProcess(
@@ -2563,7 +2634,41 @@ class SidecarManager:
             body,
             bridge_pool=self._bridge_pool,
             deadline=deadline,
+            reclaim_bridge_capacity=lambda: self.evict_idle_workers_for_bridge_capacity(exclude_key=exclude_key),
         )
+
+    def evict_idle_workers_for_bridge_capacity(self, *, exclude_key: str = "") -> int:
+        """Evict dead workers or one LRU idle worker holding a bridge lease to free SocksBridgePool capacity."""
+        evicted: list[ADIWorkerProcess] = []
+        released_bridges = 0
+        with self._pool_cond:
+            for k in list(self._workers.keys()):
+                if exclude_key and k == exclude_key:
+                    continue
+                w = self._workers[k]
+                if not w.busy and not w.alive():
+                    self._workers.pop(k, None)
+                    self._reserved_slots += 1
+                    if getattr(w, "_bridge_lease", None) is not None:
+                        released_bridges += 1
+                    evicted.append(w)
+            victim_key = None
+            for k, w in self._workers.items():
+                if (exclude_key and k == exclude_key) or w.busy:
+                    continue
+                if getattr(w, "_bridge_lease", None) is not None:
+                    victim_key = k
+                    break
+            if victim_key is not None:
+                victim = self._workers.pop(victim_key)
+                self._reserved_slots += 1
+                self.evictions_total += 1
+                released_bridges += 1
+                evicted.append(victim)
+        if not evicted:
+            return 0
+        self._close_workers_and_release(evicted)
+        return released_bridges
 
     @contextmanager
     def _lock_for(self, key: str, deadline: float | None = None):
@@ -2826,11 +2931,15 @@ class SidecarManager:
                     raw_upstream = body.get("upstream_proxy_url", "")
                     if raw_proxy or raw_upstream:
                         try:
-                            bridge_lease = self._bridge_pool.acquire(
+                            bridge_lease = _acquire_bridge_with_reclaim(
+                                self._bridge_pool,
                                 raw_proxy,
                                 upstream_proxy_url=raw_upstream or None,
                                 allow_5223=True,
                                 force_bridge=True,
+                                reclaim_bridge_capacity=lambda: self.evict_idle_workers_for_bridge_capacity(
+                                    exclude_key=key
+                                ),
                             )
                         except StoreBusyError as exc:
                             raise PoolBusyError(str(exc)) from exc
@@ -3048,7 +3157,7 @@ class SidecarManager:
                 try:
                     if init_deadline - time.monotonic() <= 0:
                         raise WorkerTimeoutError("ADI worker startup timed out: deadline exceeded")
-                    worker = self._create_worker(profile_dir, body, deadline=init_deadline)
+                    worker = self._create_worker(profile_dir, body, deadline=init_deadline, exclude_key=key)
                     worker.busy = True
                     worker.last_used = time.monotonic()
                     shutting_down = False
@@ -3596,7 +3705,19 @@ class Handler(BaseHTTPRequestHandler):
                 content_len = int(self.headers.get("Content-Length") or "0")
                 body = self._read_body(deadline=nac_deadline) if content_len > 0 else {}
                 rem = max(1.0, nac_deadline - time.monotonic())
-                self._send_json(200, generate_account_nac(account_key, body, timeout=rem))
+                self._send_json(
+                    200,
+                    generate_account_nac(
+                        account_key,
+                        body,
+                        timeout=rem,
+                        reclaim_bridge_capacity=(
+                            MANAGER.evict_idle_workers_for_bridge_capacity
+                            if MANAGER is not None
+                            else None
+                        ),
+                    ),
+                )
             except Exception as exc:
                 self._handle_route_error(exc, sanitize_nac=True)
             return

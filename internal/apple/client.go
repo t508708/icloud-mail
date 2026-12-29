@@ -370,12 +370,12 @@ func (c *Client) signInAttempt(ctx context.Context, appleID, password string, re
 	result.AppleID = appleID
 	result.FrameID, err = c.newUUID()
 	if err != nil {
-		return result, false, operationError("sign in", ErrAuthentication, 0, err)
+		return result, false, operationError("sign in", ErrService, 0, err)
 	}
 	if result.ClientID == "" {
 		result.ClientID, err = c.newUUID()
 		if err != nil {
-			return result, false, operationError("sign in", ErrAuthentication, 0, err)
+			return result, false, operationError("sign in", ErrService, 0, err)
 		}
 	}
 
@@ -1285,7 +1285,7 @@ func (op *operation) authorize(ctx context.Context) error {
 		return err
 	}
 	if response.status != http.StatusOK {
-		return response.operationError("initialize sign in", ErrAuthentication, nil)
+		return response.operationError("initialize sign in", ErrService, nil)
 	}
 	op.captureHashcash(response.header)
 	return nil
@@ -1313,11 +1313,11 @@ func (op *operation) authenticateSRP(ctx context.Context, appleID, password stri
 	}
 	secret := make([]byte, 32)
 	if err := op.owner.readRandom(secret); err != nil {
-		return 0, nil, operationError("initialize SRP", ErrAuthentication, 0, err)
+		return 0, nil, operationError("initialize SRP", ErrService, 0, err)
 	}
 	srp, err := newSRPClient(bytes.NewReader(secret))
 	if err != nil {
-		return 0, nil, operationError("initialize SRP", ErrAuthentication, 0, err)
+		return 0, nil, operationError("initialize SRP", ErrService, 0, err)
 	}
 	challenge, err := op.srpInit(ctx, appleID, srp.publicKey())
 	if err != nil {
@@ -1342,11 +1342,7 @@ func (op *operation) federate(ctx context.Context, appleID string) error {
 		return err
 	}
 	if response.status != http.StatusOK {
-		kind := ErrService
-		if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden {
-			kind = ErrAuthentication
-		}
-		return response.operationError("federate Apple ID", kind, nil)
+		return response.operationError("federate Apple ID", ErrService, nil)
 	}
 	return nil
 }
@@ -1369,11 +1365,7 @@ func (op *operation) srpInit(ctx context.Context, appleID string, public []byte)
 		return srpChallenge{}, err
 	}
 	if response.status != http.StatusOK {
-		kind := ErrService
-		if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden {
-			kind = ErrAuthentication
-		}
-		return srpChallenge{}, response.operationError("initialize SRP", kind, nil)
+		return srpChallenge{}, response.operationError("initialize SRP", ErrService, nil)
 	}
 	op.captureHashcash(response.header)
 	var body struct {
@@ -1434,7 +1426,7 @@ func (op *operation) srpComplete(ctx context.Context, appleID, challenge string,
 	case http.StatusOK, http.StatusConflict:
 		return response.status, response.body, nil
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return 0, nil, response.operationError("complete SRP sign in", ErrAuthentication, nil)
+		return 0, nil, response.operationError("complete SRP sign in", completeSignInAuthKind(response.body), nil)
 	case http.StatusPreconditionFailed:
 		if err := op.repairPhoneRequirement(ctx, response); err != nil {
 			return 0, nil, err
@@ -2086,25 +2078,13 @@ func responseServiceCode(body []byte) string {
 			return code
 		}
 	}
-	if code := serviceCodeValue(response.ErrorCode); code != "" {
-		return code
-	}
-	if code := serviceCodeValue(response.Code); code != "" {
-		return code
-	}
-	if code := serviceCodeValue(response.ServerErrorCode); code != "" {
-		return code
-	}
-	if response.Error != nil {
-		if code := serviceCodeValue(response.Error.ErrorCode); code != "" {
-			return code
-		}
-		if code := serviceCodeValue(response.Error.Code); code != "" {
+	for _, raw := range codes {
+		if code := serviceCodeValue(raw); IsInvalidCredentialsServiceCode(code) {
 			return code
 		}
 	}
-	for _, item := range response.ServiceErrors {
-		if code := serviceCodeValue(item.Code); code != "" {
+	for _, raw := range codes {
+		if code := serviceCodeValue(raw); code != "" {
 			return code
 		}
 	}

@@ -449,15 +449,15 @@ func TestBatch2StoreA4ObsoleteIndexesCleanAndDroppedAfterAdditive(t *testing.T) 
 
 func TestBatch2StoreA5EnrollNewPoolCandidatesCTEAndEvalPlanQual(t *testing.T) {
 	now := time.Unix(1800000000, 0).UTC()
-	var existsSQL, insertSQL string
+	var scanSQL, insertSQL string
 	conn := &stubConn{
 		queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
 			switch {
-			case strings.Contains(q, "FROM pool_accounts p") && !strings.Contains(q, "WITH eligible_accounts"):
+			case strings.Contains(q, "FROM pool_accounts p") && !strings.Contains(q, "FROM aliases al"):
 				return &stubRows{cols: []string{"exists"}, data: [][]driver.Value{{true}}}, nil
-			case strings.Contains(q, "WITH eligible_accounts"):
-				existsSQL = q
-				return &stubRows{cols: []string{"exists"}, data: [][]driver.Value{{true}}}, nil
+			case strings.Contains(q, "SELECT al.id FROM aliases al"):
+				scanSQL = q
+				return &stubRows{cols: []string{"id"}, data: [][]driver.Value{{int64(101)}}}, nil
 			default:
 				return &stubRows{}, nil
 			}
@@ -476,18 +476,11 @@ func TestBatch2StoreA5EnrollNewPoolCandidatesCTEAndEvalPlanQual(t *testing.T) {
 	if err := s.enrollNewPoolCandidates(context.Background()); err != nil {
 		t.Fatalf("enrollNewPoolCandidates failed: %v", err)
 	}
-	if existsSQL == "" || insertSQL == "" {
-		t.Fatalf("expected both exists and insert SQL, got exists=%q insert=%q", existsSQL, insertSQL)
+	if scanSQL == "" || insertSQL == "" {
+		t.Fatalf("expected both scan and insert SQL, got scan=%q insert=%q", scanSQL, insertSQL)
 	}
 	for _, want := range []string{
-		"WITH eligible_accounts AS MATERIALIZED",
-		"SELECT p.account_id, p.enroll_after",
-		"candidate_ids AS",
-		"EXCEPT",
-		"FROM pool_members existing",
-		"WHERE existing.alias_id > COALESCE((SELECT MIN(enroll_after) FROM eligible_accounts), 0)",
-		"FROM candidate_ids c",
-		"JOIN aliases al ON al.id=c.id",
+		"FROM aliases al",
 		"JOIN pool_accounts p ON p.account_id=al.account_id",
 		"JOIN accounts a ON a.id=al.account_id",
 		"LEFT JOIN account_mailbox_settings ms ON ms.account_id=a.id",
@@ -497,18 +490,22 @@ func TestBatch2StoreA5EnrollNewPoolCandidatesCTEAndEvalPlanQual(t *testing.T) {
 		"al.id>p.enroll_after",
 		"COALESCE(ms.mailbox_type,'icloud')='icloud'",
 		"COALESCE(al.last_sync_error,'')<>'APPLE_ALIAS_CONFIRMATION_PENDING'",
+		"NOT EXISTS (SELECT 1 FROM pool_members pm WHERE pm.alias_id = al.id)",
 		poolUnconsumedAliasSQL,
 		poolUnsharedAliasSQL,
 	} {
-		if !strings.Contains(existsSQL, want) {
-			t.Fatalf("exists SQL missing %q:\n%s", want, existsSQL)
+		if !strings.Contains(scanSQL, want) {
+			t.Fatalf("scan SQL missing %q:\n%s", want, scanSQL)
 		}
 		if !strings.Contains(insertSQL, want) {
 			t.Fatalf("insert SQL missing %q:\n%s", want, insertSQL)
 		}
 	}
-	if !strings.Contains(insertSQL, "SELECT al.id,'available',$1") {
-		t.Fatalf("insert SQL missing rebound timestamp placeholder:\n%s", insertSQL)
+	if !strings.Contains(scanSQL, "AND al.id > $1 ORDER BY al.id LIMIT 500") {
+		t.Fatalf("scan SQL missing cursor batching:\n%s", scanSQL)
+	}
+	if !strings.Contains(insertSQL, "SELECT al.id,'available',$1") || !strings.Contains(insertSQL, "AND al.id = ANY($2::bigint[])") {
+		t.Fatalf("insert SQL missing rebound timestamp/batch placeholders:\n%s", insertSQL)
 	}
 	if !strings.Contains(insertSQL, "ORDER BY al.id FOR SHARE OF a,p SKIP LOCKED") ||
 		!strings.Contains(insertSQL, "ON CONFLICT(alias_id) DO NOTHING") {

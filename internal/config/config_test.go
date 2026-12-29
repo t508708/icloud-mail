@@ -148,3 +148,81 @@ func TestSyncConcurrencyConfig(t *testing.T) {
 		}
 	})
 }
+
+func TestCreationMatureSpecConfig(t *testing.T) {
+	setMinimal := func(t *testing.T) {
+		t.Helper()
+		t.Setenv("ICLOUD_API_ADMIN_USER", "admin")
+		t.Setenv("ICLOUD_API_ADMIN_PASSWORD", "test-password-123456")
+		t.Setenv("ICLOUD_API_DATABASE_URL", "postgres://user:pass@127.0.0.1:5432/icloud_mail?sslmode=disable")
+		t.Setenv("ICLOUD_API_MASTER_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	}
+
+	t.Run("default_enables_mature_optimal_26_plus_4_at_90s", func(t *testing.T) {
+		setMinimal(t)
+		t.Setenv("ICLOUD_API_CREATION_MATURE_SPEC", "")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+		if cfg.CreationMaturePolicy == nil {
+			t.Fatal("expected CreationMaturePolicy to default to mature optimal policy")
+		}
+		p := *cfg.CreationMaturePolicy
+		if p.AccountHourly != 26 || p.WebHourly != 4 || p.HourlyLimit() != 30 || p.EffectiveDailyLimit() != 720 || p.ProfileName() != "mature_optimal" {
+			t.Fatalf("unexpected default mature policy: %+v", p)
+		}
+	})
+
+	t.Run("explicit_off_disables_mature_boost", func(t *testing.T) {
+		for _, offVal := range []string{"off", "OFF", "disabled", "conservative", "false", "none"} {
+			setMinimal(t)
+			t.Setenv("ICLOUD_API_CREATION_MATURE_SPEC", offVal)
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load(%q) unexpected error: %v", offVal, err)
+			}
+			if cfg.CreationMaturePolicy != nil {
+				t.Fatalf("Load(%q) CreationMaturePolicy = %+v, want nil", offVal, *cfg.CreationMaturePolicy)
+			}
+		}
+	})
+
+	t.Run("custom_valid_and_invalid_fail_closed", func(t *testing.T) {
+		setMinimal(t)
+		t.Setenv("ICLOUD_API_CREATION_MATURE_SPEC", "24+4@95s")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load(custom) unexpected error: %v", err)
+		}
+		if cfg.CreationMaturePolicy == nil || cfg.CreationMaturePolicy.HourlyLimit() != 28 || cfg.CreationMaturePolicy.EffectiveDailyLimit() != 672 {
+			t.Fatalf("unexpected custom mature policy: %+v", cfg.CreationMaturePolicy)
+		}
+
+		setMinimal(t)
+		t.Setenv("ICLOUD_API_CREATION_MATURE_SPEC", "28+4@90s") // exceeds hard account cap 27
+		cfg, err = Load()
+		if err != nil {
+			t.Fatalf("Load(invalid) should fail closed without blocking startup, got: %v", err)
+		}
+		if cfg.CreationMaturePolicy != nil {
+			t.Fatalf("expected invalid mature spec to fail closed to nil, got %+v", *cfg.CreationMaturePolicy)
+		}
+	})
+
+	t.Run("invalid_canary_spec_also_fails_closed_mature_policy", func(t *testing.T) {
+		setMinimal(t)
+		t.Setenv("ICLOUD_API_CREATION_MATURE_SPEC", "")
+		t.Setenv("ICLOUD_API_CREATION_CANARY_SPECS", "81:24+6@90s") // exceeds hard web cap 5
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load(invalid canary) should fail closed without blocking startup, got: %v", err)
+		}
+		if len(cfg.CreationCanaryPolicies) != 0 {
+			t.Fatalf("expected nil/empty canary policies on parse failure, got %+v", cfg.CreationCanaryPolicies)
+		}
+		if cfg.CreationMaturePolicy != nil {
+			t.Fatalf("expected invalid canary specs to also clear CreationMaturePolicy (fail closed to 23/h), got %+v", *cfg.CreationMaturePolicy)
+		}
+	})
+}

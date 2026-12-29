@@ -12,6 +12,7 @@ func (s *Service) saveDeviceListSnapshot(ctx context.Context, conn *familyConnec
 	for _, device := range devices {
 		items = append(items, domain.TrustedDeviceSnapshotItem{
 			ID: device.ID, Name: device.Name, ModelName: device.ModelName,
+			DeviceClass: device.DeviceClass, IconURL: device.IconURL,
 			OSVersion: device.OSVersion, LastUpdated: device.LastUpdated, DeviceFingerprint: device.DeviceFingerprint,
 			IdentityFingerprint: device.IdentityFingerprint,
 			CurrentDevice:       device.CurrentDevice, SerialSuffix: device.SerialSuffix,
@@ -28,6 +29,7 @@ func cachedAccountDevices(items []domain.TrustedDeviceSnapshotItem) []applenativ
 	for _, item := range items {
 		devices = append(devices, applenative.NormalizeAccountDeviceDisplay(applenative.AccountDevice{
 			ID: item.ID, Name: item.Name, ModelName: item.ModelName,
+			DeviceClass: item.DeviceClass, IconURL: item.IconURL,
 			OSVersion: item.OSVersion, LastUpdated: item.LastUpdated, DeviceFingerprint: item.DeviceFingerprint,
 			IdentityFingerprint: item.IdentityFingerprint,
 			CurrentDevice:       item.CurrentDevice, SerialSuffix: item.SerialSuffix,

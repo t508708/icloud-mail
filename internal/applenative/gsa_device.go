@@ -41,6 +41,8 @@ type AccountDevice struct {
 	ID                        string `json:"id"`
 	Name                      string `json:"name"`
 	ModelName                 string `json:"model_name"`
+	DeviceClass               string `json:"device_class,omitempty"`
+	IconURL                   string `json:"icon_url,omitempty"`
 	OSVersion                 string `json:"os_version,omitempty"`
 	LastUpdated               string `json:"last_updated,omitempty"`
 	DeviceFingerprint         string `json:"device_fingerprint,omitempty"`
@@ -51,6 +53,33 @@ type AccountDevice struct {
 	SerialSuffix              string `json:"serial_suffix"`
 	IsTrustedDevice           bool   `json:"is_trusted_device"`
 	SupportsVerificationCodes bool   `json:"supports_verification_codes"`
+}
+
+func sanitizeAppleDeviceIconURL(raw string) string {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return ""
+		}
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || u == nil || u.Opaque != "" {
+		return ""
+	}
+	if u.Scheme != "https" || u.User != nil || u.Port() != "" || strings.Contains(u.Host, ":") {
+		return ""
+	}
+	host := u.Hostname()
+	if !strings.EqualFold(host, "appleid.cdn-apple.com") && !strings.EqualFold(host, "statici.icloud.com") {
+		return ""
+	}
+	if !strings.HasPrefix(u.Path, "/") {
+		return ""
+	}
+	return u.String()
 }
 
 func maskSerialSuffix(serial string) string {
@@ -278,6 +307,12 @@ func (c *GSAClient) ListAccountDevices(ctx context.Context, adsid, identityToken
 				Name                      string `json:"name"`
 				ModelName                 string `json:"modelName"`
 				ModelDisplayName          string `json:"modelDisplayName"`
+				DeviceClass               string `json:"deviceClass"`
+				QualifiedDeviceClass      string `json:"qualifiedDeviceClass"`
+				ListImageLocation2x       string `json:"listImageLocation2x"`
+				ListImageLocation         string `json:"listImageLocation"`
+				InfoboxImageLocation2x    string `json:"infoboxImageLocation2x"`
+				InfoboxImageLocation      string `json:"infoboxImageLocation"`
 				OSVersion                 string `json:"osVersion"`
 				SWVersion                 string `json:"swVersion"`
 				OperatingSystemVersion    string `json:"operatingSystemVersion"`
@@ -327,10 +362,28 @@ func (c *GSAClient) ListAccountDevices(ctx context.Context, adsid, identityToken
 			sum := sha256.Sum256([]byte("apple-device-serial:" + strings.ToUpper(serial)))
 			identityFingerprint = hex.EncodeToString(sum[:])
 		}
+		deviceClass := strings.TrimSpace(item.DeviceClass)
+		if deviceClass == "" {
+			deviceClass = strings.TrimSpace(item.QualifiedDeviceClass)
+		}
+		iconURL := ""
+		for _, candidate := range []string{
+			item.ListImageLocation2x,
+			item.ListImageLocation,
+			item.InfoboxImageLocation2x,
+			item.InfoboxImageLocation,
+		} {
+			if sanitized := sanitizeAppleDeviceIconURL(candidate); sanitized != "" {
+				iconURL = sanitized
+				break
+			}
+		}
 		devices = append(devices, NormalizeAccountDeviceDisplay(AccountDevice{
 			ID:                        strings.TrimSpace(item.ID),
 			Name:                      strings.TrimSpace(item.Name),
 			ModelName:                 model,
+			DeviceClass:               deviceClass,
+			IconURL:                   iconURL,
 			OSVersion:                 osVersion,
 			LastUpdated:               updated,
 			DeviceFingerprint:         fingerprint,

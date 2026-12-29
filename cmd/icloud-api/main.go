@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -51,10 +52,12 @@ func main() {
 		err = runAdminReset()
 	case len(os.Args) == 4 && os.Args[1] == "native" && os.Args[2] == "reset-imap-denial":
 		err = runNativeResetIMAPDenial(os.Args[3])
+	case len(os.Args) >= 3 && os.Args[1] == "native" && os.Args[2] == "probe-hme-channels":
+		err = runNativeProbeHMEChannels(os.Args[3:])
 	case len(os.Args) >= 3 && os.Args[1] == "maintenance" && os.Args[2] == "compact-latest-messages":
 		err = runCompactLatestMessages(os.Args[3:])
 	default:
-		err = fmt.Errorf("未知命令；可用命令：--version、version、keygen、verify-startup、admin reset、native reset-imap-denial <account-id>、maintenance compact-latest-messages")
+		err = fmt.Errorf("未知命令；可用命令：--version、version、keygen、verify-startup、admin reset、native reset-imap-denial <account-id>、native probe-hme-channels --account-id <id> [--mode readonly|single-create]、maintenance compact-latest-messages")
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -126,6 +129,8 @@ func run() error {
 		return err
 	}
 	db.SetSlowQueryLogger(cfg.DBSlowQueryMS, logger)
+	db.SetDefaultMatureCreationPolicy(cfg.CreationMaturePolicy)
+	db.SetCreationCanaryPolicies(cfg.CreationCanaryPolicies)
 	closeDBOnReturn := true
 	defer func() {
 		if closeDBOnReturn {
@@ -271,12 +276,54 @@ func run() error {
 		logger,
 		autocreate.WithChannelAvailability(hmeService.CreationChannelAvailability),
 		autocreate.WithChannelRecovery(hmeService.DemandScheduledCreationRecovery),
+		autocreate.WithCreationPolicyResolver(db.ResolveEffectiveCreationPolicy),
 	)
 	if err != nil {
 		return fmt.Errorf("初始化隐私邮箱自动创建服务: %w", err)
 	}
 	if err := autoManager.UpgradeCadence(workerContext); err != nil {
 		return fmt.Errorf("更新隐私邮箱定时创建频率: %w", err)
+	}
+	if cfg.CreationMaturePolicy != nil {
+		mp := *cfg.CreationMaturePolicy
+		lifecycle.Info(
+			"已启用成熟健康号默认最佳隐私邮箱创建速率（新号<72h或触发风控/冷却自动回落保守 23/h）",
+			"operation", "creation_mature_init",
+			"profile", mp.ProfileName(),
+			"spec", fmt.Sprintf("%d+%d@%ds", mp.AccountHourly, mp.WebHourly, int(mp.EffectiveMinInterval().Seconds())),
+			"hourly_limit", mp.HourlyLimit(),
+			"daily_limit", mp.EffectiveDailyLimit(),
+		)
+	} else {
+		lifecycle.Info(
+			"成熟健康号默认提速已关闭，未配置单号灰度的账号保持保守 23/h 创建速率",
+			"operation", "creation_mature_init",
+			"profile", "conservative",
+			"raw_spec", cfg.CreationMatureSpecRaw,
+		)
+	}
+	if len(cfg.CreationCanaryPolicies) > 0 {
+		canaryIDs := make([]int64, 0, len(cfg.CreationCanaryPolicies))
+		for id := range cfg.CreationCanaryPolicies {
+			canaryIDs = append(canaryIDs, id)
+		}
+		sort.Slice(canaryIDs, func(i, j int) bool { return canaryIDs[i] < canaryIDs[j] })
+		summary := make([]string, 0, len(canaryIDs))
+		for _, id := range canaryIDs {
+			p := cfg.CreationCanaryPolicies[id]
+			summary = append(summary, fmt.Sprintf("%d:%d+%d@%ds", id, p.AccountHourly, p.WebHourly, int(p.EffectiveMinInterval().Seconds())))
+		}
+		lifecycle.Info(
+			"已启用账号级隐私邮箱创建灰度覆盖策略（高于成熟默认档，未通过动态防封门禁仍自动回落保守 23/h）",
+			"operation", "creation_canary_init",
+			"canary_account_ids", canaryIDs,
+			"canary_specs", strings.Join(summary, ","),
+		)
+	}
+	if cfg.CreationMaturePolicy != nil || len(cfg.CreationCanaryPolicies) > 0 {
+		if err := autoManager.RefreshEffectiveSchedules(workerContext); err != nil {
+			logger.Warn("启动平滑刷新自动创建计划失败，将在下次调度时自动对齐", "error", err)
+		}
 	}
 	seenWorker := syncer.NewSeenWorker(db, cipher, fetcher, manager, logger, time.Minute)
 	seenWorker.DecryptAccountPassword = cipher.DecryptAccountPassword

@@ -934,6 +934,11 @@ func (s *Service) createRemoteAliasWithModeContext(ctx, appleCtx context.Context
 			previous := *web.Account
 			var managed apple.AccountSession
 			remoteStarted = true
+			if probe {
+				observedAt := s.now()
+				s.observeManualCreationAttempt(ctx, id, observedAt)
+				s.observeManualChannelCreationAttempt(ctx, id, selected, observedAt)
+			}
 			alias, managed, err = client.CreateAccountAlias(appleCtx, *web.Account, label, note)
 			web.Account = &managed
 			if explicitWebFailure(err, apple.ErrInvalidSession) {
@@ -964,6 +969,11 @@ func (s *Service) createRemoteAliasWithModeContext(ctx, appleCtx context.Context
 			}
 		} else {
 			remoteStarted = true
+			if probe {
+				observedAt := s.now()
+				s.observeManualCreationAttempt(ctx, id, observedAt)
+				s.observeManualChannelCreationAttempt(ctx, id, selected, observedAt)
+			}
 			alias, web, err = legacy.CreateAlias(appleCtx, web, label, note)
 		}
 		err = s.observePacing503(ctx, id, err, probe)
@@ -980,7 +990,13 @@ func (s *Service) createRemoteAliasWithModeContext(ctx, appleCtx context.Context
 				err = s.scopeCreationThrottle(ctx, id, selected, err)
 			}
 		}
-		if probe || err == nil || strings.TrimSpace(alias.HME) != "" || !apple.IsRateLimited(err) {
+		if probe {
+			if err != nil && strings.TrimSpace(alias.HME) == "" && apple.IsRateLimited(err) {
+				s.recordObservedManualChannelCooldown(ctx, id, selected, err)
+			}
+			return alias, web, err
+		}
+		if err == nil || strings.TrimSpace(alias.HME) != "" || !apple.IsRateLimited(err) {
 			return alias, web, err
 		}
 		var possible interface{ RemoteSideEffectPossible() bool }

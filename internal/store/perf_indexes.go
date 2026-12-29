@@ -21,6 +21,7 @@ var performanceQueryIndexes = []queryIndex{
 	{"audit_logs_visible_created_idx", "ON audit_logs(created_at DESC, id DESC) INCLUDE (action) WHERE " + auditDefaultHiddenActionsPredicate},
 	// 10x-50x scale index governance: Index-Only Scan covering indexes, bounded prune paths, and HOT-friendly partial indexes.
 	{"aliases_account_enabled_confirmed_idx", "ON aliases(account_id, enabled) WHERE COALESCE(last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'"},
+	{"aliases_account_id_id_auto_enroll_idx", "ON aliases(account_id, id) WHERE enabled = TRUE AND auto_enroll_eligible = TRUE AND credential_mode = 'v2' AND credential_version > 0 AND COALESCE(last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'"},
 	{"apple_alias_creation_events_created_at_idx", "ON apple_alias_creation_events(created_at DESC)"},
 	{"archived_messages_internal_date_id_desc_idx", "ON archived_messages(internal_date DESC, id DESC)"},
 	{"archived_messages_created_at_sla_idx", "ON archived_messages(created_at DESC) INCLUDE (account_id, internal_date)"},

@@ -1248,30 +1248,44 @@ func (s *Store) enrollNewPoolCandidates(ctx context.Context) error {
 		return nil
 	}
 
-	const candidateCTE = `WITH eligible_accounts AS MATERIALIZED (
-		SELECT p.account_id, p.enroll_after
-		FROM pool_accounts p
-		JOIN accounts a ON a.id=p.account_id
-		LEFT JOIN account_mailbox_settings ms ON ms.account_id=a.id
-		WHERE p.auto_enroll=TRUE
-		  AND a.enabled=TRUE
-		  AND COALESCE(ms.mailbox_type,'icloud')='icloud'
-	), candidate_ids AS (
-		SELECT al.id
-		FROM eligible_accounts ea
-		JOIN aliases al ON al.account_id=ea.account_id AND al.id>ea.enroll_after
-		WHERE al.enabled=TRUE
-		  AND al.auto_enroll_eligible=TRUE
-		  AND al.credential_mode='v2'
-		  AND al.credential_version>0
-		  AND COALESCE(al.last_sync_error,'')<>'APPLE_ALIAS_CONFIRMATION_PENDING'
-		EXCEPT
-		SELECT existing.alias_id
-		FROM pool_members existing
-		WHERE existing.alias_id > COALESCE((SELECT MIN(enroll_after) FROM eligible_accounts), 0)
-	) `
-	const candidateSelect = ` FROM candidate_ids c
-	 JOIN aliases al ON al.id=c.id
+	const maxBatches = 20
+	var cursor int64
+	for range maxBatches {
+		ids, err := s.poolEnrollmentIDs(ctx, cursor)
+		if err != nil {
+			restoreDirty()
+			return err
+		}
+		if len(ids) > 0 {
+			if err := s.enrollPoolBatch(ctx, ids); err != nil {
+				restoreDirty()
+				return err
+			}
+			cursor = ids[len(ids)-1]
+		}
+		if len(ids) < poolEnrollBatchSize {
+			s.poolEnrollLastFullAt.Store(nowNano)
+			return nil
+		}
+	}
+	// An exactly full final batch does not necessarily leave work for the next tick.
+	var more bool
+	if err := s.queryRowContext(ctx, `SELECT EXISTS(SELECT 1`+poolEnrollmentSQL+` AND al.id > $1)`, cursor).Scan(&more); err != nil {
+		restoreDirty()
+		return err
+	}
+	if more {
+		s.poolEnrollDirty.Store(true)
+	} else {
+		s.poolEnrollLastFullAt.Store(nowNano)
+	}
+	return nil
+}
+
+const poolEnrollBatchSize = 500
+
+// Recheck the complete candidate predicate under the write transaction's snapshot.
+const poolEnrollmentSQL = ` FROM aliases al
 	 JOIN pool_accounts p ON p.account_id=al.account_id
 	 JOIN accounts a ON a.id=al.account_id
 	 LEFT JOIN account_mailbox_settings ms ON ms.account_id=a.id
@@ -1281,36 +1295,40 @@ func (s *Store) enrollNewPoolCandidates(ctx context.Context) error {
 	 AND al.id>p.enroll_after
 	 AND COALESCE(ms.mailbox_type,'icloud')='icloud'
 	 AND COALESCE(al.last_sync_error,'')<>'APPLE_ALIAS_CONFIRMATION_PENDING'
+	 AND NOT EXISTS (SELECT 1 FROM pool_members pm WHERE pm.alias_id = al.id)
 	 AND ` + poolUnconsumedAliasSQL + ` AND ` + poolUnsharedAliasSQL
-	var pending bool
-	if err := s.queryRowContext(ctx, candidateCTE+`SELECT EXISTS(SELECT 1`+candidateSelect+`)`).Scan(&pending); err != nil {
-		restoreDirty()
-		return err
+
+func (s *Store) poolEnrollmentIDs(ctx context.Context, cursor int64) ([]int64, error) {
+	rows, err := s.queryContext(ctx, `SELECT al.id`+poolEnrollmentSQL+` AND al.id > $1 ORDER BY al.id LIMIT 500`, cursor)
+	if err != nil {
+		return nil, err
 	}
-	if !pending {
-		s.poolEnrollLastFullAt.Store(nowNano)
-		return nil
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
 	}
+	return ids, rows.Err()
+}
+
+func (s *Store) enrollPoolBatch(ctx context.Context, ids []int64) error {
 	tx, err := s.poolTx(ctx)
 	if err != nil {
-		restoreDirty()
 		return err
 	}
 	defer tx.Rollback()
-	_, err = s.txExecContext(ctx, tx, candidateCTE+`INSERT INTO pool_members(alias_id,state,updated_at)
-	 SELECT al.id,'available',?`+candidateSelect+`
+	_, err = s.txExecContext(ctx, tx, `INSERT INTO pool_members(alias_id,state,updated_at)
+	 SELECT al.id,'available',$1`+poolEnrollmentSQL+` AND al.id = ANY($2::bigint[])
 	 ORDER BY al.id FOR SHARE OF a,p SKIP LOCKED
-	 ON CONFLICT(alias_id) DO NOTHING`, timestamp(s.now()))
+	 ON CONFLICT(alias_id) DO NOTHING`, timestamp(s.now()), ids)
 	if err != nil {
-		restoreDirty()
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		restoreDirty()
-		return err
-	}
-	s.poolEnrollLastFullAt.Store(nowNano)
-	return nil
+	return tx.Commit()
 }
 
 // NextPoolLeaseExpiry returns the earliest expiration timestamp among active

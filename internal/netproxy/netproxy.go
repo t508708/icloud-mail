@@ -74,6 +74,27 @@ func (e Endpoint) URL() *url.URL {
 	return u
 }
 
+// NormalizeURL parses any proxy representation accepted by Parse (including
+// bare host:port, host:port:user:pass, user:pass@host:port, and
+// host:port@user:pass) and returns a canonical RFC-compliant URL string
+// suitable for forwarding to trusted transports such as the device sidecar.
+// Empty input returns "", nil. Explicit socks5h:// is preserved.
+func NormalizeURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	ep, err := Parse(trimmed)
+	if err != nil {
+		return "", err
+	}
+	u := ep.URL()
+	if strings.HasPrefix(strings.ToLower(trimmed), "socks5h://") {
+		u.Scheme = "socks5h"
+	}
+	return u.String(), nil
+}
+
 // Parse accepts URL form and common host/credential forms. Bare host:port uses
 // HTTP; ambiguous colon-delimited credentials use host:port:username:password.
 func Parse(raw string) (Endpoint, error) {

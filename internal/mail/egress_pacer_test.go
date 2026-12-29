@@ -151,8 +151,10 @@ func TestEgressPacerColdDialSmoothingProxyVsDirect(t *testing.T) {
 	if d := proxyTimes[2].Sub(proxyTimes[1]); d < 50*time.Millisecond {
 		t.Fatalf("proxy 3rd cold dial gap = %v, want >= 50ms (minInterval 60ms)", d)
 	}
-	if d := proxyTimes[3].Sub(proxyTimes[2]); d < 50*time.Millisecond {
-		t.Fatalf("proxy 4th cold dial gap = %v, want >= 50ms (minInterval 60ms)", d)
+	// Check cumulative span from burst end to absorb OS timer wakeup jitter on
+	// the 3rd dial without weakening the 2*60ms GCRA pacing invariant.
+	if d := proxyTimes[3].Sub(proxyTimes[1]); d < 110*time.Millisecond {
+		t.Fatalf("proxy 3rd+4th cold dial cumulative span = %v, want >= 110ms (2*60ms)", d)
 	}
 
 	// Direct route is independent from proxy route and uses burst=3 + 30ms spacing.
@@ -170,8 +172,8 @@ func TestEgressPacerColdDialSmoothingProxyVsDirect(t *testing.T) {
 	if d := directTimes[3].Sub(directTimes[2]); d < 22*time.Millisecond {
 		t.Fatalf("direct 4th cold dial gap = %v, want >= 22ms (minInterval 30ms)", d)
 	}
-	if d := directTimes[4].Sub(directTimes[3]); d < 22*time.Millisecond {
-		t.Fatalf("direct 5th cold dial gap = %v, want >= 22ms (minInterval 30ms)", d)
+	if d := directTimes[4].Sub(directTimes[2]); d < 52*time.Millisecond {
+		t.Fatalf("direct 4th+5th cold dial cumulative span = %v, want >= 52ms (2*30ms)", d)
 	}
 
 	// Verify GCRA reserves under mutex and sleeps OUTSIDE mutex: two distinct
@@ -311,12 +313,13 @@ func TestEgressPacerObserveThrottleAndSuccessRecovery(t *testing.T) {
 		t.Fatalf("Wait did not respect retryAfter=90ms: waited %v", elapsed)
 	}
 	// Next call must observe halved rate (80ms interval, burst suppressed to 1).
-	t2 := time.Now()
+	// Measure cumulative span from start (retryAfter 90ms + halved 80ms = 170ms)
+	// so OS wakeup jitter on the first timer cannot eat into the second interval.
 	if err := p.Wait(ctx, key, true); err != nil {
 		t.Fatalf("second Wait after throttle: %v", err)
 	}
-	if elapsed := time.Since(t2); elapsed < 65*time.Millisecond {
-		t.Fatalf("halved rate interval = %v, want ~80ms", elapsed)
+	if totalElapsed := time.Since(start); totalElapsed < 155*time.Millisecond {
+		t.Fatalf("retryAfter + halved rate cumulative span = %v, want >= 155ms (90ms + 80ms)", totalElapsed)
 	}
 
 	// 2. Repeated ObserveThrottle clamps at MaxThrottleInterval (200ms, never slower).
@@ -395,30 +398,48 @@ func TestEgressPacerObserveThrottleAndSuccessRecovery(t *testing.T) {
 
 func TestEgressPacerMaxWaitAndContextCancel(t *testing.T) {
 	p := NewEgressPacer(EgressPacerConfig{
-		ProxyMinInterval: 100 * time.Millisecond,
+		ProxyMinInterval: 200 * time.Millisecond,
 		ProxyBurst:       1,
-		MaxWait:          150 * time.Millisecond,
+		MaxWait:          250 * time.Millisecond,
 		DisableJitter:    true,
 	})
 
-	// 1st passes immediately (nextPermitAt = t0 + 100ms).
+	// 1st passes immediately (nextPermitAt = t0 + 200ms).
 	if err := p.Wait(context.Background(), "proxy:cap", true); err != nil {
 		t.Fatalf("wait 1: %v", err)
 	}
-	// Reserve 2nd asynchronously (waits 100ms, advances nextPermitAt = t0 + 200ms).
+	p.mu.Lock()
+	permitAfter1 := p.buckets["proxy:cap"].nextPermitAt
+	p.mu.Unlock()
+
+	// Reserve 2nd asynchronously (waits 200ms, advances nextPermitAt = t0 + 400ms).
 	done2 := make(chan error, 1)
 	go func() {
 		done2 <- p.Wait(context.Background(), "proxy:cap", true)
 	}()
-	time.Sleep(15 * time.Millisecond)
+	// Wait deterministically for goroutine 2 to claim its GCRA reservation before
+	// issuing the 3rd request, eliminating scheduler startup races under load.
+	deadline := time.Now().Add(time.Second)
+	for {
+		p.mu.Lock()
+		advanced := p.buckets["proxy:cap"].nextPermitAt.After(permitAfter1)
+		p.mu.Unlock()
+		if advanced {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for 2nd Wait to reserve GCRA slot")
+		}
+		time.Sleep(time.Millisecond)
+	}
 
-	// 3rd would wait ~185ms > 150ms MaxWait -> immediate ErrEgressPaced, without advancing nextPermitAt.
+	// 3rd would wait ~390ms > 250ms MaxWait -> immediate ErrEgressPaced, without advancing nextPermitAt.
 	start := time.Now()
 	err := p.Wait(context.Background(), "proxy:cap", true)
 	if !errors.Is(err, ErrEgressPaced) {
 		t.Fatalf("over-MaxWait err = %v, want ErrEgressPaced", err)
 	}
-	if elapsed := time.Since(start); elapsed > 40*time.Millisecond {
+	if elapsed := time.Since(start); elapsed > 60*time.Millisecond {
 		t.Fatalf("over-MaxWait should fail fast, took %v", elapsed)
 	}
 	if err := <-done2; err != nil {

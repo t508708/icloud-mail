@@ -172,9 +172,20 @@ func (s *Service) optionalAccountNACAttestationWithDiag(ctx context.Context, acc
 			OSVersion: hwProfile.OSVersion,
 		}
 		if requireProxy {
-			opts.ProxyURL = proxy.Endpoint
-			opts.UpstreamProxyURL = proxy.Upstream
+			proxyURL, upstreamProxyURL, normErr := normalizeSidecarProxyChain(proxy)
+			if normErr != nil {
+				return nil, "nac_sidecar_proxy_required"
+			}
+			opts.ProxyURL = proxyURL
+			opts.UpstreamProxyURL = upstreamProxyURL
 			opts.RequireProxy = true
+		} else if strings.TrimSpace(proxy.Endpoint) != "" || strings.TrimSpace(proxy.Upstream) != "" {
+			proxyURL, upstreamProxyURL, normErr := normalizeSidecarProxyChain(proxy)
+			if normErr != nil {
+				return nil, "nac_sidecar_proxy_required"
+			}
+			opts.ProxyURL = proxyURL
+			opts.UpstreamProxyURL = upstreamProxyURL
 		}
 		client = c.WithDeviceOptions(opts)
 	}

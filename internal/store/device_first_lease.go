@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 )
@@ -217,39 +219,65 @@ func (s *Store) RenewAccountLeasesBatch(ctx context.Context, owner string, batch
 	if len(batch) == 0 {
 		return renewed, nil
 	}
+	batch = slices.Clone(batch)
+	sort.SliceStable(batch, func(i, j int) bool { return batch[i].ID < batch[j].ID })
+	batch = slices.CompactFunc(batch, func(a, b AccountLeaseRenewal) bool { return a.ID == b.ID })
+	now := s.now()
+	const maxBatch = 50
+	for chunk := range slices.Chunk(batch, maxBatch) {
+		if err := s.renewAccountLeaseChunk(ctx, owner, chunk, now, ttl, renewed); err != nil {
+			return nil, err
+		}
+	}
+	return renewed, nil
+}
+
+func (s *Store) renewAccountLeaseChunk(ctx context.Context, owner string, batch []AccountLeaseRenewal, now time.Time, ttl time.Duration, renewed map[int64]time.Time) error {
+	ids := make([]int64, len(batch))
+	for i, lease := range batch {
+		ids[i] = lease.ID
+	}
 	data, err := json.Marshal(batch)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	now := s.now()
-	rows, err := s.queryContext(WithScopedMailboxInvalidation(ctx), `UPDATE account_runtime_leases l SET lease_until=$1, updated_at=$2
+	// The UPDATE join plan alone cannot guarantee a stable lock order.
+	rows, err := s.queryContext(WithScopedMailboxInvalidation(ctx), `WITH locked AS (
+		SELECT l.account_id FROM account_runtime_leases l
+		WHERE l.account_id = ANY($6::bigint[]) AND l.owner_id = $4
+		ORDER BY l.account_id FOR UPDATE OF l
+	)
+	UPDATE account_runtime_leases l SET lease_until=$1, updated_at=$2
 		FROM jsonb_to_recordset($3::jsonb) AS b(id bigint,epoch bigint,updated bigint,enabled boolean,
 		 login_revision bigint,login_enabled boolean,proxy_revision bigint,mailbox_revision bigint,transport_revision bigint,
 		 receive_mode text,email text,apple_login_id text)
+		JOIN locked ON locked.account_id=b.id
 		JOIN accounts a ON a.id=b.id AND a.enabled=b.enabled
 		LEFT JOIN account_auto_login_configs c ON c.account_id=a.id
 		LEFT JOIN account_proxy_configs p ON p.account_id=a.id
+		LEFT JOIN account_mailbox_settings ms ON ms.account_id=a.id
+		LEFT JOIN account_mail_transports mt ON mt.account_id=a.id
 		WHERE l.account_id=b.id AND l.owner_id=$4 AND l.owner_epoch=b.epoch
 		AND l.lease_until>$2 AND NOT l.draining AND l.closed_ack_at IS NULL
 		AND COALESCE(c.revision,0)=b.login_revision AND COALESCE(c.enabled,FALSE)=b.login_enabled
 		AND COALESCE(p.revision,0)=b.proxy_revision
 		AND (a.updated_at=b.updated OR (a.email=b.email AND a.apple_login_id=b.apple_login_id AND a.receive_mode=b.receive_mode
-		 AND COALESCE((SELECT updated_at FROM account_mailbox_settings WHERE account_id=a.id),0)=b.mailbox_revision
-		 AND COALESCE((SELECT updated_at FROM account_mail_transports WHERE account_id=a.id),0)=b.transport_revision))
+		 AND COALESCE(ms.updated_at,0)=b.mailbox_revision
+		 AND COALESCE(mt.updated_at,0)=b.transport_revision))
 		AND (a.enabled OR (`+runtimeAPSAccountSQL+` AND d.cert_not_after>$5)))
-		RETURNING l.account_id,l.lease_until`, deviceFirstMillis(now.Add(ttl)), deviceFirstMillis(now), string(data), owner, timestamp(now))
+		RETURNING l.account_id,l.lease_until`, deviceFirstMillis(now.Add(ttl)), deviceFirstMillis(now), string(data), owner, timestamp(now), ids)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id, until int64
 		if err := rows.Scan(&id, &until); err != nil {
-			return nil, err
+			return err
 		}
 		renewed[id] = deviceFirstTime(until)
 	}
-	return renewed, rows.Err()
+	return rows.Err()
 }
 
 func (s *Store) RenewAccountLease(ctx context.Context, lease AccountRuntimeLease, ttl time.Duration) (AccountRuntimeLease, error) {

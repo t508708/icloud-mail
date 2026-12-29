@@ -32,21 +32,34 @@ func (m *Manager) observePacing503(ctx context.Context, id int64, err error) {
 }
 
 func (m *Manager) pacingInterval(ctx context.Context, id int64, now time.Time) (time.Duration, *time.Time, error) {
-	return m.pacingIntervalForBase(ctx, id, MinimumInterval, now)
+	return m.pacingIntervalForPolicy(ctx, id, now, m.effectivePolicy(ctx, id, now))
+}
+
+func (m *Manager) pacingIntervalForPolicy(ctx context.Context, id int64, now time.Time, policy domain.CreationCadencePolicy) (time.Duration, *time.Time, error) {
+	return m.pacingIntervalForBasePolicy(ctx, id, policy.EffectiveMinInterval(), now, policy)
 }
 
 func (m *Manager) pacingIntervalForBase(ctx context.Context, id int64, base time.Duration, now time.Time) (time.Duration, *time.Time, error) {
+	return m.pacingIntervalForBasePolicy(ctx, id, base, now, m.effectivePolicy(ctx, id, now))
+}
+
+func (m *Manager) pacingIntervalForBasePolicy(ctx context.Context, id int64, base time.Duration, now time.Time, policy domain.CreationCadencePolicy) (time.Duration, *time.Time, error) {
+	floor := policy.EffectiveMinInterval()
 	if repo, ok := m.repo.(pacingRepository); ok {
 		interval, until, err := repo.AccountPacingInterval(ctx, id, base, now)
-		// Round to whole seconds and retain the shared hard floor.
+		// Round to whole seconds and retain the account policy's hard floor.
 		interval = (interval + time.Second - 1) / time.Second * time.Second
-		return max(MinimumInterval, interval), until, err
+		return max(floor, interval), until, err
 	}
-	return MinimumInterval, nil, nil
+	return floor, nil, nil
 }
 
 func (m *Manager) deferForPacing(ctx context.Context, schedule domain.AliasCreationSchedule, now time.Time) (bool, error) {
-	interval, until, err := m.pacingInterval(ctx, schedule.AccountID, now)
+	return m.deferForPacingForPolicy(ctx, schedule, now, m.effectivePolicy(ctx, schedule.AccountID, now))
+}
+
+func (m *Manager) deferForPacingForPolicy(ctx context.Context, schedule domain.AliasCreationSchedule, now time.Time, policy domain.CreationCadencePolicy) (bool, error) {
+	interval, until, err := m.pacingIntervalForPolicy(ctx, schedule.AccountID, now, policy)
 	if err != nil {
 		return true, err
 	}
@@ -60,7 +73,7 @@ func (m *Manager) deferForPacing(ctx context.Context, schedule domain.AliasCreat
 	if !now.Before(earliest) {
 		return false, nil
 	}
-	planned, err := m.shiftCurrentPlan(schedule, *schedule.NextRunAt, earliest)
+	planned, err := m.shiftCurrentPlanFor(schedule, *schedule.NextRunAt, earliest, policy)
 	if err != nil {
 		return true, err
 	}

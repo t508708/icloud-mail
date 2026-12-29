@@ -86,6 +86,15 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 	}
 	return c.execFn(query, args)
 }
+func (c *stubConn) CheckNamedValue(nv *driver.NamedValue) error {
+	switch nv.Value.(type) {
+	case []int64, []string:
+		return nil
+	default:
+		return driver.ErrSkip
+	}
+}
+
 func (c *stubConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if c.queryFn == nil {
 		return &stubRows{}, nil

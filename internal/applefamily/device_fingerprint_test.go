@@ -207,8 +207,11 @@ func TestGenerateAndPreviewAutoBalancedUniqueDevices(t *testing.T) {
 			DeviceCiphertext: ct,
 		}
 	}
-	if len(seenPresets) < 12 {
-		t.Fatalf("expected least-used balancing across all 12 Intel presets, got %d (%v)", len(seenPresets), seenPresets)
+	if len(seenPresets) != 10 {
+		t.Fatalf("expected least-used balancing across all 10 icon-verified Intel presets, got %d (%v)", len(seenPresets), seenPresets)
+	}
+	if seenPresets["mbp_13_4tb3_intel_2020"] > 0 || seenPresets["mbp_13_2tb3_intel_2020"] > 0 {
+		t.Fatalf("auto preset pool must exclude CDN-404 presets, got %v", seenPresets)
 	}
 }
 

@@ -140,17 +140,10 @@ func randomDevicePreset(id string, usage map[string]int) (applenative.DevicePres
 		return applenative.ResolveDevicePresetForCreation(id)
 	}
 	var eligible []applenative.DevicePreset
-	var intelEligible []applenative.DevicePreset
 	for _, p := range applenative.ListDevicePresets() {
-		if p.Platform == "macos" && p.APSVerified && p.GSAInitVerified {
+		if p.Platform == "macos" && p.APSVerified && p.GSAInitVerified && p.IconVerified && p.AutoSelectEligible {
 			eligible = append(eligible, p)
-			if applenative.IsIntelMacModel(p.HardwareProfile.ModelIdentifier) {
-				intelEligible = append(intelEligible, p)
-			}
 		}
-	}
-	if len(intelEligible) > 0 {
-		eligible = intelEligible
 	}
 	if len(eligible) == 0 {
 		return applenative.DevicePreset{}, applenative.ErrInvalidDevicePreset

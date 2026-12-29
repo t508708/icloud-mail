@@ -85,6 +85,17 @@
               </el-button>
             </div>
           </div>
+
+          <div v-if="doctor.advisories && doctor.advisories.length > 0" class="doctor-conflict-box">
+            <el-alert
+              v-for="(item, idx) in doctor.advisories"
+              :key="'adv-' + idx"
+              type="info"
+              :closable="false"
+              show-icon
+              :title="item"
+            />
+          </div>
         </section>
 
         <section class="doctor-card lg-crystal-subrow">

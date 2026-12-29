@@ -232,6 +232,8 @@ const TRUSTED_DEVICE_SCHEMA = {
   id: F.trim(""),
   name: F.str(""),
   modelName: F.str(""),
+  deviceClass: F.trim(""),
+  iconUrl: F.trim(""),
   osVersion: F.trim(""),
   osDisplay: F.trim("").dual(),
   lastUpdated: F.trim(""),

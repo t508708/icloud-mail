@@ -195,7 +195,10 @@ func (c *DeviceSidecarClient) GenerateNACAttestationWithDiag(ctx context.Context
 
 	reqBody := map[string]any{"account_key": cleanKey}
 	if c.deviceOptions != nil {
-		p := strings.TrimSpace(c.deviceOptions.ProxyURL)
+		p, err := normalizeSidecarProxyURL(c.deviceOptions.ProxyURL)
+		if err != nil {
+			return nil, "nac_proxy_config_failed", err
+		}
 		if c.deviceOptions.RequireProxy {
 			if p == "" {
 				return nil, "nac_sidecar_proxy_required", ErrSidecarProxyRequired
@@ -205,7 +208,11 @@ func (c *DeviceSidecarClient) GenerateNACAttestationWithDiag(ctx context.Context
 		if p != "" {
 			reqBody["proxy_url"] = p
 		}
-		if upstream := strings.TrimSpace(c.deviceOptions.UpstreamProxyURL); upstream != "" {
+		upstream, err := normalizeSidecarProxyURL(c.deviceOptions.UpstreamProxyURL)
+		if err != nil {
+			return nil, "nac_proxy_config_failed", err
+		}
+		if upstream != "" {
 			reqBody["upstream_proxy_url"] = upstream
 		}
 		if ua := strings.TrimSpace(c.deviceOptions.UserAgent); ua != "" {

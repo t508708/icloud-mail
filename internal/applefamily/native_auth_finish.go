@@ -2,6 +2,7 @@ package applefamily
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -708,7 +709,28 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 	result.Status, result.Session = "authenticated", &status
 	result.ChallengeID, result.ExpiresAt = "", nil
 	result.MailboxBootstrapWarning = mailboxBootstrapWarning
+	result.VerifiedAutoLoginConfigRevision = s.verifiedEnabledAutoLoginConfigRevision(ctx, account, fusionPassword)
 	return result, nil
+}
+
+func (s *Service) verifiedEnabledAutoLoginConfigRevision(ctx context.Context, account domain.Account, verifiedPassword []byte) int64 {
+	if s == nil || s.cipher == nil || len(verifiedPassword) == 0 || !account.Enabled {
+		return 0
+	}
+	repo, ok := s.repo.(storeCredentialsRepository)
+	if !ok {
+		return 0
+	}
+	cfg, err := repo.GetAccountAutoLoginConfig(ctx, account.ID)
+	if err != nil || !cfg.Enabled || cfg.Revision < 1 || strings.TrimSpace(cfg.CredentialsCiphertext) == "" {
+		return 0
+	}
+	saved, valid := s.decryptSavedPasswordForAccount(account, cfg.CredentialsCiphertext)
+	defer clear(saved)
+	if !valid || len(saved) == 0 || subtle.ConstantTimeCompare(verifiedPassword, saved) != 1 {
+		return 0
+	}
+	return cfg.Revision
 }
 
 func (s *Service) fuseAutoLoginAfterNativeAuth(ctx context.Context, account domain.Account, inferredRegion string, rawPassword []byte, onboarding bool) {

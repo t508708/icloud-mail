@@ -123,6 +123,7 @@ const (
 	ServiceCodeUnknown             ServiceCodeCategory = ""
 	ServiceCodeAccountLocked       ServiceCodeCategory = "account_locked"
 	ServiceCodeSignInRestricted    ServiceCodeCategory = "signin_restricted"
+	ServiceCodeInvalidCredentials  ServiceCodeCategory = "invalid_credentials"
 	ServiceCodeSessionConflict     ServiceCodeCategory = "session_conflict"
 	ServiceCodeAuthRestricted      ServiceCodeCategory = "auth_restricted"
 	ServiceCodeDeviceAttestation   ServiceCodeCategory = "device_attestation"
@@ -139,6 +140,8 @@ func ClassifyServiceCode(code string) ServiceCodeCategory {
 		return ServiceCodeAccountLocked
 	case "-20283":
 		return ServiceCodeSignInRestricted
+	case "-20101", "-22406", "-20751", "-20970":
+		return ServiceCodeInvalidCredentials
 	case "-900007":
 		return ServiceCodeSessionConflict
 	case "-22420", "-22422":
@@ -166,6 +169,18 @@ func IsAccountLockedServiceCode(code string) bool {
 	return isAccountLockedServiceCode(code)
 }
 
+// IsInvalidCredentialsServiceCode reports an explicit credential rejection.
+func IsInvalidCredentialsServiceCode(code string) bool {
+	return ClassifyServiceCode(code) == ServiceCodeInvalidCredentials
+}
+
+func completeSignInAuthKind(body []byte) error {
+	if IsInvalidCredentialsServiceCode(responseServiceCode(body)) {
+		return ErrAuthentication
+	}
+	return ErrService
+}
+
 // IsSessionConflictServiceCode reports whether code indicates an IDMSA session
 // conflict or risk-control rejection (such as -900007).
 func IsSessionConflictServiceCode(code string) bool {
@@ -178,6 +193,7 @@ func IsNonRetryableServiceCode(code string) bool {
 	switch ClassifyServiceCode(code) {
 	case ServiceCodeAccountLocked,
 		ServiceCodeSignInRestricted,
+		ServiceCodeInvalidCredentials,
 		ServiceCodeSessionConflict,
 		ServiceCodeAuthRestricted,
 		ServiceCodeDeviceAttestation,

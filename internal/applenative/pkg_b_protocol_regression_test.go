@@ -487,7 +487,7 @@ func TestPkgB_GSADevicePostDataErrorsAndPerAttemptOTP(t *testing.T) {
 }
 
 func TestPkgB_DevicePresetsAndPersonaFallback(t *testing.T) {
-	for _, id := range []string{"mbp_15_intel_2019", "mbp_16_intel_2019", "mba_13_intel_2018", "mini_intel_2018"} {
+	for _, id := range []string{"mbp_15_intel_2019", "mbp_16_intel_2019", "mini_intel_2018"} {
 		p, ok := GetDevicePreset(id)
 		if !ok {
 			t.Fatalf("preset %s missing", id)
@@ -498,6 +498,19 @@ func TestPkgB_DevicePresetsAndPersonaFallback(t *testing.T) {
 		if !strings.Contains(p.HardwareProfile.HelperUserAgent, "CFNetwork/1568.400.1 Darwin/24.3.0") {
 			t.Fatalf("preset %s HelperUserAgent=%q, want CFNetwork/1568.400.1 Darwin/24.3.0", id, p.HardwareProfile.HelperUserAgent)
 		}
+	}
+	mba2018, ok := GetDevicePreset("mba_13_intel_2018")
+	if !ok {
+		t.Fatal("preset mba_13_intel_2018 missing")
+	}
+	if mba2018.PresetRevision != 2 || mba2018.HardwareProfile.PresetRevision != 2 {
+		t.Fatalf("preset mba_13_intel_2018 revision=%d hwRev=%d, want 2/2", mba2018.PresetRevision, mba2018.HardwareProfile.PresetRevision)
+	}
+	if mba2018.HardwareProfile.OSVersion != "14.7.1" || mba2018.HardwareProfile.OSBuild != "23H222" || mba2018.HardwareProfile.OSBuildNum != 2000 {
+		t.Fatalf("preset mba_13_intel_2018 hardware profile=%+v, want macOS 14.7.1 / 23H222 / 2000", mba2018.HardwareProfile)
+	}
+	if !strings.Contains(mba2018.HardwareProfile.HelperUserAgent, "CFNetwork/1498.700.2 Darwin/23.6.0") {
+		t.Fatalf("preset mba_13_intel_2018 HelperUserAgent=%q, want CFNetwork/1498.700.2 Darwin/23.6.0", mba2018.HardwareProfile.HelperUserAgent)
 	}
 	for _, p := range ListDevicePresets() {
 		if p.HardwareProfile.OSVersion == "13.4.1" {

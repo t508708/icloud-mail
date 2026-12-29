@@ -123,6 +123,7 @@ type storeSidecarTransport struct {
 	client           *DeviceSidecarClient
 	proxyURL         string
 	upstreamProxyURL string
+	proxyErr         error
 	accountKey       string
 	baseAccountKey   string
 	directEgress     bool
@@ -145,11 +146,34 @@ func (c *DeviceSidecarClient) StoreHTTPTransportWithOptions(opts StoreHTTPTransp
 	if upstreamProxyURL == "" && !opts.DirectEgress && c != nil && c.deviceOptions != nil {
 		upstreamProxyURL = strings.TrimSpace(c.deviceOptions.UpstreamProxyURL)
 	}
+	var proxyErr error
+	proxyURL := strings.TrimSpace(opts.ProxyURL)
+	if proxyURL != "" {
+		norm, err := normalizeSidecarProxyURL(proxyURL)
+		if err != nil {
+			proxyURL = ""
+			proxyErr = err
+		} else {
+			proxyURL = norm
+		}
+	}
+	if upstreamProxyURL != "" {
+		norm, err := normalizeSidecarProxyURL(upstreamProxyURL)
+		if err != nil {
+			upstreamProxyURL = ""
+			if proxyErr == nil {
+				proxyErr = err
+			}
+		} else {
+			upstreamProxyURL = norm
+		}
+	}
 	cleanKey := strings.TrimSpace(opts.AccountKey)
 	return &storeSidecarTransport{
 		client:           c,
-		proxyURL:         strings.TrimSpace(opts.ProxyURL),
+		proxyURL:         proxyURL,
 		upstreamProxyURL: upstreamProxyURL,
+		proxyErr:         proxyErr,
 		accountKey:       cleanKey,
 		baseAccountKey:   cleanKey,
 		directEgress:     opts.DirectEgress,
@@ -214,6 +238,9 @@ func resolveStoreSidecarTimeout(ctx context.Context, configured, clientTimeout t
 }
 
 func (t *storeSidecarTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.proxyErr != nil {
+		return nil, t.proxyErr
+	}
 	if !validStoreHTTPURL(req.URL) || req.Method != http.MethodGet && req.Method != http.MethodPost || strings.EqualFold(req.URL.Hostname(), "init.itunes.apple.com") && req.Method != http.MethodGet {
 		return nil, ErrSidecarFailed
 	}

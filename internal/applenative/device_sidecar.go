@@ -11,10 +11,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"icloud-api/internal/domain"
+	"icloud-api/internal/netproxy"
 )
 
 var (
@@ -282,6 +284,9 @@ func (c *DeviceSidecarClient) doJSONLimited(ctx context.Context, method, path st
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if detail := sanitizeSidecarErrorDetail(err.Error()); detail != "" {
+			return fmt.Errorf("%w (transport: %s)", ErrSidecarFailed, detail)
+		}
 		return ErrSidecarFailed
 	}
 	defer resp.Body.Close()
@@ -305,15 +310,26 @@ func (c *DeviceSidecarClient) doJSONLimited(ctx context.Context, method, path st
 			ProfileMutated *bool  `json:"profile_mutated"`
 		}
 		baseErr := ErrSidecarFailed
+		detail := ""
 		if json.Unmarshal(data, &failure) == nil {
 			if failure.Error == "native_device_proxy_context_unsupported" {
 				baseErr = ErrSidecarProxyUnsupported
 			} else if failure.Error == "SIDECAR_PROXY_REQUIRED" {
 				baseErr = ErrSidecarProxyRequired
 			}
+			detail = sanitizeSidecarErrorDetail(failure.Error)
 			if failure.ProfileMutated != nil && !*failure.ProfileMutated {
+				if baseErr == ErrSidecarFailed && detail != "" {
+					return fmt.Errorf("%w: %w (status=%d: %s)", ErrSidecarProfileUnchanged, baseErr, resp.StatusCode, detail)
+				}
 				return fmt.Errorf("%w: %w", ErrSidecarProfileUnchanged, baseErr)
 			}
+		}
+		if baseErr == ErrSidecarFailed {
+			if detail != "" {
+				return fmt.Errorf("%w (status=%d: %s)", baseErr, resp.StatusCode, detail)
+			}
+			return fmt.Errorf("%w (status=%d)", baseErr, resp.StatusCode)
 		}
 		return baseErr
 	}
@@ -482,11 +498,124 @@ func (c *DeviceSidecarClient) GenerateCode(ctx context.Context, identifier []byt
 	return res, nil
 }
 
+func normalizeSidecarProxyURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	normalized, err := netproxy.NormalizeURL(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid proxy endpoint", ErrSidecarFailed)
+	}
+	return normalized, nil
+}
+
+func redactBareProxyToken(tok string) string {
+	trimmed := strings.Trim(tok, "\"'(),;[]{}")
+	if trimmed == "" || strings.Contains(trimmed, "://") {
+		return tok
+	}
+	// Redact schemeless user:pass@host or host:port@user:pass tokens.
+	if at := strings.LastIndexByte(trimmed, '@'); at > 0 && at < len(trimmed)-1 {
+		prefix := trimmed[:at]
+		suffix := trimmed[at+1:]
+		if !strings.ContainsAny(prefix, "/") && (strings.Contains(prefix, ":") || strings.Contains(suffix, ":")) {
+			return "<redacted-endpoint>"
+		}
+	}
+	// Redact 4-part host:port:user:pass proxy tokens (skip IPv6 literals).
+	if !strings.HasPrefix(trimmed, "[") && strings.Count(trimmed, ":") >= 3 {
+		parts := strings.Split(trimmed, ":")
+		if len(parts) >= 4 && parts[0] != "" {
+			if port, err := strconv.Atoi(parts[1]); err == nil && port >= 1 && port <= 65535 {
+				return "<redacted-endpoint>"
+			}
+		}
+	}
+	return tok
+}
+
+func sanitizeSidecarErrorDetail(raw string) string {
+	s := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+	if s == "" {
+		return ""
+	}
+	// Strip credentials from any URL-like substrings (scheme://user:pass@host),
+	// using LastIndexByte within the authority segment so unencoded '@' in passwords is also stripped.
+	for searchFrom := 0; searchFrom < len(s); {
+		rel := strings.Index(s[searchFrom:], "://")
+		if rel < 0 {
+			break
+		}
+		idx := searchFrom + rel
+		rest := s[idx+3:]
+		// RFC 3986 authority terminates only at '/', '?', '#', whitespace, or enclosing quotes;
+		// sub-delims like ',' and ';' may legally appear inside proxy passwords.
+		authEnd := strings.IndexAny(rest, "/?# \t\r\n\"'")
+		if authEnd < 0 {
+			authEnd = len(rest)
+		}
+		authority := rest[:authEnd]
+		at := strings.LastIndexByte(authority, '@')
+		if at < 0 {
+			searchFrom = idx + 3
+			continue
+		}
+		const redacted = "<redacted>@"
+		s = s[:idx+3] + redacted + rest[at+1:]
+		searchFrom = idx + 3 + len(redacted)
+	}
+	// Strip schemeless user:pass@host and host:port:user:pass tokens.
+	fields := strings.Fields(s)
+	for i, tok := range fields {
+		fields[i] = redactBareProxyToken(tok)
+	}
+	s = strings.Join(fields, " ")
+
+	lower := strings.ToLower(s)
+	for _, sensitive := range []string{
+		"private_key",
+		"certificate_pem",
+		"push_token",
+		"-----begin",
+		"mmeauthtoken",
+		"authorization",
+		"x-sidecar-token",
+		"basic ",
+		"bearer ",
+		"password",
+		"passwd",
+		"secret",
+		"cookie",
+		"token",
+		"session_id",
+		"scnt",
+	} {
+		if strings.Contains(lower, sensitive) {
+			return "redacted"
+		}
+	}
+	if len(s) > 160 {
+		cut := 0
+		for i := range s {
+			if i > 160 {
+				break
+			}
+			cut = i
+		}
+		s = s[:cut]
+	}
+	return s
+}
+
 func (c *DeviceSidecarClient) mergeOptionalSidecarFields(path string, raw []byte) ([]byte, error) {
 	if c == nil || c.deviceOptions == nil {
 		return nil, nil
 	}
-	upstream := strings.TrimSpace(c.deviceOptions.UpstreamProxyURL)
+	upstream, err := normalizeSidecarProxyURL(c.deviceOptions.UpstreamProxyURL)
+	if err != nil {
+		return nil, err
+	}
 	ua := ""
 	if path != "/v1/store/sap-sign" {
 		ua = strings.TrimSpace(c.deviceOptions.UserAgent)
@@ -533,7 +662,10 @@ func (c *DeviceSidecarClient) addDeviceOptions(payload map[string]any, identifie
 		if len(c.deviceOptions.MACAddress) != 0 && len(c.deviceOptions.MACAddress) != 6 {
 			return ErrSidecarFailed
 		}
-		proxyURL := strings.TrimSpace(c.deviceOptions.ProxyURL)
+		proxyURL, err := normalizeSidecarProxyURL(c.deviceOptions.ProxyURL)
+		if err != nil {
+			return err
+		}
 		if c.deviceOptions.RequireProxy {
 			if proxyURL == "" {
 				return ErrSidecarProxyRequired
@@ -541,7 +673,11 @@ func (c *DeviceSidecarClient) addDeviceOptions(payload map[string]any, identifie
 			payload["require_proxy"] = true
 		}
 		payload["proxy_url"] = proxyURL
-		if upstream := strings.TrimSpace(c.deviceOptions.UpstreamProxyURL); upstream != "" {
+		upstream, err := normalizeSidecarProxyURL(c.deviceOptions.UpstreamProxyURL)
+		if err != nil {
+			return err
+		}
+		if upstream != "" {
 			payload["upstream_proxy_url"] = upstream
 		}
 		if ua := strings.TrimSpace(c.deviceOptions.UserAgent); ua != "" {

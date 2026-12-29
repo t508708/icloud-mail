@@ -13,27 +13,38 @@ const DefaultDevicePresetID = "mba_13_intel_2020"
 const legacyDevicePresetID = "legacy_mbp_2018"
 
 type DevicePreset struct {
-	Platform         string                       `json:"platform"`
-	VerificationNote string                       `json:"verification_note,omitempty"`
-	ID               string                       `json:"preset_id"`
-	PresetRevision   int                          `json:"preset_revision"`
-	SuggestedNames   []string                     `json:"suggested_names"`
-	HardwareProfile  domain.DeviceHardwareProfile `json:"hardware_profile"`
-	DisplayName      string                       `json:"display_name"`
-	ReleaseYear      int                          `json:"release_year"`
-	APSVerified      bool                         `json:"aps_verified"`
-	GSAInitVerified  bool                         `json:"gsa_init_verified"`
+	Platform           string                       `json:"platform"`
+	VerificationNote   string                       `json:"verification_note,omitempty"`
+	ID                 string                       `json:"preset_id"`
+	PresetRevision     int                          `json:"preset_revision"`
+	SuggestedNames     []string                     `json:"suggested_names"`
+	HardwareProfile    domain.DeviceHardwareProfile `json:"hardware_profile"`
+	DisplayName        string                       `json:"display_name"`
+	ReleaseYear        int                          `json:"release_year"`
+	APSVerified        bool                         `json:"aps_verified"`
+	GSAInitVerified    bool                         `json:"gsa_init_verified"`
+	IconVerified       bool                         `json:"icon_verified"`
+	AutoSelectEligible bool                         `json:"auto_select_eligible"`
 }
+
+const missingCDNIconVerificationNote = "Apple 官方设备图标 CDN 缺失该型号图标，已移出自动分配池（仅保留以兼容存量设备）"
 
 var devicePresets = [...]DevicePreset{
 	intelMacPreset("mbp_15_intel_2019", "MacBook Pro 15 (Intel, 2019)", "MacBook Pro", 2019, "MacBookPro15,1", "Mac-937A206F2EE63C01"),
 	intelMacPreset("mbp_16_intel_2019", "MacBook Pro 16 (Intel, 2019)", "MacBook Pro", 2019, "MacBookPro16,1", "Mac-E1008331FDC96864"),
-	intelMacPreset("mba_13_intel_2018", "MacBook Air 13 (Intel, 2018)", "MacBook Air", 2018, "MacBookAir8,1", "Mac-827FAC58A8FDFA22"),
+	withPresetRevision(
+		intelMacPresetWithOS("mba_13_intel_2018", "MacBook Air 13 (Intel, 2018)", "MacBook Air", 2018, "MacBookAir8,1", "Mac-827FAC58A8FDFA22", "14.7.1", "23H222", 2000, "CFNetwork/1498.700.2 Darwin/23.6.0"),
+		2,
+	),
 	intelMacPreset("mini_intel_2018", "Mac mini (Intel, 2018)", "Mac mini", 2018, "Macmini8,1", "Mac-7BA5B2DFE22DDD8C"),
 	intelMacPresetWithOS("mbp_13_intel_2019", "MacBook Pro 13 (Intel, 2019, 4TB3)", "MacBook Pro", 2019, "MacBookPro15,2", "Mac-827FB448E656EC26", "13.6.7", "22G720", 1800, "CFNetwork/1410.1 Darwin/22.6.0"),
 	intelMacPresetWithOS("mbp_13_2tb3_intel_2019", "MacBook Pro 13 (Intel, 2019, 2TB3)", "MacBook Pro", 2019, "MacBookPro15,4", "Mac-53FDB3D8DB8CA971", "14.4.1", "23E224", 2000, "CFNetwork/1494.0.7 Darwin/23.4.0"),
-	intelMacPresetWithOS("mbp_13_4tb3_intel_2020", "MacBook Pro 13 (Intel, 2020, 4TB3)", "MacBook Pro", 2020, "MacBookPro16,2", "Mac-5F9802EFE386AA28", "14.6.1", "23G93", 2000, "CFNetwork/1498.700.2 Darwin/23.6.0"),
-	intelMacPresetWithOS("mbp_13_2tb3_intel_2020", "MacBook Pro 13 (Intel, 2020, 2TB3)", "MacBook Pro", 2020, "MacBookPro16,3", "Mac-E7203C0F68AA0004", "14.7.1", "23H222", 2000, "CFNetwork/1498.700.2 Darwin/23.6.0"),
+	withMissingCDNIcon(
+		intelMacPresetWithOS("mbp_13_4tb3_intel_2020", "MacBook Pro 13 (Intel, 2020, 4TB3)", "MacBook Pro", 2020, "MacBookPro16,2", "Mac-5F9802EFE386AA28", "14.6.1", "23G93", 2000, "CFNetwork/1498.700.2 Darwin/23.6.0"),
+	),
+	withMissingCDNIcon(
+		intelMacPresetWithOS("mbp_13_2tb3_intel_2020", "MacBook Pro 13 (Intel, 2020, 2TB3)", "MacBook Pro", 2020, "MacBookPro16,3", "Mac-E7203C0F68AA0004", "14.7.1", "23H222", 2000, "CFNetwork/1498.700.2 Darwin/23.6.0"),
+	),
 	intelMacPresetWithOS("mba_13_intel_2019", "MacBook Air 13 (Intel, 2019)", "MacBook Air", 2019, "MacBookAir8,2", "Mac-226CB3C6A851A671", "13.6.7", "22G720", 1800, "CFNetwork/1410.1 Darwin/22.6.0"),
 	intelMacPresetWithOS("mba_13_intel_2020", "MacBook Air 13 (Intel, 2020)", "MacBook Air", 2020, "MacBookAir9,1", "Mac-0CFF9C7C2B63DF8D", "15.1.1", "24B91", 2100, "CFNetwork/1568.200.51 Darwin/24.1.0"),
 	intelMacPresetWithOS("imac_27_intel_2019", "iMac 27 (Intel, 2019)", "iMac", 2019, "iMac19,1", "Mac-AA95B1DDAB278B95", "14.6.1", "23G93", 2000, "CFNetwork/1498.700.2 Darwin/23.6.0"),
@@ -67,6 +78,28 @@ var devicePresets = [...]DevicePreset{
 	mobileDevicePreset("ipad_pro_m4_ipados18", "iPad Pro (M4)", "ipados", "iPad16,3", "J717AP"),
 }
 
+func withPresetRevision(preset DevicePreset, rev int) DevicePreset {
+	preset.PresetRevision = rev
+	preset.HardwareProfile.PresetRevision = rev
+	return preset
+}
+
+func withMissingCDNIcon(preset DevicePreset) DevicePreset {
+	preset.IconVerified = false
+	preset.AutoSelectEligible = false
+	preset.VerificationNote = missingCDNIconVerificationNote
+	return preset
+}
+
+var legacyMBA13Intel2018Rev1Profile = intelMacPreset(
+	"mba_13_intel_2018",
+	"MacBook Air 13 (Intel, 2018)",
+	"MacBook Air",
+	2018,
+	"MacBookAir8,1",
+	"Mac-827FAC58A8FDFA22",
+).HardwareProfile
+
 // Apple silicon uses board configuration identifiers rather than Intel Mac board hashes.
 func intelMacPreset(id, name, suggested string, year int, model, board string) DevicePreset {
 	return intelMacPresetWithOS(id, name, suggested, year, model, board, "15.3.2", "24D81", 2100, "CFNetwork/1568.400.1 Darwin/24.3.0")
@@ -86,15 +119,17 @@ func intelMacPresetWithOS(id, name, suggested string, year int, model, board, os
 		PresetRevision:  1,
 	}
 	return DevicePreset{
-		ID:              id,
-		PresetRevision:  1,
-		SuggestedNames:  []string{suggested, "工作用 " + suggested},
-		HardwareProfile: profile,
-		Platform:        "macos",
-		DisplayName:     name,
-		ReleaseYear:     year,
-		APSVerified:     true,
-		GSAInitVerified: true,
+		ID:                 id,
+		PresetRevision:     1,
+		SuggestedNames:     []string{suggested, "工作用 " + suggested},
+		HardwareProfile:    profile,
+		Platform:           "macos",
+		DisplayName:        name,
+		ReleaseYear:        year,
+		APSVerified:        true,
+		GSAInitVerified:    true,
+		IconVerified:       true,
+		AutoSelectEligible: true,
 	}
 }
 
@@ -128,9 +163,11 @@ func macCatalogPreset(id, name, suggested string, year int, model, board string)
 
 func mobileDevicePreset(id, name, platform, model, board string) DevicePreset {
 	return DevicePreset{ID: id, PresetRevision: 1, Platform: platform, DisplayName: name, ReleaseYear: 2024,
-		SuggestedNames:   []string{name},
-		VerificationNote: "当前本地 ClearADI Sidecar 与 APS 客户端证书链仅完成 macOS (akd/iCloudHelper) 协议栈验证，iOS/iPadOS 预设尚未通过 APS 与 GSA 签发验证，暂不支持用于签发推送证书",
-		HardwareProfile:  domain.DeviceHardwareProfile{PresetID: id, PresetRevision: 1, ModelIdentifier: model, BoardID: board, OSVersion: "18.1", OSBuild: "22B83"}}
+		SuggestedNames:     []string{name},
+		IconVerified:       false,
+		AutoSelectEligible: false,
+		VerificationNote:   "当前本地 ClearADI Sidecar 与 APS 客户端证书链仅完成 macOS (akd/iCloudHelper) 协议栈验证，iOS/iPadOS 预设尚未通过 APS 与 GSA 签发验证，暂不支持用于签发推送证书",
+		HardwareProfile:    domain.DeviceHardwareProfile{PresetID: id, PresetRevision: 1, ModelIdentifier: model, BoardID: board, OSVersion: "18.1", OSBuild: "22B83"}}
 }
 
 var ErrInvalidDevicePreset = errors.New("INVALID_DEVICE_PRESET")
@@ -184,7 +221,7 @@ func newDevicePreset(id, displayName, suggestedName string, year int, profile do
 	}
 	return DevicePreset{
 		ID: id, PresetRevision: 1, SuggestedNames: []string{suggestedName, suggestedName + " (" + chip + ")", "工作用 " + suggestedName}, HardwareProfile: profile,
-		Platform: "macos", DisplayName: displayName, ReleaseYear: year, APSVerified: true, GSAInitVerified: true,
+		Platform: "macos", DisplayName: displayName, ReleaseYear: year, APSVerified: true, GSAInitVerified: true, IconVerified: true, AutoSelectEligible: false,
 	}
 }
 
@@ -217,11 +254,38 @@ func ResolveDeviceHardwareProfile(secrets domain.NativeDeviceSecrets) domain.Dev
 	if secrets.HardwareProfile != nil {
 		return *secrets.HardwareProfile
 	}
+	if secrets.DevicePresetID == "mba_13_intel_2018" && secrets.PresetRevision < 2 {
+		return legacyMBA13Intel2018Rev1Profile
+	}
 	if preset, ok := GetDevicePreset(secrets.DevicePresetID); ok {
 		return preset.HardwareProfile
 	}
 	// Identities saved before presets retain their original hardware.
 	return legacyDevicePreset.HardwareProfile
+}
+
+// DeviceProfileIconHealth classifies a virtual device hardware profile's icon availability on Apple CDN.
+func DeviceProfileIconHealth(model, boardID string) (status string, advisory string) {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		return "unknown", ""
+	}
+	if strings.EqualFold(m, "MacBookPro16,2") || strings.EqualFold(m, "MacBookPro16,3") {
+		return "missing_cdn_icon", "当前虚拟设备型号在 Apple 官方图标服务中缺失图标，不影响正常收发与接码；如需在手机端正常显示图标，请在设备管理中手动安全更换设备档案"
+	}
+	lowerModel := strings.ToLower(m)
+	if !IsIntelMacModel(m) && (strings.HasPrefix(lowerModel, "mac") || strings.HasPrefix(lowerModel, "imac")) {
+		if strings.HasPrefix(strings.TrimSpace(boardID), "Mac-") {
+			return "legacy_mixed_profile", "当前为早期生成的 Apple Silicon 虚拟设备且含旧版主板标识，部分 iOS 设备列表可能不显示图标，不影响正常收发与接码；如需修复图标显示，可择机手动安全更换设备档案"
+		}
+		return "partial_legacy_cdn", "当前为 Apple Silicon 虚拟设备，新版系统正常显示图标，部分旧版 iOS 列表可能回退空白，不影响正常使用"
+	}
+	for _, preset := range devicePresets {
+		if preset.IconVerified && preset.AutoSelectEligible && strings.EqualFold(preset.HardwareProfile.ModelIdentifier, m) {
+			return "verified", ""
+		}
+	}
+	return "unknown", ""
 }
 
 func defaultDeviceHardwareProfile() domain.DeviceHardwareProfile {

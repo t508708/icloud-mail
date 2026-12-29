@@ -632,7 +632,7 @@ class SocksBridgeAndChainTest(unittest.TestCase):
                 line = raw.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
                 target = line.split(" ")[1] if len(line.split(" ")) >= 2 else ""
                 time.sleep(delay_sec)
-                if target == "17.57.144.99:5223":
+                if target.startswith("17.57.144.99:") or target == "17.57.144.98:5223":
                     self.request.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
                     return
                 self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -693,7 +693,7 @@ class SocksBridgeAndChainTest(unittest.TestCase):
                 assert reply == b"SLOW-OK:ping-nb", f"unexpected reply {reply!r}"
                 s.close()
 
-                # 2) Slow upstream rejection: non-blocking connect() returns fast, then cleanly EOFs without leaking 502 HTML.
+                # 2) Slow upstream full rejection (both 5223 and 443 denied): non-blocking connect() returns fast, then cleanly EOFs without leaking 502 HTML.
                 s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 s2.setblocking(False)
                 t1 = time.monotonic()
@@ -705,6 +705,20 @@ class SocksBridgeAndChainTest(unittest.TestCase):
                 tail = s2.recv(1024)
                 assert tail == b"", f"expected clean EOF on upstream reject, got {tail!r}"
                 s2.close()
+
+                # 3) Slow upstream rejects 5223 but allows 443: non-blocking connect() returns fast and transparently falls back to 443.
+                s3 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s3.setblocking(False)
+                t2 = time.monotonic()
+                err3 = s3.connect_ex(("17.57.144.98", 5223))
+                elapsed3 = time.monotonic() - t2
+                assert err3 == 0 and elapsed3 < 0.5, f"err3={err3} elapsed3={elapsed3}"
+                s3.sendall(b"fallback-nb")
+                r3, _, _ = select.select([s3], [], [], 5.0)
+                assert r3, "timed out waiting for 443 fallback echo"
+                reply3 = s3.recv(1024)
+                assert reply3 == b"SLOW-OK:fallback-nb", f"unexpected fallback reply {reply3!r}"
+                s3.close()
                 print("OK")
                 """
             )
@@ -3487,6 +3501,532 @@ class BackwardCompatAndSecurityRegressionTest(unittest.TestCase):
             res = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout} stderr={res.stderr}")
             self.assertEqual(res.stdout.strip(), "FENCE_NETLINK_UNSPEC_OK")
+
+
+class Proxy502CompatRegressionTest(unittest.TestCase):
+    def test_bridge_forwards_plain_http_absolute_form_and_falls_back_apns_5223_to_443(self):
+        seen_requests: list[tuple[str, str, str]] = []
+        expected_upstream_auth = "Basic " + base64.b64encode(b"upuser:uppass").decode("ascii")
+
+        class StrictSquidLikeProxy(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                raw = b""
+                while b"\r\n\r\n" not in raw:
+                    chunk = self.request.recv(4096)
+                    if not chunk:
+                        return
+                    raw += chunk
+                lines = raw.split(b"\r\n")
+                first = lines[0].decode("iso-8859-1", errors="replace")
+                parts = first.split(" ")
+                method = parts[0] if len(parts) >= 1 else ""
+                target = parts[1] if len(parts) >= 2 else ""
+                auth = ""
+                for hline in lines[1:]:
+                    if b":" in hline:
+                        k, v = hline.split(b":", 1)
+                        if k.strip().lower() == b"proxy-authorization":
+                            auth = v.strip().decode("iso-8859-1", errors="replace")
+                            break
+                seen_requests.append((method, target, auth))
+                if auth != expected_upstream_auth:
+                    self.request.sendall(
+                        b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    return
+                if method == "CONNECT":
+                    if target.endswith(":80") or target.endswith(":5223"):
+                        self.request.sendall(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        return
+                    if target.endswith(":443"):
+                        self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        data = self.request.recv(1024)
+                        if data:
+                            self.request.sendall(b"FALLBACK443:" + target.encode("ascii") + b":" + data)
+                        return
+                if method == "GET" and target == "http://init-p01st.push.apple.com/bag":
+                    body = b"BAG_OK"
+                    self.request.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                        + b"Connection: close\r\n\r\n"
+                        + body
+                    )
+                    return
+                self.request.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+        strict_proxy = store_http._SocksBridgeTCPServer(("127.0.0.1", 0), StrictSquidLikeProxy)
+        t = threading.Thread(target=strict_proxy.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (strict_proxy.shutdown(), strict_proxy.server_close()))
+
+        pool = store_http.SocksBridgePool(max_bridges=8, idle_ttl_sec=0)
+        self.addCleanup(pool.close_all)
+        proxy_url = f"http://upuser:uppass@127.0.0.1:{strict_proxy.server_address[1]}"
+        lease = pool.acquire(proxy_url, force_bridge=True, allow_5223=True)
+        self.addCleanup(lease.release)
+        self.assertTrue(lease.bridged)
+
+        # 1) Plain HTTP GET /bag must use standard HTTP proxy absolute-form (never CONNECT :80)
+        #    and must swap bridge Proxy-Authorization for upstream proxy credentials.
+        with socket.create_connection(("127.0.0.1", lease.tunnel_port), timeout=5) as s:
+            req = (
+                "GET http://init-p01st.push.apple.com/bag HTTP/1.1\r\n"
+                "Host: init-p01st.push.apple.com\r\n"
+                f"Proxy-Authorization: {lease.proxy_authorization}\r\n"
+                "Connection: keep-alive\r\n\r\n"
+            ).encode("ascii")
+            s.sendall(req)
+            resp = b""
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                resp += chunk
+        self.assertIn(b"200 OK", resp)
+        self.assertTrue(resp.endswith(b"BAG_OK"), msg=f"unexpected resp={resp!r}")
+        self.assertIn(("GET", "http://init-p01st.push.apple.com/bag", expected_upstream_auth), seen_requests)
+        self.assertFalse(any(m == "CONNECT" and tgt.endswith(":80") for m, tgt, _ in seen_requests))
+
+        # 2) APNs CONNECT 17.57.144.23:5223 rejected with 403 by strict proxy must automatically fall back to :443.
+        with socket.create_connection(("127.0.0.1", lease.tunnel_port), timeout=5) as s:
+            req = (
+                "CONNECT 17.57.144.23:5223 HTTP/1.1\r\n"
+                "Host: 17.57.144.23:5223\r\n"
+                f"Proxy-Authorization: {lease.proxy_authorization}\r\n\r\n"
+            ).encode("ascii")
+            s.sendall(req)
+            head = b""
+            while b"\r\n\r\n" not in head:
+                c = s.recv(1)
+                if not c:
+                    break
+                head += c
+            self.assertIn(b"200 Connection Established", head)
+            s.sendall(b"apns-hello")
+            echoed = s.recv(1024)
+        self.assertEqual(echoed, b"FALLBACK443:17.57.144.23:443:apns-hello")
+        self.assertIn(("CONNECT", "17.57.144.23:5223", expected_upstream_auth), seen_requests)
+        self.assertIn(("CONNECT", "17.57.144.23:443", expected_upstream_auth), seen_requests)
+
+        # 3) Upstream 407 auth failure must NOT trigger pointless 443 retry and must fail closed with 502.
+        seen_requests.clear()
+        bad_auth_url = f"http://wrong:creds@127.0.0.1:{strict_proxy.server_address[1]}"
+        bad_lease = pool.acquire(bad_auth_url, force_bridge=True, allow_5223=True)
+        self.addCleanup(bad_lease.release)
+        with socket.create_connection(("127.0.0.1", bad_lease.tunnel_port), timeout=5) as s:
+            req = (
+                "CONNECT 17.57.144.23:5223 HTTP/1.1\r\n"
+                "Host: 17.57.144.23:5223\r\n"
+                f"Proxy-Authorization: {bad_lease.proxy_authorization}\r\n\r\n"
+            ).encode("ascii")
+            s.sendall(req)
+            resp = s.recv(1024)
+        self.assertIn(b"502 Bad Gateway", resp)
+        self.assertEqual(len(seen_requests), 1)
+        self.assertEqual(seen_requests[0][1], "17.57.144.23:5223")
+
+    def test_adi_worker_always_uses_force_bridge_for_single_hop_http_proxy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = pathlib.Path(tmp) / "profile"
+            pdir.mkdir()
+            script = pathlib.Path(tmp) / "fake_adi.py"
+            script.write_text(
+                textwrap.dedent(
+                    """
+                    import json, sys
+                    init = json.loads(sys.stdin.readline())
+                    print(json.dumps({"ready": True, "seen_proxy": init.get("proxy_url", "")}), flush=True)
+                    for line in sys.stdin:
+                        req = json.loads(line)
+                        print(json.dumps({"id": req["id"], "ok": True, "device_id": "d", "headers": {"X-Apple-I-MD": "a", "X-Apple-I-MD-M": "b"}}), flush=True)
+                    """
+                ),
+                encoding="utf-8",
+            )
+            fake_pool = mock.Mock()
+            fake_lease = store_http.SocksBridgeLease(
+                None,
+                "k",
+                "http://sidecar:tok@127.0.0.1:41234",
+                bridged=True,
+                tunnel_port=41234,
+            )
+            fake_pool.acquire.return_value = fake_lease
+            init = dict(DEVICE_BODY, proxy_url="http://user:pass@proxy.example:8080", identity_version=3)
+            w = server.ADIWorkerProcess(pdir, init, worker_script=script, bridge_pool=fake_pool)
+            try:
+                fake_pool.acquire.assert_called_once_with(
+                    "http://user:pass@proxy.example:8080",
+                    upstream_proxy_url=None,
+                    allow_5223=False,
+                    force_bridge=True,
+                )
+            finally:
+                w.close(force=True)
+
+    def test_system_dns_allowlist_parser_and_fence_port53_only_enforcement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            resolv = pathlib.Path(tmp) / "resolv.conf"
+            resolv.write_text(
+                "\n".join(
+                    [
+                        "# comment",
+                        "nameserver 127.0.0.11",
+                        "nameserver ::1",
+                        "nameserver ::ffff:127.0.0.1",
+                        "nameserver ::ffff:0.0.0.0",
+                        "nameserver 198.51.100.53 # primary",
+                        "nameserver 198.51.100.53",
+                        "nameserver 2001:db8::53%eth0 ; v6",
+                        "nameserver not-an-ip",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            parsed = server._system_dns_nameserver_addresses(str(resolv))
+            self.assertEqual(parsed, "198.51.100.53,2001:db8::53")
+
+            with mock.patch.object(server, "_system_dns_nameserver_addresses", return_value="198.51.100.53"):
+                env = server.build_worker_env(
+                    with_fence=True,
+                    proxy_url="http://127.0.0.1:18080",
+                    block_non_loopback=True,
+                )
+            self.assertEqual(env.get("SIDECAR_FENCE_ALLOW_DNS_ADDRS"), "198.51.100.53")
+
+            fence_c = pathlib.Path(__file__).resolve().parent / "fence.c"
+            if not shutil.which("gcc"):
+                self.skipTest("gcc unavailable for fence DNS enforcement test")
+            so_path = pathlib.Path(tmp) / "libfence.so"
+            subprocess.run(
+                ["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(so_path), str(fence_c), "-ldl", "-lpthread"],
+                check=True,
+            )
+            env_test = os.environ.copy()
+            env_test["LD_PRELOAD"] = str(so_path)
+            env_test["SIDECAR_FENCE_BLOCK_NON_LOOPBACK"] = "1"
+            env_test["SIDECAR_FENCE_ALLOW_DNS_ADDRS"] = "198.51.100.53"
+            probe = textwrap.dedent(
+                """
+                import errno, socket
+
+                # Whitelisted DNS IP on UDP/53 must NOT return EACCES.
+                u_ok = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                err_udp53 = u_ok.connect_ex(("198.51.100.53", 53))
+                u_ok.close()
+                assert err_udp53 != errno.EACCES, f"allowed DNS UDP:53 blocked with EACCES: {err_udp53}"
+
+                # Same IP on non-53 ports MUST remain strictly blocked with EACCES.
+                for port in (80, 443, 5223):
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    err = s.connect_ex(("198.51.100.53", port))
+                    s.close()
+                    assert err == errno.EACCES, f"DNS IP port {port} expected EACCES, got {err}"
+
+                # Non-whitelisted IP on port 53 MUST remain strictly blocked with EACCES.
+                u_bad = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                err_bad53 = u_bad.connect_ex(("8.8.8.8", 53))
+                u_bad.close()
+                assert err_bad53 == errno.EACCES, f"non-whitelisted DNS UDP:53 expected EACCES, got {err_bad53}"
+
+                print("FENCE_DNS_PORT53_OK")
+                """
+            )
+            res = subprocess.run([sys.executable, "-c", probe], env=env_test, capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout} stderr={res.stderr}")
+            self.assertEqual(res.stdout.strip(), "FENCE_DNS_PORT53_OK")
+
+    def test_plain_http_bridge_rejects_smuggling_pipelining_and_enforces_single_response(self):
+        seen_raw: list[bytes] = []
+
+        class UpstreamRecorder(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.settimeout(3.0)
+                buf = bytearray()
+                while b"\r\n\r\n" not in buf:
+                    chunk = self.request.recv(4096)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                seen_raw.append(bytes(buf))
+                # Deliberately return Connection: keep-alive and hold connection open briefly
+                # to prove bridge rewrites Connection: close and stops after Content-Length.
+                body = b"SINGLE_BAG_OK"
+                self.request.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Connection: keep-alive\r\n"
+                    b"Keep-Alive: timeout=60\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                    + body
+                )
+                try:
+                    extra = self.request.recv(1024)
+                    if extra:
+                        seen_raw.append(b"LEAKED_EXTRA:" + extra)
+                except OSError:
+                    pass
+
+        class _LocalThreadingTCPServer(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        upstream_proxy = _LocalThreadingTCPServer(("127.0.0.1", 0), UpstreamRecorder)
+        t = threading.Thread(target=upstream_proxy.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(upstream_proxy.shutdown)
+        self.addCleanup(upstream_proxy.server_close)
+
+        pool = store_http.SocksBridgePool(max_bridges=4)
+        self.addCleanup(pool.close_idle)
+        lease = pool.acquire(f"http://upuser:uppass@127.0.0.1:{upstream_proxy.server_address[1]}", force_bridge=True)
+        self.addCleanup(lease.release)
+        auth_hdr = lease.proxy_authorization
+
+        def send_raw(payload: bytes) -> bytes:
+            with socket.create_connection(("127.0.0.1", lease.tunnel_port), timeout=5) as s:
+                s.settimeout(3.0)
+                s.sendall(payload)
+                out = bytearray()
+                while True:
+                    try:
+                        c = s.recv(4096)
+                    except OSError:
+                        break
+                    if not c:
+                        break
+                    out.extend(c)
+                return bytes(out)
+
+        # 1) Pipelined 2nd request carrying local bridge creds must be rejected with 400 and never reach upstream.
+        pipelined = (
+            "GET http://init-p01st.push.apple.com/bag HTTP/1.1\r\n"
+            "Host: init-p01st.push.apple.com\r\n"
+            f"Proxy-Authorization: {auth_hdr}\r\n\r\n"
+            "GET http://evil.example/steal HTTP/1.1\r\n"
+            "Host: evil.example\r\n"
+            f"Proxy-Authorization: {auth_hdr}\r\n\r\n"
+        ).encode("ascii")
+        self.assertIn(b"400 Bad Request", send_raw(pipelined))
+
+        # 2) Bare LF header smuggling, malformed header without colon, Transfer-Encoding, and :0 port must return 400.
+        for bad_req in (
+            (
+                "GET http://init-p01st.push.apple.com/bag HTTP/1.1\r\n"
+                "Host: init-p01st.push.apple.com\r\n"
+                "X-Pad: 1\nHost: evil.example\r\n"
+                f"Proxy-Authorization: {auth_hdr}\r\n\r\n"
+            ).encode("ascii"),
+            (
+                "GET http://init-p01st.push.apple.com/bag HTTP/1.1\r\n"
+                "MalformedHeaderNoColon\r\n"
+                f"Proxy-Authorization: {auth_hdr}\r\n\r\n"
+            ).encode("ascii"),
+            (
+                "POST http://init-p01st.push.apple.com/bag HTTP/1.1\r\n"
+                "Host: init-p01st.push.apple.com\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                f"Proxy-Authorization: {auth_hdr}\r\n\r\n"
+            ).encode("ascii"),
+            (
+                "GET http://init-p01st.push.apple.com:0/bag HTTP/1.1\r\n"
+                "Host: init-p01st.push.apple.com\r\n"
+                f"Proxy-Authorization: {auth_hdr}\r\n\r\n"
+            ).encode("ascii"),
+        ):
+            self.assertIn(b"400 Bad Request", send_raw(bad_req))
+        self.assertEqual(seen_raw, [])
+
+        # 3) Valid request with Connection: Host + duplicate/wrong Host must sanitize to single canonical Host,
+        # rewrite response Connection: close, and close socket so keep-alive 2nd request never hits upstream.
+        req_ok = (
+            "GET http://init-p01st.push.apple.com/bag HTTP/1.1\r\n"
+            "Host: spoofed-a.example\r\n"
+            "Host: spoofed-b.example\r\n"
+            "Connection: Host, keep-alive, X-Hop-Only\r\n"
+            "X-Hop-Only: dropme\r\n"
+            f"Proxy-Authorization: {auth_hdr}\r\n\r\n"
+        ).encode("ascii")
+        resp = send_raw(req_ok)
+        self.assertIn(b"200 OK", resp)
+        self.assertIn(b"Connection: close", resp)
+        self.assertNotIn(b"Connection: keep-alive", resp)
+        self.assertTrue(resp.endswith(b"SINGLE_BAG_OK"))
+        self.assertEqual(len(seen_raw), 1)
+        forwarded = seen_raw[0].decode("iso-8859-1")
+        self.assertEqual(forwarded.lower().count("\r\nhost:"), 1)
+        self.assertIn("\r\nHost: init-p01st.push.apple.com\r\n", forwarded)
+        self.assertNotIn("spoofed-", forwarded)
+        self.assertNotIn("X-Hop-Only", forwarded)
+        self.assertNotIn(auth_hdr, forwarded)
+
+        # 4) Expect: 100-continue with POST body gets immediate 100 Continue without deadlock;
+        # unsupported Expect gets 417.
+        with socket.create_connection(("127.0.0.1", lease.tunnel_port), timeout=5) as s:
+            s.settimeout(3.0)
+            s.sendall(
+                (
+                    "POST http://init-p01st.push.apple.com/bag HTTP/1.1\r\n"
+                    "Host: init-p01st.push.apple.com\r\n"
+                    "Expect: 100-continue\r\n"
+                    "Content-Length: 5\r\n"
+                    f"Proxy-Authorization: {auth_hdr}\r\n\r\n"
+                ).encode("ascii")
+            )
+            cont = s.recv(1024)
+            self.assertIn(b"100 Continue", cont)
+            s.sendall(b"hello")
+            post_resp = bytearray()
+            while True:
+                c = s.recv(4096)
+                if not c:
+                    break
+                post_resp.extend(c)
+        self.assertIn(b"200 OK", bytes(post_resp))
+        self.assertTrue(bytes(post_resp).endswith(b"SINGLE_BAG_OK"))
+
+        bad_expect = (
+            "POST http://init-p01st.push.apple.com/bag HTTP/1.1\r\n"
+            "Host: init-p01st.push.apple.com\r\n"
+            "Expect: custom-unsupported\r\n"
+            "Content-Length: 0\r\n"
+            f"Proxy-Authorization: {auth_hdr}\r\n\r\n"
+        ).encode("ascii")
+        self.assertIn(b"417 Expectation Failed", send_raw(bad_expect))
+
+        # 5) Chunked response from keep-alive upstream MUST finish right after 0-chunk without waiting for idle_timeout.
+        class ChunkedKeepAliveUpstream(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.settimeout(5.0)
+                buf = bytearray()
+                while b"\r\n\r\n" not in buf:
+                    c = self.request.recv(4096)
+                    if not c:
+                        return
+                    buf.extend(c)
+                self.request.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: keep-alive\r\n\r\n"
+                    b"5\r\nHELLO\r\n"
+                    b"0\r\n\r\n"
+                )
+                # Hold socket open to verify bridge terminates on 0-chunk rather than waiting for EOF.
+                time.sleep(2.5)
+
+        chunk_srv = _LocalThreadingTCPServer(("127.0.0.1", 0), ChunkedKeepAliveUpstream)
+        ct = threading.Thread(target=chunk_srv.serve_forever, daemon=True)
+        ct.start()
+        self.addCleanup(chunk_srv.shutdown)
+        self.addCleanup(chunk_srv.server_close)
+        c_lease = pool.acquire(f"http://127.0.0.1:{chunk_srv.server_address[1]}", force_bridge=True)
+        self.addCleanup(c_lease.release)
+        t0 = time.monotonic()
+        with socket.create_connection(("127.0.0.1", c_lease.tunnel_port), timeout=5) as s:
+            s.settimeout(2.0)
+            s.sendall(
+                (
+                    "GET http://init-p01st.push.apple.com/bag HTTP/1.1\r\n"
+                    "Host: init-p01st.push.apple.com\r\n"
+                    f"Proxy-Authorization: {c_lease.proxy_authorization}\r\n\r\n"
+                ).encode("ascii")
+            )
+            c_out = bytearray()
+            while True:
+                c = s.recv(4096)
+                if not c:
+                    break
+                c_out.extend(c)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.5, f"chunked relay stalled waiting for upstream EOF: {elapsed:.2f}s")
+        self.assertIn(b"5\r\nHELLO\r\n0\r\n\r\n", bytes(c_out))
+
+    def test_bridge_pool_evicts_idle_adi_workers_when_saturated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = pathlib.Path(tmp) / "profiles"
+            data_dir.mkdir()
+            script = pathlib.Path(tmp) / "fake_adi.py"
+            script.write_text(
+                textwrap.dedent(
+                    """
+                    import json, sys
+                    _ = sys.stdin.readline()
+                    print(json.dumps({"ready": True}), flush=True)
+                    for line in sys.stdin:
+                        req = json.loads(line)
+                        if req.get("op") == "shutdown":
+                            print(json.dumps({"id": req["id"], "ok": True}), flush=True)
+                            break
+                        print(json.dumps({"id": req["id"], "ok": True, "device_id": "d", "headers": {"X-Apple-I-MD": "a", "X-Apple-I-MD-M": "b"}}), flush=True)
+                    """
+                ),
+                encoding="utf-8",
+            )
+            pool = store_http.SocksBridgePool(max_bridges=2)
+            self.addCleanup(pool.close_idle)
+            mgr = server.SidecarManager(
+                data_dir=data_dir,
+                max_adi_workers=4,
+                bridge_pool=pool,
+            )
+            self.addCleanup(mgr.close_all)
+
+            p1 = data_dir / "p1"
+            p2 = data_dir / "p2"
+            p1.mkdir()
+            p2.mkdir()
+            w1 = server.ADIWorkerProcess(
+                p1,
+                dict(DEVICE_BODY, proxy_url="http://127.0.0.1:18001", identity_version=3),
+                worker_script=script,
+                bridge_pool=pool,
+            )
+            w2 = server.ADIWorkerProcess(
+                p2,
+                dict(DEVICE_BODY, proxy_url="http://127.0.0.1:18002", identity_version=3),
+                worker_script=script,
+                bridge_pool=pool,
+            )
+            with mgr._pool_cond:
+                mgr._workers["p1"] = w1
+                mgr._workers["p2"] = w2
+
+            # Bridge pool is now saturated (2/2 leased by idle ADI workers).
+            with self.assertRaises(store_http.StoreBusyError):
+                pool.acquire("http://127.0.0.1:18003", allow_5223=True, force_bridge=True)
+
+            # Reclaim path MUST evict oldest idle ADI worker (p1) and succeed for new APS proxy lease.
+            aps_lease = server._acquire_bridge_with_reclaim(
+                pool,
+                "http://127.0.0.1:18003",
+                allow_5223=True,
+                force_bridge=True,
+                reclaim_bridge_capacity=lambda: mgr.evict_idle_workers_for_bridge_capacity(exclude_key="p3"),
+            )
+            self.addCleanup(aps_lease.release)
+            self.assertTrue(aps_lease.bridged)
+            with mgr._pool_cond:
+                self.assertNotIn("p1", mgr._workers)
+                self.assertIn("p2", mgr._workers)
+
+            # Direct (no-proxy) idle worker must NOT be evicted when bridge capacity is requested.
+            p_direct = data_dir / "p_direct"
+            p_direct.mkdir()
+            w_direct = server.ADIWorkerProcess(
+                p_direct,
+                dict(DEVICE_BODY, proxy_url="", identity_version=3),
+                worker_script=script,
+                bridge_pool=pool,
+            )
+            with mgr._pool_cond:
+                mgr._workers.pop("p2", None)
+                mgr._workers["p_direct"] = w_direct
+            w2.close(force=True)
+            self.assertEqual(mgr.evict_idle_workers_for_bridge_capacity(), 0)
+            with mgr._pool_cond:
+                self.assertIn("p_direct", mgr._workers)
 
 
 if __name__ == "__main__":

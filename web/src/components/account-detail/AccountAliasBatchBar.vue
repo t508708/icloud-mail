@@ -91,8 +91,14 @@
 
     <details class="settings-disclosure">
       <summary>{{ tt("计划详情", "Schedule Details") }}</summary>
-      <p>
-        {{ tt("每小时最多自动尝试 23 次（至少间隔 2 分钟），遇限流自动暂停；立即创建请用上方批量功能。", "Up to 23 auto attempts/hour (min 2m apart); pauses on rate limits. Use batch creation above for immediate runs.") }}
+      <p class="lg-tabular">
+        {{
+          tt(
+            "每小时最多自动尝试 {hourly} 次（至少间隔 {interval}），遇限流自动暂停退避；立即创建请用上方批量功能。",
+            "Up to {hourly} auto attempts/hour (min {interval} apart); pauses and backs off on rate limits. Use batch creation above for immediate runs.",
+            { hourly: formatNumber(effectiveHourlyLimit), interval: formattedMinInterval },
+          )
+        }}
       </p>
       <dl class="auto-creation-metrics">
         <div>
@@ -100,6 +106,10 @@
           <dd class="lg-tabular" aria-live="polite" aria-atomic="true">
             {{ formatNumber(account.aliasCount ?? 0) }}
           </dd>
+        </div>
+        <div>
+          <dt>{{ tt("当前速率上限", "Effective Rate Limit") }}</dt>
+          <dd class="lg-tabular">{{ effectiveCadenceSummary }}</dd>
         </div>
         <div>
           <dt>{{ tt("下次执行", "Next Run") }}</dt>
@@ -378,6 +388,51 @@ const resolvedAutoStatusLabel = computed(() => {
   const raw = String(props.autoCreationStatusLabel(props.autoCreation) || "").trim();
   const en = STATUS_ZH_TO_EN[raw];
   return en ? tt(raw, en) : raw;
+});
+
+const effectiveHourlyLimit = computed(() => {
+  const raw = Number(props.autoCreation?.hourlyLimit ?? props.autoCreation?.hourly_limit);
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 23;
+});
+
+const effectiveMinIntervalSeconds = computed(() => {
+  const raw = Number(props.autoCreation?.minIntervalSeconds ?? props.autoCreation?.min_interval_seconds);
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 120;
+});
+
+const formattedMinInterval = computed(() => {
+  const seconds = effectiveMinIntervalSeconds.value;
+  if (seconds % 60 === 0) {
+    return tt("{m} 分钟", "{m}m", { m: seconds / 60 });
+  }
+  return tt("{s} 秒", "{s}s", { s: seconds });
+});
+
+const effectiveChannelSplit = computed(() => {
+  const accountRaw = Number(props.autoCreation?.accountHourlyLimit ?? props.autoCreation?.account_hourly_limit);
+  const webRaw = Number(props.autoCreation?.webHourlyLimit ?? props.autoCreation?.web_hourly_limit);
+  if (Number.isFinite(accountRaw) && accountRaw > 0 && Number.isFinite(webRaw) && webRaw > 0) {
+    return `${Math.trunc(accountRaw)}+${Math.trunc(webRaw)}`;
+  }
+  return effectiveHourlyLimit.value === 23 ? "19+4" : "";
+});
+
+const effectiveCadenceSummary = computed(() => {
+  const hourly = formatNumber(effectiveHourlyLimit.value);
+  const interval = formattedMinInterval.value;
+  const split = effectiveChannelSplit.value;
+  if (split) {
+    return tt(
+      "{hourly} 次/小时 ({split} · 最小间隔 {interval})",
+      "{hourly}/h ({split} · min {interval})",
+      { hourly, split, interval },
+    );
+  }
+  return tt(
+    "{hourly} 次/小时 (最小间隔 {interval})",
+    "{hourly}/h (min {interval})",
+    { hourly, interval },
+  );
 });
 
 const resolvedWarmup = computed(() => {
