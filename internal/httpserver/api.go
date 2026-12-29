@@ -15,6 +15,7 @@ import (
 	"icloud-api/internal/domain"
 	"icloud-api/internal/secure"
 	"icloud-api/internal/store"
+	"icloud-api/internal/syncer"
 )
 
 type otpResponse struct {
@@ -67,6 +68,7 @@ func (s *Server) otpHistory(c *gin.Context) {
 		var cancel context.CancelFunc
 		waitCtx, cancel = context.WithTimeout(waitCtx, reqCtx.WaitDuration)
 		defer cancel()
+		waitCtx = syncer.WithWaitDemandSync(waitCtx)
 	}
 
 	if reqCtx.WaitDuration > 0 && s.demandAliasSync != nil && s.mailboxChanges != nil {
@@ -88,10 +90,7 @@ func (s *Server) otpHistory(c *gin.Context) {
 			var changed <-chan struct{}
 			var nextCheck time.Duration
 			if waitCtx.Err() == nil {
-				changed, nextCheck = s.mailboxChanges(binding.Account.ID)
-				if changed != nil && changed == lastClosedChanged {
-					changed = nil
-				}
+				changed, nextCheck = s.nextWaitMailboxChange(binding.Account.ID, lastClosedChanged)
 			}
 			if s.writeOTPHistoryIfReady(c, reqCtx, changed == nil) {
 				return

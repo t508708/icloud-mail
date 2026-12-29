@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"icloud-api/internal/domain"
 	"icloud-api/internal/store"
+	"icloud-api/internal/syncer"
 )
 
 func poolNoStore(c *gin.Context) {
@@ -480,6 +481,7 @@ func (s *Server) poolLeaseCode(c *gin.Context) {
 		var cancel context.CancelFunc
 		waitCtx, cancel = context.WithTimeout(waitCtx, wait)
 		defer cancel()
+		waitCtx = syncer.WithWaitDemandSync(waitCtx)
 	}
 	if s.demandAliasSync != nil {
 		if err := s.syncDemandMailbox(waitCtx, alias.ID, account.ID); err != nil {
@@ -507,10 +509,7 @@ func (s *Server) poolLeaseCode(c *gin.Context) {
 		if wait > 0 && s.mailboxChanges != nil && s.demandAliasSync != nil && waitCtx.Err() == nil {
 			// Subscribe before checking the archive to avoid a lost commit between
 			// the local read and the start of the wait.
-			changed, nextCheck = s.mailboxChanges(account.ID)
-			if changed != nil && changed == lastClosedChanged {
-				changed = nil
-			}
+			changed, nextCheck = s.nextWaitMailboxChange(account.ID, lastClosedChanged)
 		}
 		if s.writePoolCodeIfReady(c, v, alias, account, after, changed == nil) {
 			return

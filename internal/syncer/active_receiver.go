@@ -19,6 +19,7 @@ import (
 )
 
 type manualDemandSyncKey struct{}
+type waitDemandSyncKey struct{}
 
 // WithManualDemandSync marks a context as an explicit administrator-triggered
 // inbox sync so ActiveReceiver uses a short click-debounce window instead of
@@ -39,8 +40,27 @@ func isManualDemandSync(ctx context.Context) bool {
 	return v
 }
 
+// WithWaitDemandSync marks a context as an active public wait-poll request
+// (wait_seconds > 0) so ActiveReceiver caps the IDLE freshness cooldown to
+// waitDemandMinInterval instead of stalling behind 45s~120s windows.
+func WithWaitDemandSync(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, waitDemandSyncKey{}, true)
+}
+
+func isWaitDemandSync(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(waitDemandSyncKey{}).(bool)
+	return v
+}
+
 const (
 	manualDemandMinInterval        = 3 * time.Second
+	waitDemandMinInterval          = 8 * time.Second
 	defaultActiveFreshness         = 105 * time.Second
 	defaultActiveFallbackFreshness = 8 * time.Second
 	defaultActiveArmWindow         = 90 * time.Second
@@ -450,7 +470,8 @@ func (r *ActiveReceiver) ArmAccount(accountID int64, window time.Duration) {
 	now := r.now()
 	deadline := now.Add(window)
 	if w := r.workers[accountID]; w != nil && !w.closed && (w.ctx == nil || w.ctx.Err() == nil) {
-		if w.armedUntil.IsZero() || !now.Before(w.armedUntil) {
+		if w.armedUntil.IsZero() || !now.Before(w.armedUntil) ||
+			(!w.armedAt.IsZero() && !now.Before(w.armedAt.Add(defaultActiveArmWindow))) {
 			w.armedAt = now
 		}
 		if deadline.After(w.armedUntil) {
@@ -741,6 +762,7 @@ func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 	}
 
 	manualDemand := isManualDemandSync(ctx)
+	waitDemand := isWaitDemandSync(ctx)
 	versioner, hasVersioner := r.manager.repo.(mailboxScopeVersioner)
 	if hasVersioner {
 		if entry, hit := r.aliasMeta.get(aliasID); hit {
@@ -774,10 +796,15 @@ func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 								r.mu.Unlock()
 								return nil
 							}
-						} else if now.Sub(w.lastSync) < freshWindow {
-							w.lastAccess = now
-							r.mu.Unlock()
-							return nil
+						} else {
+							if waitDemand && freshWindow > waitDemandMinInterval {
+								freshWindow = waitDemandMinInterval
+							}
+							if now.Sub(w.lastSync) < freshWindow {
+								w.lastAccess = now
+								r.mu.Unlock()
+								return nil
+							}
 						}
 					}
 					r.mu.Unlock()
@@ -914,6 +941,9 @@ func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 	}
 	w.lastAccess = now
 	freshness := r.effectiveFreshnessLocked(w, now)
+	if waitDemand && freshness > waitDemandMinInterval {
+		freshness = waitDemandMinInterval
+	}
 	shouldTrigger := w.lastSync.IsZero() || now.Sub(w.lastSync) >= freshness || a.CreatedAt.After(w.lastSync)
 	if !shouldTrigger && manualDemand {
 		manualWindow := min(freshness, manualDemandMinInterval)

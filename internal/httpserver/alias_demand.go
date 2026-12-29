@@ -40,6 +40,19 @@ func (s *Server) legacyStore() legacyMailStore {
 // upstream stalls degrade cleanly instead of holding HTTP requests open.
 var demandMailboxSyncBudget = 20 * time.Second
 
+const waitDemandRetryCap = 8 * time.Second
+
+func (s *Server) nextWaitMailboxChange(accountID int64, lastClosed <-chan struct{}) (<-chan struct{}, time.Duration) {
+	changed, nextCheck := s.mailboxChanges(accountID)
+	if changed != nil && changed == lastClosed {
+		changed = nil
+	}
+	if nextCheck > waitDemandRetryCap {
+		nextCheck = waitDemandRetryCap
+	}
+	return changed, nextCheck
+}
+
 func withDemandSyncBudget(parent context.Context) (context.Context, context.CancelFunc) {
 	if demandMailboxSyncBudget <= 0 {
 		return parent, func() {}

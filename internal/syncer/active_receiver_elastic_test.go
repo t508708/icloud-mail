@@ -1105,3 +1105,118 @@ func TestAliasMetaCacheCooldownAndBatchEviction(t *testing.T) {
 		t.Fatalf("expected expired entries purged by second full sweep, got len=%d", len(cache.entries))
 	}
 }
+
+func TestActiveReceiverWaitDemandSyncAndArmEpochReset(t *testing.T) {
+	clock := newFakeClock(time.Date(2026, 12, 29, 6, 21, 0, 0, time.UTC))
+	repo := &activeSyncCursorRepo{elasticTestRepo: newElasticTestRepo(clock.Now())}
+
+	var syncCalls atomic.Int32
+	var nextUID atomic.Uint32
+	nextUID.Store(10)
+	fetcher := &activeTestFetcher{
+		regressionFetcher: &regressionFetcher{
+			fetchFn: func(context.Context, domain.Account, string, []domain.Alias, *domain.IMAPSyncState, map[int64]domain.MailboxSnapshotPosition) (domain.MailboxSyncResult, error) {
+				syncCalls.Add(1)
+				return domain.MailboxSyncResult{
+					State: domain.IMAPSyncState{
+						AccountID:   1,
+						UIDValidity: 77,
+						LastUID:     nextUID.Add(1),
+						UpdatedAt:   clock.Now(),
+					},
+				}, nil
+			},
+		},
+	}
+	manager := New(repo, plainCipher{}, fetcher, nil, time.Minute, 2)
+	manager.DecryptAccountPassword = func(int64, string) (string, error) { return "secret", nil }
+
+	watchReady := make(chan struct{}, 1)
+	receiver := NewActiveReceiver(context.Background(), manager, func(ctx context.Context, _ domain.Account, _ string, notify func()) error {
+		notify()
+		select {
+		case watchReady <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	receiver.nowFn = clock.Now
+	defer receiver.Close()
+
+	// Start worker and wait for IDLE connection + initial notify sync.
+	receiver.ArmAccount(1, 90*time.Second)
+	baseCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := receiver.SyncAlias(baseCtx, repo.alias.ID); err != nil {
+		t.Fatalf("initial SyncAlias: %v", err)
+	}
+	select {
+	case <-watchReady:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watchReady")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		receiver.mu.Lock()
+		w := receiver.workers[1]
+		settled := w != nil && w.connected && w.committed == w.generation && !w.lastSync.IsZero()
+		receiver.mu.Unlock()
+		if settled {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Simulate an account whose armedUntil was continuously extended beyond 60s
+	// so effectiveFreshnessLocked sits in armedLateFreshness (45s).
+	clock.Advance(65 * time.Second)
+	receiver.mu.Lock()
+	w := receiver.workers[1]
+	w.lastSync = clock.Now()
+	w.armedUntil = clock.Now().Add(80 * time.Second)
+	if got := receiver.effectiveFreshnessLocked(w, clock.Now()); got != armedLateFreshness {
+		receiver.mu.Unlock()
+		t.Fatalf("freshness after +65s = %v, want %v", got, armedLateFreshness)
+	}
+	receiver.mu.Unlock()
+
+	// Warm aliasMetaCache without sync: plain SyncAlias stays inside 45s cooldown.
+	clock.Advance(10 * time.Second)
+	beforeCalls := syncCalls.Load()
+	if err := receiver.SyncAlias(baseCtx, repo.alias.ID); err != nil {
+		t.Fatalf("plain SyncAlias inside 45s cooldown: %v", err)
+	}
+	if syncCalls.Load() != beforeCalls {
+		t.Fatalf("plain SyncAlias triggered unexpectedly inside 45s window: calls=%d", syncCalls.Load())
+	}
+
+	// wait_seconds > 0 context (WithWaitDemandSync) caps cooldown to waitDemandMinInterval (8s),
+	// triggering sync at +10s via fast-path and throttling rapid sub-8s calls afterward.
+	waitCtx := WithWaitDemandSync(baseCtx)
+	if err := receiver.SyncAlias(waitCtx, repo.alias.ID); err != nil {
+		t.Fatalf("wait-demand SyncAlias at +10s: %v", err)
+	}
+	if syncCalls.Load() != beforeCalls+1 {
+		t.Fatalf("wait-demand SyncAlias did not trigger after 10s: calls=%d want %d", syncCalls.Load(), beforeCalls+1)
+	}
+
+	clock.Advance(3 * time.Second)
+	if err := receiver.SyncAlias(waitCtx, repo.alias.ID); err != nil {
+		t.Fatalf("wait-demand SyncAlias at +3s: %v", err)
+	}
+	if syncCalls.Load() != beforeCalls+1 {
+		t.Fatalf("wait-demand SyncAlias bypassed 8s throttle at +3s: calls=%d", syncCalls.Load())
+	}
+
+	// Repeated ArmAccount after >= defaultActiveArmWindow (90s) resets armedAt instead
+	// of locking the account in armedLateFreshness (45s) indefinitely.
+	clock.Advance(30 * time.Second) // total > 90s since initial armedAt
+	receiver.ArmAccount(1, 90*time.Second)
+	receiver.mu.Lock()
+	gotFreshness := receiver.effectiveFreshnessLocked(receiver.workers[1], clock.Now())
+	receiver.mu.Unlock()
+	if gotFreshness != armedEarlyFreshness {
+		t.Fatalf("freshness after ArmAccount past 90s epoch = %v, want %v", gotFreshness, armedEarlyFreshness)
+	}
+}
