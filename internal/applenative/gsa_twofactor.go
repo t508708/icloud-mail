@@ -824,6 +824,9 @@ func (c *GSAClient) codeWithDiscovery(ctx context.Context, state *GSALogin, meth
 		}
 		state.clearRepairCheckpoint()
 	}
+	if path != gsaPath+"/validate" {
+		state.web2FAVerified = true
+	}
 	state.Continuation = ""
 	return PhoneDiscovery{}, nil
 }

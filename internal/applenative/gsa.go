@@ -134,6 +134,7 @@ type GSALogin struct {
 	authSessionID        string
 	authIdentityToken    string
 	webAuthReady         bool
+	web2FAVerified       bool
 	repairDeferred       bool
 	repairContinuation   string
 	repairCodeVerified   bool
@@ -147,6 +148,8 @@ type GSALogin struct {
 }
 
 func (s *GSALogin) RepairDeferred() bool { return s != nil && s.repairDeferred }
+
+func (s *GSALogin) Web2FAVerified() bool { return s != nil && s.web2FAVerified }
 
 func (s *GSALogin) clearRepairCheckpoint() {
 	if s == nil {
@@ -1282,11 +1285,13 @@ func (c *GSAClient) loginOnce(ctx context.Context, email string, password []byte
 		}
 		return state, headers, nil
 	}
-	for service, entry := range familyObject(spd["t"]) {
-		if token := familyString(familyObject(entry)["token"]); allowedGSToken(service) && token != "" {
-			state.Tokens[service] = token
-			if service == TokenPET {
-				state.PET = token
+	if state.Continuation == "" {
+		for service, entry := range familyObject(spd["t"]) {
+			if token := familyString(familyObject(entry)["token"]); allowedGSToken(service) && token != "" {
+				state.Tokens[service] = token
+				if service == TokenPET {
+					state.PET = token
+				}
 			}
 		}
 	}
@@ -1296,6 +1301,17 @@ func (c *GSAClient) loginOnce(ctx context.Context, email string, password []byte
 		state.Country = c.country
 	}
 	state.collectTokens(headers)
+	if state.Continuation != "" {
+		// Pre-2FA / repair challenges must not retain partial or temporary PET/app tokens
+		// (e.g. GTMd emitted alongside secondaryAuth) that would skip post-2FA relogin.
+		state.PET = ""
+		delete(state.Tokens, TokenPET)
+		delete(state.Tokens, TokenICloud)
+		delete(state.Tokens, TokenICloudMail)
+		delete(state.Tokens, TokenFamily)
+		delete(state.Tokens, TokenStorageBuy)
+		delete(state.Tokens, TokenAppleIDAuth)
+	}
 	return state, headers, nil
 }
 

@@ -795,24 +795,44 @@ func (s *Service) verifyFamilyMemberAddSelected(ctx context.Context, organizerID
 
 func (s *Service) finishMemberAdd(ctx context.Context, organizer *familyConnection, ch *memberAddChallenge) (MemberAddResult, error) {
 	defer func() { ch.passwordBox = "" }()
-	pet, err := ch.client.FetchPET(ctx, ch.state)
-	if errors.Is(err, applenative.ErrAppTokenMissing) && ch.passwordBox != "" && s.cipher != nil {
-		box := ch.passwordBox
-		if !ch.verification.webSessionTrusted && ch.state != nil && ch.state.HasWebVerificationSession() {
-			ch.verification.webSessionTrusted = true
-			if truster, ok := ch.client.(interface {
-				TrustWebAuthSession(context.Context, *applenative.GSALogin) error
-			}); ok {
-				if trustErr := truster.TrustWebAuthSession(ctx, ch.state); trustErr != nil {
-					if ctx.Err() != nil {
-						return MemberAddResult{}, ctx.Err()
-					}
-					logGSAAuthFailure(ctx, "family_member_2sv_trust", ch.target.ID, trustErr)
-					if errors.Is(trustErr, applenative.ErrRateLimited) || errors.Is(trustErr, applenative.ErrAccountLocked) || errors.Is(trustErr, applenative.ErrSignInRestricted) {
-						return MemberAddResult{}, trustErr
-					}
+	web2FAVerified := ch.state != nil && ch.state.Web2FAVerified()
+	trustWebSessionIfNeeded := func() error {
+		if ch.verification.webSessionTrusted || ch.state == nil || !ch.state.HasWebVerificationSession() {
+			return nil
+		}
+		ch.verification.webSessionTrusted = true
+		if truster, ok := ch.client.(interface {
+			TrustWebAuthSession(context.Context, *applenative.GSALogin) error
+		}); ok {
+			if trustErr := truster.TrustWebAuthSession(ctx, ch.state); trustErr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				logGSAAuthFailure(ctx, "family_member_2sv_trust", ch.target.ID, trustErr)
+				if errors.Is(trustErr, applenative.ErrRateLimited) || errors.Is(trustErr, applenative.ErrAccountLocked) || errors.Is(trustErr, applenative.ErrSignInRestricted) {
+					return trustErr
 				}
 			}
+		}
+		return nil
+	}
+	forcePost2FARelogin := web2FAVerified && ch.passwordBox != "" && s.cipher != nil
+	if ch.passwordBox != "" || web2FAVerified {
+		if trustErr := trustWebSessionIfNeeded(); trustErr != nil {
+			return MemberAddResult{}, trustErr
+		}
+	}
+	var (
+		pet string
+		err error
+	)
+	if !forcePost2FARelogin {
+		pet, err = ch.client.FetchPET(ctx, ch.state)
+	}
+	if (forcePost2FARelogin || errors.Is(err, applenative.ErrAppTokenMissing)) && ch.passwordBox != "" && s.cipher != nil {
+		box := ch.passwordBox
+		if trustErr := trustWebSessionIfNeeded(); trustErr != nil {
+			return MemberAddResult{}, trustErr
 		}
 		password, decryptErr := s.cipher.DecryptNativeChallengePassword(ch.passwordBinding(), box)
 		if decryptErr != nil {
@@ -866,6 +886,9 @@ func (s *Service) finishMemberAdd(ctx context.Context, organizer *familyConnecti
 		}
 		if ch.state != nil {
 			for service, token := range ch.state.Tokens {
+				if web2FAVerified && service == applenative.TokenPET {
+					continue
+				}
 				if fresh.Tokens[service] == "" {
 					fresh.Tokens[service] = token
 				}
