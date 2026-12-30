@@ -19,9 +19,14 @@ func (e archiveDedupEntry) matches(other archiveDedupEntry) bool {
 	if e.accountID != other.accountID {
 		return false
 	}
-	return e.id == other.id || e.messageID != "" && e.messageID == other.messageID ||
-		e.otp != "" && e.otp == other.otp && e.subject == other.subject &&
-			e.receivedAt >= other.receivedAt-int64(90*time.Second) && e.receivedAt <= other.receivedAt+int64(90*time.Second)
+	if e.id == other.id {
+		return true
+	}
+	if e.messageID != "" && other.messageID != "" {
+		return e.messageID == other.messageID
+	}
+	return e.otp != "" && e.otp == other.otp && e.subject == other.subject &&
+		e.receivedAt >= other.receivedAt-int64(90*time.Second) && e.receivedAt <= other.receivedAt+int64(90*time.Second)
 }
 
 func (e archiveDedupEntry) quality() int {
@@ -137,6 +142,7 @@ func (s *Store) deduplicateAliasArchiveTx(ctx context.Context, tx *sql.Tx, alias
 				JOIN archived_messages existing ON existing.id=linked.message_id
 				JOIN archived_messages incoming ON incoming.id=?
 				WHERE linked.alias_id=? AND linked.otp=? AND linked.otp<>''
+				  AND (incoming.message_id='' OR existing.message_id='')
 				  AND existing.account_id=incoming.account_id AND existing.subject=incoming.subject
 				  AND existing.internal_date BETWEEN incoming.internal_date-? AND incoming.internal_date+?`
 			args = append(args, incomingID, aliasID, incomingOTP, int64(90*time.Second), int64(90*time.Second))
