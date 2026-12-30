@@ -133,21 +133,21 @@ func TestMailboxPoolCacheRotationAndExpiry(t *testing.T) {
 			if !now.Before(expires) {
 				state = "expired"
 			}
-			return row("lease", int64(8), "address", "client", "project", "req", state, timestamp(now), timestamp(expires), timestamp(now)), nil
+			return row("lease", int64(8), "address", "client", "project", "req", state, "exclusive", timestamp(now), timestamp(expires), timestamp(now)), nil
 		case strings.Contains(q, "FOR UPDATE"):
-			return row("", "", digest), nil
+			return row("exclusive", "", "", digest), nil
 		case strings.Contains(q, "WHERE token_hash"):
 			authReads++
 			if args[0].Value != digest {
 				return &stubRows{}, nil
 			}
-			return row("client", "project", true, "", "", timestamp(expires), 0, 0, 0, 0, false, "", "", timestamp(now)), nil
+			return row("client", "project", "exclusive", true, "", "", timestamp(expires), 0, 0, 0, 0, false, "", "", timestamp(now)), nil
 		}
 		return nil, fmt.Errorf("unexpected query %s", q)
 	}
 	conn.execFn = func(q string, args []driver.NamedValue) (driver.Result, error) {
 		if strings.Contains(q, "UPDATE pool_clients") {
-			digest = args[3].Value.(string)
+			digest = args[4].Value.(string)
 		}
 		return driver.RowsAffected(1), nil
 	}
@@ -792,8 +792,8 @@ func TestActPoolLeaseTxErrorUnlocksLocalPublishScope(t *testing.T) {
 			switch {
 			case strings.Contains(q, "FROM pool_leases l JOIN pool_clients c"):
 				return &stubRows{
-					cols: []string{"id", "alias_id", "address", "client_id", "project", "request_id", "state", "created_at", "expires_at", "updated_at"},
-					data: [][]driver.Value{{"lease-1", int64(42), "a42@icloud.com", "c1", "proj", "req-1", "leased", timestamp(now.Add(-2 * time.Minute)), timestamp(expiredAt), timestamp(now.Add(-2 * time.Minute))}},
+					cols: []string{"id", "alias_id", "address", "client_id", "project", "request_id", "state", "lease_mode", "created_at", "expires_at", "updated_at"},
+					data: [][]driver.Value{{"lease-1", int64(42), "a42@icloud.com", "c1", "proj", "req-1", "leased", "exclusive", timestamp(now.Add(-2 * time.Minute)), timestamp(expiredAt), timestamp(now.Add(-2 * time.Minute))}},
 				}, nil
 			case strings.Contains(q, "SELECT account_id FROM aliases WHERE id="):
 				return &stubRows{cols: []string{"account_id"}, data: [][]driver.Value{{int64(7)}}}, nil
@@ -861,8 +861,8 @@ func TestResolvePoolIntentReleasesLocalPublishScopeWithoutGlobalEpochBump(t *tes
 				}, nil
 			case strings.Contains(q, "FROM pool_leases l JOIN pool_clients c"):
 				return &stubRows{
-					cols: []string{"id", "alias_id", "address", "client_id", "project", "request_id", "state", "created_at", "expires_at", "updated_at"},
-					data: [][]driver.Value{{"lease-1", int64(42), "a42@icloud.com", "c1", "proj", "req-1", "leased", timestamp(now.Add(-2 * time.Minute)), timestamp(expiredAt), timestamp(now.Add(-2 * time.Minute))}},
+					cols: []string{"id", "alias_id", "address", "client_id", "project", "request_id", "state", "lease_mode", "created_at", "expires_at", "updated_at"},
+					data: [][]driver.Value{{"lease-1", int64(42), "a42@icloud.com", "c1", "proj", "req-1", "leased", "exclusive", timestamp(now.Add(-2 * time.Minute)), timestamp(expiredAt), timestamp(now.Add(-2 * time.Minute))}},
 				}, nil
 			case strings.Contains(q, "SELECT enabled,expires_at FROM pool_clients"):
 				return &stubRows{
@@ -1118,8 +1118,8 @@ func TestClaimPoolRejectsRotatedTokenHashInTx(t *testing.T) {
 		queryFn: func(query string, _ []driver.NamedValue) (driver.Rows, error) {
 			if strings.Contains(query, "FROM pool_clients WHERE id=$1 FOR SHARE") {
 				return &stubRows{
-					cols: []string{"enabled", "expires_at", "project", "token_hash"},
-					data: [][]driver.Value{{true, int64(0), "proj-a", "new-hash-after-rotation"}},
+					cols: []string{"enabled", "expires_at", "project", "mode", "token_hash"},
+					data: [][]driver.Value{{true, int64(0), "proj-a", "exclusive", "new-hash-after-rotation"}},
 				}, nil
 			}
 			return nil, fmt.Errorf("unexpected query: %s", query)

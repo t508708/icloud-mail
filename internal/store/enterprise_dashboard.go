@@ -257,15 +257,18 @@ func (s *Store) PoolDashboardStats(ctx context.Context) (stats DashboardPoolStat
 			SELECT DISTINCT lower(trim(address_normalized)) AS address FROM pool_consumed_addresses
 		), consumed_lease_addresses AS (
 			SELECT DISTINCT lower(trim(address)) AS address FROM pool_leases
-			WHERE state IN ('used','retiring','retired')
+			WHERE lease_mode='exclusive' AND state IN ('used','retiring','retired')
 		), active_lease_aliases AS (
 			SELECT DISTINCT alias_id FROM pool_leases
-			WHERE alias_id IS NOT NULL AND (state='used' OR (state='leased' AND expires_at>?))
+			WHERE alias_id IS NOT NULL AND lease_mode='exclusive' AND (state='used' OR (state='leased' AND expires_at>?))
 		), shared_aliases AS (
 			SELECT DISTINCT alias_id FROM pool_project_aliases
+			UNION
+			SELECT DISTINCT alias_id FROM pool_leases WHERE alias_id IS NOT NULL AND lease_mode='shared'
 		)
 		SELECT (SELECT COUNT(*) FROM aliases al WHERE COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'),
 		       COUNT(*) FILTER (WHERE m.state = 'available' AND al.enabled=TRUE AND a.enabled=TRUE
+		           AND al.pool_track IN ('unclaimed','exclusive')
 		           AND al.credential_mode='v2' AND al.credential_version>0
 		           AND ua.account_id IS NULL AND ca.alias_id IS NULL AND sa.alias_id IS NULL
 		           AND c.address IS NULL AND cla.address IS NULL),
@@ -299,7 +302,7 @@ func (s *Store) PoolDashboardStats(ctx context.Context) (stats DashboardPoolStat
 	if occupied := stats.Available + stats.Leased + stats.Used; occupied > 0 {
 		stats.UtilizationPct = math.Round(float64(stats.Used)/float64(occupied)*10000) / 100
 	}
-	if err = s.queryRowContext(ctx, `SELECT COUNT(*) FROM pool_project_aliases`).Scan(&stats.SharedLinks); err != nil {
+	if err = s.queryRowContext(ctx, `SELECT COUNT(*) FROM pool_leases WHERE lease_mode='shared' AND state='used'`).Scan(&stats.SharedLinks); err != nil {
 		return stats, fmt.Errorf("dashboard shared pool link stats: %w", err)
 	}
 	if err = s.queryRowContext(ctx, `

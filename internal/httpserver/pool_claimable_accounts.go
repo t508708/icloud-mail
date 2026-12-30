@@ -16,7 +16,8 @@ func (s *Server) registerPoolClaimableAccountRoutes(api *gin.RouterGroup) {
 
 func (s *Server) adminAPIPoolClaimableAccounts(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
-	accounts, err := s.store.ListPoolClaimableAccounts(c.Request.Context())
+	client := poolClient(c)
+	accounts, err := s.store.ListPoolClaimableAccountsForClient(c.Request.Context(), client.ID, client.Mode)
 	if err != nil {
 		s.poolError(c, err)
 		return

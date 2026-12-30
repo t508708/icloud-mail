@@ -57,6 +57,14 @@
           :placeholder="t('poolSec.ruleDialogs.projectNamePlaceholder')"
         />
       </el-form-item>
+      <el-form-item
+        :label="t('poolSec.ruleDialogs.projectModeLabel', {}, '项目池模式')"
+      >
+        <el-radio-group v-model="ruleForm.projectMode">
+          <el-radio value="shared">{{ t('poolSec.clients.modeSharedOption', {}, '共用模式（跨项目并发）') }}</el-radio>
+          <el-radio value="exclusive">{{ t('poolSec.clients.modeExclusiveOption', {}, '独占模式（买断独享）') }}</el-radio>
+        </el-radio-group>
+      </el-form-item>
       <el-form-item :label="t('poolSec.ruleDialogs.senderFilterLabel')">
         <el-input
           v-model="ruleForm.senderFilter"

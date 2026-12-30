@@ -226,7 +226,11 @@ func (s *Store) VerifyPoolProjectOTPAccess(ctx context.Context, clientID string,
 	if !client.Enabled {
 		return PoolClient{}, ErrNotFound
 	}
-	nowTS := timestamp(s.now())
+	now := s.now().UTC()
+	if client.ExpiresAt != nil && !now.Before(*client.ExpiresAt) {
+		return PoolClient{}, ErrNotFound
+	}
+	nowTS := timestamp(now)
 	var authorized bool
 	err = s.queryRowContext(ctx, `
 		SELECT EXISTS(

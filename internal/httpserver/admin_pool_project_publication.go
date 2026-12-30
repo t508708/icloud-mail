@@ -8,6 +8,20 @@ import (
 
 const publicationAdminProjectsKey = "publication_admin_projects"
 
+func adminProjectAliasMatchesPublication(item store.AdminPoolProjectAliasPublication, link store.PoolProjectAlias) bool {
+	if item.Alias.AccountID != link.AccountID || item.Alias.Address != link.Address ||
+		!secure.HashEqual(item.Alias.APIKeyHash, link.APIKeyHash) {
+		return false
+	}
+	if item.UsedLeaseID != "" {
+		if item.UsedLeaseMode == store.PoolClientModeShared {
+			return link.Source == "shared"
+		}
+		return link.Source == "claimed"
+	}
+	return item.BindingRevision > 0 && link.Source == "shared"
+}
+
 func (s *Server) rememberAdminProjectPublication(c *gin.Context, clientID string, links []store.PoolProjectAlias) error {
 	ids := make([]int64, 0, len(links))
 	for _, link := range links {
@@ -19,8 +33,7 @@ func (s *Server) rememberAdminProjectPublication(c *gin.Context, clientID string
 	}
 	for _, link := range links {
 		item, exists := snapshot.Aliases[link.AliasID]
-		if !exists || item.Alias.AccountID != link.AccountID || item.Alias.Address != link.Address ||
-			!secure.HashEqual(item.Alias.APIKeyHash, link.APIKeyHash) || (item.UsedLeaseID != "") != (link.Source == "claimed") {
+		if !exists || !adminProjectAliasMatchesPublication(item, link) {
 			return store.ErrPublicationDraining
 		}
 		s.rememberPublicationAlias(c, item.Alias)
@@ -60,7 +73,7 @@ func (s *Server) adminProjectPublicationAuthorized(c *gin.Context) bool {
 		}
 		for id, before := range previous.Aliases {
 			after, exists := current.Aliases[id]
-			if !exists || after.BindingRevision != before.BindingRevision || after.UsedLeaseID != before.UsedLeaseID {
+			if !exists || after.BindingRevision != before.BindingRevision || after.UsedLeaseID != before.UsedLeaseID || after.UsedLeaseMode != before.UsedLeaseMode {
 				return false
 			}
 		}

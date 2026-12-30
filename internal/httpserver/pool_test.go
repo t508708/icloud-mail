@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"icloud-api/internal/domain"
+	"icloud-api/internal/secure"
 	"icloud-api/internal/store"
 )
 
@@ -242,6 +243,81 @@ func TestPoolClaimTriggersPrewarmAndArmDeduplicatedByAccountID(t *testing.T) {
 		}
 		if st.lastInput.TokenHash != "hash-v1" {
 			t.Fatalf("expected ClaimPool to receive TokenHash=hash-v1, got %q", st.lastInput.TokenHash)
+		}
+	})
+
+	t.Run("shared_pool_claim_isolates_credentials_and_uses_icp_token", func(t *testing.T) {
+		cipher, err := secure.NewCipher(bytes.Repeat([]byte{0x42}, 32))
+		if err != nil {
+			t.Fatalf("NewCipher: %v", err)
+		}
+		keyHash := bytes.Repeat([]byte{0xAA}, 32)
+		st := &fakePoolClaimStore{
+			leases: []store.PoolLease{
+				{
+					ID:        "shl-lease-1",
+					AliasID:   88,
+					Address:   "shared88@icloud.com",
+					ClientID:  "client-shared",
+					Project:   "proj-shared",
+					State:     "used",
+					LeaseMode: store.PoolClientModeShared,
+				},
+			},
+			aliases: map[int64]domain.Alias{
+				88: {
+					ID:                88,
+					AccountID:         12,
+					Address:           "shared88@icloud.com",
+					Enabled:           true,
+					CredentialMode:    domain.AliasCredentialModeV2,
+					CredentialVersion: 3,
+					APIKeyHash:        keyHash,
+				},
+			},
+		}
+		srv := newServer(t, st)
+		srv.cipher = cipher
+
+		gin.SetMode(gin.TestMode)
+		router := gin.New()
+		router.POST("/api/v1/pool/claim", func(c *gin.Context) {
+			c.Set("pool_client", store.PoolClient{ID: "client-shared", Project: "proj-shared", Mode: store.PoolClientModeShared, Enabled: true})
+			srv.poolClaim(c)
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/pool/claim", strings.NewReader(`{"count":1,"request_id":"req-shared-001"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d body=%s", rec.Code, rec.Body.String())
+		}
+		if st.lastInput.Mode != store.PoolClientModeShared || st.lastInput.TTLSeconds != 0 {
+			t.Fatalf("unexpected shared claim input forwarded: %+v", st.lastInput)
+		}
+		var body struct {
+			Data struct {
+				Leases []struct {
+					Lease   store.PoolLease `json:"lease"`
+					Mailbox map[string]any  `json:"mailbox"`
+				} `json:"leases"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if len(body.Data.Leases) != 1 {
+			t.Fatalf("leases len = %d, want 1", len(body.Data.Leases))
+		}
+		mb := body.Data.Leases[0].Mailbox
+		otpPath, _ := mb["otp_path"].(string)
+		if !strings.Contains(otpPath, "token=icp_") {
+			t.Fatalf("expected icp_ project token in otp_path, got %q", otpPath)
+		}
+		for _, forbidden := range []string{"api_key", "imap_password", "client_id", "refresh_token", "imap_host", "oauth_token_path"} {
+			if _, exists := mb[forbidden]; exists {
+				t.Fatalf("shared mailbox payload must not expose %q: %#v", forbidden, mb)
+			}
 		}
 	})
 }

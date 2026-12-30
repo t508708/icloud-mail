@@ -200,7 +200,10 @@ func (s *Store) PoolAliasRetirementAccounts(ctx context.Context, clientID string
 		if lease.AliasID != item.AliasID {
 			return nil, ErrPoolRetirementAlias
 		}
-		if lease.State != "used" {
+		if lease.State != "used" || lease.LeaseMode == PoolClientModeShared {
+			if lease.LeaseMode == PoolClientModeShared {
+				return nil, ErrPoolRetirementShared
+			}
 			return nil, ErrPoolRetirementNotUsed
 		}
 		var live int
@@ -380,7 +383,10 @@ func (s *Store) StartPoolAliasRetirement(ctx context.Context, clientID, operatio
 		if lease.AliasID != input.AliasID {
 			return PoolAliasRetirementJob{}, false, ErrPoolRetirementAlias
 		}
-		if lease.State != "used" {
+		if lease.State != "used" || lease.LeaseMode == PoolClientModeShared {
+			if lease.LeaseMode == PoolClientModeShared {
+				return PoolAliasRetirementJob{}, false, ErrPoolRetirementShared
+			}
 			return PoolAliasRetirementJob{}, false, ErrPoolRetirementNotUsed
 		}
 		var live int

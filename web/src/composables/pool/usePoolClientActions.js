@@ -12,6 +12,7 @@ export function usePoolClientActions({
   confirmBox = (message, title, options) => ElMessageBox.confirm(message, title, options),
 }) {
   const projectName = ref("");
+  const projectMode = ref("shared");
   const secretOpen = ref(false);
   const secretTitle = ref("");
   const secret = ref("");
@@ -20,6 +21,7 @@ export function usePoolClientActions({
   const ruleForm = ref({
     mode: "create",
     clientId: "",
+    projectMode: "shared",
     enabled: true,
     project: "",
     senderFilter: "",
@@ -40,6 +42,7 @@ export function usePoolClientActions({
     ruleForm.value = {
       mode: "create",
       clientId: "",
+      projectMode: projectMode.value || "shared",
       enabled: true,
       project: projectName.value.trim(),
       senderFilter: "",
@@ -52,6 +55,7 @@ export function usePoolClientActions({
     ruleForm.value = {
       mode: "edit",
       clientId: row.id,
+      projectMode: row.mode || "exclusive",
       enabled: Boolean(row.enabled),
       project: row.project,
       senderFilter: row.sender_filter || "",
@@ -77,6 +81,7 @@ export function usePoolClientActions({
         if (!isAlive()) return false;
         const result = await request("/pool/clients", "POST", {
           project: ruleForm.value.project.trim(),
+          mode: ruleForm.value.projectMode || "shared",
           sender_filter: senderFilter,
           subject_filter: subjectFilter,
         });
@@ -93,6 +98,7 @@ export function usePoolClientActions({
       await request("/pool/clients/" + ruleForm.value.clientId, "PATCH", {
         enabled: ruleForm.value.enabled,
         rotate: false,
+        mode: ruleForm.value.projectMode || "exclusive",
         sender_filter: senderFilter,
         subject_filter: subjectFilter,
       });
@@ -107,7 +113,10 @@ export function usePoolClientActions({
     if (!isAlive()) return;
     await mutate(async () => {
       if (!isAlive()) return false;
-      const result = await request("/pool/clients", "POST", { project: projectName.value });
+      const result = await request("/pool/clients", "POST", {
+        project: projectName.value,
+        mode: projectMode.value || "shared",
+      });
       if (!isAlive()) return false;
       reveal(tt("项目密钥", "Project Key"), result.api_key);
       projectName.value = "";
@@ -227,6 +236,7 @@ export function usePoolClientActions({
 
   return {
     projectName,
+    projectMode,
     secretOpen,
     secretTitle,
     secret,

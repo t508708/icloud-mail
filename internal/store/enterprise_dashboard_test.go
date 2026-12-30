@@ -58,7 +58,7 @@ func TestPoolLeaseAccountShareLock(t *testing.T) {
 			if !accountLocked || !strings.HasSuffix(strings.TrimSpace(q), "FOR UPDATE OF l") {
 				t.Errorf("expected lease update lock after account share lock: %s", q)
 			}
-			return issueRow("lease", int64(11), "a@example.com", "client", "project", "req", "leased", int64(1), int64(2), int64(1)), nil
+			return issueRow("lease", int64(11), "a@example.com", "client", "project", "req", "leased", "exclusive", int64(1), int64(2), int64(1)), nil
 		}, func(q string, _ []driver.NamedValue) (driver.Result, error) {
 			if !strings.HasSuffix(strings.TrimSpace(q), want) || strings.Contains(q, "FOR UPDATE OF a") {
 				t.Errorf("expected %s, got %s", want, q)
@@ -107,7 +107,7 @@ func TestPoolDashboardStatsMailboxFilter(t *testing.T) {
 	}
 	for _, fragment := range []string{
 		"(SELECT COUNT(*) FROM aliases al WHERE COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING')",
-		"SELECT DISTINCT lower(trim(address)) AS address FROM pool_leases WHERE state IN ('used','retiring','retired') )",
+		"SELECT DISTINCT lower(trim(address)) AS address FROM pool_leases WHERE lease_mode='exclusive' AND state IN ('used','retiring','retired') )",
 		"m.state = 'available'", "m.state = 'leased'", "m.state = 'used'", "m.state = 'paused'",
 	} {
 		if !strings.Contains(members, fragment) {

@@ -11,7 +11,7 @@
         @update:model-value="onClientChange"
       >
         <el-option
-          v-for="client in clients"
+          v-for="client in sharedClients"
           :key="client.id"
           :label="client.project + (client.enabled ? '' : t('poolSec.shared.disabledSuffix'))"
           :value="client.id"
@@ -20,6 +20,7 @@
       <el-select
         :model-value="sharedAccountId"
         :placeholder="t('poolSec.shared.selectAccountPlaceholder')"
+        clearable
         filterable
         remote
         reserve-keyword
@@ -27,8 +28,9 @@
         popper-class="pool-lease-filter-popper"
         :remote-method="searchSharedAccounts"
         :loading="sharedAccountsLoading"
-        :disabled="loading || busy || sharedExporting"
+        :disabled="loading || busy || sharedExporting || sharedClaiming"
         @update:model-value="onAccountChange"
+        @clear="onAccountChange('')"
       >
         <el-option
           v-for="account in sharedAccounts"
@@ -37,21 +39,31 @@
           :value="account.id"
         />
       </el-select>
+      <el-input
+        :model-value="sharedClaimCount"
+        class="pool-claim-count-input"
+        clearable
+        inputmode="numeric"
+        :placeholder="t('poolSec.shared.claimCountPlaceholder')"
+        :disabled="loading || busy || sharedExporting || sharedClaiming"
+        @update:model-value="emit('update:sharedClaimCount', $event)"
+        @keyup.enter="emit('claim-mailboxes')"
+      />
       <el-button
         type="primary"
         :icon="Link"
-        :loading="busy"
+        :loading="busy || sharedClaiming"
         :disabled="!sharedCanAssociate || loading || sharedLoading || sharedExporting"
-        @click="emit('bind-mailboxes')"
+        @click="emit('claim-mailboxes')"
       >
-        {{ t("poolSec.shared.bindAllBtn") }}
+        {{ t("poolSec.shared.claimAndExportBtn") }}
       </el-button>
       <el-button
         type="primary"
         plain
         :icon="Download"
         :loading="sharedExporting"
-        :disabled="!sharedHasSelection || loading || sharedLoading || busy || sharedMailboxes.total === 0"
+        :disabled="!sharedHasSelection || loading || sharedLoading || busy || sharedClaiming || sharedMailboxes.total === 0"
         @click="emit('download-mailboxes')"
       >
         {{ t("poolSec.shared.downloadTxtBtn") }}
@@ -109,7 +121,7 @@
               : t('poolSec.shared.emptyText')
           "
         >
-          <el-table-column prop="address" min-width="260">
+          <el-table-column prop="address" min-width="240">
             <template #header>
               <SortableColumnHeader
                 :label="t('poolSec.shared.colAddress')"
@@ -120,7 +132,10 @@
               />
             </template>
           </el-table-column>
-          <el-table-column :label="t('poolSec.shared.colSource')" min-width="135">
+          <el-table-column :label="t('poolSec.shared.colAccount')" min-width="210">
+            <template #default="{ row }">{{ row.account_email || (row.account_id ? `#${row.account_id}` : "-") }}</template>
+          </el-table-column>
+          <el-table-column :label="t('poolSec.shared.colSource')" min-width="115">
             <template #default="{ row }">{{ localSharedSourceName(row.source) }}</template>
           </el-table-column>
           <el-table-column class-name="pool-col-actions" align="center" header-align="center" :label="t('poolSec.shared.colActions')" width="190" :fixed="!isNarrowViewport && hasHorizontalOverflow ? 'right' : false">
@@ -138,7 +153,7 @@
                   link
                   type="danger"
                   :icon="Delete"
-                  :disabled="loading || sharedLoading || sharedExporting || busy"
+                  :disabled="loading || sharedLoading || sharedExporting || sharedClaiming || busy"
                   @click="removeSharedMailbox(row)"
                 >
                   {{ t("poolSec.shared.unbindBtn") }}
@@ -181,6 +196,7 @@ const props = defineProps({
   clients: { type: Array, default: () => [] },
   sharedClientId: { type: [String, Number], default: "" },
   sharedAccountId: { type: [String, Number], default: "" },
+  sharedClaimCount: { type: [String, Number], default: "" },
   sharedAccounts: { type: Array, default: () => [] },
   sharedAccountsLoading: { type: Boolean, default: false },
   sharedMailboxes: { type: Object, required: true },
@@ -190,6 +206,7 @@ const props = defineProps({
   sortOrder: { type: String, default: "" },
   sharedLoading: { type: Boolean, default: false },
   sharedExporting: { type: Boolean, default: false },
+  sharedClaiming: { type: Boolean, default: false },
   sharedHasSelection: { type: Boolean, default: false },
   sharedCanAssociate: { type: Boolean, default: false },
   searchSharedAccounts: { type: Function, required: true },
@@ -203,6 +220,10 @@ function localSharedSourceName(source) {
   return t("poolSec.shared.sourceOther");
 }
 
+const sharedClients = computed(() =>
+  (props.clients || []).filter((client) => (client?.mode || "exclusive") === "shared"),
+);
+
 const isInitialLoading = computed(
   () =>
     (props.loading || props.sharedLoading) &&
@@ -213,11 +234,12 @@ const isInitialLoading = computed(
 const emit = defineEmits([
   "update:sharedClientId",
   "update:sharedAccountId",
+  "update:sharedClaimCount",
   "update:sharedPage",
   "size-change",
   "sort-change",
   "change-selection",
-  "bind-mailboxes",
+  "claim-mailboxes",
   "download-mailboxes",
   "remove-mailbox",
   "reload-mailboxes",
@@ -235,7 +257,7 @@ function onAccountChange(value) {
 }
 
 function onPageChange(nextPage) {
-  if (props.sharedExporting || props.busy || !props.sharedHasSelection) return;
+  if (props.sharedExporting || props.sharedClaiming || props.busy || !props.sharedHasSelection) return;
   emit("update:sharedPage", nextPage);
   loadSharedMailboxes();
 }
@@ -266,6 +288,9 @@ if (typeof watch === "function") {
 }
 .pool-toolbar .el-select {
   width: 220px;
+}
+.pool-toolbar .pool-claim-count-input {
+  width: 175px;
 }
 .pool-toolbar__sort {
   margin-left: auto;

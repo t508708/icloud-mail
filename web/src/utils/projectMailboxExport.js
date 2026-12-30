@@ -1,18 +1,35 @@
 import { getCurrentLocale } from "../i18n/index.js";
 import { buildOTPDirectLink } from "./clipboard.js";
 
+export const MAX_PROJECT_CLAIM_COUNT = 100000;
+
+export function parseSharedClaimCount(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) {
+    return { valid: true, count: null };
+  }
+  if (!/^[1-9]\d*$/.test(trimmed)) {
+    return { valid: false, count: null };
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_PROJECT_CLAIM_COUNT) {
+    return { valid: false, count: null };
+  }
+  return { valid: true, count: parsed };
+}
+
 function isEnLocale() {
   return getCurrentLocale() === "en-US";
 }
 
-export function buildProjectMailboxFilename(projectName, accountEmail) {
+export function buildProjectMailboxFilename(projectName, accountEmail, suffix = "mailboxes") {
   const safePart = (value, fallback) => (typeof value === "string" ? value : "")
     .replace(/[<>:"/\\|?*\x00-\x1f\x7f]+/g, "-")
     .trim()
     .replace(/\s+/g, "-")
     .replace(/^\.+|\.+$/g, "")
     .slice(0, 80) || fallback;
-  return `${safePart(projectName, "project")}-${safePart(accountEmail, "account")}-mailboxes.txt`;
+  return `${safePart(projectName, "project")}-${safePart(accountEmail, "all-accounts")}-${safePart(suffix, "mailboxes")}.txt`;
 }
 
 export function buildProjectMailboxExportText(mailboxes, origin = globalThis.location?.origin) {
