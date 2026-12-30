@@ -554,6 +554,22 @@ func gsaUserAgent(clientInfo, supplied string) string {
 	return defaultDeviceHardwareProfile().AKDUserAgent
 }
 
+// Apple's gsa.apple.com/grandslam/GsService2 edge resets or blackholes POST
+// requests carrying the "akd/1.0 CFNetwork/..." User-Agent before returning an
+// HTTP status, while accepting "com.apple.akd/1.0 CFNetwork/..." (matching the
+// bundle identifier in X-Mme-Client-Info). Preserve the persona's
+// CFNetwork/Darwin network stack suffix.
+func normalizeGSAGrandSlamUserAgent(userAgent string) string {
+	trimmed := strings.TrimSpace(userAgent)
+	if len(trimmed) > len("akd/1.0") && strings.EqualFold(trimmed[:len("akd/1.0")], "akd/1.0") && trimmed[len("akd/1.0")] == ' ' {
+		rest := strings.TrimSpace(trimmed[len("akd/1.0"):])
+		if len(rest) >= len("CFNetwork/") && strings.EqualFold(rest[:len("CFNetwork/")], "CFNetwork/") {
+			return "com.apple.akd/1.0 " + rest
+		}
+	}
+	return userAgent
+}
+
 const maxGrandSlamAttempts = 3
 
 func cryptoRandDuration(limit time.Duration) time.Duration {
@@ -693,7 +709,7 @@ func (c *GSAClient) grandSlam(ctx context.Context, fields map[string]any) (map[s
 		if err != nil {
 			return nil, nil, newGSAProtocolError("gsa_"+op, "", gsaPath, 0, nil, "", "marshal_error", ErrUpstreamService)
 		}
-		userAgent := gsaUserAgent(clientInfo, lookupFamilyHeader(h, "User-Agent"))
+		userAgent := normalizeGSAGrandSlamUserAgent(gsaUserAgent(clientInfo, lookupFamilyHeader(h, "User-Agent")))
 		headers := map[string]string{
 			"Content-Type":      "text/x-xml-plist",
 			"Accept":            "*/*",
