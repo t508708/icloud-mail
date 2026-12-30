@@ -459,7 +459,7 @@ func (s *Service) startFamilyMemberAdd(ctx context.Context, organizerID, targetI
 				DiscoverPhones(context.Context, *applenative.GSALogin) (applenative.PhoneDiscovery, error)
 			}); ok {
 				discovery, err := discoverer.DiscoverPhones(ctx, ch.state)
-				if err != nil && (!errors.Is(err, applenative.ErrUpstreamService) || ch.state.Continuation != "trustedDeviceSecondaryAuth" || discovery.AutoSent) {
+				if err != nil && !normalizeDegradedPhoneDiscovery(err, ch.state.Continuation, &discovery) {
 					logGSAAuthFailure(ctx, "family_member_phone_discovery", targetID, err)
 					return err
 				}
@@ -509,7 +509,7 @@ func (s *Service) startFamilyMemberAdd(ctx context.Context, organizerID, targetI
 		if err := s.checkMemberAddAccounts(ctx, ch); err != nil {
 			return err
 		}
-		if !ch.codeSent && !(ch.method == applenative.MethodSMS && ch.phoneID == 0) {
+		if !ch.codeSent && !(ch.method == applenative.MethodSMS && (ch.phoneID == 0 || ch.verification.phoneDiscoveryDegraded)) {
 			if err := ch.client.SendCode(ctx, ch.state, ch.method, ch.phoneID); err != nil {
 				logGSAAuthFailure(ctx, "family_member_code_request", targetID, err)
 				return err
