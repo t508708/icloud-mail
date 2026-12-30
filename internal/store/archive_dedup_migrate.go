@@ -11,17 +11,28 @@ import (
 )
 
 type archiveDedupEntry struct {
-	id, accountID, uid, receivedAt int64
-	messageID, subject, state, otp string
+	id, accountID, uid, receivedAt               int64
+	rawMessageID, messageID, subject, state, otp string
+}
+
+type archiveDedupGroup struct {
+	entries          []archiveDedupEntry
+	adoptedMessageID string
 }
 
 func (e archiveDedupEntry) matches(other archiveDedupEntry) bool {
 	if e.accountID != other.accountID {
 		return false
 	}
-	return e.id == other.id || e.messageID != "" && e.messageID == other.messageID ||
-		e.otp != "" && e.otp == other.otp && e.subject == other.subject &&
-			e.receivedAt >= other.receivedAt-int64(90*time.Second) && e.receivedAt <= other.receivedAt+int64(90*time.Second)
+	if e.id == other.id {
+		return true
+	}
+	m1, m2 := domain.NormalizeMessageID(e.messageID), domain.NormalizeMessageID(other.messageID)
+	if m1 != "" && m2 != "" {
+		return m1 == m2
+	}
+	return e.otp != "" && e.otp == other.otp && e.subject == other.subject &&
+		e.receivedAt >= other.receivedAt-int64(90*time.Second) && e.receivedAt <= other.receivedAt+int64(90*time.Second)
 }
 
 func (e archiveDedupEntry) quality() int {
@@ -41,13 +52,22 @@ func compareArchiveEntries(a, b archiveDedupEntry) int {
 	return cmp.Compare(a.id, b.id)
 }
 
-// Only retained entries can absorb duplicates. A discarded entry must never
-// connect two otherwise distinct messages through different identity fields.
+// Only the keeper supplies the OTP window. A keeper without a Message-ID
+// adopts the first matching ID so it cannot bridge distinct resends.
 func archiveDedupGroups(entries []archiveDedupEntry) [][]archiveDedupEntry {
+	grouped := archiveDedupGroupsWithAdopted(entries)
+	out := make([][]archiveDedupEntry, len(grouped))
+	for i := range grouped {
+		out[i] = grouped[i].entries
+	}
+	return out
+}
+
+func archiveDedupGroupsWithAdopted(entries []archiveDedupEntry) []archiveDedupGroup {
 	if !slices.IsSortedFunc(entries, compareArchiveEntries) {
 		slices.SortFunc(entries, compareArchiveEntries)
 	}
-	groups := make([][]archiveDedupEntry, 0, len(entries))
+	groups := make([]archiveDedupGroup, 0, len(entries))
 	type messageKey struct {
 		accountID int64
 		messageID string
@@ -70,32 +90,45 @@ func archiveDedupGroups(entries []archiveDedupEntry) [][]archiveDedupEntry {
 	byOTP := make(map[otpKey]int, otpCount)
 	for i, entry := range entries {
 		group := -1
-		if entry.messageID != "" {
-			if i, ok := byMessage[messageKey{entry.accountID, entry.messageID}]; ok {
-				group = i
+		normID := domain.NormalizeMessageID(entry.messageID)
+		key := messageKey{entry.accountID, normID}
+		if normID != "" {
+			if idx, ok := byMessage[key]; ok {
+				group = idx
 			}
 		}
 		var bucket int64
-		if entry.otp != "" {
+		if group < 0 && entry.otp != "" {
 			bucket = entry.receivedAt / int64(90*time.Second)
 			if entry.receivedAt < 0 && entry.receivedAt%int64(90*time.Second) != 0 {
 				bucket--
 			}
 			for b := bucket - 1; b <= bucket+1; b++ {
-				if i, ok := byOTP[otpKey{entry.accountID, entry.otp, entry.subject, b}]; ok && groups[i][0].matches(entry) && (group < 0 || i < group) {
-					group = i
+				idx, ok := byOTP[otpKey{entry.accountID, entry.otp, entry.subject, b}]
+				if !ok || (group >= 0 && idx >= group) {
+					continue
+				}
+				if (normID == "" || groups[idx].adoptedMessageID == "" || groups[idx].adoptedMessageID == normID) && groups[idx].entries[0].matches(entry) {
+					group = idx
 				}
 			}
 		}
 		if group >= 0 {
-			groups[group] = append(groups[group], entry)
+			groups[group].entries = append(groups[group].entries, entry)
+			if normID != "" && groups[group].adoptedMessageID == "" {
+				groups[group].adoptedMessageID = normID
+				byMessage[key] = group
+			}
 			continue
 		}
 		group = len(groups)
 		// Cap at one so appending a duplicate cannot overwrite the next entry.
-		groups = append(groups, entries[i:i+1:i+1])
-		if entry.messageID != "" {
-			byMessage[messageKey{entry.accountID, entry.messageID}] = group
+		groups = append(groups, archiveDedupGroup{
+			entries:          entries[i : i+1 : i+1],
+			adoptedMessageID: normID,
+		})
+		if normID != "" {
+			byMessage[key] = group
 		}
 		if entry.otp != "" {
 			byOTP[otpKey{entry.accountID, entry.otp, entry.subject, bucket}] = group
@@ -109,7 +142,9 @@ func archiveDedupGroups(entries []archiveDedupEntry) [][]archiveDedupEntry {
 // without allocating a mailbox UID or creating a second webhook event.
 func (s *Store) deduplicateAliasArchiveTx(ctx context.Context, tx *sql.Tx, aliasID, incomingID int64, incomingOTP string) (bool, error) {
 	query := `
-		SELECT m.id,m.account_id,m.message_id,m.subject,m.internal_date,m.content_state,
+		SELECT m.id,m.account_id,m.message_id,
+		       CASE WHEN m.message_id<>'' THEN m.message_id ELSE COALESCE(am.dedup_message_id,'') END,
+		       m.subject,m.internal_date,m.content_state,
 		       COALESCE(am.mailbox_uid,0),COALESCE(am.otp,'')
 		FROM alias_messages am JOIN archived_messages m ON m.id=am.message_id
 		WHERE am.alias_id=?`
@@ -118,7 +153,9 @@ func (s *Store) deduplicateAliasArchiveTx(ctx context.Context, tx *sql.Tx, alias
 		// Each branch starts from an indexed identity; never scan the alias's
 		// complete history during publication. UNION also removes repeated IDs.
 		query = `
-			SELECT m.id,m.account_id,m.message_id,m.subject,m.internal_date,m.content_state,
+			SELECT m.id,m.account_id,m.message_id,
+			       CASE WHEN m.message_id<>'' THEN m.message_id ELSE COALESCE(am.dedup_message_id,'') END,
+			       m.subject,m.internal_date,m.content_state,
 			       COALESCE(am.mailbox_uid,0),COALESCE(am.otp,'')
 			FROM archived_messages m
 			LEFT JOIN alias_messages am ON am.message_id=m.id AND am.alias_id=?
@@ -128,8 +165,13 @@ func (s *Store) deduplicateAliasArchiveTx(ctx context.Context, tx *sql.Tx, alias
 				SELECT existing.id FROM archived_messages incoming
 				JOIN archived_messages existing ON existing.account_id=incoming.account_id AND existing.message_id=incoming.message_id
 				JOIN alias_messages linked ON linked.message_id=existing.id AND linked.alias_id=?
-				WHERE incoming.id=? AND incoming.message_id<>''`
-		args = []any{aliasID, incomingID, aliasID, incomingID}
+				WHERE incoming.id=? AND incoming.message_id<>''
+				UNION
+				SELECT existing.id FROM archived_messages incoming
+				JOIN alias_messages linked ON linked.alias_id=? AND linked.dedup_message_id=incoming.message_id
+				JOIN archived_messages existing ON existing.id=linked.message_id
+				WHERE incoming.id=? AND incoming.message_id<>'' AND existing.account_id=incoming.account_id`
+		args = []any{aliasID, incomingID, aliasID, incomingID, aliasID, incomingID}
 		if incomingOTP != "" {
 			query += `
 				UNION
@@ -138,6 +180,11 @@ func (s *Store) deduplicateAliasArchiveTx(ctx context.Context, tx *sql.Tx, alias
 				JOIN archived_messages incoming ON incoming.id=?
 				WHERE linked.alias_id=? AND linked.otp=? AND linked.otp<>''
 				  AND existing.account_id=incoming.account_id AND existing.subject=incoming.subject
+				  AND (
+				    incoming.message_id=''
+				    OR COALESCE(NULLIF(existing.message_id,''), linked.dedup_message_id)=''
+				    OR LOWER(incoming.message_id)=LOWER(COALESCE(NULLIF(existing.message_id,''), linked.dedup_message_id))
+				  )
 				  AND existing.internal_date BETWEEN incoming.internal_date-? AND incoming.internal_date+?`
 			args = append(args, incomingID, aliasID, incomingOTP, int64(90*time.Second), int64(90*time.Second))
 		}
@@ -150,7 +197,7 @@ func (s *Store) deduplicateAliasArchiveTx(ctx context.Context, tx *sql.Tx, alias
 	var entries []archiveDedupEntry
 	for rows.Next() {
 		var e archiveDedupEntry
-		if err := rows.Scan(&e.id, &e.accountID, &e.messageID, &e.subject, &e.receivedAt, &e.state, &e.uid, &e.otp); err != nil {
+		if err := rows.Scan(&e.id, &e.accountID, &e.rawMessageID, &e.messageID, &e.subject, &e.receivedAt, &e.state, &e.uid, &e.otp); err != nil {
 			_ = rows.Close()
 			return false, err
 		}
@@ -172,8 +219,9 @@ func (s *Store) deduplicateAliasArchiveTx(ctx context.Context, tx *sql.Tx, alias
 	}
 	handled := false
 	var deleted, links, keepers, oldSources, newSources []int64
-	var otps []string
-	for _, group := range archiveDedupGroups(entries) {
+	var otps, dedupMessageIDs []string
+	for _, grouped := range archiveDedupGroupsWithAdopted(entries) {
+		group := grouped.entries
 		keeper := group[0]
 		var link archiveDedupEntry
 		otp := ""
@@ -200,9 +248,14 @@ func (s *Store) deduplicateAliasArchiveTx(ctx context.Context, tx *sql.Tx, alias
 			}
 			deleted = append(deleted, e.id)
 		}
+		dedupMessageID := ""
+		if domain.NormalizeMessageID(keeper.rawMessageID) == "" {
+			dedupMessageID = grouped.adoptedMessageID
+		}
 		links = append(links, link.id)
 		keepers = append(keepers, keeper.id)
 		otps = append(otps, otp)
+		dedupMessageIDs = append(dedupMessageIDs, dedupMessageID)
 		// Pending deliveries read through alias_messages; retain their event IDs,
 		// claims and frozen payloads while moving the source reference.
 		for _, e := range group {
@@ -223,9 +276,9 @@ func (s *Store) deduplicateAliasArchiveTx(ctx context.Context, tx *sql.Tx, alias
 		}
 	}
 	if _, err := s.txExecContext(ctx, tx, `
-		UPDATE alias_messages am SET message_id=d.keeper, otp=d.code
-		FROM unnest($2::bigint[], $3::bigint[], $4::text[]) AS d(link,keeper,code)
-		WHERE am.alias_id=$1 AND am.message_id=d.link`, aliasID, links, keepers, otps); err != nil {
+		UPDATE alias_messages am SET message_id=d.keeper, otp=d.code, dedup_message_id=d.dedup_message_id
+		FROM unnest($2::bigint[], $3::bigint[], $4::text[], $5::text[]) AS d(link,keeper,code,dedup_message_id)
+		WHERE am.alias_id=$1 AND am.message_id=d.link`, aliasID, links, keepers, otps, dedupMessageIDs); err != nil {
 		return false, err
 	}
 	if _, err := s.txExecContext(ctx, tx, `
@@ -255,6 +308,15 @@ func (s *Store) deduplicateAliasArchiveTx(ctx context.Context, tx *sql.Tx, alias
 }
 
 func (s *Store) migrateArchiveAliasDedup(ctx context.Context, tx *sql.Tx) error {
+	exists, err := s.pgColumnExists(ctx, tx, "alias_messages", "dedup_message_id")
+	if err != nil {
+		return err
+	}
+	if !exists {
+		if _, err := s.txExecContext(ctx, tx, `ALTER TABLE alias_messages ADD COLUMN IF NOT EXISTS dedup_message_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
 	if _, err := s.txExecContext(ctx, tx, `CREATE INDEX IF NOT EXISTS alias_messages_message_alias_idx
 		ON alias_messages(message_id,alias_id)`); err != nil {
 		return err

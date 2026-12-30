@@ -24,20 +24,21 @@ type storeGSA interface {
 }
 
 type storeVerification struct {
-	client               storeGSA
-	state                *applenative.GSALogin
-	transport            *http.Transport
-	phones               []applenative.TrustedPhone
-	trustedDeviceCount   int
-	trustedDeviceNames   []string
-	noTrustedDevices     bool
-	localCodeEligible    bool
-	method               string
-	phoneID              int
-	autoSentPendingPhone bool
-	requestAfter         time.Time
-	deviceReady          bool
-	deviceIdentity       domain.NativeDeviceSecrets
+	client                 storeGSA
+	state                  *applenative.GSALogin
+	transport              *http.Transport
+	phones                 []applenative.TrustedPhone
+	trustedDeviceCount     int
+	trustedDeviceNames     []string
+	noTrustedDevices       bool
+	phoneDiscoveryDegraded bool
+	localCodeEligible      bool
+	method                 string
+	phoneID                int
+	autoSentPendingPhone   bool
+	requestAfter           time.Time
+	deviceReady            bool
+	deviceIdentity         domain.NativeDeviceSecrets
 }
 
 func (v *storeVerification) dispose() {
@@ -92,6 +93,7 @@ func (ch *storeChallenge) storeVerificationMetadata() NativeAuthResult {
 	metadata.TrustedDeviceCount = v.trustedDeviceCount
 	metadata.NoTrustedDevices = v.noTrustedDevices
 	metadata.TrustedDeviceNames = slices.Clone(v.trustedDeviceNames)
+	metadata.PhoneDiscoveryDegraded = v.phoneDiscoveryDegraded
 	if metadata.TrustedPhones == nil {
 		metadata.TrustedPhones = []applenative.TrustedPhone{}
 	}
@@ -278,7 +280,8 @@ func (s *Service) prepareStoreVerification(ctx context.Context, ch *storeChallen
 		return ErrVerificationMethod
 	}
 	discovery, err := client.DiscoverPhones(ctx, v.state)
-	if err != nil {
+	degraded := err != nil && applenative.IsPhoneDiscoveryUnavailableError(err) && normalizeDegradedPhoneDiscovery(err, v.state.Continuation, &discovery)
+	if err != nil && !degraded {
 		if ctx.Err() != nil || storeVerificationSourceError(err) {
 			return err
 		}
@@ -287,7 +290,11 @@ func (s *Service) prepareStoreVerification(ctx context.Context, ch *storeChallen
 			return nil
 		}
 	}
-	if err == nil {
+	if err == nil || degraded {
+		v.phoneDiscoveryDegraded = degraded
+		if degraded {
+			logGSAAuthFailure(ctx, "apple_store_phone_discovery", ch.account.ID, err)
+		}
 		v.phones = slices.Clone(discovery.Phones)
 		v.trustedDeviceCount = discovery.TrustedDeviceCount
 		v.trustedDeviceNames = slices.Clone(discovery.TrustedDeviceNames)
@@ -318,6 +325,9 @@ func (s *Service) prepareStoreVerification(ctx context.Context, ch *storeChallen
 		v.method = applenative.MethodSMS
 		if len(v.phones) == 1 {
 			v.phoneID = discovery.DefaultID
+			if v.phoneID <= 0 {
+				v.phoneID = v.phones[0].ID
+			}
 		}
 	case v.state.Continuation == "trustedDeviceSecondaryAuth":
 		v.method = applenative.MethodTrustedDevice
@@ -328,6 +338,9 @@ func (s *Service) prepareStoreVerification(ctx context.Context, ch *storeChallen
 		v.method = applenative.MethodSMS
 		if len(v.phones) == 1 {
 			v.phoneID = discovery.DefaultID
+			if v.phoneID <= 0 {
+				v.phoneID = v.phones[0].ID
+			}
 		}
 	default:
 		return ErrVerificationMethod
@@ -523,8 +536,13 @@ func (s *Service) ensureStoreVerificationGSA(ctx context.Context, ch *storeChall
 	v.state = state
 
 	discovery, err := client.DiscoverPhones(ctx, v.state)
-	if err != nil {
+	degraded := err != nil && applenative.IsPhoneDiscoveryUnavailableError(err) && normalizeDegradedPhoneDiscovery(err, v.state.Continuation, &discovery)
+	if err != nil && !degraded {
 		return applenative.PhoneDiscovery{}, err
+	}
+	v.phoneDiscoveryDegraded = degraded
+	if degraded {
+		logGSAAuthFailure(ctx, "apple_store_phone_discovery", ch.account.ID, err)
 	}
 	v.phones = slices.Clone(discovery.Phones)
 	v.trustedDeviceCount = discovery.TrustedDeviceCount
@@ -727,19 +745,28 @@ func (s *Service) requestStoreCode(ctx context.Context, accountID, adminID int64
 	}
 	prevRequestAfter := ch.verification.requestAfter
 	ch.verification.requestAfter = now.Add(codeCooldown)
-	if err := ch.verification.client.SendCode(op, ch.verification.state, method, phoneID); err != nil {
-		logGSAAuthFailure(op, "apple_store_code_request", accountID, err)
-		if deterministicCodeRequestFailure(err) {
+	var (
+		smsDiscovery applenative.PhoneDiscovery
+		sendErr      error
+	)
+	if method == applenative.MethodSMS {
+		smsDiscovery, sendErr = sendSMSCodeWithOptionalDiscovery(op, ch.verification.client, ch.verification.client.SendCode, ch.verification.state, phoneID)
+	} else {
+		sendErr = ch.verification.client.SendCode(op, ch.verification.state, method, phoneID)
+	}
+	if sendErr != nil {
+		logGSAAuthFailure(op, "apple_store_code_request", accountID, sendErr)
+		if deterministicCodeRequestFailure(sendErr) {
 			ch.verification.requestAfter = prevRequestAfter
 		}
 		var retry *applenative.RetryError
-		if errors.As(err, &retry) {
+		if errors.As(sendErr, &retry) {
 			ch.verification.requestAfter = maxTime(ch.verification.requestAfter, s.now().Add(retry.After))
 		}
-		if ch.lifetime.Err() != nil || storeVerificationSourceError(err) {
+		if ch.lifetime.Err() != nil || storeVerificationSourceError(sendErr) {
 			s.removeStoreChallenge(accountID, id)
 		}
-		return StoreChallenge{}, err
+		return StoreChallenge{}, sendErr
 	}
 	if ch.lifetime.Err() != nil || !s.now().Before(ch.expires) {
 		s.removeStoreChallenge(accountID, id)
@@ -748,6 +775,12 @@ func (s *Service) requestStoreCode(ctx context.Context, accountID, adminID int64
 	if err := s.checkStoreChallengeSource(op, ch); err != nil {
 		s.removeStoreChallenge(accountID, id)
 		return StoreChallenge{}, err
+	}
+	if method == applenative.MethodSMS && len(smsDiscovery.Phones) > 0 {
+		ch.verification.phones = slices.Clone(smsDiscovery.Phones)
+		ch.verification.phoneDiscoveryDegraded = false
+		phoneID = reconcileSMSDiscoveryPhoneID(phoneID, smsDiscovery)
+		_ = s.RecordTrustedPhonesFromDiscovery(op, ch.account, "store", smsDiscovery.Phones)
 	}
 	ch.verification.method, ch.verification.phoneID = method, phoneID
 	ch.verification.autoSentPendingPhone = false

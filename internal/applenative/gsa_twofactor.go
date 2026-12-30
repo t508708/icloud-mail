@@ -395,9 +395,12 @@ func (c *GSAClient) twoFactorHeaders(ctx context.Context, state *GSALogin) (map[
 		}
 		headers[key] = value
 	}
-	if lookupFamilyHeader(headers, "User-Agent") == "" {
-		headers["User-Agent"] = gsaUserAgent(lookupFamilyHeader(headers, "X-Mme-Client-Info"), "")
+	ua := normalizeGSAUserAgent(lookupFamilyHeader(headers, "User-Agent"))
+	if ua == "" {
+		ua = gsaUserAgent(lookupFamilyHeader(headers, "X-Mme-Client-Info"), "")
 	}
+	deleteHeaderCaseInsensitive(headers, "User-Agent")
+	headers["User-Agent"] = ua
 	identityToken := state.authIdentityToken
 	if identityToken == "" {
 		identityToken = basicFamilyToken(state.ADSID, state.idms)
@@ -480,6 +483,13 @@ func newGSAProtocolError(stage, method, endpoint string, status int, headers htt
 	}
 }
 
+// IsPhoneDiscoveryUnavailableError reports whether err represents Apple's
+// -28248 phone discovery error (GET /auth cannot auto-send verification codes).
+func IsPhoneDiscoveryUnavailableError(err error) bool {
+	var authErr *GSAAuthError
+	return errors.As(err, &authErr) && authErr != nil && strings.TrimSpace(authErr.AppleErrorCode) == "-28248"
+}
+
 func authResponseErrorWithContext(stage, method, endpoint string, status int, headers http.Header, body []byte, verifying bool) error {
 	var parsed struct {
 		ServiceErrors []struct {
@@ -499,6 +509,7 @@ func authResponseErrorWithContext(stage, method, endpoint string, status int, he
 	_ = json.Unmarshal(rawBody, &parsed)
 	serviceCode := ""
 	bestPriority := -1
+	const phoneDiscoveryUnavailableCode = -28248
 	codePriority := func(code string) int {
 		ec, err := strconv.ParseInt(code, 10, 64)
 		if err != nil || ec == 0 {
@@ -506,13 +517,16 @@ func authResponseErrorWithContext(stage, method, endpoint string, status int, he
 		}
 		switch gsaErrorKind(ec) {
 		case ErrAccountLocked:
+			return 4
+		case ErrSignInRestricted, ErrRiskBlocked:
 			return 3
-		case ErrSignInRestricted:
-			return 2
 		case ErrUpstreamService:
+			if ec == phoneDiscoveryUnavailableCode {
+				return 1
+			}
 			return 0
 		default:
-			return 1
+			return 2
 		}
 	}
 	for _, item := range append(parsed.ServiceErrors, parsed.Errors...) {
@@ -555,6 +569,12 @@ func authResponseErrorWithContext(stage, method, endpoint string, status int, he
 		}
 		return newGSAProtocolError(stage, method, endpoint, status, headers, serviceCode, summary, cause)
 	}
+	if ec, parseErr := strconv.ParseInt(serviceCode, 10, 64); parseErr == nil && ec != 0 {
+		switch kind := gsaErrorKind(ec); kind {
+		case ErrAccountLocked, ErrSignInRestricted, ErrRiskBlocked:
+			return newError(kind)
+		}
+	}
 	if parsed.SecurityCode.SecurityCodeLocked || parsed.SecurityCode.TooManyCodesValidated {
 		return retryError(ErrRateLimited, headers)
 	}
@@ -563,12 +583,6 @@ func authResponseErrorWithContext(stage, method, endpoint string, status int, he
 	}
 	if status == http.StatusLocked {
 		return retryError(ErrRateLimited, headers)
-	}
-	if ec, parseErr := strconv.ParseInt(serviceCode, 10, 64); parseErr == nil && ec != 0 {
-		switch kind := gsaErrorKind(ec); kind {
-		case ErrAccountLocked, ErrSignInRestricted:
-			return newError(kind)
-		}
 	}
 	if verifying && parsed.SecurityCode.Valid != nil && !*parsed.SecurityCode.Valid {
 		return newError(ErrVerificationCode)
@@ -625,6 +639,15 @@ func (c *GSAClient) DiscoverPhones(ctx context.Context, state *GSALogin) (PhoneD
 		return PhoneDiscovery{}, withGSAStage(err, "phone_discovery", "")
 	}
 	if err := authResponseErrorWithContext("phone_discovery", "", "/auth", status, responseHeaders, body, false); err != nil {
+		if IsPhoneDiscoveryUnavailableError(err) {
+			if state != nil && state.Continuation == "secondaryAuth" && state.HasWebAuthSession() {
+				state.webAuthReady = true
+			}
+			if parsed, parseErr := parsePhoneDiscovery(body); parseErr == nil {
+				parsed.AutoSent = false
+				return parsed, err
+			}
+		}
 		return PhoneDiscovery{}, err
 	}
 	if state.HasWebAuthSession() {
@@ -639,14 +662,22 @@ func (c *GSAClient) DiscoverPhones(ctx context.Context, state *GSALogin) (PhoneD
 }
 
 func (c *GSAClient) SendCode(ctx context.Context, state *GSALogin, method string, phoneID int) error {
-	return c.code(ctx, state, method, phoneID, "")
+	_, err := c.codeWithResponse(ctx, state, method, phoneID, "")
+	return err
+}
+
+// SendSMSCodeWithDiscovery sends an SMS verification code via PUT /auth/verify/phone
+// and returns any trusted phone metadata present in Apple's response body.
+func (c *GSAClient) SendSMSCodeWithDiscovery(ctx context.Context, state *GSALogin, phoneID int) (PhoneDiscovery, error) {
+	return c.codeWithResponse(ctx, state, MethodSMS, phoneID, "")
 }
 
 func (c *GSAClient) VerifyCode(ctx context.Context, state *GSALogin, method string, phoneID int, code string) error {
 	if len(code) != 6 || strings.ContainsFunc(code, func(r rune) bool { return r < '0' || r > '9' }) {
 		return ErrVerificationCode
 	}
-	return c.code(ctx, state, method, phoneID, code)
+	_, err := c.codeWithResponse(ctx, state, method, phoneID, code)
+	return err
 }
 
 func hasExplicitGSARepairCheckpoint(headers http.Header) bool {
@@ -663,7 +694,7 @@ func hasExplicitGSARepairCheckpoint(headers http.Header) bool {
 	return false
 }
 
-func (c *GSAClient) code(ctx context.Context, state *GSALogin, method string, phoneID int, code string) error {
+func (c *GSAClient) codeWithResponse(ctx context.Context, state *GSALogin, method string, phoneID int, code string) (PhoneDiscovery, error) {
 	if code != "" && state != nil && state.repairCodeVerified {
 		stage := "verify_code"
 		mode := gsaRepairMode{allowStepUpDefer: false, allowAuthProbe: false}
@@ -676,15 +707,18 @@ func (c *GSAClient) code(ctx context.Context, state *GSALogin, method string, ph
 		repairErr := c.completeAccountRepair(ctx, state, state.repairHeaders, mode)
 		if repairErr == nil {
 			state.clearRepairCheckpoint()
+			if method == MethodSMS || state.HasWebVerificationSession() {
+				state.web2FAVerified = true
+			}
 			state.Continuation = ""
-			return nil
+			return PhoneDiscovery{}, nil
 		}
 		state.Continuation = prevCont
-		return withGSAStage(repairErr, stage, method)
+		return PhoneDiscovery{}, withGSAStage(repairErr, stage, method)
 	}
 	headers, err := c.twoFactorHeaders(ctx, state)
 	if err != nil {
-		return err
+		return PhoneDiscovery{}, err
 	}
 	deleteHeaderCaseInsensitive(headers, "Content-Type")
 	deleteHeaderCaseInsensitive(headers, "Accept")
@@ -693,7 +727,7 @@ func (c *GSAClient) code(ctx context.Context, state *GSALogin, method string, ph
 	switch method {
 	case MethodSMS:
 		if phoneID < 1 {
-			return ErrUpstreamService
+			return PhoneDiscovery{}, ErrUpstreamService
 		}
 		verb, path = http.MethodPut, "/auth/verify/phone"
 		headers["Content-Type"], headers["Accept"] = "application/json", "application/json"
@@ -722,7 +756,7 @@ func (c *GSAClient) code(ctx context.Context, state *GSALogin, method string, ph
 			}
 		}
 	default:
-		return ErrUpstreamService
+		return PhoneDiscovery{}, ErrUpstreamService
 	}
 	defer clear(body)
 	stage := "send_code_" + method
@@ -733,27 +767,39 @@ func (c *GSAClient) code(ctx context.Context, state *GSALogin, method string, ph
 	defer clear(response)
 	state.captureAuthHeaders(responseHeaders)
 	if err != nil {
-		return withGSAStage(err, stage, method)
+		return PhoneDiscovery{}, withGSAStage(err, stage, method)
 	}
 	if code != "" && status == http.StatusPreconditionFailed && !gsaSecurityCodeRejected(response) {
+		if preErr := authResponseErrorWithContext(stage, method, path, status, responseHeaders, response, true); isTerminalAuthPreconditionError(preErr) {
+			return PhoneDiscovery{}, preErr
+		}
 		state.repairCodeVerified = true
 		state.repairCodeWas412 = true
 		state.repairHeaders = responseHeaders.Clone()
 		if repairErr := c.completeAccountRepair(ctx, state, responseHeaders, gsaRepairMode{allowStepUpDefer: false, allowAuthProbe: false}); repairErr != nil {
-			return withGSAStage(repairErr, stage, method)
+			return PhoneDiscovery{}, withGSAStage(repairErr, stage, method)
 		}
 		state.clearRepairCheckpoint()
+		if path != gsaPath+"/validate" {
+			state.web2FAVerified = true
+		}
 		state.Continuation = ""
-		return nil
+		return PhoneDiscovery{}, nil
 	}
 	if err := authResponseErrorWithContext(stage, method, path, status, responseHeaders, response, code != ""); err != nil {
-		return err
+		return PhoneDiscovery{}, err
 	}
 	if code == "" {
 		if state.HasWebAuthSession() {
 			state.webAuthReady = true
 		}
-		return nil
+		if method == MethodSMS {
+			if parsed, parseErr := parsePhoneDiscovery(response); parseErr == nil {
+				parsed.AutoSent = false
+				return parsed, nil
+			}
+		}
+		return PhoneDiscovery{}, nil
 	}
 	if path == gsaPath+"/validate" {
 		trimmed := bytes.TrimSpace(response)
@@ -761,7 +807,7 @@ func (c *GSAClient) code(ctx context.Context, state *GSALogin, method string, ph
 		if len(trimmed) != 0 && !isJSONObjectOrArray {
 			var doc map[string]any
 			if _, err := plist.Unmarshal(trimmed, &doc); err != nil {
-				return newGSAProtocolError("verify_code", method, path, status, responseHeaders, "", "invalid_plist_body", ErrUpstreamService)
+				return PhoneDiscovery{}, newGSAProtocolError("verify_code", method, path, status, responseHeaders, "", "invalid_plist_body", ErrUpstreamService)
 			}
 			if inner := familyObject(doc["Response"]); inner != nil {
 				doc = inner
@@ -769,13 +815,13 @@ func (c *GSAClient) code(ctx context.Context, state *GSALogin, method string, ph
 			if statusDoc, err := gsaStatus(doc); err != nil {
 				var diagnostic *GSAAuthError
 				if errors.As(err, &diagnostic) {
-					return err
+					return PhoneDiscovery{}, err
 				}
 				ec := ""
 				if statusDoc != nil {
 					ec = strconv.FormatInt(familyInt(statusDoc["ec"]), 10)
 				}
-				return newGSAProtocolError("verify_code", method, path, status, responseHeaders, ec, "plist_status_error", err)
+				return PhoneDiscovery{}, newGSAProtocolError("verify_code", method, path, status, responseHeaders, ec, "plist_status_error", err)
 			}
 		}
 	}
@@ -792,12 +838,15 @@ func (c *GSAClient) code(ctx context.Context, state *GSALogin, method string, ph
 		state.Continuation = origCont
 		if repairErr := c.completeAccountRepair(ctx, state, responseHeaders, gsaRepairMode{allowStepUpDefer: false, allowAuthProbe: false}); repairErr != nil {
 			state.Continuation = prevCont
-			return withGSAStage(repairErr, stage, method)
+			return PhoneDiscovery{}, withGSAStage(repairErr, stage, method)
 		}
 		state.clearRepairCheckpoint()
 	}
+	if path != gsaPath+"/validate" {
+		state.web2FAVerified = true
+	}
 	state.Continuation = ""
-	return nil
+	return PhoneDiscovery{}, nil
 }
 
 func (c *GSAClient) TrustWebAuthSession(ctx context.Context, state *GSALogin) error {
@@ -818,21 +867,28 @@ func (c *GSAClient) TrustWebAuthSession(ctx context.Context, state *GSALogin) er
 			clear(body)
 			return withGSAStage(err, "trust_2sv", "")
 		}
-		if attempt == 0 && status == http.StatusPreconditionFailed {
-			clear(body)
+		parsedErr := authResponseErrorWithContext("trust_2sv", "", "/auth/2sv/trust", status, responseHeaders, body, false)
+		clear(body)
+		if attempt == 0 && status == http.StatusPreconditionFailed && !isTerminalAuthPreconditionError(parsedErr) {
 			if repairErr := c.completeAccountRepair(ctx, state, responseHeaders, gsaRepairMode{allowStepUpDefer: false, allowAuthProbe: false}); repairErr != nil {
 				return withGSAStage(repairErr, "trust_2sv", "")
 			}
 			state.clearRepairCheckpoint()
 			continue
 		}
-		err = authResponseErrorWithContext("trust_2sv", "", "/auth/2sv/trust", status, responseHeaders, body, false)
-		clear(body)
-		if err != nil {
-			return err
+		if parsedErr != nil {
+			return parsedErr
 		}
 		state.collectTokens(responseHeaders)
 		return nil
 	}
 	return nil
+}
+
+func isTerminalAuthPreconditionError(err error) bool {
+	return errors.Is(err, ErrAccountLocked) ||
+		errors.Is(err, ErrSignInRestricted) ||
+		errors.Is(err, ErrRiskBlocked) ||
+		errors.Is(err, ErrRateLimited) ||
+		errors.Is(err, ErrCodeCooldown)
 }

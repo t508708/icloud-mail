@@ -3,6 +3,8 @@ package applefamily
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"slices"
 	"time"
 
 	"icloud-api/internal/applenative"
@@ -22,15 +24,15 @@ func (ch *memberAddChallenge) result() MemberAddResult {
 // verification uses /auth/verify/trusteddevice/securitycode instead of
 // /grandslam/GsService2/validate, avoiding -27589 rejections after an offline
 // code fallback).
-func (s *Service) discoverMemberAddPhones(ctx context.Context, ch *memberAddChallenge) bool {
+func (s *Service) discoverMemberAddPhones(ctx context.Context, ch *memberAddChallenge) error {
 	if ch == nil || ch.client == nil || ch.state == nil || ch.webRepairChallengeID != "" || ch.webRepairTermsPending {
-		return false
+		return nil
 	}
 	discoverer, ok := ch.client.(interface {
 		DiscoverPhones(context.Context, *applenative.GSALogin) (applenative.PhoneDiscovery, error)
 	})
 	if !ok {
-		return false
+		return nil
 	}
 	discCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -39,43 +41,76 @@ func (s *Service) discoverMemberAddPhones(ctx context.Context, ch *memberAddChal
 		defer stop()
 	}
 	discovery, err := discoverer.DiscoverPhones(discCtx, ch.state)
-	if err != nil {
+	degraded := err != nil && normalizeDegradedPhoneDiscovery(err, ch.state.Continuation, &discovery)
+	if err != nil && !degraded {
 		logGSAAuthFailure(discCtx, "family_member_phone_discovery_fallback", ch.target.ID, err)
 		ch.verification.phoneDiscoveryDegraded = true
-		return false
+		return err
 	}
-	ch.verification.phones, ch.verification.trustedDeviceCount = discovery.Phones, discovery.TrustedDeviceCount
-	ch.verification.noTrustedDevices, ch.verification.trustedDeviceNames = discovery.NoTrustedDevices, discovery.TrustedDeviceNames
-	ch.verification.localCodeEligible = ch.verification.localCodeEligible && !discovery.NoTrustedDevices && ch.state.Continuation == "trustedDeviceSecondaryAuth"
+	if degraded {
+		logGSAAuthFailure(discCtx, "family_member_phone_discovery_fallback", ch.target.ID, err)
+		ch.verification.phoneDiscoveryDegraded = true
+	} else {
+		ch.verification.phoneDiscoveryDegraded = false
+	}
+	if len(discovery.Phones) > 0 {
+		ch.verification.phones = slices.Clone(discovery.Phones)
+		if recordErr := s.RecordTrustedPhonesFromDiscovery(discCtx, ch.target, "native", discovery.Phones); recordErr != nil {
+			slog.DebugContext(discCtx, "trusted_phone_snapshot_failed", "account_id", ch.target.ID, "source", "native")
+		}
+	} else if err == nil {
+		ch.verification.phones = nil
+	}
+	if err == nil || discovery.TrustedDeviceCount > 0 {
+		ch.verification.trustedDeviceCount = discovery.TrustedDeviceCount
+	}
+	if err == nil || discovery.NoTrustedDevices {
+		ch.verification.noTrustedDevices = discovery.NoTrustedDevices
+	}
+	if err == nil || len(discovery.TrustedDeviceNames) > 0 {
+		ch.verification.trustedDeviceNames = slices.Clone(discovery.TrustedDeviceNames)
+	}
+	ch.verification.localCodeEligible = ch.verification.localCodeEligible && !ch.verification.noTrustedDevices && ch.state.Continuation == "trustedDeviceSecondaryAuth"
 	if discovery.AutoSent {
 		ch.method, ch.phoneID, ch.codeSent = applenative.MethodSMS, discovery.DefaultID, true
 		ch.verification.requestAfter = s.now().Add(codeCooldown)
-	} else if discovery.NoTrustedDevices {
+	} else if ch.verification.noTrustedDevices {
 		ch.method = applenative.MethodSMS
-		if len(discovery.Phones) == 1 {
-			ch.phoneID = discovery.Phones[0].ID
+		if len(ch.verification.phones) == 1 {
+			ch.phoneID = ch.verification.phones[0].ID
 		}
 	}
-	return true
+	return nil
 }
 
-func (s *Service) refreshMemberAddFallbackVerification(ctx context.Context, organizerID, adminID int64, id string) (MemberAddResult, bool) {
+func isTerminalPhoneDiscoveryError(err error) bool {
+	return errors.Is(err, applenative.ErrAccountLocked) ||
+		errors.Is(err, applenative.ErrSignInRestricted) ||
+		errors.Is(err, applenative.ErrRiskBlocked) ||
+		errors.Is(err, applenative.ErrRateLimited) ||
+		errors.Is(err, applenative.ErrCodeCooldown) ||
+		errors.Is(err, applenative.ErrNativeSessionExpired)
+}
+
+func (s *Service) refreshMemberAddFallbackVerification(ctx context.Context, organizerID, adminID int64, id string) (MemberAddResult, bool, error) {
 	ch, err := s.borrowMemberAdd(organizerID, adminID, id)
 	if err != nil {
-		return MemberAddResult{}, false
+		return MemberAddResult{}, false, nil
 	}
 	defer s.releaseMemberAdd(ch)
 	if ch.lifetime != nil && ch.lifetime.Err() != nil || !s.now().Before(ch.expiresAt) {
-		return MemberAddResult{}, false
+		return MemberAddResult{}, false, nil
 	}
-	if ch.state != nil && (!ch.state.HasWebVerificationSession() || len(ch.verification.phones) == 0) {
-		s.discoverMemberAddPhones(ctx, ch)
+	if ch.state != nil && (!ch.state.HasWebVerificationSession() || len(ch.verification.phones) == 0 || ch.verification.phoneDiscoveryDegraded) {
+		if discErr := s.discoverMemberAddPhones(ctx, ch); discErr != nil && isTerminalPhoneDiscoveryError(discErr) {
+			return MemberAddResult{}, false, discErr
+		}
 	}
 	res := ch.result()
 	if _, ok := s.repo.(challengeRepository); ok {
 		_ = s.UpdateChallengeVerification(ctx, id, adminID, res.NativeAuthResult)
 	}
-	return res, true
+	return res, true, nil
 }
 
 func (s *Service) RequestFamilyMemberAddCode(ctx context.Context, organizerID, adminID int64, id, method string, phoneID int) (MemberAddResult, error) {
@@ -103,10 +138,27 @@ func (s *Service) RequestFamilyMemberAddCode(ctx context.Context, organizerID, a
 				}
 				if ch.webRepairChallengeID == "" && !ch.webRepairTermsPending {
 					ch.verification.continuation = ch.state.Continuation
-					if method == applenative.MethodSMS && len(ch.verification.phones) == 0 {
-						s.discoverMemberAddPhones(ctx, ch)
+					if method == applenative.MethodSMS && (len(ch.verification.phones) == 0 || ch.verification.phoneDiscoveryDegraded) {
+						wasDegraded := ch.verification.phoneDiscoveryDegraded
+						prevCodeSent := ch.codeSent
+						if err := s.discoverMemberAddPhones(ctx, ch); err != nil {
+							return err
+						}
 						if err := s.checkMemberAddAccounts(ctx, ch); err != nil {
 							return err
+						}
+						if wasDegraded && !ch.verification.phoneDiscoveryDegraded && !phoneListContainsID(ch.verification.phones, phoneID) && len(ch.verification.phones) == 1 {
+							phoneID = ch.verification.phones[0].ID
+						}
+						if !prevCodeSent && ch.codeSent && ch.method == applenative.MethodSMS {
+							result = ch.result()
+							if err := s.UpdateChallengeVerification(ctx, id, adminID, result.NativeAuthResult); err != nil {
+								return err
+							}
+							if phoneID == 0 || phoneID == ch.phoneID || (wasDegraded && ch.phoneID > 0) {
+								return nil
+							}
+							return &applenative.RetryError{Kind: applenative.ErrCodeCooldown, After: codeCooldown}
 						}
 					}
 					phoneID = ch.verification.resolvePhoneID(method, phoneID)
@@ -163,19 +215,36 @@ func (s *Service) RequestFamilyMemberAddCode(ctx context.Context, organizerID, a
 				defer stop()
 				prevRequestAfter := ch.verification.requestAfter
 				ch.verification.requestAfter = s.now().Add(codeCooldown)
-				if err := ch.client.SendCode(op, ch.state, method, phoneID); err != nil {
-					logGSAAuthFailure(op, "family_member_code_request", targetID, err)
-					if deterministicCodeRequestFailure(err) {
+				var (
+					smsDiscovery applenative.PhoneDiscovery
+					sendErr      error
+				)
+				if method == applenative.MethodSMS {
+					smsDiscovery, sendErr = sendSMSCodeWithOptionalDiscovery(op, ch.client, ch.client.SendCode, ch.state, phoneID)
+				} else {
+					sendErr = ch.client.SendCode(op, ch.state, method, phoneID)
+				}
+				if sendErr != nil {
+					logGSAAuthFailure(op, "family_member_code_request", targetID, sendErr)
+					if deterministicCodeRequestFailure(sendErr) {
 						ch.verification.requestAfter = prevRequestAfter
 					}
 					var retry *applenative.RetryError
-					if errors.As(err, &retry) {
+					if errors.As(sendErr, &retry) {
 						ch.verification.requestAfter = s.now().Add(max(codeCooldown, retry.After))
 					}
-					return err
+					return sendErr
 				}
 				if err := s.checkMemberAddAccounts(op, ch); err != nil {
 					return err
+				}
+				if method == applenative.MethodSMS && len(smsDiscovery.Phones) > 0 {
+					ch.verification.phones = slices.Clone(smsDiscovery.Phones)
+					ch.verification.phoneDiscoveryDegraded = false
+					phoneID = reconcileSMSDiscoveryPhoneID(phoneID, smsDiscovery)
+					if recordErr := s.RecordTrustedPhonesFromDiscovery(op, ch.target, "native", smsDiscovery.Phones); recordErr != nil {
+						slog.DebugContext(op, "trusted_phone_snapshot_failed", "account_id", targetID, "source", "native")
+					}
 				}
 				ch.method, ch.phoneID, ch.codeSent = method, phoneID, true
 				result = ch.result()

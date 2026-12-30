@@ -326,3 +326,147 @@ func TestW2CAPS_DefaultHeartbeatAndConnectAck(t *testing.T) {
 		})
 	}
 }
+
+func TestGSAUserAgentNormalization(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "empty_returns_empty",
+			in:   "",
+			want: "",
+		},
+		{
+			name: "whitespace_only_returns_empty",
+			in:   " \t\r\n\u00a0 ",
+			want: "",
+		},
+		{
+			name: "rewrites_akd_cfnetwork_prefix",
+			in:   "akd/1.0 CFNetwork/1410.1 Darwin/22.6.0",
+			want: "com.apple.akd/1.0 CFNetwork/1410.1 Darwin/22.6.0",
+		},
+		{
+			name: "rewrites_case_insensitive_with_unicode_whitespace",
+			in:   "  AKD/1.0\t\u00a0 cfnetwork/1568.300.101 Darwin/24.2.0  ",
+			want: "com.apple.akd/1.0 cfnetwork/1568.300.101 Darwin/24.2.0",
+		},
+		{
+			name: "preserves_already_qualified_bundle_ua",
+			in:   "com.apple.akd/1.0 CFNetwork/1410.1 Darwin/22.6.0",
+			want: "com.apple.akd/1.0 CFNetwork/1410.1 Darwin/22.6.0",
+		},
+		{
+			name: "preserves_bare_akd",
+			in:   "akd/1.0",
+			want: "akd/1.0",
+		},
+		{
+			name: "preserves_cfnetwork_without_version",
+			in:   "akd/1.0 CFNetwork/",
+			want: "akd/1.0 CFNetwork/",
+		},
+		{
+			name: "preserves_cfnetwork_followed_by_space",
+			in:   "akd/1.0 CFNetwork/ Darwin/24.2.0",
+			want: "akd/1.0 CFNetwork/ Darwin/24.2.0",
+		},
+		{
+			name: "preserves_cfnetwork_followed_by_unicode_space",
+			in:   "akd/1.0 CFNetwork/\u00a0Darwin/24.2.0",
+			want: "akd/1.0 CFNetwork/\u00a0Darwin/24.2.0",
+		},
+		{
+			name: "preserves_other_ua",
+			in:   "AuthKit/1.0 CFNetwork/1410.1 Darwin/22.6.0",
+			want: "AuthKit/1.0 CFNetwork/1410.1 Darwin/22.6.0",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := normalizeGSAUserAgent(tc.in); got != tc.want {
+				t.Fatalf("normalizeGSAUserAgent(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	const wantUA = "com.apple.akd/1.0 CFNetwork/1410.1 Darwin/22.6.0"
+	var seenGrandSlamUA string
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		seenGrandSlamUA = r.Header.Get("User-Agent")
+		respPlist, _ := plist.Marshal(map[string]any{
+			"Response": map[string]any{"Status": map[string]any{"ec": 0}},
+		}, plist.XMLFormat)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/x-xml-plist"}},
+			Body:       io.NopCloser(bytes.NewReader(respPlist)),
+			Request:    r,
+		}, nil
+	})
+	gsa := NewGSAClient(rt, 5*time.Second, func(context.Context) (map[string]string, error) {
+		return map[string]string{
+			"User-Agent":        "akd/1.0 CFNetwork/1410.1 Darwin/22.6.0",
+			"X-Mme-Client-Info": "<MacBookAir8,2> <Mac OS X;13.6.7;22G720> <com.apple.akd/1.0>",
+		}, nil
+	})
+
+	// NewGSAClient.Headers normalizes User-Agent.
+	gotHeaders, err := gsa.Headers(context.Background())
+	if err != nil {
+		t.Fatalf("gsa.Headers failed: %v", err)
+	}
+	if gotHeaders["User-Agent"] != wantUA {
+		t.Fatalf("gsa.Headers User-Agent = %q, want %q", gotHeaders["User-Agent"], wantUA)
+	}
+
+	// grandSlam normalizes User-Agent on wire.
+	if _, _, err := gsa.grandSlam(context.Background(), map[string]any{"o": "init", "u": "user@icloud.com"}); err != nil {
+		t.Fatalf("grandSlam failed: %v", err)
+	}
+	if seenGrandSlamUA != wantUA {
+		t.Fatalf("grandSlam User-Agent = %q, want %q", seenGrandSlamUA, wantUA)
+	}
+
+	// twoFactorHeaders normalizes User-Agent even when bypassing NewGSAClient.
+	rawGSA := &GSAClient{
+		client: gsa.client,
+		headers: func(context.Context) (map[string]string, error) {
+			return map[string]string{
+				"user-agent":        "akd/1.0 CFNetwork/1410.1 Darwin/22.6.0",
+				"X-Mme-Client-Info": "<MacBookAir8,2> <Mac OS X;13.6.7;22G720> <com.apple.akd/1.0>",
+			}, nil
+		},
+	}
+	tfHeaders, err := rawGSA.twoFactorHeaders(context.Background(), &GSALogin{ADSID: "adsid-1", idms: "idms-1"})
+	if err != nil {
+		t.Fatalf("twoFactorHeaders failed: %v", err)
+	}
+	if tfHeaders["User-Agent"] != wantUA {
+		t.Fatalf("twoFactorHeaders User-Agent = %q, want %q", tfHeaders["User-Agent"], wantUA)
+	}
+	if _, dup := tfHeaders["user-agent"]; dup {
+		t.Fatalf("twoFactorHeaders left duplicate lowercase user-agent key: %v", tfHeaders)
+	}
+
+	// applyAuthKitDeviceHeaders normalizes persona.HardwareProfile.AKDUserAgent.
+	devReq, _ := http.NewRequest(http.MethodPost, authKitPostDataURL, nil)
+	gsa.applyAuthKitDeviceHeaders(devReq, map[string]string{
+		"X-Mme-Client-Info": "<MacBookAir8,2> <Mac OS X;13.6.7;22G720> <com.apple.akd/1.0>",
+		"User-Agent":        "akd/1.0 CFNetwork/1410.1 Darwin/22.6.0",
+	})
+	if got := devReq.Header.Get("User-Agent"); !strings.HasPrefix(got, "com.apple.akd/1.0 CFNetwork/") {
+		t.Fatalf("applyAuthKitDeviceHeaders User-Agent = %q, want com.apple.akd/1.0 CFNetwork/...", got)
+	}
+
+	// repairHeaders normalizes persona.HardwareProfile.AKDUserAgent.
+	repHeaders, err := gsa.repairHeaders(context.Background(), &gsaRepairSession{}, gsaOrigin+gsaRepairPath, "application/json", "", "", false)
+	if err != nil {
+		t.Fatalf("repairHeaders failed: %v", err)
+	}
+	if got := repHeaders["User-Agent"]; !strings.HasPrefix(got, "com.apple.akd/1.0 CFNetwork/") {
+		t.Fatalf("repairHeaders User-Agent = %q, want com.apple.akd/1.0 CFNetwork/...", got)
+	}
+}

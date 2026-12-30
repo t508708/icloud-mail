@@ -190,6 +190,16 @@ func parseMIMEMessageWithLimits(raw []byte, limits mimeLimits) (parsedMessage, e
 	return parseMIMEMessageWithOptions(raw, limits, false)
 }
 
+func normalizedMIMEMessageID(raw string, limit int) (string, bool) {
+	id := domain.NormalizeMessageID(raw)
+	// Never use a truncated prefix as a deduplication key.
+	if len(id) > limit {
+		return "", true
+	}
+	id, truncated := truncateUTF8(id, limit)
+	return domain.NormalizeMessageID(id), truncated
+}
+
 func parseMIMEMessageWithOptions(raw []byte, limits mimeLimits, allowPartial bool) (parsedMessage, error) {
 	messageReader, topLevelHeaderTruncated := limitTopLevelHeader(raw, maxTopLevelHeaderBytes)
 	message, err := stdmail.ReadMessage(messageReader)
@@ -197,12 +207,7 @@ func parseMIMEMessageWithOptions(raw []byte, limits mimeLimits, allowPartial boo
 		return parsedMessage{}, fmt.Errorf("read message: %w", err)
 	}
 
-	rawMessageID := message.Header.Get("Message-ID")
-	messageID := ""
-	messageIDTruncated := len(rawMessageID) > limits.maxMessageIDBytes
-	if !messageIDTruncated {
-		messageID, messageIDTruncated = truncateUTF8(strings.TrimSpace(rawMessageID), limits.maxMessageIDBytes)
-	}
+	messageID, messageIDTruncated := normalizedMIMEMessageID(message.Header.Get("Message-ID"), limits.maxMessageIDBytes)
 	encodedSubjectLimit := min(maxEncodedSubjectBytes, max(limits.maxSubjectBytes*2, limits.maxSubjectBytes))
 	encodedSubject, encodedSubjectTruncated := truncateUTF8(message.Header.Get("Subject"), encodedSubjectLimit)
 	subject, subjectTruncated := truncateUTF8(decodeHeaderWord(encodedSubject), limits.maxSubjectBytes)
@@ -259,12 +264,7 @@ func parseMIMEMessageReader(reader io.Reader, rawSize int64, limits mimeLimits) 
 	if err != nil {
 		return parsedMessage{}, bounded.parsingError(err)
 	}
-	rawMessageID := message.Header.Get("Message-ID")
-	messageID := ""
-	messageIDTruncated := len(rawMessageID) > limits.maxMessageIDBytes
-	if !messageIDTruncated {
-		messageID, messageIDTruncated = truncateUTF8(strings.TrimSpace(rawMessageID), limits.maxMessageIDBytes)
-	}
+	messageID, messageIDTruncated := normalizedMIMEMessageID(message.Header.Get("Message-ID"), limits.maxMessageIDBytes)
 	encodedSubjectLimit := min(maxEncodedSubjectBytes, max(limits.maxSubjectBytes*2, limits.maxSubjectBytes))
 	encodedSubject, encodedSubjectTruncated := truncateUTF8(message.Header.Get("Subject"), encodedSubjectLimit)
 	subject, subjectTruncated := truncateUTF8(decodeHeaderWord(encodedSubject), limits.maxSubjectBytes)

@@ -469,6 +469,13 @@ func TestSidecarDeviceOptions_ForwardsOptionalFields(t *testing.T) {
 			writeJSON(t, w, http.StatusOK, map[string]any{
 				"signature_b64": base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
 			})
+		case strings.HasSuffix(r.URL.Path, "/store/http"):
+			writeJSON(t, w, http.StatusOK, map[string]any{
+				"status":   http.StatusOK,
+				"proto":    "HTTP/1.1",
+				"headers":  map[string][]string{"Content-Type": {"text/plain"}},
+				"body_b64": base64.StdEncoding.EncodeToString([]byte("ok")),
+			})
 		default:
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{}`))
@@ -500,6 +507,15 @@ func TestSidecarDeviceOptions_ForwardsOptionalFields(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SignStoreSAP failed: %v", err)
 	}
+	storeReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate", nil)
+	if err != nil {
+		t.Fatalf("new store request: %v", err)
+	}
+	storeResp, err := client.StoreHTTPTransport("", 5*time.Second).RoundTrip(storeReq)
+	if err != nil {
+		t.Fatalf("StoreHTTPTransport RoundTrip failed: %v", err)
+	}
+	_ = storeResp.Body.Close()
 
 	// Without optional fields populated -> omitempty preserved.
 	legacyClient := base.WithDeviceOptions(SidecarDeviceOptions{
@@ -510,8 +526,8 @@ func TestSidecarDeviceOptions_ForwardsOptionalFields(t *testing.T) {
 		t.Fatalf("legacy GetHeaders failed: %v", err)
 	}
 
-	if len(seenBodies) != 3 {
-		t.Fatalf("expected 3 sidecar requests, got %d", len(seenBodies))
+	if len(seenBodies) != 4 {
+		t.Fatalf("expected 4 sidecar requests, got %d", len(seenBodies))
 	}
 	if seenBodies[0]["upstream_proxy_url"] != "http://10.0.0.2:8080" ||
 		seenBodies[0]["user_agent"] != "akd/1.0 CFNetwork/1568.300.101 Darwin/24.2.0" ||
@@ -525,9 +541,16 @@ func TestSidecarDeviceOptions_ForwardsOptionalFields(t *testing.T) {
 	if ua, exists := seenBodies[1]["user_agent"]; exists {
 		t.Fatalf("sap-sign request must not inherit akd/1.0 user_agent from deviceOptions: %v", ua)
 	}
+	if seenBodies[2]["upstream_proxy_url"] != "http://10.0.0.2:8080" ||
+		seenBodies[2]["os_version"] != "15.2" {
+		t.Fatalf("store/http request missing forwarded non-UA options: %v", seenBodies[2])
+	}
+	if ua, exists := seenBodies[2]["user_agent"]; exists {
+		t.Fatalf("store/http request must not inherit akd/1.0 user_agent from deviceOptions: %v", ua)
+	}
 	for _, key := range []string{"upstream_proxy_url", "user_agent", "os_version"} {
-		if _, exists := seenBodies[2][key]; exists {
-			t.Fatalf("legacy request should omit empty %s, got %v", key, seenBodies[2])
+		if _, exists := seenBodies[3][key]; exists {
+			t.Fatalf("legacy request should omit empty %s, got %v", key, seenBodies[3])
 		}
 	}
 }

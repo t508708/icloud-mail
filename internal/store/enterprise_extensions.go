@@ -211,7 +211,7 @@ func (s *Store) GetPoolClient(ctx context.Context, id string) (PoolClient, error
 	return scanPoolClientRow(s.queryRowContext(ctx, `SELECT `+poolClientSelectCols+` FROM pool_clients WHERE id = ? AND deleted_at=0`, strings.TrimSpace(id)))
 }
 
-// VerifyPoolProjectOTPAccess checks that clientID is enabled and currently has
+// VerifyPoolProjectOTPAccess checks that clientID is enabled, unexpired and has
 // an active shared link or live lease for aliasID, returning the client and its
 // configured sender/subject OTP filters.
 func (s *Store) VerifyPoolProjectOTPAccess(ctx context.Context, clientID string, aliasID int64) (PoolClient, error) {
@@ -226,7 +226,11 @@ func (s *Store) VerifyPoolProjectOTPAccess(ctx context.Context, clientID string,
 	if !client.Enabled {
 		return PoolClient{}, ErrNotFound
 	}
-	nowTS := timestamp(s.now())
+	now := s.now().UTC()
+	if client.ExpiresAt != nil && !now.Before(*client.ExpiresAt) {
+		return PoolClient{}, ErrNotFound
+	}
+	nowTS := timestamp(now)
 	var authorized bool
 	err = s.queryRowContext(ctx, `
 		SELECT EXISTS(

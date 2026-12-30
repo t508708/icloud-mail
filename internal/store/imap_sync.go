@@ -565,7 +565,7 @@ func (s *Store) persistLegacyLatestMessagesTx(
 			}
 			batch = append(batch, legacyLatestMessageRow{
 				AliasID: aliasID, UIDValidity: int64(archived.UIDValidity), UID: int64(archived.UID),
-				MessageID: sanitizePostgresText(archived.MessageID), InternalDate: timestamp(archived.InternalDate), HeaderDate: headerDate,
+				MessageID: domain.NormalizeMessageID(sanitizePostgresText(archived.MessageID)), InternalDate: timestamp(archived.InternalDate), HeaderDate: headerDate,
 				FromJSON: fromJSON, ToJSON: toJSON, CCJSON: ccJSON,
 				Subject: sanitizePostgresText(archived.Subject), TextBody: sanitizePostgresText(archived.TextBody), HTMLBody: sanitizePostgresText(archived.HTMLBody),
 				AttachmentsJSON: attachmentsJSON, BodyTruncated: archived.BodyTruncated, SyncedAt: timestamp(messageSyncedAt),

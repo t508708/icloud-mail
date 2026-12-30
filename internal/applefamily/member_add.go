@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -236,7 +237,11 @@ func (s *Service) StartFamilyMemberAddWithOptions(ctx context.Context, organizer
 			defer func() { code = "" }()
 			continued, err := s.VerifyFamilyMemberAdd(ctx, organizerID, adminID, row.ChallengeID, code)
 			if applenative.IsTwoFactorCodeValidationError(err) && s.validateMemberAddChallenge(ctx, targetID, adminID, row.ChallengeID) == nil {
-				if refreshed, ok := s.refreshMemberAddFallbackVerification(ctx, organizerID, adminID, row.ChallengeID); ok {
+				refreshed, ok, refreshErr := s.refreshMemberAddFallbackVerification(ctx, organizerID, adminID, row.ChallengeID)
+				if refreshErr != nil {
+					return refreshErr
+				}
+				if ok {
 					result = refreshed
 				}
 				return nil
@@ -437,7 +442,7 @@ func (s *Service) startFamilyMemberAdd(ctx context.Context, organizerID, targetI
 			return err
 		}
 		ch.state, err = ch.client.Login(ctx, accountAppleLoginID(target), password)
-		if err == nil && ch.state != nil && ch.state.Continuation != "" && ch.state.NeedsPasswordFallback() && s.cipher != nil {
+		if err == nil && ch.state != nil && ch.state.Continuation != "" && s.cipher != nil {
 			ch.passwordBox, err = s.cipher.EncryptNativeChallengePassword(ch.passwordBinding(), password)
 		}
 		clear(password)
@@ -459,16 +464,26 @@ func (s *Service) startFamilyMemberAdd(ctx context.Context, organizerID, targetI
 				DiscoverPhones(context.Context, *applenative.GSALogin) (applenative.PhoneDiscovery, error)
 			}); ok {
 				discovery, err := discoverer.DiscoverPhones(ctx, ch.state)
-				if err != nil && (!errors.Is(err, applenative.ErrUpstreamService) || ch.state.Continuation != "trustedDeviceSecondaryAuth" || discovery.AutoSent) {
+				if err != nil && !normalizeDegradedPhoneDiscovery(err, ch.state.Continuation, &discovery) {
 					logGSAAuthFailure(ctx, "family_member_phone_discovery", targetID, err)
 					return err
 				}
 				if err != nil {
 					ch.verification.phoneDiscoveryDegraded = true
 					logGSAAuthFailure(ctx, "family_member_phone_discovery", targetID, err)
+				} else {
+					ch.verification.phoneDiscoveryDegraded = false
 				}
-				ch.verification.phones, ch.verification.trustedDeviceCount = discovery.Phones, discovery.TrustedDeviceCount
-				ch.verification.noTrustedDevices, ch.verification.trustedDeviceNames = discovery.NoTrustedDevices, discovery.TrustedDeviceNames
+				if len(discovery.Phones) > 0 {
+					ch.verification.phones = slices.Clone(discovery.Phones)
+					if recordErr := s.RecordTrustedPhonesFromDiscovery(ctx, ch.target, "native", discovery.Phones); recordErr != nil {
+						slog.DebugContext(ctx, "trusted_phone_snapshot_failed", "account_id", targetID, "source", "native")
+					}
+				} else if err == nil {
+					ch.verification.phones = nil
+				}
+				ch.verification.trustedDeviceCount = discovery.TrustedDeviceCount
+				ch.verification.noTrustedDevices, ch.verification.trustedDeviceNames = discovery.NoTrustedDevices, slices.Clone(discovery.TrustedDeviceNames)
 				ch.verification.localCodeEligible = ch.verification.localCodeEligible && !discovery.NoTrustedDevices && ch.state.Continuation == "trustedDeviceSecondaryAuth"
 				if discovery.AutoSent {
 					ch.method, ch.phoneID, ch.codeSent = applenative.MethodSMS, discovery.DefaultID, true
@@ -476,8 +491,8 @@ func (s *Service) startFamilyMemberAdd(ctx context.Context, organizerID, targetI
 				}
 				if discovery.NoTrustedDevices {
 					ch.method = applenative.MethodSMS
-					if len(discovery.Phones) == 1 {
-						ch.phoneID = discovery.Phones[0].ID
+					if len(ch.verification.phones) == 1 {
+						ch.phoneID = ch.verification.phones[0].ID
 					}
 				}
 			}
@@ -509,10 +524,27 @@ func (s *Service) startFamilyMemberAdd(ctx context.Context, organizerID, targetI
 		if err := s.checkMemberAddAccounts(ctx, ch); err != nil {
 			return err
 		}
-		if !ch.codeSent && !(ch.method == applenative.MethodSMS && ch.phoneID == 0) {
-			if err := ch.client.SendCode(ctx, ch.state, ch.method, ch.phoneID); err != nil {
-				logGSAAuthFailure(ctx, "family_member_code_request", targetID, err)
-				return err
+		if !ch.codeSent && !(ch.method == applenative.MethodSMS && (ch.phoneID == 0 || ch.verification.phoneDiscoveryDegraded)) {
+			var (
+				smsDiscovery applenative.PhoneDiscovery
+				sendErr      error
+			)
+			if ch.method == applenative.MethodSMS {
+				smsDiscovery, sendErr = sendSMSCodeWithOptionalDiscovery(ctx, ch.client, ch.client.SendCode, ch.state, ch.phoneID)
+			} else {
+				sendErr = ch.client.SendCode(ctx, ch.state, ch.method, ch.phoneID)
+			}
+			if sendErr != nil {
+				logGSAAuthFailure(ctx, "family_member_code_request", targetID, sendErr)
+				return sendErr
+			}
+			if ch.method == applenative.MethodSMS && len(smsDiscovery.Phones) > 0 {
+				ch.verification.phones = slices.Clone(smsDiscovery.Phones)
+				ch.verification.phoneDiscoveryDegraded = false
+				ch.phoneID = reconcileSMSDiscoveryPhoneID(ch.phoneID, smsDiscovery)
+				if recordErr := s.RecordTrustedPhonesFromDiscovery(ctx, ch.target, "native", smsDiscovery.Phones); recordErr != nil {
+					slog.DebugContext(ctx, "trusted_phone_snapshot_failed", "account_id", targetID, "source", "native")
+				}
 			}
 			ch.codeSent = true
 			ch.verification.requestAfter = s.now().Add(codeCooldown)
@@ -795,23 +827,52 @@ func (s *Service) verifyFamilyMemberAddSelected(ctx context.Context, organizerID
 
 func (s *Service) finishMemberAdd(ctx context.Context, organizer *familyConnection, ch *memberAddChallenge) (MemberAddResult, error) {
 	defer func() { ch.passwordBox = "" }()
-	pet, err := ch.client.FetchPET(ctx, ch.state)
-	if errors.Is(err, applenative.ErrAppTokenMissing) && ch.passwordBox != "" && s.cipher != nil {
-		box := ch.passwordBox
-		if !ch.verification.webSessionTrusted && ch.state != nil && ch.state.HasWebVerificationSession() {
-			ch.verification.webSessionTrusted = true
-			if truster, ok := ch.client.(interface {
-				TrustWebAuthSession(context.Context, *applenative.GSALogin) error
-			}); ok {
-				if trustErr := truster.TrustWebAuthSession(ctx, ch.state); trustErr != nil {
-					if ctx.Err() != nil {
-						return MemberAddResult{}, ctx.Err()
-					}
-					logGSAAuthFailure(ctx, "family_member_2sv_trust", ch.target.ID, trustErr)
-					if errors.Is(trustErr, applenative.ErrRateLimited) || errors.Is(trustErr, applenative.ErrAccountLocked) || errors.Is(trustErr, applenative.ErrSignInRestricted) {
-						return MemberAddResult{}, trustErr
-					}
+	web2FAVerified := ch.state != nil && ch.state.Web2FAVerified()
+	if web2FAVerified {
+		ch.state.PET = ""
+		delete(ch.state.Tokens, applenative.TokenPET)
+	}
+	trustWebSessionIfNeeded := func() error {
+		if ch.verification.webSessionTrusted || ch.state == nil || !ch.state.HasWebVerificationSession() {
+			return nil
+		}
+		ch.verification.webSessionTrusted = true
+		if truster, ok := ch.client.(interface {
+			TrustWebAuthSession(context.Context, *applenative.GSALogin) error
+		}); ok {
+			if trustErr := truster.TrustWebAuthSession(ctx, ch.state); trustErr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
+				logGSAAuthFailure(ctx, "family_member_2sv_trust", ch.target.ID, trustErr)
+				if errors.Is(trustErr, applenative.ErrRateLimited) || errors.Is(trustErr, applenative.ErrAccountLocked) || errors.Is(trustErr, applenative.ErrSignInRestricted) || errors.Is(trustErr, applenative.ErrRiskBlocked) {
+					return trustErr
+				}
+			}
+		}
+		return nil
+	}
+	var (
+		pet string
+		err error
+	)
+	forcePost2FARelogin := false
+	if web2FAVerified {
+		if ch.passwordBox == "" || s.cipher == nil {
+			return MemberAddResult{}, applenative.ErrAppTokenMissing
+		}
+		if trustErr := trustWebSessionIfNeeded(); trustErr != nil {
+			return MemberAddResult{}, trustErr
+		}
+		forcePost2FARelogin = true
+	} else {
+		pet, err = ch.client.FetchPET(ctx, ch.state)
+	}
+	if (forcePost2FARelogin || errors.Is(err, applenative.ErrAppTokenMissing)) && ch.passwordBox != "" && s.cipher != nil {
+		box := ch.passwordBox
+		if !web2FAVerified {
+			if trustErr := trustWebSessionIfNeeded(); trustErr != nil {
+				return MemberAddResult{}, trustErr
 			}
 		}
 		password, decryptErr := s.cipher.DecryptNativeChallengePassword(ch.passwordBinding(), box)
@@ -865,7 +926,16 @@ func (s *Service) finishMemberAdd(ctx context.Context, organizer *familyConnecti
 			}
 		}
 		if ch.state != nil {
+			if fresh.Tokens == nil {
+				fresh.Tokens = make(map[string]string)
+			}
+			if freshPET := fresh.PasswordEquivalentToken(); freshPET != "" {
+				fresh.Tokens[applenative.TokenPET] = freshPET
+			}
 			for service, token := range ch.state.Tokens {
+				if web2FAVerified && service == applenative.TokenPET {
+					continue
+				}
 				if fresh.Tokens[service] == "" {
 					fresh.Tokens[service] = token
 				}

@@ -96,7 +96,8 @@ func (f *Fetcher) ArchiveSharedWebMail(ctx context.Context, receiver domain.Mail
 			continue
 		}
 		trustedHeader := trustedDeliveryHeader([]byte(rawHeader), parsedHeader.Header)
-		p.MessageID, p.Subject, p.FromAddr = parsedHeader.Header.Get("Message-ID"), parsedHeader.Header.Get("Subject"), parsedHeader.Header.Get("From")
+		p.MessageID = domain.NormalizeMessageID(parsedHeader.Header.Get("Message-ID"))
+		p.Subject, p.FromAddr = parsedHeader.Header.Get("Subject"), parsedHeader.Header.Get("From")
 		p.ToHeadersJSON = sharedRecipientHeadersJSON(trustedHeader)
 		p.Snippet, _ = truncateUTF8(message.TextBody, 4096)
 		alias, reason := recipients.recipient(trustedHeader, f.AllowWeakRecipientHeaders)
@@ -464,7 +465,7 @@ func sharedCandidateHeaders(client *imapclient.Client, uids []uint32, recipients
 			parsed, err := stdmail.ReadMessage(bytes.NewReader(raw))
 			if err == nil {
 				trustedHeader := trustedDeliveryHeader(raw, parsed.Header)
-				p.MessageID = parsed.Header.Get("Message-ID")
+				p.MessageID = domain.NormalizeMessageID(parsed.Header.Get("Message-ID"))
 				p.Subject = parsed.Header.Get("Subject")
 				p.FromAddr = parsed.Header.Get("From")
 				p.ToHeadersJSON = sharedRecipientHeadersJSON(trustedHeader)

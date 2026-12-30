@@ -866,6 +866,7 @@ var postgresMigrateV6ToV7 = []string{
 		message_id BIGINT NOT NULL REFERENCES archived_messages(id) ON DELETE CASCADE,
 		mailbox_uid BIGINT NOT NULL CHECK(mailbox_uid BETWEEN 1 AND 4294967295),
 		otp TEXT NOT NULL DEFAULT '',
+		dedup_message_id TEXT NOT NULL DEFAULT '',
 		created_at BIGINT NOT NULL,
 		PRIMARY KEY(alias_id, message_id),
 		UNIQUE(alias_id, mailbox_uid)
@@ -1023,5 +1024,9 @@ var wave1PerformanceQueryIndexes = []queryIndex{
 	{
 		"idx_archived_messages_account_created_bytes",
 		"ON archived_messages (account_id, created_at DESC) INCLUDE (content_bytes)",
+	},
+	{
+		"idx_alias_messages_alias_dedup_message_id",
+		"ON alias_messages (alias_id, dedup_message_id) WHERE dedup_message_id <> ''",
 	},
 }

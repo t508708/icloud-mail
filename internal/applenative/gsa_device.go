@@ -98,8 +98,10 @@ func (c *GSAClient) applyAuthKitDeviceHeaders(req *http.Request, anisette map[st
 		req.Header.Set("X-Mme-Client-Info", ci)
 	}
 	persona := devicePersonaFromHeaders(anisette)
-	if persona.HardwareProfile.AKDUserAgent != "" {
-		req.Header.Set("User-Agent", persona.HardwareProfile.AKDUserAgent)
+	if ua := normalizeGSAUserAgent(persona.HardwareProfile.AKDUserAgent); ua != "" {
+		req.Header.Set("User-Agent", ua)
+	} else if ua := normalizeGSAUserAgent(req.Header.Get("User-Agent")); ua != "" {
+		req.Header.Set("User-Agent", ua)
 	}
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Accept-Language", acceptLanguageHeader(persona.Route.Language, ""))

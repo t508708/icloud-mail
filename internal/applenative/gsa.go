@@ -23,6 +23,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"golang.org/x/net/publicsuffix"
@@ -134,6 +136,7 @@ type GSALogin struct {
 	authSessionID        string
 	authIdentityToken    string
 	webAuthReady         bool
+	web2FAVerified       bool
 	repairDeferred       bool
 	repairContinuation   string
 	repairCodeVerified   bool
@@ -147,6 +150,8 @@ type GSALogin struct {
 }
 
 func (s *GSALogin) RepairDeferred() bool { return s != nil && s.repairDeferred }
+
+func (l *GSALogin) Web2FAVerified() bool { return l != nil && l.web2FAVerified }
 
 func (s *GSALogin) clearRepairCheckpoint() {
 	if s == nil {
@@ -172,6 +177,7 @@ func (s *GSALogin) Clear() {
 	clear(s.Tokens)
 	clear(s.cachedGSTokens)
 	s.clearRepairCheckpoint()
+	s.web2FAVerified = false
 	*s = GSALogin{}
 }
 
@@ -543,15 +549,44 @@ func hardwareProfileFromClientInfo(info string) (domain.DeviceHardwareProfile, b
 	return domain.DeviceHardwareProfile{ModelIdentifier: parts[1], OSVersion: parts[2], OSBuild: parts[3]}, true
 }
 
+// Apple's gsa.apple.com edge resets or blackholes requests carrying the bare
+// "akd/1.0 CFNetwork/..." User-Agent before returning an HTTP status, while
+// accepting "com.apple.akd/1.0 CFNetwork/..." (matching the bundle identifier
+// in X-Mme-Client-Info). Preserve the persona's CFNetwork/Darwin network stack suffix.
+func normalizeGSAUserAgent(ua string) string {
+	trimmed := strings.TrimSpace(ua)
+	if trimmed == "" {
+		return ""
+	}
+	sep := strings.IndexFunc(trimmed, unicode.IsSpace)
+	if sep < 0 {
+		return ua
+	}
+	head := trimmed[:sep]
+	if !strings.EqualFold(head, "akd/1.0") {
+		return ua
+	}
+	rest := strings.TrimLeftFunc(trimmed[sep:], unicode.IsSpace)
+	const cfPrefix = "CFNetwork/"
+	if len(rest) <= len(cfPrefix) || !strings.EqualFold(rest[:len(cfPrefix)], cfPrefix) {
+		return ua
+	}
+	nextRune, _ := utf8.DecodeRuneInString(rest[len(cfPrefix):])
+	if nextRune == utf8.RuneError || unicode.IsSpace(nextRune) {
+		return ua
+	}
+	return "com.apple.akd/1.0 " + rest
+}
+
 func gsaUserAgent(clientInfo, supplied string) string {
-	if supplied != "" {
-		return supplied
+	if normalized := normalizeGSAUserAgent(supplied); normalized != "" {
+		return normalized
 	}
 	profile, _ := hardwareProfileFromClientInfo(clientInfo)
 	if known, ok := hardwareProfileForOSVersion(profile.OSVersion); ok {
-		return known.AKDUserAgent
+		return normalizeGSAUserAgent(known.AKDUserAgent)
 	}
-	return defaultDeviceHardwareProfile().AKDUserAgent
+	return normalizeGSAUserAgent(defaultDeviceHardwareProfile().AKDUserAgent)
 }
 
 const maxGrandSlamAttempts = 3
@@ -693,7 +728,7 @@ func (c *GSAClient) grandSlam(ctx context.Context, fields map[string]any) (map[s
 		if err != nil {
 			return nil, nil, newGSAProtocolError("gsa_"+op, "", gsaPath, 0, nil, "", "marshal_error", ErrUpstreamService)
 		}
-		userAgent := gsaUserAgent(clientInfo, lookupFamilyHeader(h, "User-Agent"))
+		userAgent := normalizeGSAUserAgent(gsaUserAgent(clientInfo, lookupFamilyHeader(h, "User-Agent")))
 		headers := map[string]string{
 			"Content-Type":      "text/x-xml-plist",
 			"Accept":            "*/*",
@@ -1097,18 +1132,73 @@ func DirectSessionAfter2FA(state *GSALogin) (*GSASession, bool) {
 	return state.BuildGSASession()
 }
 
+func (s *GSALogin) cloneWithoutPET() *GSALogin {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	cp.PET = ""
+	if len(s.Tokens) > 0 {
+		cp.Tokens = make(map[string]string, len(s.Tokens))
+		for k, v := range s.Tokens {
+			if k == TokenPET || v == "" {
+				continue
+			}
+			cp.Tokens[k] = v
+		}
+	} else {
+		cp.Tokens = nil
+	}
+	if len(s.cachedGSTokens) > 0 {
+		cp.cachedGSTokens = make(map[string]string, len(s.cachedGSTokens))
+		for k, v := range s.cachedGSTokens {
+			if k == TokenPET || v == "" {
+				continue
+			}
+			cp.cachedGSTokens[k] = v
+		}
+	} else {
+		cp.cachedGSTokens = nil
+	}
+	return &cp
+}
+
+func (s *GSALogin) clearPre2FATokens() {
+	if s == nil {
+		return
+	}
+	// Pre-2FA / repair challenges must not retain partial or temporary PET/app/heartbeat tokens
+	// (e.g. GTMd emitted alongside secondaryAuth) that would skip post-2FA relogin.
+	s.PET = ""
+	delete(s.Tokens, TokenPET)
+	delete(s.Tokens, TokenICloud)
+	delete(s.Tokens, TokenICloudMail)
+	delete(s.Tokens, TokenFamily)
+	delete(s.Tokens, TokenStorageBuy)
+	delete(s.Tokens, TokenAppleIDAuth)
+	delete(s.Tokens, TokenHeartbeat)
+	clear(s.cachedGSTokens)
+}
+
 // LoginAfter2FAWithState performs post-2FA GrandSlam login while inheriting rotated
 // Web Auth / repair headers from prev when post-2FA SRP still requires repair.
 // When password is empty and prev already carries direct-captured PET+ADSID+HB,
 // it avoids a redundant password SRP round-trip; when secondary SRP is rejected
 // upstream after 2FA, any direct-captured session tokens on prev are preserved.
+// When prev has completed Web 2FA verification (Web2FAVerified), pre-trust PET
+// tokens (such as GTMd) are stripped and never resurrected via fallback.
 func (c *GSAClient) LoginAfter2FAWithState(ctx context.Context, prev *GSALogin, email string, password []byte) (*GSALogin, error) {
-	if len(password) == 0 && prev.HasDirectSessionTokens() {
+	web2FAVerified := prev != nil && prev.Web2FAVerified()
+	if !web2FAVerified && len(password) == 0 && prev.HasDirectSessionTokens() {
 		return prev.cloneDirectTokens(), nil
 	}
-	state, err := c.loginWithMode(ctx, prev, email, password, false)
+	effectivePrev := prev
+	if web2FAVerified {
+		effectivePrev = prev.cloneWithoutPET()
+	}
+	state, err := c.loginWithMode(ctx, effectivePrev, email, password, false)
 	if err != nil {
-		if prev.HasDirectSessionTokens() && ctx.Err() == nil &&
+		if !web2FAVerified && prev.HasDirectSessionTokens() && ctx.Err() == nil &&
 			!errors.Is(err, ErrInvalidCredentials) &&
 			!errors.Is(err, ErrAccountLocked) &&
 			!errors.Is(err, ErrAccountRepairRequired) {
@@ -1116,7 +1206,7 @@ func (c *GSAClient) LoginAfter2FAWithState(ctx context.Context, prev *GSALogin, 
 		}
 		return nil, err
 	}
-	state.mergeDirectTokens(prev)
+	state.mergeDirectTokens(effectivePrev)
 	return state, nil
 }
 
@@ -1280,13 +1370,16 @@ func (c *GSAClient) loginOnce(ctx context.Context, email string, password []byte
 		if state.Country == "" && isISO2Country(c.country) {
 			state.Country = c.country
 		}
+		state.clearPre2FATokens()
 		return state, headers, nil
 	}
-	for service, entry := range familyObject(spd["t"]) {
-		if token := familyString(familyObject(entry)["token"]); allowedGSToken(service) && token != "" {
-			state.Tokens[service] = token
-			if service == TokenPET {
-				state.PET = token
+	if state.Continuation == "" {
+		for service, entry := range familyObject(spd["t"]) {
+			if token := familyString(familyObject(entry)["token"]); allowedGSToken(service) && token != "" {
+				state.Tokens[service] = token
+				if service == TokenPET {
+					state.PET = token
+				}
 			}
 		}
 	}
@@ -1296,6 +1389,9 @@ func (c *GSAClient) loginOnce(ctx context.Context, email string, password []byte
 		state.Country = c.country
 	}
 	state.collectTokens(headers)
+	if state.Continuation != "" {
+		state.clearPre2FATokens()
+	}
 	return state, headers, nil
 }
 

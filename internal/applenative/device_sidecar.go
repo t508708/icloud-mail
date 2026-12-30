@@ -617,7 +617,7 @@ func (c *DeviceSidecarClient) mergeOptionalSidecarFields(path string, raw []byte
 		return nil, err
 	}
 	ua := ""
-	if path != "/v1/store/sap-sign" {
+	if path != "/v1/store/sap-sign" && path != "/v1/store/http" {
 		ua = strings.TrimSpace(c.deviceOptions.UserAgent)
 	}
 	osVer := strings.TrimSpace(c.deviceOptions.OSVersion)

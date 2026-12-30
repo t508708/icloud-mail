@@ -628,7 +628,8 @@ func (s *Store) archiveContentDestinationWithPrefetch(
 		path, prev, next, allocErr := s.newArchiveContentDestination(ctx, message, fallback, relative, version)
 		return path, prev, next, 0, nil, allocErr
 	}
-	if messageID == "" || messageID != strings.TrimSpace(message.MessageID) {
+	messageID = domain.NormalizeMessageID(sanitizePostgresText(messageID))
+	if messageID == "" || messageID != domain.NormalizeMessageID(sanitizePostgresText(message.MessageID)) {
 		return "", "", 0, 0, nil, errors.New("archived message content conflicts with an existing publication")
 	}
 	file, err := os.Open(existingPath)
@@ -642,7 +643,7 @@ func (s *Store) archiveContentDestinationWithPrefetch(
 	header, readErr := stdmail.ReadMessage(io.LimitReader(file, 256<<10))
 	_ = file.Close()
 	if readErr != nil || header.Header.Get("X-Mail-Archive-Source") != "icloud-web-text-parts" ||
-		strings.TrimSpace(header.Header.Get("Message-Id")) != messageID {
+		domain.NormalizeMessageID(sanitizePostgresText(header.Header.Get("Message-Id"))) != messageID {
 		return "", "", 0, 0, nil, errors.New("archived message content conflicts with an existing publication")
 	}
 	path, prev, next, allocErr := s.newArchiveContentDestination(ctx, message, fallback, relative, version)
@@ -1017,7 +1018,7 @@ func (s *Store) persistArchivedMessagesTx(
 		if content.version < 1 {
 			content.version = 1
 		}
-		messageID := sanitizePostgresText(message.MessageID)
+		messageID := domain.NormalizeMessageID(sanitizePostgresText(message.MessageID))
 		searchText, searchBody, searchAttachments := s.inboxSearchProjection(message, content.path)
 		err = s.txQueryRowContext(ctx, tx, `
 			INSERT INTO archived_messages(

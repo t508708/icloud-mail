@@ -279,23 +279,41 @@ func (s *Service) StartNativeLoginWithOptions(ctx context.Context, accountID, ad
 		if verifyErr != nil {
 			if applenative.IsTwoFactorCodeValidationError(verifyErr) {
 				if ch, checkErr := s.checkedChallenge(ctx, accountID, adminID, row.ChallengeID); checkErr == nil {
-					if ch.state != nil && ch.client != nil && (!ch.state.HasWebVerificationSession() || len(ch.phones) == 0) {
+					if ch.state != nil && ch.client != nil && (!ch.state.HasWebVerificationSession() || len(ch.phones) == 0 || ch.phoneDiscoveryDegraded) {
 						discCtx, discCancel := context.WithTimeout(ctx, 20*time.Second)
 						var stopLifetime func() bool
 						if ch.lifetime != nil {
 							stopLifetime = context.AfterFunc(ch.lifetime, discCancel)
 						}
-						if discovery, discErr := ch.client.DiscoverPhones(discCtx, ch.state); discErr == nil {
-							ch.phones, ch.trustedDeviceCount = discovery.Phones, discovery.TrustedDeviceCount
-							ch.noTrustedDevices, ch.trustedDeviceNames = discovery.NoTrustedDevices, discovery.TrustedDeviceNames
-							ch.localCodeEligible = ch.localCodeEligible && !discovery.NoTrustedDevices && ch.state.Continuation == "trustedDeviceSecondaryAuth"
+						discovery, discErr := ch.client.DiscoverPhones(discCtx, ch.state)
+						degraded := discErr != nil && normalizeDegradedPhoneDiscovery(discErr, ch.state.Continuation, &discovery)
+						if discErr == nil || degraded {
+							ch.phoneDiscoveryDegraded = degraded
+							if degraded {
+								logGSAAuthFailure(discCtx, "native_login_phone_discovery_fallback", accountID, discErr)
+							}
+							if applyTrustedPhoneDiscovery(ch, discovery, discErr) {
+								if recordErr := s.RecordTrustedPhonesFromDiscovery(discCtx, ch.account, "native", discovery.Phones); recordErr != nil {
+									slog.DebugContext(discCtx, "trusted_phone_snapshot_failed", "account_id", accountID, "source", "native")
+								}
+							}
+							if discErr == nil || discovery.TrustedDeviceCount > 0 {
+								ch.trustedDeviceCount = discovery.TrustedDeviceCount
+							}
+							if discErr == nil || discovery.NoTrustedDevices {
+								ch.noTrustedDevices = discovery.NoTrustedDevices
+							}
+							if discErr == nil || len(discovery.TrustedDeviceNames) > 0 {
+								ch.trustedDeviceNames = slices.Clone(discovery.TrustedDeviceNames)
+							}
+							ch.localCodeEligible = ch.localCodeEligible && !ch.noTrustedDevices && ch.state.Continuation == "trustedDeviceSecondaryAuth"
 							if discovery.AutoSent {
 								ch.method, ch.phoneID = applenative.MethodSMS, discovery.DefaultID
 								ch.requestAfter = s.now().Add(codeCooldown)
-							} else if discovery.NoTrustedDevices {
+							} else if ch.noTrustedDevices {
 								ch.method = applenative.MethodSMS
-								if len(discovery.Phones) == 1 {
-									ch.phoneID = discovery.Phones[0].ID
+								if len(ch.phones) == 1 {
+									ch.phoneID = ch.phones[0].ID
 								}
 							}
 							refreshed := ch.result()
@@ -306,6 +324,14 @@ func (s *Service) StartNativeLoginWithOptions(ctx context.Context, accountID, ad
 						} else {
 							ch.phoneDiscoveryDegraded = true
 							logGSAAuthFailure(discCtx, "native_login_phone_discovery_fallback", accountID, discErr)
+							if isTerminalPhoneDiscoveryError(discErr) {
+								if stopLifetime != nil {
+									stopLifetime()
+								}
+								discCancel()
+								s.releaseNativeChallenge(ch)
+								return discErr
+							}
 						}
 						if stopLifetime != nil {
 							stopLifetime()
@@ -662,10 +688,93 @@ func (s *Service) applyWebVerificationToChallenge(ch *nativeChallenge, v *hmesyn
 	}
 }
 
+type smsCodeWithDiscoverySender interface {
+	SendSMSCodeWithDiscovery(context.Context, *applenative.GSALogin, int) (applenative.PhoneDiscovery, error)
+}
+
+func sendSMSCodeWithOptionalDiscovery(
+	ctx context.Context,
+	client any,
+	fallback func(context.Context, *applenative.GSALogin, string, int) error,
+	state *applenative.GSALogin,
+	phoneID int,
+) (applenative.PhoneDiscovery, error) {
+	if sender, ok := client.(smsCodeWithDiscoverySender); ok {
+		return sender.SendSMSCodeWithDiscovery(ctx, state, phoneID)
+	}
+	return applenative.PhoneDiscovery{}, fallback(ctx, state, applenative.MethodSMS, phoneID)
+}
+
+func phoneListContainsID(phones []applenative.TrustedPhone, phoneID int) bool {
+	return phoneID > 0 && slices.ContainsFunc(phones, func(phone applenative.TrustedPhone) bool {
+		return phone.ID == phoneID
+	})
+}
+
+func reconcileSMSDiscoveryPhoneID(requestedPhoneID int, discovery applenative.PhoneDiscovery) int {
+	if len(discovery.Phones) == 0 {
+		return requestedPhoneID
+	}
+	if phoneListContainsID(discovery.Phones, requestedPhoneID) {
+		return requestedPhoneID
+	}
+	if phoneListContainsID(discovery.Phones, discovery.DefaultID) {
+		return discovery.DefaultID
+	}
+	if len(discovery.Phones) == 1 {
+		return discovery.Phones[0].ID
+	}
+	for _, phone := range discovery.Phones {
+		if phone.ID > 0 {
+			return phone.ID
+		}
+	}
+	return requestedPhoneID
+}
+
+func normalizeDegradedPhoneDiscovery(err error, continuation string, discovery *applenative.PhoneDiscovery) bool {
+	if err == nil {
+		return true
+	}
+	if discovery != nil && discovery.AutoSent {
+		return false
+	}
+	if applenative.IsPhoneDiscoveryUnavailableError(err) {
+		switch continuation {
+		case "secondaryAuth":
+			if discovery != nil {
+				discovery.AutoSent = false
+				discovery.NoTrustedDevices = true
+				if len(discovery.Phones) == 0 {
+					discovery.Phones = []applenative.TrustedPhone{{
+						ID:    1,
+						Label: "SMS Phone #1",
+					}}
+					discovery.DefaultID = 1
+				} else if len(discovery.Phones) == 1 && !phoneListContainsID(discovery.Phones, discovery.DefaultID) {
+					discovery.DefaultID = discovery.Phones[0].ID
+				}
+			}
+			return true
+		case "trustedDeviceSecondaryAuth":
+			if discovery != nil {
+				discovery.AutoSent = false
+				if len(discovery.Phones) == 1 && !phoneListContainsID(discovery.Phones, discovery.DefaultID) {
+					discovery.DefaultID = discovery.Phones[0].ID
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	return errors.Is(err, applenative.ErrUpstreamService) && continuation == "trustedDeviceSecondaryAuth"
+}
+
 func (s *Service) populateChallengePhonesFromGSA(ctx context.Context, ch *nativeChallenge) error {
 	accountID := ch.account.ID
 	discovery, err := ch.client.DiscoverPhones(ctx, ch.state)
-	if err != nil && (!errors.Is(err, applenative.ErrUpstreamService) || ch.state.Continuation != "trustedDeviceSecondaryAuth" || discovery.AutoSent) {
+	if err != nil && !normalizeDegradedPhoneDiscovery(err, ch.state.Continuation, &discovery) {
 		return err
 	}
 	if err != nil {
@@ -673,6 +782,8 @@ func (s *Service) populateChallengePhonesFromGSA(ctx context.Context, ch *native
 		logGSAAuthFailure(ctx, "native_phone_discovery", accountID, err)
 		slog.WarnContext(ctx, "native_phone_discovery", "account_id", accountID,
 			"result", "degraded", "error_code", "APPLE_UPSTREAM_ERROR")
+	} else {
+		ch.phoneDiscoveryDegraded = false
 	}
 	if applyTrustedPhoneDiscovery(ch, discovery, err) {
 		if recordErr := s.RecordTrustedPhonesFromDiscovery(ctx, ch.account, "native", discovery.Phones); recordErr != nil {
@@ -700,6 +811,9 @@ func (s *Service) populateChallengePhonesFromGSA(ctx context.Context, ch *native
 			ch.method = applenative.MethodSMS
 			if len(ch.phones) == 1 {
 				ch.phoneID = discovery.DefaultID
+				if ch.phoneID <= 0 {
+					ch.phoneID = ch.phones[0].ID
+				}
 			}
 		}
 	} else if ch.state.Continuation == "trustedDeviceSecondaryAuth" {
@@ -963,21 +1077,38 @@ func (s *Service) requestNativeCode(ctx context.Context, accountID, adminID int6
 		}
 		defer func() { finish(operationErr) }()
 		prevRequestAfter := ch.requestAfter
-		if err := ch.client.SendCode(ctx, ch.state, method, phoneID); err != nil {
+		var (
+			smsDiscovery applenative.PhoneDiscovery
+			sendErr      error
+		)
+		if method == applenative.MethodSMS {
+			smsDiscovery, sendErr = sendSMSCodeWithOptionalDiscovery(ctx, ch.client, ch.client.SendCode, ch.state, phoneID)
+		} else {
+			sendErr = ch.client.SendCode(ctx, ch.state, method, phoneID)
+		}
+		if sendErr != nil {
 			if ch.lifetime.Err() != nil {
 				return ErrChallengeExpired
 			}
-			logGSAAuthFailure(ctx, "apple_native_code_request", accountID, err)
+			logGSAAuthFailure(ctx, "apple_native_code_request", accountID, sendErr)
 			_ = s.withNativeAuthSource(ctx, ch, func() error {
-				if deterministicCodeRequestFailure(err) {
+				if deterministicCodeRequestFailure(sendErr) {
 					ch.requestAfter = prevRequestAfter
 				}
-				err = s.applyCodeRetry(ch, err)
+				sendErr = s.applyCodeRetry(ch, sendErr)
 				return nil
 			})
-			return err
+			return sendErr
 		}
 		return s.withNativeAuthSource(ctx, ch, func() error {
+			if method == applenative.MethodSMS && len(smsDiscovery.Phones) > 0 {
+				ch.phones = slices.Clone(smsDiscovery.Phones)
+				ch.phoneDiscoveryDegraded = false
+				phoneID = reconcileSMSDiscoveryPhoneID(phoneID, smsDiscovery)
+				if recordErr := s.RecordTrustedPhonesFromDiscovery(ctx, ch.account, "native", smsDiscovery.Phones); recordErr != nil {
+					slog.DebugContext(ctx, "trusted_phone_snapshot_failed", "account_id", accountID, "source", "native")
+				}
+			}
 			ch.method, ch.phoneID, ch.requestAfter = method, phoneID, s.now().Add(codeCooldown)
 			result = ch.result()
 			return s.UpdateChallengeVerification(ctx, id, adminID, result)

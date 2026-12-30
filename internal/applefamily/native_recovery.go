@@ -929,6 +929,7 @@ func (s *Service) recoverNativeSessionWithOptions(ctx context.Context, accountID
 			hasCheckpointed = true
 			return nil
 		}
+		web2FAVerified := false
 		if state.Continuation != "" {
 			// A challenge on the new login says nothing about the saved session.
 			if state.Continuation != "trustedDeviceSecondaryAuth" || !local.LocalCodeEligible {
@@ -949,17 +950,23 @@ func (s *Service) recoverNativeSessionWithOptions(ctx context.Context, accountID
 			}
 			endWindow()
 			code = ""
+			web2FAVerified = state.Web2FAVerified()
+			if web2FAVerified {
+				state.PET = ""
+				delete(state.Tokens, applenative.TokenPET)
+			}
 			if err := checkpointRoot(""); err != nil {
 				return err
 			}
 			// Validate may omit fresh PET material; repeat SRP with verified cookies.
-			if state.PasswordEquivalentToken() == "" || state.NeedsPasswordFallback() {
-				if state.HasWebVerificationSession() {
+			if web2FAVerified || state.PasswordEquivalentToken() == "" || state.NeedsPasswordFallback() {
+				if web2FAVerified && state.HasWebVerificationSession() {
 					if trustErr := client.TrustWebAuthSession(ctx, state); trustErr != nil {
 						if ctx.Err() != nil {
 							return ctx.Err()
 						}
-						if errors.Is(trustErr, applenative.ErrRateLimited) || errors.Is(trustErr, applenative.ErrAccountLocked) || errors.Is(trustErr, applenative.ErrSignInRestricted) {
+						logGSAAuthFailure(ctx, "apple_native_recovery_2sv_trust", accountID, trustErr)
+						if errors.Is(trustErr, applenative.ErrRateLimited) || errors.Is(trustErr, applenative.ErrAccountLocked) || errors.Is(trustErr, applenative.ErrSignInRestricted) || errors.Is(trustErr, applenative.ErrRiskBlocked) {
 							return trustErr
 						}
 					}
@@ -967,18 +974,22 @@ func (s *Service) recoverNativeSessionWithOptions(ctx context.Context, accountID
 				if err := s.WaitSensitiveOpPaceForAccount(ctx, account); err != nil {
 					return err
 				}
-				fresh, reloginErr := client.LoginAfter2FA(ctx, accountAppleLoginID(account), password)
+				fresh, reloginErr := client.LoginAfter2FAWithState(ctx, state, accountAppleLoginID(account), password)
 				if reloginErr != nil {
-					if post2FAReloginFatal(reloginErr) || !canFallbackToDirectPET(state) {
+					if web2FAVerified || post2FAReloginFatal(reloginErr) || !canFallbackToDirectPET(state) {
 						return reloginErr
 					}
 				} else if fresh.Continuation != "" || fresh.ADSID != state.ADSID {
 					adsidMatch := fresh.ADSID == state.ADSID
 					fresh.Clear()
-					if !adsidMatch || !canFallbackToDirectPET(state) {
+					if web2FAVerified || !adsidMatch || !canFallbackToDirectPET(state) {
 						return applenative.ErrAppTokenMissing
 					}
 				} else {
+					if web2FAVerified {
+						delete(state.Tokens, applenative.TokenPET)
+						state.PET = ""
+					}
 					prepareNativeLoginTokens(fresh, state.Tokens)
 					state.Clear()
 					state = fresh
@@ -995,7 +1006,7 @@ func (s *Service) recoverNativeSessionWithOptions(ctx context.Context, accountID
 		appSession := state.AppTokenSession()
 		defer appSession.Clear()
 		if err := client.FetchRequiredTokens(ctx, state); err != nil &&
-			!((errors.Is(err, applenative.ErrAppTokenMissing) || errors.Is(err, applenative.ErrUpstreamService)) && canFallbackToDirectPET(state)) {
+			!(!web2FAVerified && (errors.Is(err, applenative.ErrAppTokenMissing) || errors.Is(err, applenative.ErrUpstreamService)) && canFallbackToDirectPET(state)) {
 			return err
 		}
 		if err := checkpointRoot(""); err != nil {

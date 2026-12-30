@@ -330,12 +330,15 @@ func (c *GSAClient) repairHeaders(ctx context.Context, sess *gsaRepairSession, t
 		headers[key] = value
 	}
 	persona := devicePersonaFromHeaders(headers)
-	if persona.HardwareProfile.AKDUserAgent != "" {
-		deleteHeaderCaseInsensitive(headers, "User-Agent")
-		headers["User-Agent"] = persona.HardwareProfile.AKDUserAgent
-	} else if lookupFamilyHeader(headers, "User-Agent") == "" {
-		headers["User-Agent"] = gsaUserAgent(lookupFamilyHeader(headers, "X-Mme-Client-Info"), "")
+	ua := normalizeGSAUserAgent(persona.HardwareProfile.AKDUserAgent)
+	if ua == "" {
+		ua = normalizeGSAUserAgent(lookupFamilyHeader(headers, "User-Agent"))
 	}
+	if ua == "" {
+		ua = gsaUserAgent(lookupFamilyHeader(headers, "X-Mme-Client-Info"), "")
+	}
+	deleteHeaderCaseInsensitive(headers, "User-Agent")
+	headers["User-Agent"] = ua
 	deleteHeaderCaseInsensitive(headers, "Accept")
 	if accept != "" {
 		headers["Accept"] = accept
