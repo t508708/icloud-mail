@@ -1,16 +1,29 @@
 package applefamily
 
 import (
+	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
+	"crypto/pbkdf2"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"howett.net/plist"
+
 	"icloud-api/internal/applenative"
+	"icloud-api/internal/applenative/srp"
 	"icloud-api/internal/domain"
 	"icloud-api/internal/secure"
 	"icloud-api/internal/store"
@@ -433,4 +446,269 @@ func TestSecondaryAuthPhoneDiscovery28248Fallback(t *testing.T) {
 			t.Fatalf("expected degraded trusted_device challenge, got degraded=%v method=%s", ch.phoneDiscoveryDegraded, ch.method)
 		}
 	})
+}
+
+func rc19PadBigInt256(v *big.Int) []byte {
+	out := make([]byte, 256)
+	if v == nil {
+		return out
+	}
+	b := v.Bytes()
+	if len(b) >= 256 {
+		return b[len(b)-256:]
+	}
+	copy(out[256-len(b):], b)
+	return out
+}
+
+func rc19GSAMac(key []byte, input string) []byte {
+	mac := hmac.New(sha256.New, key)
+	_, _ = io.WriteString(mac, input)
+	return mac.Sum(nil)
+}
+
+func TestWeb2FASMSVerifyTrustsAndReloginsBeforeDelegate(t *testing.T) {
+	now := time.Date(2026, 12, 29, 9, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	svc, repo, rowCipher, _ := newOnboardTestEnv(t, now)
+
+	email := "sms-onboard@gmail.com"
+	password := "TestPass!2026"
+	fix := seedCandidateOnboardAccount(t, ctx, repo, rowCipher, now, email, true, false)
+
+	params := srp.NewParams()
+	salt := []byte("0123456789abcdef")
+	bExp := big.NewInt(19)
+	sk := bytes.Repeat([]byte{0x5a}, 32)
+	const adsid = "adsid-sms-onboard"
+	const idms = "idms-sms-onboard"
+
+	trusted := false
+	var sessionKey []byte
+	var pubA *big.Int
+	var steps []string
+	var delegateBasicPass string
+	var trustIdentityHeader string
+
+	handleGsService2 := func(r *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(r.Body)
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal GsService2: %v", err)
+		}
+		reqDoc, _ := doc["Request"].(map[string]any)
+		op, _ := reqDoc["o"].(string)
+		switch op {
+		case "init":
+			steps = append(steps, "gsa_init")
+			passHash := sha256.Sum256([]byte(password))
+			derived, err := pbkdf2.Key(sha256.New, string(passHash[:]), salt, 1000, 32)
+			if err != nil {
+				t.Fatalf("pbkdf2.Key: %v", err)
+			}
+			x := params.DeriveX(salt, derived)
+			v := new(big.Int).Exp(params.G, x, params.N)
+			kDigest := sha256.Sum256(append(rc19PadBigInt256(params.N), rc19PadBigInt256(params.G)...))
+			kVal := new(big.Int).SetBytes(kDigest[:])
+			gb := new(big.Int).Exp(params.G, bExp, params.N)
+			B := new(big.Int).Mod(new(big.Int).Add(new(big.Int).Mul(kVal, v), gb), params.N)
+			aBytes, _ := reqDoc["A2k"].([]byte)
+			pubA = new(big.Int).SetBytes(aBytes)
+			uDigest := sha256.Sum256(append(rc19PadBigInt256(pubA), rc19PadBigInt256(B)...))
+			uVal := new(big.Int).SetBytes(uDigest[:])
+			S := new(big.Int).Exp(new(big.Int).Mod(new(big.Int).Mul(pubA, new(big.Int).Exp(v, uVal, params.N)), params.N), bExp, params.N)
+			sHash := sha256.Sum256(rc19PadBigInt256(S))
+			sessionKey = sHash[:]
+			respBytes, _ := plist.Marshal(map[string]any{
+				"Response": map[string]any{
+					"Status": map[string]any{"ec": int64(0)},
+					"sp":     "s2k",
+					"s":      salt,
+					"i":      int64(1000),
+					"B":      rc19PadBigInt256(B),
+					"c":      "ch-1",
+				},
+			}, plist.XMLFormat)
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/x-xml-plist"}}, Body: io.NopCloser(bytes.NewReader(respBytes)), Request: r}, nil
+		case "complete":
+			steps = append(steps, "gsa_complete")
+			m1, _ := reqDoc["M1"].([]byte)
+			m2 := sha256.Sum256(append(append(rc19PadBigInt256(pubA), m1...), sessionKey...))
+			cont := "secondaryAuth"
+			petTok := "GTMd-pre-2fa-untrusted"
+			if trusted {
+				cont = ""
+				petTok = "GSt5-post-2fa-trusted"
+			}
+			spdPlain, _ := plist.Marshal(map[string]any{
+				"dsid":        "11223344",
+				"adsid":       adsid,
+				"GsIdmsToken": idms,
+				"sk":          sk,
+				"c":           []byte("ticket-1"),
+				"t": map[string]any{
+					applenative.TokenPET: map[string]any{"token": petTok},
+				},
+			}, plist.BinaryFormat)
+			pad := aes.BlockSize - (len(spdPlain) % aes.BlockSize)
+			spdPadded := append(spdPlain, bytes.Repeat([]byte{byte(pad)}, pad)...)
+			block, _ := aes.NewCipher(rc19GSAMac(sessionKey, "extra data key:"))
+			spdEnc := make([]byte, len(spdPadded))
+			cipher.NewCBCEncrypter(block, rc19GSAMac(sessionKey, "extra data iv:")[:aes.BlockSize]).CryptBlocks(spdEnc, spdPadded)
+			respBytes, _ := plist.Marshal(map[string]any{
+				"Response": map[string]any{
+					"Status": map[string]any{"ec": int64(0), "au": cont},
+					"M2":     m2[:],
+					"spd":    spdEnc,
+				},
+			}, plist.XMLFormat)
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/x-xml-plist"}}, Body: io.NopCloser(bytes.NewReader(respBytes)), Request: r}, nil
+		case "apptokens":
+			steps = append(steps, "gsa_apptokens")
+			apps, _ := reqDoc["app"].([]any)
+			tokens := map[string]any{}
+			for _, app := range apps {
+				name, _ := app.(string)
+				tokens[name] = map[string]any{"token": "tok-" + name}
+			}
+			plain, _ := plist.Marshal(map[string]any{"t": tokens}, plist.BinaryFormat)
+			block, _ := aes.NewCipher(sk)
+			gcm, _ := cipher.NewGCMWithNonceSize(block, 16)
+			nonce := bytes.Repeat([]byte{0x22}, 16)
+			et := append([]byte("XYZ"), nonce...)
+			et = append(et, gcm.Seal(nil, nonce, plain, []byte("XYZ"))...)
+			respBytes, _ := plist.Marshal(map[string]any{
+				"Response": map[string]any{
+					"Status": map[string]any{"ec": int64(0)},
+					"et":     et,
+				},
+			}, plist.XMLFormat)
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/x-xml-plist"}}, Body: io.NopCloser(bytes.NewReader(respBytes)), Request: r}, nil
+		default:
+			t.Fatalf("unexpected GsService2 op %q", op)
+			return nil, nil
+		}
+	}
+
+	okDelegatePlist := `<plist version="1.0"><dict><key>dsid</key><string>11223344</string><key>delegates</key><dict><key>com.apple.mobileme</key><dict><key>status</key><integer>0</integer><key>service-data</key><dict><key>tokens</key><dict><key>mmeAuthToken</key><string>mme-sms-ok</string></dict><key>appleAccountInfo</key><dict><key>primaryEmail</key><string>` + email + `</string></dict></dict></dict></dict></dict></plist>`
+	const okPlist = `<plist version="1.0"><dict><key>Response</key><dict><key>Status</key><dict><key>ec</key><integer>0</integer></dict></dict></dict></plist>`
+
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/grandslam/GsService2":
+			return handleGsService2(r)
+		case "/auth":
+			h := make(http.Header)
+			h.Set("Content-Type", "application/json")
+			h.Set("scnt", "scnt-sms")
+			h.Set("X-Apple-ID-Session-Id", "sess-sms")
+			return &http.Response{StatusCode: http.StatusInternalServerError, Header: h, Body: io.NopCloser(strings.NewReader(`{"serviceErrors":[{"code":"-28248"}]}`)), Request: r}, nil
+		case "/auth/verify/phone/securitycode":
+			steps = append(steps, "verify_sms")
+			h := make(http.Header)
+			h.Set("Content-Type", "application/json")
+			h.Set("scnt", "scnt-sms-2")
+			h.Set("X-Apple-ID-Session-Id", "sess-sms-2")
+			h.Set("X-Apple-PE-Token", base64.StdEncoding.EncodeToString([]byte(adsid+":GTMd-verify-pre-trust")))
+			return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(strings.NewReader(`{"success":0}`)), Request: r}, nil
+		case "/auth/2sv/trust":
+			steps = append(steps, "trust_2sv")
+			trustIdentityHeader = r.Header.Get("X-Apple-Identity-Token")
+			trusted = true
+			return &http.Response{StatusCode: http.StatusNoContent, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+		case "/setup/iosbuddy/loginDelegates":
+			steps = append(steps, "login_delegates")
+			_, pass, _ := r.BasicAuth()
+			delegateBasicPass = pass
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(okDelegatePlist)), Request: r}, nil
+		case "/setup/get_account_settings":
+			settingsPlist := `<plist version="1.0"><dict><key>appleAccountInfo</key><dict><key>primaryEmail</key><string>sms-onboard@icloud.com</string></dict><key>com.apple.mobileme</key><dict><key>email</key><string>sms-onboard@icloud.com</string></dict></dict></plist>`
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(settingsPlist)), Request: r}, nil
+		case "/grandslam/GsService2/postdata":
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(okPlist)), Request: r}, nil
+		case "/appleid/account/manage/security/devices/summary":
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"manageDevices":{"devices":[]}}`)), Request: r}, nil
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+			return nil, nil
+		}
+	})
+	installMockAppleRoundTripper(t, svc, fix.account, rt)
+
+	tr, err := svc.familyTransport(fix.account)
+	if err != nil {
+		t.Fatalf("familyTransport: %v", err)
+	}
+	client := applenative.NewGSAClient(svc.familyHTTPTransport(tr), 5*time.Second, func(context.Context) (map[string]string, error) {
+		return map[string]string{
+			"X-Apple-I-MD":      "otp-sms",
+			"X-Apple-I-MD-M":    "mid-sms",
+			"X-Mme-Device-Id":   "device-sms",
+			"X-Mme-Client-Info": "<MacBookPro16,3> <Mac OS X;14.7.1;23H222> <com.apple.akd/1.0>",
+		}, nil
+	})
+	t.Cleanup(client.Close)
+
+	state, err := client.Login(ctx, email, []byte(password))
+	if err != nil {
+		t.Fatalf("initial Login: %v", err)
+	}
+	if state.PasswordEquivalentToken() != "" {
+		t.Fatalf("pre-2FA Login retained PET %q, want empty", state.PasswordEquivalentToken())
+	}
+
+	const challengeID = "ch-sms-web2fa"
+	ch := &nativeChallenge{
+		id:            challengeID,
+		adminID:       7,
+		region:        "global",
+		account:       fix.account,
+		client:        client,
+		transport:     svc.familyHTTPTransport(tr),
+		onboarding:    true,
+		method:        applenative.MethodSMS,
+		phoneID:       1,
+		sourceMissing: true,
+		state:         state,
+		expiresAt:     now.Add(10 * time.Minute),
+	}
+	if err := svc.populateChallengePhonesFromGSA(ctx, ch); err != nil {
+		t.Fatalf("populateChallengePhonesFromGSA: %v", err)
+	}
+	ch.passwordBox, err = rowCipher.EncryptNativeChallengePassword(ch.passwordBinding(), []byte(password))
+	if err != nil {
+		t.Fatalf("EncryptNativeChallengePassword: %v", err)
+	}
+	if err := svc.keepChallenge(ch, false); err != nil {
+		t.Fatalf("keepChallenge: %v", err)
+	}
+	if _, err := svc.RegisterSystemChallenge(ctx, challengeID, fix.account.ID, 7, "device_onboard", applenative.MethodSMS, ch.expiresAt, "MacBook Pro"); err != nil {
+		t.Fatalf("RegisterSystemChallenge: %v", err)
+	}
+	if err := svc.UpdateChallengeVerification(ctx, challengeID, 7, ch.result()); err != nil {
+		t.Fatalf("UpdateChallengeVerification: %v", err)
+	}
+
+	steps = nil
+	_, err = svc.VerifyDeviceOnboard(ctx, fix.account.ID, 7, challengeID, "654321", applenative.MethodSMS, 1)
+	if err != nil {
+		t.Fatalf("VerifyDeviceOnboard(MethodSMS): %v (steps=%v)", err, steps)
+	}
+	ns, nsErr := repo.GetNativeSession(ctx, fix.account.ID)
+	if nsErr != nil || ns.Status != "authenticated" {
+		t.Fatalf("native session = %+v (err=%v), want status=authenticated", ns, nsErr)
+	}
+	wantTrustToken := base64.StdEncoding.EncodeToString([]byte(adsid + ":" + idms))
+	if trustIdentityHeader != wantTrustToken {
+		t.Fatalf("2sv/trust X-Apple-Identity-Token = %q, want %q", trustIdentityHeader, wantTrustToken)
+	}
+	if delegateBasicPass != "GSt5-post-2fa-trusted" {
+		t.Fatalf("loginDelegates BasicAuth password = %q, want GSt5-post-2fa-trusted", delegateBasicPass)
+	}
+	trustIdx := slices.Index(steps, "trust_2sv")
+	reloginIdx := slices.Index(steps, "gsa_complete")
+	delegateIdx := slices.Index(steps, "login_delegates")
+	if trustIdx < 0 || reloginIdx < 0 || delegateIdx < 0 || !(trustIdx < reloginIdx && reloginIdx < delegateIdx) {
+		t.Fatalf("unexpected step order %v (want trust_2sv -> gsa_complete -> login_delegates)", steps)
+	}
 }
