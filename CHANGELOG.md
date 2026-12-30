@@ -2,6 +2,24 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.22 - 2026-12-30
+
+- **统一 GSA 全链路 User-Agent 并严格隔离 Sidecar 非 GSA 路由**：
+  - **规范 AKD 协议标识**：在 `internal/applenative/gsa.go`、`gsa_device.go`、`gsa_twofactor.go`、`gsa_repair.go` 中将全部 GSA 端点请求统一规范为 `com.apple.akd/1.0 CFNetwork/...`（兼容自动修正旧格式 `akd/1.0 CFNetwork/...`），消除不同认证/修复/2FA 阶段指纹不一致导致的协议异常。
+  - **保持 Sidecar 路由边界隔离**：在 `internal/applenative/device_sidecar.go` 中确保 `/v1/store/http`、`/v1/nac` 等非 GSA 商店/NAC 路由不受 GSA User-Agent 覆盖影响。
+- **全面加固 SMS 2FA `-28248` 降级、Web 2FA PET 防旧令牌复活与风控/终止错误透传**：
+  - **全链路 `-28248` 自动降级与 `phoneID` 对齐**：覆盖原生登录（`native_auth.go`）、家庭成员添加（`member_add.go`、`member_verification.go`）与商店验证（`store_verification.go`），遇到 Apple `-28248` 时自动降级走 Web SMS 验证并从 `SendSMSCodeWithDiscovery` 同步真实 `phoneID` 后再校验，避免验证码提交错绑手机号；重发现阶段遇到终止型账号错误立即上抛并正确清理 challenge。
+  - **杜绝 Web 2FA 复用未信任旧 `GTMd` PET**：在 `LoginAfter2FAWithState`、`finishNativeLogin`、`finishMemberAdd` 与 `recoverNativeSessionWithOptions` 中严格禁止 2FA 通过后静默复活预信任阶段的旧 `GTMd` 令牌，强制要求换取新鲜已信任会话令牌。
+  - **高优先级风控错误与 HTTP 412 防误跳修复**：在 `internal/applenative/gsa_twofactor.go` 中将 `ErrAccountLocked`、`ErrSignInRestricted` 与 `ErrRiskBlocked`（`-22421` / `-22410`）提升至限流/冷却标记之前优先透传；拦截 HTTP 412 场景下终止型账号/风控错误被误导流至 `/appleid/account/manage/repair` 而吞掉原始诊断信息的问题。
+- **规范化邮件 `Message-ID` 与持久化防空 ID 合并，杜绝重发验证码被误吞**：
+  - **全链路规范化 `Message-ID`**：新增 `domain.NormalizeMessageID`（保留 local-part 大小写、小写域名、折叠空白）并统一接入 MIME 解析、IMAP 同步、Webmail 与归档落库（`internal/domain/message_id.go`、`internal/mail/mime.go`、`internal/mail/shared_receiver.go`、`internal/store/archive.go`、`imap_sync.go`）。
+  - **持久化空 ID 采纳值与 90s OTP 去重修补**：在 `alias_messages` 新增 `dedup_message_id` 列及部分索引 `idx_alias_messages_alias_dedup_message_id`（含 Rev 32 前置幂等补列与 `rc21-2026-12-30-v1` 运行时守护迁移），彻底消除空 `Message-ID` 邮件跨逐封发布触发 90 秒去重黑洞吞掉后续重发验证码的问题；同时保留低噪安全的 IMAP IDLE 自适应退避机制。
+- **补齐外部邮箱池客户端 `expires_at` 过期强制校验**：
+  - 在 `internal/store/enterprise_extensions.go` 与 `internal/store/publish_leases.go` 中为 `VerifyPoolProjectOTPAccess` 与 `PoolProjectPublicationIdentity` 统一增加 `pool_clients.expires_at` 有效期校验，确保已过期池客户端在 OTP 查询与凭据发布两条路径均被一致拒绝。
+- **完善自动化发版与 Release 门禁规范**：
+  - 新增 `.github/workflows/release.yml`、`scripts/check-release-readiness.sh` 与 [docs/RELEASE.md](docs/RELEASE.md)，推送 `v*.*.*` 标签后自动校验 8 处版本号一致性、发布正式 Latest GitHub Release 并回查 `/releases/latest`。
+- **社区致谢**：感谢 `@catteadogcar` 在 `#118`、`#119`、`#120`、`#121` 中的问题反馈与思路启发。
+
 ## v0.3.0-rc.21 - 2026-12-30
 
 - **彻底修复全站 Liquid Glass UI 边缘真弧面弯曲折射（Snell SDF）失效，并恢复默认「清透（Clear）」玻璃档位**：
