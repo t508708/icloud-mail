@@ -64,6 +64,7 @@ type canaryFakeDB struct {
 	now             time.Time
 	queryCount      int
 	accounts        map[int64]*fakeAccountRow
+	warmupExempt    map[int64]bool
 	riskStates      map[int64]*fakeRiskStateRow
 	selfHealStates  map[int64]string
 	pacingModes     map[int64]string
@@ -80,6 +81,7 @@ func newCanaryFakeDB(now time.Time) *canaryFakeDB {
 	return &canaryFakeDB{
 		now:             now.UTC(),
 		accounts:        make(map[int64]*fakeAccountRow),
+		warmupExempt:    make(map[int64]bool),
 		riskStates:      make(map[int64]*fakeRiskStateRow),
 		selfHealStates:  make(map[int64]string),
 		pacingModes:     make(map[int64]string),
@@ -205,6 +207,38 @@ func (db *canaryFakeDB) handleQuery(query string, args []driver.NamedValue) (dri
 			return &stubRows{cols: []string{"enabled"}}, nil
 		}
 		return &stubRows{cols: []string{"enabled"}, data: [][]driver.Value{{acct.enabled}}}, nil
+
+	case strings.Contains(query, "SELECT exempt FROM account_warmup_exemptions WHERE account_id ="):
+		id := argInt64(args, 0)
+		exempt, ok := db.warmupExempt[id]
+		if !ok {
+			return &stubRows{cols: []string{"exempt"}}, nil
+		}
+		return &stubRows{cols: []string{"exempt"}, data: [][]driver.Value{{exempt}}}, nil
+
+	case strings.Contains(query, "SELECT until_at, last_throttled_at, last_observed_at FROM apple_creation_cooldowns"):
+		id := argInt64(args, 0)
+		row, ok := db.cooldowns[id]
+		if ok && row.blocksCandidate(args) {
+			return &stubRows{
+				cols: []string{"until_at", "last_throttled_at", "last_observed_at"},
+				data: [][]driver.Value{{row.untilAt, row.lastThrottledAt, row.lastObservedAt}},
+			}, nil
+		}
+		return &stubRows{cols: []string{"until_at", "last_throttled_at", "last_observed_at"}}, nil
+
+	case strings.Contains(query, "SELECT until_at, last_throttled_at, last_observed_at FROM apple_creation_channel_cooldowns"):
+		id := argInt64(args, 0)
+		data := make([][]driver.Value, 0)
+		for k, row := range db.channelCooldown {
+			if k.accountID == id && row.blocksCandidate(args) {
+				data = append(data, []driver.Value{row.untilAt, row.lastThrottledAt, row.lastObservedAt})
+			}
+		}
+		return &stubRows{
+			cols: []string{"until_at", "last_throttled_at", "last_observed_at"},
+			data: data,
+		}, nil
 
 	case strings.Contains(query, "SELECT state, frozen_until, auto_disabled FROM account_risk_states"):
 		id := argInt64(args, 0)
@@ -1206,4 +1240,83 @@ func TestPauseCreationExponentialBackoffAndDedup(t *testing.T) {
 			t.Fatalf("3rd channel pause expected 6h backoff & count=3: %+v", row)
 		}
 	})
+}
+
+func TestWarmupExemptionUnlocksGate1AndInspectPolicyReasons(t *testing.T) {
+	now := time.Date(2026, 12, 30, 8, 0, 0, 0, time.UTC)
+	db := newCanaryFakeDB(now)
+	createdAt := now.Add(-28 * time.Hour)
+	db.setAccount(96, true, createdAt)
+	db.setAccount(78, true, now.Add(-105*time.Hour))
+	s := db.newStore()
+	defer s.db.Close()
+
+	mature := domain.DefaultMatureCreationCadencePolicy()
+	s.SetDefaultMatureCreationPolicy(&mature)
+	ctx := context.Background()
+
+	// 1. Young (<72h) and not exempt -> held back with young_account + createdAt+72h recoverAt.
+	res, err := s.InspectEffectiveCreationPolicy(ctx, 96, now)
+	if err != nil {
+		t.Fatalf("InspectEffectiveCreationPolicy(young): %v", err)
+	}
+	wantUnlock := createdAt.Add(domain.MinCanaryAccountAge).UTC()
+	if res.Policy.HourlyLimit() != 23 || res.Reason != CreationPolicyReasonYoungAccount || res.RecoverAt == nil || !res.RecoverAt.Equal(wantUnlock) {
+		t.Fatalf("young account expected 23/h young_account recoverAt=%v, got %+v", wantUnlock, res)
+	}
+
+	// 2. Granting warmup exemption unlocks Gate 1 for healthy <72h account -> 30/h mature_optimal!
+	db.mu.Lock()
+	db.warmupExempt[96] = true
+	db.mu.Unlock()
+	res, err = s.InspectEffectiveCreationPolicy(ctx, 96, now)
+	if err != nil {
+		t.Fatalf("InspectEffectiveCreationPolicy(exempt): %v", err)
+	}
+	if res.Policy.HourlyLimit() != 30 || res.Reason != CreationPolicyReasonMatureOptimal || res.RecoverAt != nil {
+		t.Fatalf("exempt healthy young account expected 30/h mature_optimal, got %+v", res)
+	}
+
+	// 3. Even when warmup-exempt, recent cooldown (Gate 5) MUST still hold back to 23/h with exact +24h recoverAt.
+	throttledAt := now.Add(-13 * time.Hour)
+	db.mu.Lock()
+	db.channelCooldown[fakeChannelKey{accountID: 96, channel: appleAccountCreationChannel}] = &fakeCooldownRow{
+		untilAt:         timestamp(throttledAt.Add(time.Hour)),
+		throttleCount:   1,
+		lastThrottledAt: timestamp(throttledAt),
+	}
+	db.mu.Unlock()
+	res, err = s.InspectEffectiveCreationPolicy(ctx, 96, now)
+	if err != nil {
+		t.Fatalf("InspectEffectiveCreationPolicy(cooldown): %v", err)
+	}
+	wantCooldownRecover := throttledAt.Add(appleCreationDayWindow).UTC()
+	if res.Policy.HourlyLimit() != 23 || res.Reason != CreationPolicyReasonRecentCooldown || res.RecoverAt == nil || !res.RecoverAt.Equal(wantCooldownRecover) {
+		t.Fatalf("exempt account with recent cooldown expected 23/h recent_cooldown recoverAt=%v, got %+v", wantCooldownRecover, res)
+	}
+
+	// 4. Risk frozen & self-heal isolated return dedicated reasons on mature account #78.
+	freezeUntil := now.Add(6 * time.Hour)
+	db.mu.Lock()
+	db.riskStates[78] = &fakeRiskStateRow{state: domain.RiskStateHealthy, frozenUntil: &freezeUntil}
+	db.mu.Unlock()
+	res, err = s.InspectEffectiveCreationPolicy(ctx, 78, now)
+	if err != nil {
+		t.Fatalf("InspectEffectiveCreationPolicy(risk): %v", err)
+	}
+	if res.Policy.HourlyLimit() != 23 || res.Reason != CreationPolicyReasonRiskBlocked || res.RecoverAt == nil || !res.RecoverAt.Equal(freezeUntil) {
+		t.Fatalf("risk frozen account expected risk_blocked recoverAt=%v, got %+v", freezeUntil, res)
+	}
+
+	db.mu.Lock()
+	delete(db.riskStates, 78)
+	db.selfHealStates[78] = "isolated"
+	db.mu.Unlock()
+	res, err = s.InspectEffectiveCreationPolicy(ctx, 78, now)
+	if err != nil {
+		t.Fatalf("InspectEffectiveCreationPolicy(self_heal): %v", err)
+	}
+	if res.Policy.HourlyLimit() != 23 || res.Reason != CreationPolicyReasonSelfHealIsolated {
+		t.Fatalf("self-heal isolated account expected self_heal_isolated, got %+v", res)
+	}
 }

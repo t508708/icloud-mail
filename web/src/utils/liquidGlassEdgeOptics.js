@@ -92,7 +92,7 @@ export function resolveEdgeOpticsLevel(rawLevel, targetDoc) {
 }
 
 export function computeOpticalDispersion({
-  intensity = "tinted",
+  intensity = "clear",
   isTopbar = false,
   isDrawer = false,
   isOverlay = false,
@@ -103,7 +103,7 @@ export function computeOpticalDispersion({
 } = {}) {
   if (chromaMode === "sim" || chromaMode === "off") return 0;
   const level = EDGE_OPTICS_CHOICES.includes(edgeOptics) ? edgeOptics : DEFAULT_EDGE_OPTICS;
-  const tierKey = intensity === "clear" || intensity === "solid" ? intensity : "tinted";
+  const tierKey = intensity === "tinted" || intensity === "solid" ? intensity : "clear";
   const role = isTopbar ? "topbar" : (isDrawer || isOverlay ? "overlay" : "card");
   const table = isMobile ? MOBILE_DISPERSION_TABLE : DESKTOP_DISPERSION_TABLE;
   const baseDisp = table[level][tierKey][role] || 0;
@@ -142,7 +142,7 @@ export function syncRootChromaMode(doc, opts = {}) {
 }
 
 export function resolveIntensityOpticalProfile(rawIntensity, presetName = "card", opts = {}) {
-  const intensity = rawIntensity === "clear" || rawIntensity === "solid" ? rawIntensity : "tinted";
+  const intensity = rawIntensity === "tinted" || rawIntensity === "solid" ? rawIntensity : "clear";
   const isTopbar = presetName === "topbar", isDrawer = presetName === "drawer";
   const isOverlay = presetName === "modal" || presetName === "cmdk";
   const isDark = Boolean(opts?.isDark);
@@ -185,7 +185,7 @@ export function resolveIntensityOpticalProfile(rawIntensity, presetName = "card"
     return { intensity, scaleFactor: 0.86, dispersion, specularGain, dualZone: false, preBlur: [1.1, 1.1], centerBlur: [1.1, 1.1], edgeBlur: [1.1, 1.1], coreBlur: [1.1, 1.1] };
   }
 
-  // Default Standard ('tinted') tier: 0px crystal center passthrough + refined narrow-bezel refraction + directional screen specular.
+  // Standard ('tinted') tier: 0px crystal center passthrough + refined narrow-bezel refraction + directional screen specular.
   if (isTopbar) {
     return { intensity: "tinted", scaleFactor: 1.06, dispersion, specularGain, dualZone: false, preBlur: [0, 0], centerBlur: [0, 0], edgeBlur: [0, 0], coreBlur: [0, 0] };
   }

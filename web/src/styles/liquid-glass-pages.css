@@ -51,7 +51,7 @@ html:is(.dark, [data-theme="dark"]) {
   --lg-auto-modal-bg: linear-gradient(145deg, rgba(16, 26, 46, 0.46) 0%, rgba(12, 20, 36, 0.34) 56%, rgba(14, 24, 44, 0.40) 100%);
 }
 
-html[data-lg-intensity="clear"] {
+html:is([data-lg-intensity="clear"], :not([data-lg-intensity])) {
   --lg-ios26-sidebar-filter: blur(var(--lg-frosted-chrome, 4px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
   --lg-panel-backdrop-filter: blur(var(--lg-refract-clear-blur, 0px)) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
   --lg-table-backdrop-filter: var(--lg-panel-backdrop-filter);
@@ -63,16 +63,16 @@ html[data-lg-intensity="clear"] {
   --lg-auto-card-bg: var(--lg-auto-nav-bg);
 }
 
-html[data-lg-intensity="clear"]:not([data-lg-quality="lite"]):not([data-lg-reduced-transparency="1"]) {
+html:is([data-lg-intensity="clear"], :not([data-lg-intensity])):not([data-lg-quality="lite"]):not([data-lg-reduced-transparency="1"]) {
   --lg-popper-backdrop-filter: blur(14px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
 }
 
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] {
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="clear"], :not([data-lg-intensity])) {
   --lg-auto-nav-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.08) 0%, rgba(15, 24, 42, 0.06) 50%, rgba(186, 216, 255, 0.05) 100%);
   --lg-auto-card-bg: var(--lg-auto-nav-bg);
 }
 
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])) {
+html[data-lg-intensity="tinted"] {
   --lg-ios26-sidebar-bg: var(--lg-glass-tint-sidebar, var(--lg-sidebar-light-fill));
   --lg-ios26-sidebar-border: var(--lg-sidebar-light-rim);
   --lg-ios26-sidebar-shadow:
@@ -94,7 +94,7 @@ html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])) {
   --lg-auto-modal-bg: var(--lg-glass-tint-modal);
 }
 
-html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) {
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="tinted"] {
   --lg-ios26-sidebar-bg: var(--lg-glass-tint-sidebar, var(--lg-sidebar-dark-fill));
   --lg-ios26-sidebar-border: var(--lg-sidebar-dark-rim);
   --lg-ios26-sidebar-shadow:

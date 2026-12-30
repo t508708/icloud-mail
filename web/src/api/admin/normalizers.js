@@ -283,6 +283,8 @@ const AUTO_CREATION_SCHEMA = {
   webHourlyLimit: F.posIntOrNull("web_hourly_limit"),
   minIntervalSeconds: F.posIntOrNull("min_interval_seconds"),
   policyTier: F.trim("", "policy_tier"),
+  policyReason: F.trim("", "policy_reason"),
+  policyRecoverAt: F.isoDate(null, "policy_recover_at"),
 };
 
 export function normalizeAutoCreation(raw = {}) {

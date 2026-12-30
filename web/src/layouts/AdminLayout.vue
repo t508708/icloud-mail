@@ -912,24 +912,24 @@ onBeforeUnmount(() => {
     14px 0 40px -8px rgba(0, 0, 0, 0.56) !important;
 }
 
-:global(html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) body .el-drawer.admin-mobile-nav-drawer),
-:global(html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) body .el-overlay .el-drawer.mobile-drawer.admin-mobile-nav-drawer.ltr) {
+:global(html:is([data-lg-intensity="clear"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) body .el-drawer.admin-mobile-nav-drawer),
+:global(html:is([data-lg-intensity="clear"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) body .el-overlay .el-drawer.mobile-drawer.admin-mobile-nav-drawer.ltr) {
   background:
     linear-gradient(155deg, rgba(244, 249, 255, 0.34) 0%, rgba(236, 245, 255, 0.30) 56%, rgba(232, 243, 255, 0.32) 100%) !important;
   -webkit-backdrop-filter: blur(5px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%)) !important;
   backdrop-filter: blur(5px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%)) !important;
 }
 
-:global(html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"]:not([data-lg-quality="lite"]) body .el-drawer.admin-mobile-nav-drawer),
-:global(html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"]:not([data-lg-quality="lite"]) body .el-overlay .el-drawer.mobile-drawer.admin-mobile-nav-drawer.ltr) {
+:global(html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="clear"], :not([data-lg-intensity])):not([data-lg-quality="lite"]) body .el-drawer.admin-mobile-nav-drawer),
+:global(html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="clear"], :not([data-lg-intensity])):not([data-lg-quality="lite"]) body .el-overlay .el-drawer.mobile-drawer.admin-mobile-nav-drawer.ltr) {
   background:
     linear-gradient(155deg, rgba(16, 28, 52, 0.36) 0%, rgba(10, 18, 36, 0.32) 56%, rgba(14, 24, 46, 0.34) 100%) !important;
   -webkit-backdrop-filter: blur(5px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%)) !important;
   backdrop-filter: blur(5px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%)) !important;
 }
 
-:global(html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) body .el-drawer.admin-mobile-nav-drawer),
-:global(html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) body .el-overlay .el-drawer.mobile-drawer.admin-mobile-nav-drawer.ltr) {
+:global(html[data-lg-intensity="tinted"]:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) body .el-drawer.admin-mobile-nav-drawer),
+:global(html[data-lg-intensity="tinted"]:not(.dark):not([data-theme="dark"]):not([data-lg-quality="lite"]) body .el-overlay .el-drawer.mobile-drawer.admin-mobile-nav-drawer.ltr) {
   border: 1px solid rgba(104, 142, 194, 0.24) !important;
   border-left: 0 !important;
   background: var(--lg-drawer-glass-bg, rgba(240, 247, 255, 0.56)) !important;
@@ -941,8 +941,8 @@ onBeforeUnmount(() => {
     12px 0 32px -8px rgba(15, 23, 42, 0.18) !important;
 }
 
-:global(html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-quality="lite"]) body .el-drawer.admin-mobile-nav-drawer),
-:global(html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-quality="lite"]) body .el-overlay .el-drawer.mobile-drawer.admin-mobile-nav-drawer.ltr) {
+:global(html:is(.dark, [data-theme="dark"])[data-lg-intensity="tinted"]:not([data-lg-quality="lite"]) body .el-drawer.admin-mobile-nav-drawer),
+:global(html:is(.dark, [data-theme="dark"])[data-lg-intensity="tinted"]:not([data-lg-quality="lite"]) body .el-overlay .el-drawer.mobile-drawer.admin-mobile-nav-drawer.ltr) {
   border-color: rgba(158, 192, 238, 0.24) !important;
   border-left: 0 !important;
   background: var(--lg-drawer-glass-bg, rgba(16, 23, 40, 0.78)) !important;

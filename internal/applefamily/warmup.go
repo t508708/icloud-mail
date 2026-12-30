@@ -11,6 +11,10 @@ import (
 
 const warmupSteadyHourlyLimit = 23
 
+type accountEffectiveCreationPolicyRepository interface {
+	ResolveEffectiveCreationPolicy(ctx context.Context, accountID int64, now time.Time) (domain.CreationCadencePolicy, error)
+}
+
 type accountWarmupExemptionRepository interface {
 	SetAccountWarmupExemption(ctx context.Context, exemption domain.AccountWarmupExemption) error
 	GetAccountWarmupExemption(ctx context.Context, accountID int64) (domain.AccountWarmupExemption, error)
@@ -29,12 +33,26 @@ func evaluateAccountWarmup(
 	exemption domain.AccountWarmupExemption,
 	now time.Time,
 ) domain.AccountWarmupStatus {
+	return evaluateAccountWarmupWithSteadyLimit(accountID, policy, trustedSince, exemption, now, warmupSteadyHourlyLimit)
+}
+
+func evaluateAccountWarmupWithSteadyLimit(
+	accountID int64,
+	policy domain.AntiBanPolicy,
+	trustedSince *time.Time,
+	exemption domain.AccountWarmupExemption,
+	now time.Time,
+	steadyHourlyLimit int,
+) domain.AccountWarmupStatus {
 	policy = policy.Normalize()
+	if steadyHourlyLimit <= 0 {
+		steadyHourlyLimit = warmupSteadyHourlyLimit
+	}
 	status := domain.AccountWarmupStatus{
 		AccountID:    accountID,
 		Stage:        domain.WarmupStageSteady,
 		StageLabel:   domain.WarmupStageLabelSteady,
-		HourlyLimit:  warmupSteadyHourlyLimit,
+		HourlyLimit:  steadyHourlyLimit,
 		Exempt:       exemption.Exempt,
 		ExemptReason: strings.TrimSpace(exemption.Reason),
 	}
@@ -53,34 +71,34 @@ func evaluateAccountWarmup(
 	if exemption.Exempt {
 		status.Stage = domain.WarmupStageSteady
 		status.StageLabel = domain.WarmupStageLabelExempt
-		status.HourlyLimit = warmupSteadyHourlyLimit
+		status.HourlyLimit = steadyHourlyLimit
 		return status
 	}
 
 	if !policy.WarmupEnabled {
 		status.Stage = domain.WarmupStageSteady
 		status.StageLabel = domain.WarmupStageLabelSteady
-		status.HourlyLimit = warmupSteadyHourlyLimit
+		status.HourlyLimit = steadyHourlyLimit
 		return status
 	}
 
 	if status.TrustedSince == nil || ageHours < float64(policy.WarmupStage0Hours) {
 		status.Stage = domain.WarmupStageColdStart
 		status.StageLabel = domain.WarmupStageLabelColdStart
-		status.HourlyLimit = policy.WarmupStage0HourlyLimit
+		status.HourlyLimit = min(policy.WarmupStage0HourlyLimit, steadyHourlyLimit)
 		return status
 	}
 
 	if ageHours < float64(policy.WarmupStage1Hours) {
 		status.Stage = domain.WarmupStageRamping
 		status.StageLabel = domain.WarmupStageLabelRamping
-		status.HourlyLimit = policy.WarmupStage1HourlyLimit
+		status.HourlyLimit = min(policy.WarmupStage1HourlyLimit, steadyHourlyLimit)
 		return status
 	}
 
 	status.Stage = domain.WarmupStageSteady
 	status.StageLabel = domain.WarmupStageLabelSteady
-	status.HourlyLimit = warmupSteadyHourlyLimit
+	status.HourlyLimit = steadyHourlyLimit
 	return status
 }
 
@@ -113,7 +131,13 @@ func (s *Service) AccountWarmupStatus(ctx context.Context, accountID int64) (dom
 		}
 		exemption = ex
 	}
-	return evaluateAccountWarmup(accountID, policy, trustedSince, exemption, now), nil
+	steadyLimit := warmupSteadyHourlyLimit
+	if repo, ok := s.repo.(accountEffectiveCreationPolicyRepository); ok {
+		if eff, err := repo.ResolveEffectiveCreationPolicy(ctx, accountID, now); err == nil && eff.HourlyLimit() > 0 {
+			steadyLimit = eff.HourlyLimit()
+		}
+	}
+	return evaluateAccountWarmupWithSteadyLimit(accountID, policy, trustedSince, exemption, now, steadyLimit), nil
 }
 
 // SetAccountWarmupExemption 持久化设置或取消指定账号的预热豁免状态，并返回最新评估结果。

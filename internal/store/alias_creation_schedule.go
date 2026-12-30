@@ -249,6 +249,23 @@ func (s *Store) DisableAliasCreation(ctx context.Context, accountID int64, now t
 	return nil
 }
 
+// ClearAliasCreationError clears last_error for an account schedule (used when
+// an operator explicitly pauses automatic creation so stale failure reasons do
+// not linger).
+func (s *Store) ClearAliasCreationError(ctx context.Context, accountID int64, now time.Time) error {
+	if accountID < 1 {
+		return fmt.Errorf("clear alias creation error: account id must be positive")
+	}
+	_, err := s.execContext(ctx, `
+		UPDATE alias_creation_schedules
+		SET last_error = '', updated_at = ?
+		WHERE account_id = ? AND last_error <> ''`, timestamp(now), accountID)
+	if err != nil {
+		return fmt.Errorf("clear alias creation error: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) RescheduleAliasCreation(ctx context.Context, accountID int64, expectedNext time.Time, planned []time.Time, now time.Time) (bool, error) {
 	return s.casAliasCreationPlan(ctx, accountID, expectedNext, planned, now, false)
 }

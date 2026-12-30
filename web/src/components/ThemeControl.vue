@@ -292,7 +292,7 @@ html:is(.dark, [data-theme="dark"]) body .el-popper.theme-control-popover {
   color: #f1f5f9;
 }
 
-html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) body .el-popper.theme-control-popover {
+html:is([data-lg-intensity="clear"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) body .el-popper.theme-control-popover {
   background: linear-gradient(
     155deg,
     rgba(244, 249, 255, 0.50) 0%,
@@ -308,7 +308,7 @@ html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):not([data-lg
   color: var(--lg-text-strong, #0f172a);
 }
 
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"]:not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) body .el-popper.theme-control-popover {
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="clear"], :not([data-lg-intensity])):not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) body .el-popper.theme-control-popover {
   background: linear-gradient(
     155deg,
     rgba(18, 30, 54, 0.54) 0%,
@@ -324,7 +324,7 @@ html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"]:not([data-lg-redu
   color: #f1f5f9;
 }
 
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) body .el-popper.theme-control-popover {
+html[data-lg-intensity="tinted"]:not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) body .el-popper.theme-control-popover {
   background: rgba(240, 247, 255, 0.60) !important;
   border: 1px solid rgba(104, 142, 194, 0.24) !important;
   box-shadow:
@@ -335,7 +335,7 @@ html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not(
   backdrop-filter: blur(var(--lg-dropdown-blur, 20px)) saturate(142%) !important;
 }
 
-html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) body .el-popper.theme-control-popover {
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="tinted"]:not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) body .el-popper.theme-control-popover {
   background: rgba(17, 25, 43, 0.84) !important;
   border: 1px solid rgba(158, 192, 238, 0.26) !important;
   box-shadow:

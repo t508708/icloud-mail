@@ -50,6 +50,59 @@ func newFakePhase2Repo() *fakePhase2Repo {
 	}
 }
 
+type fakePhase2PolicyRepo struct {
+	*fakePhase2Repo
+	policies map[int64]domain.CreationCadencePolicy
+}
+
+func (r *fakePhase2PolicyRepo) ResolveEffectiveCreationPolicy(_ context.Context, accountID int64, _ time.Time) (domain.CreationCadencePolicy, error) {
+	if p, ok := r.policies[accountID]; ok {
+		return p, nil
+	}
+	return domain.DefaultCreationCadencePolicy(), nil
+}
+
+func TestWarmupStatusTracksEffectiveCreationPolicyLimit(t *testing.T) {
+	now := time.Date(2026, 12, 30, 8, 0, 0, 0, time.UTC)
+	base := newFakePhase2Repo()
+	base.trustedSince[1] = now.Add(-10 * time.Hour)  // stage0
+	base.trustedSince[2] = now.Add(-36 * time.Hour)  // stage1
+	base.trustedSince[3] = now.Add(-105 * time.Hour) // steady
+	base.trustedSince[4] = now.Add(-20 * time.Hour)  // exempt young
+	base.exemptions[4] = domain.AccountWarmupExemption{AccountID: 4, Exempt: true, Reason: "aged account"}
+
+	mature := domain.DefaultMatureCreationCadencePolicy()
+	repo := &fakePhase2PolicyRepo{
+		fakePhase2Repo: base,
+		policies: map[int64]domain.CreationCadencePolicy{
+			1: mature,
+			2: mature,
+			3: mature,
+			4: mature,
+		},
+	}
+	svc := New(repo, nil, config.Config{NativeTimeout: 5 * time.Second}, nil)
+	svc.now = func() time.Time { return now }
+	defer svc.Close()
+
+	st0, err := svc.AccountWarmupStatus(context.Background(), 1)
+	if err != nil || st0.Stage != 0 || st0.HourlyLimit != 4 {
+		t.Fatalf("stage0 expected 4/h, got %+v err=%v", st0, err)
+	}
+	st1, err := svc.AccountWarmupStatus(context.Background(), 2)
+	if err != nil || st1.Stage != 1 || st1.HourlyLimit != 12 {
+		t.Fatalf("stage1 expected 12/h, got %+v err=%v", st1, err)
+	}
+	st2, err := svc.AccountWarmupStatus(context.Background(), 3)
+	if err != nil || st2.Stage != 2 || st2.HourlyLimit != 30 {
+		t.Fatalf("steady mature account expected 30/h, got %+v err=%v", st2, err)
+	}
+	stEx, err := svc.AccountWarmupStatus(context.Background(), 4)
+	if err != nil || !stEx.Exempt || stEx.HourlyLimit != 30 {
+		t.Fatalf("exempt mature account expected 30/h, got %+v err=%v", stEx, err)
+	}
+}
+
 func (r *fakePhase2Repo) GetAccount(_ context.Context, id int64) (domain.Account, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

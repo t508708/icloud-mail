@@ -499,3 +499,38 @@ func TestBridgeAcceptTermsPre2FADoesNotDeadlockUnderOperationLock(t *testing.T) 
 		t.Fatalf("BridgeAcceptTermsPre2FA deadlocked or failed under outer operation lock: accepted=%v called=%d err=%v", accepted, called, err)
 	}
 }
+
+func TestUpdateAccountForwardToWeb26115SkipsRedundantReadback(t *testing.T) {
+	now := time.Date(2026, 12, 30, 0, 10, 0, 0, time.UTC)
+	listCalls := 0
+	updateCalls := 0
+	client := &fakeForwardingWebClient{
+		listFn: func(_ context.Context, s apple.Session) (apple.ListResult, apple.Session, error) {
+			listCalls++
+			return apple.ListResult{
+				ForwardToEmails: []string{"user@rambler.ru", "user@icloud.com"},
+			}, s, nil
+		},
+		updateFn: func(_ context.Context, s apple.Session, _ string) (apple.Session, error) {
+			updateCalls++
+			return s, &apple.Error{
+				Kind:        apple.ErrService,
+				Op:          "update Hide My Email forwarding target",
+				StatusCode:  http.StatusOK,
+				ServiceCode: "-26115",
+			}
+		},
+	}
+	svc, _ := newTestForwardingWebService(t, func() time.Time { return now }, client)
+	err := svc.UpdateAccountForwardTo(context.Background(), 1, "user@icloud.com")
+	if err == nil {
+		t.Fatalf("expected -26115 error, got nil")
+	}
+	var upstream *apple.Error
+	if !errors.As(err, &upstream) || upstream.ServiceCode != "-26115" {
+		t.Fatalf("expected *apple.Error with ServiceCode=-26115, got %v", err)
+	}
+	if updateCalls != 1 || listCalls != 1 {
+		t.Fatalf("expected 1 list + 1 update (no redundant readback after -26115), got listCalls=%d updateCalls=%d", listCalls, updateCalls)
+	}
+}

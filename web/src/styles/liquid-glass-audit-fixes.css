@@ -12,7 +12,6 @@
   --lg-modal-audit-filter: blur(var(--lg-frosted-overlay, 6px)) saturate(var(--lg-glass-saturate, 168%));
   --lg-modal-sdf-bg: var(--lg-glass-tint-modal-refract, var(--lg-glass-tint-modal));
   --lg-modal-sdf-webkit-filter: saturate(var(--lg-glass-saturate, 176%)) brightness(var(--lg-glass-brightness, 100%));
-  --lg-modal-sdf-filter: var(--lg-sdf-filter) saturate(var(--lg-glass-saturate, 176%)) brightness(var(--lg-glass-brightness, 100%));
   --lg-chk-border: rgba(51, 84, 132, 0.46);
   --lg-chk-bg: rgba(255, 255, 255, 0.80);
   --lg-chk-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 1px 2px rgba(15, 23, 42, 0.08);
@@ -51,16 +50,16 @@ html:is(.dark, [data-theme="dark"]) {
   --lg-fixed-btn-color: var(--lg-text-body, #e2e8f0);
 }
 
-html[data-lg-intensity="clear"] {
+html:is([data-lg-intensity="clear"], :not([data-lg-intensity])) {
   --lg-drawer-glass-bg: linear-gradient(145deg, rgba(248, 252, 255, 0.34) 0%, rgba(240, 247, 254, 0.26) 52%, rgba(235, 244, 253, 0.30) 100%);
 }
 
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] {
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="clear"], :not([data-lg-intensity])) {
   --lg-drawer-glass-bg: linear-gradient(145deg, rgba(16, 26, 46, 0.36) 0%, rgba(12, 20, 36, 0.28) 55%, rgba(10, 17, 31, 0.32) 100%);
 }
 
-/* Default ('tinted') frosted drawer/dialog tokens — strictly scoped away from 'clear' & 'solid' */
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) {
+/* Soft frosted mist ('tinted') drawer/dialog tokens — strictly scoped away from 'clear' & 'solid' */
+html[data-lg-intensity="tinted"]:not(.dark):not([data-theme="dark"]) {
   --lg-table-fixed-glass-hover-bg: rgba(219, 234, 254, 0.42);
   --lg-drawer-glass-bg: linear-gradient(168deg, rgba(240, 247, 255, 0.50) 0%, rgba(228, 241, 255, 0.44) 100%);
   --lg-overlay-scrim: rgba(15, 23, 42, 0.22);
@@ -69,12 +68,11 @@ html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not(
   --lg-modal-audit-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 142%));
   --lg-modal-sdf-bg: var(--lg-glass-tint-modal-refract, var(--lg-drawer-glass-bg));
   --lg-modal-sdf-webkit-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 142%)) brightness(var(--lg-glass-brightness, 100%));
-  --lg-modal-sdf-filter: var(--lg-sdf-filter) var(--lg-modal-sdf-webkit-filter);
   --lg-fixed-btn-bg: rgba(240, 247, 255, 0.52);
   --lg-fixed-btn-border: rgba(104, 142, 194, 0.24);
 }
 
-html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) {
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="tinted"] {
   --lg-table-fixed-glass-hover-bg: rgba(37, 99, 235, 0.24);
   --lg-drawer-glass-bg: rgba(16, 23, 40, 0.78);
   --lg-overlay-scrim: rgba(6, 10, 18, 0.42);
@@ -83,7 +81,6 @@ html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-
   --lg-modal-audit-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%));
   --lg-modal-sdf-bg: var(--lg-glass-tint-modal-refract, var(--lg-drawer-glass-bg));
   --lg-modal-sdf-webkit-filter: blur(var(--lg-frosted-overlay, 20px)) saturate(var(--lg-glass-saturate, 155%)) brightness(var(--lg-glass-brightness, 102%));
-  --lg-modal-sdf-filter: var(--lg-sdf-filter) var(--lg-modal-sdf-webkit-filter);
 }
 
 html[data-lg-intensity="solid"] {
@@ -134,8 +131,8 @@ html body :is(.el-drawer, .el-dialog, .el-message-box) {
   box-shadow: var(--lg-modal-audit-shadow) !important;
 }
 
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) body :is(.el-drawer, .el-dialog, .el-message-box),
-html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) body :is(.el-drawer, .el-dialog, .el-message-box) {
+html[data-lg-intensity="tinted"]:not(.dark):not([data-theme="dark"]) body :is(.el-drawer, .el-dialog, .el-message-box),
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="tinted"] body :is(.el-drawer, .el-dialog, .el-message-box) {
   box-shadow: var(--lg-modal-audit-shadow) !important;
 }
 
@@ -154,7 +151,7 @@ html body :is(.el-drawer, .el-dialog, .el-message-box):not([data-lg-lens-mode="c
 html.lg-fx-sdf:not([data-lg-reduced-transparency="1"]):not([data-lg-intensity="solid"]) body :is(.el-drawer, .el-dialog, .el-message-box)[data-lg-lens-mode="chromium-sdf"] {
   background: var(--lg-modal-sdf-bg) !important;
   -webkit-backdrop-filter: var(--lg-modal-sdf-webkit-filter) !important;
-  backdrop-filter: var(--lg-modal-sdf-filter) !important;
+  backdrop-filter: var(--lg-sdf-filter) var(--lg-modal-sdf-webkit-filter) !important;
 }
 
 body :is(.el-drawer__header, .el-drawer__body, .el-drawer__footer, .el-dialog__header, .el-dialog__body, .el-dialog__footer, .el-message-box__header, .el-message-box__content, .el-message-box__btns) {

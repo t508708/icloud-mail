@@ -656,6 +656,9 @@ func (s *Server) adminAPIAccountDetailPage(
 			}
 		}
 		if status, warmupErr := s.familyService.AccountWarmupStatus(ctx, account.ID); warmupErr == nil {
+			if autoCreation != nil && autoCreation.HourlyLimit > 0 && (status.Exempt || status.Stage >= domain.WarmupStageSteady) {
+				status.HourlyLimit = autoCreation.HourlyLimit
+			}
 			warmupStatus = &status
 		}
 		if profile, profileErr := s.familyService.GetAccountProxyEgressProfile(ctx, account.ID); profileErr == nil {

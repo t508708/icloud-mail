@@ -339,7 +339,12 @@ func (s *Server) writeAdminICloudPlusError(c *gin.Context, err error) {
 			if status == http.StatusBadGateway && !isUnconfirmedStoreMoneyError(err) && isStoreUpstreamClientRejection(upstream) {
 				status = http.StatusUnprocessableEntity
 				if target == applenative.ErrStoreRejected && upstream.HTTPStatus == http.StatusOK {
-					message = "Apple Store 未接受本次请求，尚未确认具体原因；请查看请求编号和诊断信息，暂停重试并检查账号代理出口"
+					if strings.EqualFold(strings.TrimSpace(upstream.OriginatingSystem), "MZFinance") &&
+						strings.TrimSpace(upstream.FailureType) == "5005" {
+						message = "Apple Store 拒绝本次登录（MZFinance 5005）：该 Apple ID 尚未在苹果真机 App Store 完成首次登录与条款/账单检查，或触发了商店侧安全限制；协议层无法绕过此账号检查，请先在真机 App Store 登录并免费获取任意 App 完成检查后再重试，或更换已激活过 App Store 的账号"
+					} else {
+						message = "Apple Store 未接受本次请求，尚未确认具体原因；请查看请求编号和诊断信息，暂停重试并检查账号代理出口"
+					}
 				} else if upstream.HTTPStatus >= http.StatusBadRequest && upstream.HTTPStatus < http.StatusInternalServerError {
 					message = "Apple Store 拒绝了本次请求（HTTP " + strconv.Itoa(upstream.HTTPStatus) + "），请检查账号地区、付款状态或操作日志后重试"
 				}

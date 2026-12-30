@@ -986,6 +986,17 @@ func (s *Server) adminAccountWarmupExempt(c *gin.Context) {
 		s.writeAdminAPIInternalError(c, err)
 		return
 	}
+	if status.Exempt || status.Stage >= domain.WarmupStageSteady {
+		if resolver := adminCreationPolicyResolver(s); resolver != nil {
+			now := time.Now().UTC()
+			if s.now != nil {
+				now = s.now().UTC()
+			}
+			if eff, effErr := resolver.ResolveEffectiveCreationPolicy(c.Request.Context(), id, now); effErr == nil && eff.HourlyLimit() > 0 {
+				status.HourlyLimit = eff.HourlyLimit()
+			}
+		}
+	}
 	detail := fmt.Sprintf("exempt=%t", input.Exempt)
 	if reason != "" {
 		detail += " reason=" + reason

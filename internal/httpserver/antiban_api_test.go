@@ -767,3 +767,41 @@ func TestWriteAppleAntiBanErrorMapping(t *testing.T) {
 		t.Fatalf("ErrEgressOpen via classifyAdminAPIAppleError: got (%d, %q)", egressErr.Status, egressErr.Code)
 	}
 }
+
+type stubPolicyInspector struct {
+	resolution store.CreationPolicyResolution
+}
+
+func (s stubPolicyInspector) ResolveEffectiveCreationPolicy(context.Context, int64, time.Time) (domain.CreationCadencePolicy, error) {
+	return s.resolution.Policy, nil
+}
+
+func (s stubPolicyInspector) InspectEffectiveCreationPolicy(context.Context, int64, time.Time) (store.CreationPolicyResolution, error) {
+	return s.resolution, nil
+}
+
+func TestApplyEffectiveCreationPolicyToDTOExposesReasonAndRecoverAt(t *testing.T) {
+	origResolver := adminCreationPolicyResolver
+	t.Cleanup(func() { adminCreationPolicyResolver = origResolver })
+
+	recoverAt := time.Date(2026, 12, 30, 10, 41, 7, 0, time.UTC)
+	adminCreationPolicyResolver = func(*Server) creationPolicyResolver {
+		return stubPolicyInspector{
+			resolution: store.CreationPolicyResolution{
+				Policy:    domain.DefaultCreationCadencePolicy(),
+				Reason:    store.CreationPolicyReasonRecentCooldown,
+				RecoverAt: &recoverAt,
+			},
+		}
+	}
+
+	s := &Server{now: func() time.Time { return time.Date(2026, 12, 30, 8, 0, 0, 0, time.UTC) }}
+	dto := &adminAPIAutoCreationDTO{}
+	s.applyEffectiveCreationPolicyToDTO(context.Background(), 78, dto)
+	if dto.HourlyLimit != 23 || dto.PolicyReason != store.CreationPolicyReasonRecentCooldown {
+		t.Fatalf("expected 23/h recent_cooldown, got %+v", dto)
+	}
+	if dto.PolicyRecoverAt == nil || *dto.PolicyRecoverAt != recoverAt.Format(time.RFC3339) {
+		t.Fatalf("expected policy_recover_at=%q, got %v", recoverAt.Format(time.RFC3339), dto.PolicyRecoverAt)
+	}
+}

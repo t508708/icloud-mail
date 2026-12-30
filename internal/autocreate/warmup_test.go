@@ -326,6 +326,41 @@ func TestWarmupStage2GraduatesToFullSpeedImmediately(t *testing.T) {
 	}
 }
 
+func TestWarmupSteadyStageDoesNotCapMature30Policy(t *testing.T) {
+	mature := domain.DefaultMatureCreationCadencePolicy()
+	// Graduated non-exempt steady account with legacy 23/h warmup status must NOT
+	// throttle a 30/h mature cadence policy.
+	if limit, gap, active := warmupGapForStatusForPolicy(domain.AccountWarmupStatus{
+		AccountID:   77,
+		Stage:       domain.WarmupStageSteady,
+		StageLabel:  domain.WarmupStageLabelSteady,
+		HourlyLimit: 23,
+		Exempt:      false,
+	}, mature); active || limit != 0 || gap != 0 {
+		t.Fatalf("steady stage must not throttle 30/h mature policy, got limit=%d gap=%v active=%v", limit, gap, active)
+	}
+
+	// Stage 0 (4/h) and Stage 1 (12/h) must still actively throttle 30/h policy.
+	if limit, gap, active := warmupGapForStatusForPolicy(domain.AccountWarmupStatus{
+		AccountID:   96,
+		Stage:       domain.WarmupStageColdStart,
+		StageLabel:  domain.WarmupStageLabelColdStart,
+		HourlyLimit: 4,
+		Exempt:      false,
+	}, mature); !active || limit != 4 || gap != 15*time.Minute {
+		t.Fatalf("stage 0 cold_start should throttle at 4/h (15m), got limit=%d gap=%v active=%v", limit, gap, active)
+	}
+	if limit, gap, active := warmupGapForStatusForPolicy(domain.AccountWarmupStatus{
+		AccountID:   96,
+		Stage:       domain.WarmupStageRamping,
+		StageLabel:  domain.WarmupStageLabelRamping,
+		HourlyLimit: 12,
+		Exempt:      false,
+	}, mature); !active || limit != 12 || gap != 5*time.Minute {
+		t.Fatalf("stage 1 ramping should throttle at 12/h (5m), got limit=%d gap=%v active=%v", limit, gap, active)
+	}
+}
+
 func TestWarmupExemptBypassesThrottling(t *testing.T) {
 	base := time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
 	repo := &warmupTestRepo{}

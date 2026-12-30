@@ -354,18 +354,21 @@ func (s *Store) batchCheckCreationMaturity(ctx context.Context, ids []int64, now
 	if len(ids) == 0 {
 		return eligible
 	}
-	acctRows, err := s.queryContext(ctx, `SELECT id, enabled, created_at FROM accounts WHERE id = ANY($1::bigint[])`, ids)
+	acctRows, err := s.queryContext(ctx,
+		`SELECT a.id, a.enabled, a.created_at, COALESCE(we.exempt, FALSE) FROM accounts a LEFT JOIN account_warmup_exemptions we ON we.account_id = a.id WHERE a.id = ANY($1::bigint[])`,
+		ids,
+	)
 	if err != nil {
 		return map[int64]bool{}
 	}
 	for acctRows.Next() {
 		var id, createdAtNS int64
-		var enabled bool
-		if scanErr := acctRows.Scan(&id, &enabled, &createdAtNS); scanErr != nil {
+		var enabled, warmupExempt bool
+		if scanErr := acctRows.Scan(&id, &enabled, &createdAtNS, &warmupExempt); scanErr != nil {
 			_ = acctRows.Close()
 			return map[int64]bool{}
 		}
-		if enabled && createdAtNS > 0 && now.Sub(timeFromTimestamp(createdAtNS)) >= domain.MinCanaryAccountAge {
+		if enabled && createdAtNS > 0 && (now.Sub(timeFromTimestamp(createdAtNS)) >= domain.MinCanaryAccountAge || warmupExempt) {
 			eligible[id] = true
 		}
 	}

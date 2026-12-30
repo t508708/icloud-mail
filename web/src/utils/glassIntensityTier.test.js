@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { createLiquidLensDirective } from "../directives/liquidSdfLens.js";
 import { evaluateLiveSdfSurfaceBudget, installGlobalLiquidGlassAutoLens } from "./liquidGlassAutoMount.js";
-import { resolveIntensityOpticalProfile } from "./liquidGlassEdgeOptics.js";
+import { computeOpticalDispersion, resolveIntensityOpticalProfile } from "./liquidGlassEdgeOptics.js";
 import { resolveMobileOpticalProfile } from "./liquidGlassMobileProfile.js";
 import {
   GLASS_INTENSITY_CHANGE_EVENT, GLASS_INTENSITY_STORAGE_KEY, applyGlassIntensity,
@@ -149,11 +152,11 @@ test("storage changes sync once per window without writing back", () => {
   assert.equal(root.classList.contains("lg-fx-sdf"), false);
   stored = "invalid";
   send(GLASS_INTENSITY_STORAGE_KEY);
-  stored = "clear";
+  stored = "tinted";
   send(GLASS_INTENSITY_STORAGE_KEY);
   stored = null;
   send(null);
-  assert.deepEqual(changes, ["solid", "tinted", "clear", "tinted"]);
+  assert.deepEqual(changes, ["solid", "clear", "tinted", "clear"]);
   assert.equal(writes, 0);
 });
 
@@ -242,15 +245,16 @@ test("directives share root observation, deduplicate events and disconnect on la
   for (const el of cards) directive.mounted(el, { value: { registry: pool.registry, viewportCulling: false } });
   assert.equal(observed, 1);
   assert.equal(pool.refs(), 2);
-  for (const [tier, mode] of [["solid", "disabled"], ["tinted", "gpu-glass"], [undefined, "gpu-glass"], ["clear", "chromium-sdf"]]) {
+  for (const [tier, mode] of [["solid", "disabled"], ["tinted", "gpu-glass"], [undefined, "chromium-sdf"], ["clear", "chromium-sdf"]]) {
     if (tier === undefined) root.removeAttribute("data-lg-intensity");
     else root.setAttribute("data-lg-intensity", tier);
     notify();
+    const usesSdf = tier === undefined || tier === "clear";
     for (const el of cards) {
       assert.equal(el.getAttribute("data-lg-lens-mode"), mode);
-      assert.equal(el.style.getPropertyValue("--lg-sdf-filter"), tier === "clear" ? "url(#lens)" : "");
+      assert.equal(el.style.getPropertyValue("--lg-sdf-filter"), usesSdf ? "url(#lens)" : "");
     }
-    assert.equal(pool.registry.activeSlotCount(), tier === "clear" ? 2 : 0);
+    assert.equal(pool.registry.activeSlotCount(), usesSdf ? 2 : 0);
     assert.equal(root.classList.contains("lg-fx-optical"), tier !== "solid");
   }
   directive.beforeUnmount(cards[0]);
@@ -327,4 +331,173 @@ test("topbar keeps clear optics and avoids a second blur on tinted desktop and m
       assert.deepEqual(clear[key], clearBlur);
     }
   }
+});
+
+test("unset data-lg-intensity acquires full clear Snell optics instead of tinted fallback", () => {
+  assert.deepEqual(resolveIntensityOpticalProfile(undefined, "card"), resolveIntensityOpticalProfile("clear", "card"));
+  assert.equal(computeOpticalDispersion(), computeOpticalDispersion({ intensity: "clear" }));
+
+  const { doc } = page();
+  const byId = new Map();
+  const makeNode = (tag) => {
+    const attrs = new Map();
+    const children = [];
+    const node = {
+      tagName: tag,
+      parentNode: null,
+      children,
+      get firstChild() { return children[0] || null; },
+      setAttribute(name, value) {
+        attrs.set(name, String(value));
+        if (name === "id") byId.set(String(value), node);
+      },
+      getAttribute: (name) => attrs.get(name) ?? null,
+      appendChild(child) {
+        child.parentNode = node;
+        children.push(child);
+        return child;
+      },
+      remove() {
+        if (!node.parentNode) return;
+        const idx = node.parentNode.children.indexOf(node);
+        if (idx >= 0) node.parentNode.children.splice(idx, 1);
+        node.parentNode = null;
+      },
+      querySelector(sel) { return children.find((c) => c.tagName === sel) || null; },
+    };
+    return node;
+  };
+  doc.body.children = [];
+  doc.body.appendChild = (child) => { child.parentNode = doc.body; doc.body.children.push(child); return child; };
+  doc.getElementById = (id) => byId.get(id) || null;
+  doc.createElementNS = (_ns, tag) => makeNode(tag);
+
+  const registry = createSdfLensRegistry({ doc });
+  const unsetEntry = registry.acquire({ preset: "card", width: 320, height: 120 });
+  const clearEntry = registry.acquire({ preset: "card", width: 320, height: 120, intensity: "clear" });
+  const tintedEntry = registry.acquire({ preset: "card", width: 320, height: 120, intensity: "tinted" });
+
+  assert.equal(unsetEntry.intensity, "clear");
+  assert.equal(unsetEntry.key, clearEntry.key);
+  assert.equal(unsetEntry.scale, clearEntry.scale);
+  assert.equal(tintedEntry.intensity, "tinted");
+  assert.notEqual(unsetEntry.key, tintedEntry.key);
+  assert.ok(unsetEntry.scale > tintedEntry.scale);
+  registry.clear();
+});
+
+test("SDF backdrop-filter rules evaluate --lg-sdf-filter directly on glass elements (never via :root/html custom properties)", () => {
+  const stylesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../styles");
+  const cssFiles = fs.readdirSync(stylesDir).filter((name) => name.endsWith(".css")).sort();
+  assert.ok(cssFiles.length > 0);
+
+  const definedCustomProps = new Set();
+  const strippedFiles = cssFiles.map((name) => {
+    const stripped = fs.readFileSync(path.join(stylesDir, name), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    for (const match of stripped.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) definedCustomProps.add(match[1]);
+    return { name, stripped };
+  });
+
+  const splitTopLevel = (str, sepRe) => {
+    const parts = [];
+    let depth = 0, start = 0;
+    for (let i = 0; i < str.length; i += 1) {
+      const ch = str[i];
+      if (ch === "(") depth += 1;
+      else if (ch === ")" && depth > 0) depth -= 1;
+      else if (depth === 0 && sepRe.test(ch)) {
+        const piece = str.slice(start, i).trim();
+        if (piece) parts.push(piece);
+        start = i + 1;
+      }
+    }
+    const tail = str.slice(start).trim();
+    if (tail) parts.push(tail);
+    return parts;
+  };
+  const stripNotPseudo = (sel) => {
+    let out = "";
+    for (let i = 0; i < sel.length; i += 1) {
+      if (sel.slice(i, i + 5) === ":not(") {
+        let depth = 1;
+        i += 5;
+        while (i < sel.length && depth > 0) {
+          if (sel[i] === "(") depth += 1;
+          else if (sel[i] === ")") depth -= 1;
+          i += 1;
+        }
+        i -= 1;
+      } else {
+        out += sel[i];
+      }
+    }
+    return out;
+  };
+
+  const exactSdfVarRe = /var\(\s*--lg-sdf-filter\s*(?=[,)])/;
+  let directSdfBackdropCount = 0;
+  for (const { name, stripped } of strippedFiles) {
+    // Custom properties are resolved at the element where they are declared (e.g. :root/html),
+    // where element-scoped --lg-sdf-filter does not exist, turning the token into guaranteed-invalid
+    // and collapsing descendant backdrop-filter to "none" (CSS IACVT).
+    const badCustomProps = stripped.match(/--[a-zA-Z0-9_-]+\s*:[^;{}]*var\(\s*--lg-sdf-filter\s*(?=[,)])[^;{}]*/g) || [];
+    assert.deepEqual(badCustomProps, [], `${name} must never reference var(--lg-sdf-filter) inside a custom property declaration`);
+
+    // Verify every active chromium-sdf rule's final effective backdrop-filter declaration
+    // directly composes var(--lg-sdf-filter) and only references defined companion tokens.
+    const blockRe = /([^{}@;]+)\{([^{}]+)\}/g;
+    let m;
+    while ((m = blockRe.exec(stripped)) !== null) {
+      const selector = m[1].trim();
+      const body = m[2];
+      const positiveSelector = stripNotPseudo(selector);
+      if (!positiveSelector.includes('[data-lg-lens-mode="chromium-sdf"]')) continue;
+      if (/(?:\.lg-scrolling|\[data-lg-intensity="solid"\]|\[data-lg-quality="(?:lite|minimal)"\])/.test(positiveSelector)) continue;
+      const targetsSdfSelf = splitTopLevel(positiveSelector, /,/).some((item) => {
+        const compounds = splitTopLevel(item, /[\s>+~]/);
+        const subject = compounds[compounds.length - 1] || "";
+        return subject.includes('[data-lg-lens-mode="chromium-sdf"]');
+      });
+      if (!targetsSdfSelf) continue;
+
+      const pickEffectiveDecl = (targetProp) => {
+        let normalVal = null;
+        let importantVal = null;
+        for (const rawDecl of body.split(";")) {
+          const colonIdx = rawDecl.indexOf(":");
+          if (colonIdx === -1) continue;
+          const prop = rawDecl.slice(0, colonIdx).trim().toLowerCase();
+          if (prop !== targetProp) continue;
+          const val = rawDecl.slice(colonIdx + 1).trim();
+          if (/!\s*important\s*$/i.test(val)) {
+            importantVal = val;
+          } else {
+            normalVal = val;
+          }
+        }
+        return importantVal !== null ? importantVal : normalVal;
+      };
+
+      const finalBackdropVal = pickEffectiveDecl("backdrop-filter");
+      const finalWebkitBackdropVal = pickEffectiveDecl("-webkit-backdrop-filter");
+      if (finalBackdropVal === null) continue;
+      assert.match(finalBackdropVal, exactSdfVarRe, `${name} selector "${selector}" must include exact var(--lg-sdf-filter) in final backdrop-filter`);
+      const stdTokens = Array.from(finalBackdropVal.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*(?=[,)])/g), (x) => x[1]);
+      const stdCompanionTokens = stdTokens.filter((tok) => tok !== "--lg-sdf-filter");
+      for (const tok of stdCompanionTokens) {
+        assert.ok(definedCustomProps.has(tok), `${name} selector "${selector}" references undefined token ${tok} in backdrop-filter`);
+      }
+      assert.ok(finalWebkitBackdropVal !== null, `${name} selector "${selector}" must declare matching -webkit-backdrop-filter`);
+      const webkitTokens = Array.from(finalWebkitBackdropVal.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*(?=[,)])/g), (x) => x[1]);
+      assert.ok(stdCompanionTokens.length > 0, `${name} selector "${selector}" must keep companion filter tokens alongside var(--lg-sdf-filter)`);
+      assert.deepEqual(
+        webkitTokens,
+        stdCompanionTokens,
+        `${name} selector "${selector}" -webkit-backdrop-filter tokens must match standard backdrop-filter companion tokens`,
+      );
+      directSdfBackdropCount += 1;
+    }
+  }
+  // Covers liquid-glass.css (.lg-sdf-lens) + liquid-glass-tokens-2026.css (5 rules) + liquid-glass-audit-fixes.css (1 rule).
+  assert.equal(directSdfBackdropCount, 7, `expected 7 direct chromium-sdf backdrop-filter rules, found ${directSdfBackdropCount}`);
 });

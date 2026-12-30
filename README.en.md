@@ -6,11 +6,11 @@
 
 **Self-hosted multi-account Apple Hide My Email manager, auto OTP receiver, and Family Sharing platform**
 
-[简体中文](README.md) · English · **v0.3.0-rc.20**
+[简体中文](README.md) · English · **v0.3.0-rc.21**
 
-[Quick Start](#quick-start) · [Virtual Device Sidecar](#optional-virtual-device-sidecar) · [API Examples](#quick-api-examples) · [Docs](#documentation) · [Changelog](CHANGELOG.md)
+[Screenshots](#screenshots) · [Quick Start](#quick-start) · [Virtual Device Sidecar](#optional-virtual-device-sidecar) · [API Examples](#quick-api-examples) · [Docs](#documentation) · [Changelog](CHANGELOG.md)
 
-[![Releases](https://img.shields.io/badge/Release-v0.3.0--rc.20-0ea5e9?style=flat-square)](https://github.com/t508708/icloud-mail/releases)
+[![Releases](https://img.shields.io/badge/Release-v0.3.0--rc.21-0ea5e9?style=flat-square)](https://github.com/t508708/icloud-mail/releases)
 [![QQ Group](https://img.shields.io/badge/QQ%20Group-1105888476-2563eb?style=flat-square)](https://qm.qq.com/q/6KWBNKKDEk)
 [![Telegram](https://img.shields.io/badge/Telegram-Community-0284c7?style=flat-square)](https://t.me/+gvFwlbwqkCo2YWI1)
 
@@ -28,7 +28,7 @@
 | Area | Highlights |
 | --- | --- |
 | **Accounts & Family Sharing** | Keep multiple Apple IDs signed in and renewed automatically; manage 6-member Family groups in a collapsible Organizer/Member tree with gift card redemption, iCloud+ activation, shared storage, and forwarding target switching. |
-| **Bulk & Scheduled Creation** | Create aliases on demand or replenish automatically with smart pacing and new-device warmup (up to ~23/hr per account in dual mode, ~5/hr in web-only mode; manual creation is always exempt). |
+| **Bulk & Scheduled Creation** | Create aliases on demand or replenish automatically with smart pacing, 5 anti-ban guardrails, and new-account warmup (mature accounts default up to ~30/hr in dual mode, automatically stepping down to 23/hr for new/guarded accounts and ~5/hr in web-only mode; manual creation is always exempt). |
 | **Project Pools & Auto OTP** | Isolate aliases by project so verification codes never collide; claim mailboxes and wait for new OTPs via simple HTTP long-polling APIs, with webhook notifications and automatic cleanup. |
 | **Web Inbox, Share Links & IMAP** | Read messages right inside the dashboard, generate login-free read-only share links (last 5 emails with auto-extracted codes), or connect any mail client over read-only IMAPS (`1993`). |
 | **Layered Proxy & Guardrails** | Combine **per-account 2-hop proxies** with an optional **global fallback egress proxy** (per-account always wins; hot-applied without restarts), 5D exit checkups, Safari TLS profiling, persisted cascade circuit breakers, one-click Global Panic Stop, and local credential encryption. |
@@ -41,6 +41,24 @@ flowchart LR
   API -.->|Optional| Helper["Virtual Device Sidecar\n(Auto-approval · Full-speed creation)"]
   API --> DB[("PostgreSQL Database\n& Local Mail Archive")]
 ```
+
+---
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/dashboard.webp" alt="Overview Cockpit (Liquid Glass Clear)" width="100%" />
+</p>
+
+| Sign-In (Light Liquid Glass) | Sign-In (Dark Liquid Glass) |
+| :---: | :---: |
+| <img src="docs/screenshots/login-light.webp" alt="Light Sign-In" width="100%" /> | <img src="docs/screenshots/login-dark.webp" alt="Dark Sign-In" width="100%" /> |
+
+| Accounts & Family Tree (30/hr Pacing & Quick Actions) | Live Web Inbox & Auto OTP Extraction (Dark Mode) |
+| :---: | :---: |
+| <img src="docs/screenshots/accounts-family.webp" alt="Accounts and Family Tree" width="100%" /> | <img src="docs/screenshots/inbox-otp.webp" alt="Live Inbox and OTP Extraction" width="100%" /> |
+
+> <sub>* All screenshots are rendered with synthetic demo data and contain zero real accounts, addresses, proxies, or messages.</sub>
 
 ---
 

@@ -510,9 +510,14 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 			)
 		}
 		cancelFailureStateContext()
-		isBudgetWait := diagnoseAliasCreationError(createErr).code == "APPLE_CREATION_BUDGET_WAIT"
+		diagCode := diagnoseAliasCreationError(createErr).code
+		isBudgetWait := diagCode == "APPLE_CREATION_BUDGET_WAIT"
 		isRiskWait := isCreationRiskError(createErr)
 		isGuardWait := isCreationGuardError(createErr) || isRiskWait
+		// When channel auto-recovery is wired, HME directory auth rejections keep
+		// the schedule enabled instead of shutting it off, while gently deferring
+		// the slot so a retained web cookie does not hammer Apple every 2 minutes.
+		isSessionDeferWait := m.channelAvailability != nil && diagCode == "APPLE_HME_AUTH_FAILED"
 		if isBudgetWait || waitingForIntent || isGuardWait {
 			if restorer, ok := m.repo.(interface {
 				RestoreAliasCreationAttemptedAt(context.Context, int64, time.Time, *time.Time, time.Time) (bool, error)
@@ -542,7 +547,7 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 				cancelRestore()
 			}
 		}
-		if (waitingForIntent || isGuardWait || aliasCreationRequiresRateLimitCooldown(createErr)) && nextRunAt != nil {
+		if (waitingForIntent || isGuardWait || isSessionDeferWait || aliasCreationRequiresRateLimitCooldown(createErr)) && nextRunAt != nil {
 			// Start the cooldown at the observed failure time. The claim timestamp
 			// can precede Apple's response by several seconds, which would otherwise
 			// shorten the provider's rolling window.
@@ -558,6 +563,8 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 			}
 			if waitingForIntent {
 				delay = max(time.Second, wait.ConfirmationAfter().Sub(m.now()))
+			} else if isSessionDeferWait {
+				delay = max(creationGuardErrorDeferDelay, apple.RetryDelay(createErr))
 			} else if isGuardWait {
 				delay = creationGuardErrorDeferDelay
 			} else if isBudgetWait {
@@ -567,7 +574,7 @@ func (m *Manager) processDue(ctx context.Context, schedule domain.AliasCreationS
 			}
 			var cooldownPlan []time.Time
 			var cooldownPlanErr error
-			if isBudgetWait || waitingForIntent || isGuardWait {
+			if isBudgetWait || waitingForIntent || isGuardWait || isSessionDeferWait {
 				// Preserve the current cycle's remaining slots and anchor by moving
 				// only the current slot to earliest (pushing later slots only if
 				// needed to keep policy.EffectiveMinInterval()), avoiding cumulative hourly drift.

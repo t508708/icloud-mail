@@ -819,8 +819,17 @@ func (m *Manager) SetEnabled(ctx context.Context, accountID int64, enabled bool)
 			return domain.AliasCreationSchedule{}, fmt.Errorf("enable alias creation: %w", err)
 		}
 		m.Wake()
-	} else if err := m.repo.DisableAliasCreation(ctx, accountID, now); err != nil {
-		return domain.AliasCreationSchedule{}, fmt.Errorf("disable alias creation: %w", err)
+	} else {
+		if err := m.repo.DisableAliasCreation(ctx, accountID, now); err != nil {
+			return domain.AliasCreationSchedule{}, fmt.Errorf("disable alias creation: %w", err)
+		}
+		// Manual pause clears any stale automatic failure message so the UI
+		// distinguishes an operator pause from an error-triggered pause.
+		if clearer, ok := m.repo.(interface {
+			ClearAliasCreationError(context.Context, int64, time.Time) error
+		}); ok {
+			_ = clearer.ClearAliasCreationError(ctx, accountID, now)
+		}
 	}
 	m.clearPrecheckBackoff(accountID)
 	return m.GetSchedule(ctx, accountID)
@@ -991,7 +1000,9 @@ func disableAliasCreationAfterError(err error) bool {
 
 func creationSessionError(err error) bool {
 	switch diagnoseAliasCreationError(err).code {
-	case "APPLE_LOGIN_REQUIRED", "APPLE_SESSION_EXPIRED", "APPLE_ACCOUNT_LOGIN_REQUIRED", "APPLE_ACCOUNT_SESSION_EXPIRED":
+	case "APPLE_LOGIN_REQUIRED", "APPLE_SESSION_EXPIRED",
+		"APPLE_ACCOUNT_LOGIN_REQUIRED", "APPLE_ACCOUNT_SESSION_EXPIRED",
+		"APPLE_HME_AUTH_FAILED", "APPLE_FLOW_EXPIRED", "APPLE_VERIFICATION_INVALID":
 		return true
 	default:
 		return false

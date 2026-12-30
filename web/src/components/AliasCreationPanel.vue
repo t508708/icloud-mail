@@ -41,7 +41,7 @@
     <span v-if="job?.status === 'waiting'" class="creation-job-panel__cooldown-hint">{{ tt("冷却期间仍可点“手动探测 1 个”，不受本地额度限制。", "While cooling down you can still use “Probe 1 Now”; it bypasses local quota.") }}</span>
     <details class="creation-job-panel__budget-details">
       <summary>{{ tt("创建节奏与配额说明", "Rate & Quota Rules") }}</summary>
-      <p>{{ tt("默认优先使用 Apple 原生设备通道，网页通道作为自动回退。手动批量创建和单次探测均不使用本地创建额度，成功后立即继续；自动计划每主号每小时最多 23 次，任务生命周期为 7 天。", "Prefers the Apple native device channel with web channels as fallback. Manual batch creation and single probes bypass local quota limits; scheduled auto-fill runs up to 23 attempts/hour per primary account with a 7-day job lifecycle.") }}</p>
+      <p>{{ tt("默认优先使用 Apple 原生设备通道，网页通道作为自动回退。手动批量创建和单次探测均不使用本地创建额度，成功后立即继续；自动计划默认稳态每主号每小时最多 30 次（26+4），新接入前 72 小时或近 24 小时触发限流/风控时自动回落至保守 23 次/小时（19+4），任务生命周期为 7 天。", "Prefers the Apple native device channel with web channels as fallback. Manual batch creation and single probes bypass local quota limits; scheduled auto-fill defaults to 30 attempts/hour (26+4) for mature healthy accounts and automatically falls back to 23/hour (19+4) during the first 72h or within 24h of throttling/risk signals, with a 7-day job lifecycle.") }}</p>
     </details>
     <RequestAlert v-if="error" :error="error" closable @close="error = null" />
     <div v-if="job && active" class="creation-job-panel__status" aria-live="polite">

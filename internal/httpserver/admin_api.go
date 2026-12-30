@@ -486,6 +486,8 @@ type adminAPIAutoCreationDTO struct {
 	WebHourlyLimit     int      `json:"web_hourly_limit,omitempty"`
 	MinIntervalSeconds int      `json:"min_interval_seconds,omitempty"`
 	PolicyTier         string   `json:"policy_tier,omitempty"`
+	PolicyReason       string   `json:"policy_reason,omitempty"`
+	PolicyRecoverAt    *string  `json:"policy_recover_at,omitempty"`
 }
 
 type adminAPIAutoCreationRequest struct {

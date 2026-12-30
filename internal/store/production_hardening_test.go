@@ -158,14 +158,15 @@ func TestEnrichAccountPacingBatchConstantQueriesNoNPlusOne(t *testing.T) {
 		queryFn: func(q string, args []driver.NamedValue) (driver.Rows, error) {
 			queryCount++
 			switch {
-			case strings.Contains(q, "FROM accounts WHERE id = ANY"):
+			case strings.Contains(q, "FROM accounts a LEFT JOIN account_warmup_exemptions"):
 				return &stubRows{
-					cols: []string{"id", "enabled", "created_at"},
+					cols: []string{"id", "enabled", "created_at", "exempt"},
 					data: [][]driver.Value{
-						{int64(1), true, timestamp(now.Add(-120 * time.Hour))}, // mature standard -> 30/h (120s)
-						{int64(2), true, timestamp(now.Add(-24 * time.Hour))},  // young <72h -> conservative 23/h (157s)
-						{int64(3), true, timestamp(now.Add(-120 * time.Hour))}, // mature single-throttle -> waived 1.0x (157s)
-						{int64(4), true, timestamp(now.Add(-120 * time.Hour))}, // mature but recent cooldown -> conservative 23/h (157s)
+						{int64(1), true, timestamp(now.Add(-120 * time.Hour)), false}, // mature standard -> 30/h (120s)
+						{int64(2), true, timestamp(now.Add(-24 * time.Hour)), false},  // young <72h not exempt -> conservative 23/h (157s)
+						{int64(3), true, timestamp(now.Add(-120 * time.Hour)), false}, // mature single-throttle -> waived 1.0x (157s)
+						{int64(4), true, timestamp(now.Add(-120 * time.Hour)), false}, // mature but recent cooldown -> conservative 23/h (157s)
+						{int64(5), true, timestamp(now.Add(-24 * time.Hour)), true},   // young <72h warmup-exempt -> 30/h (120s)
 					},
 				}, nil
 			case strings.Contains(q, "FROM account_risk_states WHERE account_id = ANY"):
@@ -175,6 +176,7 @@ func TestEnrichAccountPacingBatchConstantQueriesNoNPlusOne(t *testing.T) {
 						{int64(1), "healthy", nil, false},
 						{int64(3), "healthy", nil, false},
 						{int64(4), "healthy", nil, false},
+						{int64(5), "healthy", nil, false},
 					},
 				}, nil
 			case strings.Contains(q, "FROM account_self_heal WHERE account_id = ANY"):
@@ -184,6 +186,7 @@ func TestEnrichAccountPacingBatchConstantQueriesNoNPlusOne(t *testing.T) {
 						{int64(1), "healthy"},
 						{int64(3), "healthy"},
 						{int64(4), "healthy"},
+						{int64(5), "healthy"},
 					},
 				}, nil
 			case strings.Contains(q, "FROM apple_creation_cooldowns WHERE account_id = ANY"):
@@ -210,11 +213,12 @@ func TestEnrichAccountPacingBatchConstantQueriesNoNPlusOne(t *testing.T) {
 		{AccountID: 2, Mode: "auto", PacingTier: "standard", IntervalMultiplier: 1, HealthScore: 95, RecommendedIntervalSeconds: 157},
 		{AccountID: 3, Mode: "auto", PacingTier: "cautious", ReasonCode: "apple_throttle", IntervalMultiplier: 1.5, HealthScore: 80, Last24h: domain.PacingWindow{ThrottleCount: 1}, RecommendedIntervalSeconds: 235},
 		{AccountID: 4, Mode: "auto", PacingTier: "standard", IntervalMultiplier: 1, HealthScore: 95, RecommendedIntervalSeconds: 157},
+		{AccountID: 5, Mode: "auto", PacingTier: "standard", IntervalMultiplier: 1, HealthScore: 95, RecommendedIntervalSeconds: 157},
 	}
 
 	got := s.EnrichAccountPacingBatch(context.Background(), rows, now)
 	if queryCount != 4 {
-		t.Fatalf("expected O(1) 4 batched SQL queries for 4 accounts, got %d", queryCount)
+		t.Fatalf("expected O(1) 4 batched SQL queries for 5 accounts, got %d", queryCount)
 	}
 	if got[0].RecommendedIntervalSeconds != 120 {
 		t.Fatalf("account #1 mature standard interval = %d, want 120", got[0].RecommendedIntervalSeconds)
@@ -227,6 +231,9 @@ func TestEnrichAccountPacingBatchConstantQueriesNoNPlusOne(t *testing.T) {
 	}
 	if got[3].RecommendedIntervalSeconds != 157 {
 		t.Fatalf("account #4 cooldown-blocked interval = %d, want 157", got[3].RecommendedIntervalSeconds)
+	}
+	if got[4].RecommendedIntervalSeconds != 120 {
+		t.Fatalf("account #5 young warmup-exempt interval = %d, want 120", got[4].RecommendedIntervalSeconds)
 	}
 }
 

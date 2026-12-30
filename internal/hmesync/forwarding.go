@@ -359,7 +359,11 @@ func forwardingWriteRejected(err error) bool {
 		return true
 	}
 	var upstream *apple.Error
-	if errors.As(err, &upstream) && (upstream.StatusCode == http.StatusUnauthorized || upstream.StatusCode == http.StatusForbidden || upstream.StatusCode == 450 || upstream.StatusCode == http.StatusMisdirectedRequest) {
+	if errors.As(err, &upstream) && (upstream.StatusCode == http.StatusUnauthorized ||
+		upstream.StatusCode == http.StatusForbidden ||
+		upstream.StatusCode == 450 ||
+		upstream.StatusCode == http.StatusMisdirectedRequest ||
+		(upstream.Kind == apple.ErrService && strings.TrimSpace(upstream.ServiceCode) == "-26115")) {
 		return true
 	}
 	code := Code(err)

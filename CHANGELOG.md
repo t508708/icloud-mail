@@ -2,6 +2,19 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.21 - 2026-12-30
+
+- **彻底修复全站 Liquid Glass UI 边缘真弧面弯曲折射（Snell SDF）失效，并恢复默认「清透（Clear）」玻璃档位**：
+  - **根治 CSS IACVT 变量提前求值导致 `backdrop-filter` 退化为 `none`**：移除 `web/src/styles/liquid-glass-tokens-2026.css` 与 `liquid-glass-audit-fixes.css` 中在 `:root` / `html` 级自定义属性内错误包裹元素级 `var(--lg-sdf-filter)` 的 18 行声明，改为在全部 6 处 `[data-lg-lens-mode="chromium-sdf"]` 玻璃容器（登录卡片、顶栏、侧边栏、内容卡、弹窗、抽屉及移动端顶栏）自身直接组合 `backdrop-filter: var(--lg-sdf-filter) var(--lg-...-webkit-filter) !important;`，使实时 SVG 位移折射透镜在真实 Chromium 中稳定生效。
+  - **恢复默认清透档位并破除旧版初始化缓存**：将前端默认玻璃材质档位切回 `clear`（同步对齐 `liquidGlassSdfLens.js`、`liquidGlassEdgeOptics.js`、`ThemeControl.vue` 与样式层），并升级启动初始化脚本至 `web/public/assets/theme-init-v6.js` 避免浏览器长期缓存旧档位；在 `web/src/utils/glassIntensityTier.test.js` 补齐按 CSS `!important` 级联优先级校验的静态防回归门禁。
+- **优化自动创建预热与防误停逻辑，全面统一至 30/h 稳态口径**：
+  - **简化新号预热与移除多余「豁免预热」**：重构 `internal/applefamily/warmup.go`、`internal/autocreate/warmup.go` 与 `internal/store/apple_creation_policy_resolver.go`，统一成熟账号默认 30/h（`26+4@90s`）配额与清晰的两阶段新号限速，消除旧版“爬坡 12/h / 已豁免预热 23/h”混淆显示。
+  - **防止会话失效误关自动创建开关**：修复 `internal/autocreate/process_due.go` 与 `manager.go` 在遇到 `APPLE_HME_AUTH_FAILED` 等可自愈会话异常时误关闭未满额账号自动创建开关的问题，改为保持开启并暂停等待重登恢复；前端 `AliasCreationPanel.vue`、`AccountAliasBatchBar.vue` 与 `useAccountAutoCreation.js` 准确透出当前暂停原因与生效配额。
+- **打通免费账号切换 HME 转发地址流程，并优化 `-26115` 与商店 `MZFinance 5005` 诊断体验**：
+  - **免费账号切换转发零误杀与 `-26115` 自愈**：在 `internal/applefamily/icloud_mail_setup.go` 与 `internal/hmesync/forwarding.go` 中放行尚未开通 iCloud+ 付费套餐但支持转发切换的免费账号，遇到 Apple `-26115`（无首条别名）时跳过无效 readback 并记录 `pending_first_alias` 等待首条隐私邮箱落库后自动完成对齐，同时确保致命身份变更错误优先上抛。
+  - **商店 `MZFinance 5005` 精准诊断引导**：在 `internal/httpserver/admin_icloud_plus.go` 中优化账号自身商店资格受限（`ft=5005`）时的 422 提示文案，便于快速区分账号状态问题与代理故障。
+- **中英文 README 新增脱敏实机界面预览截图**：在 `docs/screenshots/` 中加入基于 100% 虚构演示数据渲染的高清脱敏界面图（浅/深色登录台、总览驾驶舱、账号与家庭共享树、深色实时收件与验证码提取），并同步更新 [README.md](README.md) 与 [README.en.md](README.en.md)。
+
 ## v0.3.0-rc.20 - 2026-12-29
 
 - **成熟账号默认 HME 创建提速至 30 个/小时（`26+4@90s`），同步建立 5 道防封安全门禁与零 N+1 策略透出**：

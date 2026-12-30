@@ -219,14 +219,14 @@ test("[PERF #25] i18n flat bundle lookup handles locale switch, deep keys, zero 
 });
 
 test("[Dead B1 + Native A5~A10] legacy theme-init scripts removed & native-first defaults aligned", () => {
-  for (const legacy of ["theme-init-v2.js", "theme-init-v3.js", "theme-init-v4.js"]) {
+  for (const legacy of ["theme-init-v2.js", "theme-init-v3.js", "theme-init-v4.js", "theme-init-v5.js"]) {
     assert.equal(fs.existsSync(path.join(WEB_ROOT, "public/assets", legacy)), false, `${legacy} must be deleted`);
   }
-  assert.equal(fs.existsSync(path.join(WEB_ROOT, "public/assets/theme-init-v5.js")), true, "theme-init-v5.js must remain");
+  assert.equal(fs.existsSync(path.join(WEB_ROOT, "public/assets/theme-init-v6.js")), true, "theme-init-v6.js must remain");
 
   const viteCfg = readWebFile("vite.config.js");
-  assert.match(viteCfg, /theme-init-v5/);
-  assert.doesNotMatch(viteCfg, /theme-init-v\[2-5\]|theme-init-v2|theme-init-v3|theme-init-v4/);
+  assert.match(viteCfg, /theme-init-v6/);
+  assert.doesNotMatch(viteCfg, /theme-init-v\[2-6\]|theme-init-v2|theme-init-v3|theme-init-v4|theme-init-v5/);
 
   const nativeStatus = normalizeNativeAuthStatus({});
   assert.equal(nativeStatus.provider, "device_sidecar");

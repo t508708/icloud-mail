@@ -550,8 +550,12 @@ func (s *Server) writeAppleWebOperationError(c *gin.Context, scope string, err e
 				details["apple_error_code"] = serviceCode
 			}
 			s.logAdminUpstreamError(c, scope, http.StatusUnprocessableEntity, hmesync.CodeUpstreamError, err)
+			msg := "Apple 未接受此次操作，请检查账号状态"
+			if serviceCode == "-26115" && (scope == "account_hme_forwarding_update" || upstream.Op == "update Hide My Email forwarding target") {
+				msg = "Apple 拒绝修改隐藏邮箱转发目标（错误码 -26115）：该账号在 Apple 侧尚未初始化隐藏邮箱档案（常见于未初始化过隐藏邮箱或“通过 Apple 登录”的白板免费账号）；请将其加入家庭组共享存储或开通 iCloud+ 后创建首个隐藏邮箱，之后即可正常切换转发目标"
+			}
 			writeAdminAPIErrorDetails(c, http.StatusUnprocessableEntity, hmesync.CodeUpstreamError,
-				"Apple 未接受此次操作，请检查账号状态", details)
+				msg, details)
 			return true
 		}
 	}

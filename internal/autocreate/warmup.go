@@ -52,7 +52,12 @@ func warmupGapForStatus(status domain.AccountWarmupStatus) (hourlyLimit int, gap
 }
 
 func warmupGapForStatusForPolicy(status domain.AccountWarmupStatus, policy domain.CreationCadencePolicy) (hourlyLimit int, gap time.Duration, active bool) {
-	if status.Exempt || status.HourlyLimit <= 0 || status.HourlyLimit >= policy.HourlyLimit() {
+	if status.Exempt ||
+		status.Stage >= domain.WarmupStageSteady ||
+		status.StageLabel == domain.WarmupStageLabelSteady ||
+		status.StageLabel == domain.WarmupStageLabelExempt ||
+		status.HourlyLimit <= 0 ||
+		status.HourlyLimit >= policy.HourlyLimit() {
 		return 0, 0, false
 	}
 	gap = max(policy.EffectiveMinInterval(), time.Hour/time.Duration(status.HourlyLimit))

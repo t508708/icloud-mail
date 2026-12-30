@@ -174,8 +174,8 @@ html.dark, html[data-theme="dark"] {
   --lg-sdf-login-fill: rgba(8, 14, 28, 0.20);
 }
 
-/* Default ('tinted') soft frosted mist — strictly isolated from :root / 'clear' / 'solid' */
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) {
+/* Soft frosted mist ('tinted') — strictly isolated from :root / 'clear' / 'solid' */
+html[data-lg-intensity="tinted"]:not(.dark):not([data-theme="dark"]) {
   --lg-solid-surface: #f6f8fc; --lg-solid-rim: rgba(15, 23, 42, 0.14);
   --lg-blur-nav: 18px; --lg-blur-platter: 18px;
   --lg-platter-sheen: linear-gradient(165deg, rgba(240, 247, 255, 0.18) 0%, rgba(226, 239, 255, 0.08) 100%);
@@ -231,7 +231,7 @@ html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])):not(.dark):not(
   --lg-sdf-login-fill: var(--lg-login-card-bg);
   --lg-sdf-panel-spec-opacity: 0.44;
 }
-html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) {
+html:is([data-lg-intensity="clear"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) {
   --lg-saturate-1: 126%; --lg-saturate-2: 126%; --lg-saturate-3: 126%;
   --lg-brightness-1: 100%; --lg-brightness-2: 100%; --lg-brightness-3: 100%;
   --lg-lens-saturate: 126%; --lg-lens-brightness: 100%;
@@ -246,7 +246,7 @@ html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]) {
 html:is([data-lg-intensity="tinted"], [data-lg-intensity="clear"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]) .cockpit-pulse .pulse-col:where(:not(.is-active, .is-error)) {
   border-color: rgba(104, 142, 194, 0.24);
 }
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] {
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="clear"], :not([data-lg-intensity])) {
   --lg-saturate-1: 124%; --lg-saturate-2: 124%; --lg-saturate-3: 124%;
   --lg-brightness-1: 100%; --lg-brightness-2: 100%; --lg-brightness-3: 100%;
   --lg-lens-saturate: 124%; --lg-lens-brightness: 100%;
@@ -255,7 +255,7 @@ html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"] {
   --lg-sdf-card-fill: var(--lg-sdf-topbar-fill);
   --lg-sdf-login-fill: var(--lg-sdf-topbar-fill);
 }
-html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) {
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="tinted"] {
   --lg-solid-surface: #141a26; --lg-solid-rim: rgba(148, 178, 218, 0.20);
   --lg-blur-nav: 18px; --lg-blur-platter: 18px;
   --lg-platter-sheen: linear-gradient(165deg, rgba(226, 238, 255, 0.09) 0%, rgba(16, 23, 40, 0.04) 100%);
@@ -397,7 +397,7 @@ html:is(.dark, [data-theme="dark"]) .lg-sidebar-ambient {
     radial-gradient(82% 52% at 12% 58%, rgba(62, 98, 144, 0.07), transparent 74%),
     radial-gradient(70% 42% at 24% 86%, rgba(92, 130, 178, 0.06), transparent 72%);
 }
-html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="tinted"], :not([data-lg-intensity])) .lg-sidebar-ambient {
+html:is(.dark, [data-theme="dark"])[data-lg-intensity="tinted"] .lg-sidebar-ambient {
   opacity: 0.6;
   background:
     radial-gradient(76% 46% at 18% 22%, rgba(110, 134, 168, 0.045), transparent 72%),
@@ -545,15 +545,15 @@ html.lg-fx-sdf:not([data-lg-quality="lite"]) .lg-sdf-lens[data-lg-lens-mode="chr
   -webkit-backdrop-filter: blur(var(--lg-lens-blur, 0px)) saturate(var(--lg-lens-saturate, 175%)) brightness(var(--lg-lens-brightness, 104%));
   backdrop-filter: blur(var(--lg-lens-blur, 0px)) saturate(var(--lg-lens-saturate, 175%)) brightness(var(--lg-lens-brightness, 104%));
 }
-html[data-lg-intensity="clear"] :is(.lg-sdf-lens.admin-topbar, .admin-topbar.lg-conic-rim) {
+html:is([data-lg-intensity="clear"], :not([data-lg-intensity])) :is(.lg-sdf-lens.admin-topbar, .admin-topbar.lg-conic-rim) {
   --lg-lens-saturate: var(--lg-glass-saturate, 126%);
   --lg-lens-brightness: 100%;
 }
-html[data-lg-intensity="clear"] :is(.lg-sdf-lens, .lg-sdf-lens[data-lg-lens-mode="optical-fallback"]) {
+html:is([data-lg-intensity="clear"], :not([data-lg-intensity])) :is(.lg-sdf-lens, .lg-sdf-lens[data-lg-lens-mode="optical-fallback"]) {
   -webkit-backdrop-filter: blur(var(--lg-fallback-blur, 3px)) saturate(var(--lg-lens-saturate, 126%)) brightness(var(--lg-lens-brightness, 100%));
   backdrop-filter: blur(var(--lg-fallback-blur, 3px)) saturate(var(--lg-lens-saturate, 126%)) brightness(var(--lg-lens-brightness, 100%));
 }
-html[data-lg-intensity="clear"] .lg-sdf-lens[data-lg-lens-mode="disabled"] {
+html:is([data-lg-intensity="clear"], :not([data-lg-intensity])) .lg-sdf-lens[data-lg-lens-mode="disabled"] {
   -webkit-backdrop-filter: blur(var(--lg-lens-blur, 0px)) saturate(var(--lg-lens-saturate, 126%)) brightness(var(--lg-lens-brightness, 100%));
   backdrop-filter: blur(var(--lg-lens-blur, 0px)) saturate(var(--lg-lens-saturate, 126%)) brightness(var(--lg-lens-brightness, 100%));
 }
@@ -735,7 +735,7 @@ html:not(.lg-fx-sdf) :is(.lg-scroll-fade, .cmdk-results) { -webkit-mask-image: n
 
 /* Unified Login & 404 Card Surface Parity (.login-panel + .login-community + .not-found-panel) */
 @media (max-width: 900px) {
-  html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])) {
+  html[data-lg-intensity="tinted"] {
     --lg-login-card-blur: 14px;
   }
   html[data-lg-intensity="solid"] {
@@ -743,7 +743,7 @@ html:not(.lg-fx-sdf) :is(.lg-scroll-fade, .cmdk-results) { -webkit-mask-image: n
   }
 }
 
-html:is([data-lg-intensity="tinted"], :not([data-lg-intensity])) :is(.login-panel, .login-community, .not-found-panel) {
+html[data-lg-intensity="tinted"] :is(.login-panel, .login-community, .not-found-panel) {
   --lg-lens-fill: var(--lg-login-card-bg);
   background: var(--lg-login-card-bg);
   box-shadow: var(--lg-token-shadow, var(--lg-inset-depth), var(--lg-elevation-2));
@@ -782,7 +782,7 @@ html.lg-fx-sdf:not([data-lg-quality="lite"]) .lg-sdf-lens--panel {
 html.lg-fx-sdf:not([data-lg-quality="lite"]) :is(.login-panel, .login-community, .not-found-panel).lg-sdf-lens--panel {
   --lg-lens-fill: var(--lg-sdf-login-fill);
 }
-html.lg-fx-sdf:is([data-lg-intensity="tinted"], :not([data-lg-intensity]), [data-lg-intensity="solid"]):not([data-lg-quality="lite"]) :is(.login-panel, .login-community, .not-found-panel) {
+html.lg-fx-sdf:is([data-lg-intensity="tinted"], [data-lg-intensity="solid"]):not([data-lg-quality="lite"]) :is(.login-panel, .login-community, .not-found-panel) {
   --lg-lens-fill: var(--lg-login-card-bg);
   background: var(--lg-login-card-bg);
 }

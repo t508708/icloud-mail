@@ -6,11 +6,11 @@
 
 **自托管的多账号 Apple 隐藏邮箱管理、自动收验证码与家庭共享平台**
 
-简体中文 · [English](README.en.md) · **v0.3.0-rc.20**
+简体中文 · [English](README.en.md) · **v0.3.0-rc.21**
 
-[快速部署](#快速部署) · [可选虚拟设备](#可选增强虚拟设备边车sidecar) · [API 示例](#常用接口示例) · [进阶文档](#进阶文档) · [更新日志](CHANGELOG.md)
+[界面预览](#界面预览) · [快速部署](#快速部署) · [可选虚拟设备](#可选增强虚拟设备边车sidecar) · [API 示例](#常用接口示例) · [进阶文档](#进阶文档) · [更新日志](CHANGELOG.md)
 
-[![Releases](https://img.shields.io/badge/Release-v0.3.0--rc.20-0ea5e9?style=flat-square)](https://github.com/t508708/icloud-mail/releases)
+[![Releases](https://img.shields.io/badge/Release-v0.3.0--rc.21-0ea5e9?style=flat-square)](https://github.com/t508708/icloud-mail/releases)
 [![QQ 交流群](https://img.shields.io/badge/QQ%20群-1105888476-2563eb?style=flat-square)](https://qm.qq.com/q/6KWBNKKDEk)
 [![Telegram](https://img.shields.io/badge/Telegram-官方交流群-0284c7?style=flat-square)](https://t.me/+gvFwlbwqkCo2YWI1)
 
@@ -28,7 +28,7 @@
 | 场景 | 你能直接用到 |
 | --- | --- |
 | **多账号与家庭共享** | 集中管理多个 Apple 账号并自动保活续签；以「主号 + 子号」折叠树清晰管理 6 人家庭组，支持礼品卡兑换、开通 iCloud+、拉入子号共享存储与切换隐藏邮箱转发目标。 |
-| **批量与自动产号** | 支持手动批量建号与后台定时补号，内置智能控速与新号冷启动预热（双模式最高约 23 个/h，纯网页模式约 5 个/h；手动创建完全豁免）。 |
+| **批量与自动产号** | 支持手动批量建号与后台定时补号，内置智能控速、5 道防封安全门禁与新号冷启动预热（成熟号默认双模式最高约 30 个/h，新号或风控态自动降至 23 个/h，纯网页模式约 5 个/h；手动创建完全豁免）。 |
 | **项目邮箱池与自动取码** | 按项目分组领号，各项目验证码互不串号；通过标准 HTTP 长轮询接口秒取 OTP，支持 Webhook 推送、发件筛选与用完自动回收。 |
 | **收件台、只读分享与 IMAP** | 管理台内置收件箱，可一键生成免登录只读分享链接（展示最近 5 封邮件并自动提取验证码），并提供标准只读 IMAPS（`1993` 端口）对接任意邮件客户端。 |
 | **多层代理隔离与稳定性护栏** | 支持**单账号独立两跳代理**与**全局默认兜底出口代理**（独立代理优先，后台免重启热生效）、五维出口体检、Safari TLS 仿生、持久化级联熔断与一键全局急停，敏感凭据全程本地加密保存。 |
@@ -41,6 +41,24 @@ flowchart LR
   API -.->|可选| Helper["虚拟设备边车 Sidecar\n(自动审批验证 · 满速产号)"]
   API --> DB[("PostgreSQL 数据库\n与本地邮件归档")]
 ```
+
+---
+
+## 界面预览
+
+<p align="center">
+  <img src="docs/screenshots/dashboard.webp" alt="总览驾驶舱（Liquid Glass 清透主题）" width="100%" />
+</p>
+
+| 浅色登录台（Liquid Glass 弧面折射） | 深色登录台（暗夜清透玻璃） |
+| :---: | :---: |
+| <img src="docs/screenshots/login-light.webp" alt="浅色登录台" width="100%" /> | <img src="docs/screenshots/login-dark.webp" alt="深色登录台" width="100%" /> |
+
+| 账号列表与家庭共享树（30/h 稳态产号与原地拉人） | 实时收件箱与自动提取验证码（深色主题） |
+| :---: | :---: |
+| <img src="docs/screenshots/accounts-family.webp" alt="账号列表与家庭共享树" width="100%" /> | <img src="docs/screenshots/inbox-otp.webp" alt="实时收件箱与自动提取验证码" width="100%" /> |
+
+> <sub>* 以上截图均基于脱敏演示数据渲染，不包含任何真实账号、邮箱、代理或邮件信息。</sub>
 
 ---
 

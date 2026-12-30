@@ -21,7 +21,7 @@
   root.style.backgroundColor = dark ? "#161f3b" : "#bdd5f0";
 
   // Apply 3-tier glass intensity preference synchronously before first paint to prevent FOUC.
-  var intensity = "tinted";
+  var intensity = "clear";
   try {
     var storedIntensity = window.localStorage.getItem("icloud-admin-glass-intensity");
     if (storedIntensity === "clear" || storedIntensity === "tinted" || storedIntensity === "solid") {

@@ -1364,7 +1364,7 @@ func (s *Service) populateHMEForwardingState(ctx context.Context, account domain
 		}
 	}
 
-	if known && (len(candidates) > 0 || selected != "") {
+	if known && (len(candidates) > 0 || strings.TrimSpace(selected) != "") {
 		out.HMEAvailable = true
 	} else if plusReady {
 		out.HMEAvailable = true
@@ -3105,12 +3105,43 @@ func (s *Service) CreateICloudMailAddress(ctx context.Context, accountID int64, 
 	return state, nil
 }
 
-func (s *Service) ensureAccountHMEEntitlement(ctx context.Context, account domain.Account, current string, candidates []string) bool {
-	if current != "" || len(candidates) > 0 || s.hasActiveICloudPlusCapability(ctx, account) {
+func (s *Service) refreshActiveICloudPlusCapability(ctx context.Context, account domain.Account) bool {
+	if s.hasActiveICloudPlusCapability(ctx, account) {
 		return true
 	}
 	_, _ = s.RefreshFamilyStatus(ctx, account.ID)
-	return s.hasActiveICloudPlusCapability(ctx, account)
+	if s.hasActiveICloudPlusCapability(ctx, account) {
+		return true
+	}
+	// When the local Plus snapshot is missing or invalidated (e.g. after
+	// persistNativeConnection updates the session ciphertext and changes
+	// NativeVersion), query Apple's native storage quota directly without
+	// triggering any Store JIT login.
+	connection, err := callAccountEgress(ctx, s, account, func(ctx context.Context) (*familyConnection, error) {
+		return s.openFamily(ctx, account.ID)
+	})
+	if err != nil {
+		return false
+	}
+	defer connection.close()
+	storage := s.plusStorage(connection)
+	defer func() { storage.Close() }()
+	info, err := callAccountEgress(ctx, s, account, func(ctx context.Context) (applenative.StorageInfo, error) {
+		return storage.FetchStorageInfo(ctx)
+	})
+	return err == nil && info.Available && info.PaidBytes > 0
+}
+
+func (s *Service) ensureAccountHMEEntitlement(ctx context.Context, account domain.Account, current string, candidates []string) bool {
+	if strings.TrimSpace(current) != "" || len(candidates) > 0 || s.hasActiveICloudPlusCapability(ctx, account) {
+		return true
+	}
+	return s.refreshActiveICloudPlusCapability(ctx, account)
+}
+
+func isHMEOpaqueUserNotInitializedError(err error) bool {
+	var upstream *apple.Error
+	return errors.As(err, &upstream) && upstream != nil && strings.TrimSpace(upstream.ServiceCode) == "-26115"
 }
 
 func (s *Service) forwardWithIntent(ctx context.Context, account domain.Account, target, id string) error {
@@ -3199,11 +3230,17 @@ func (s *Service) tryAutoSwitchHMEForwardingOnCreate(ctx context.Context, accoun
 		}
 		if loadErr == nil && includesForwardTarget(targets, claimedEmail) {
 			upErr := s.forwardWithIntent(ctx, account, claimedEmail, forwardID)
+			if isFatalSetupAccountIdentityError(upErr) {
+				return true, "", upErr
+			}
 			if errors.Is(upErr, hmesync.ErrHMEFirstAliasRequired) {
 				return true, firstAliasWarning, nil
 			}
-			if isFatalSetupAccountIdentityError(upErr) {
-				return true, "", upErr
+			if isHMEOpaqueUserNotInitializedError(upErr) {
+				if saveErr := s.finishForwardIntent(ctx, account, forwardID, "pending_first_alias"); saveErr != nil {
+					return true, "", saveErr
+				}
+				return true, "邮箱已成功创建，但该账号在 Apple 侧尚未初始化隐藏邮箱档案（错误码 -26115）；已记录目标邮箱，待加入家庭组或开通 iCloud+ 并创建首个隐藏邮箱后将自动尝试切换", nil
 			}
 			if upErr == nil {
 				appleSwitched = true

@@ -342,7 +342,7 @@ html:is(.dark, [data-theme="dark"]) .lg-prism-splash__prism {
     inset 0 1px 1px rgba(255, 255, 255, 0.14);
 }
 
-html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) .lg-prism-splash__backdrop {
+html:is([data-lg-intensity="clear"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) .lg-prism-splash__backdrop {
   background: radial-gradient(
     circle at 50% 44%,
     rgba(244, 249, 255, 0.28),
@@ -353,7 +353,7 @@ html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):not([data-lg
   backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
 }
 
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"]:not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) .lg-prism-splash__backdrop {
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="clear"], :not([data-lg-intensity])):not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) .lg-prism-splash__backdrop {
   background: radial-gradient(
     circle at 50% 44%,
     rgba(24, 38, 64, 0.30),
@@ -364,7 +364,7 @@ html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"]:not([data-lg-redu
   backdrop-filter: blur(8px) saturate(var(--lg-glass-saturate, 124%)) brightness(var(--lg-glass-brightness, 100%));
 }
 
-html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) .lg-prism-splash__prism {
+html:is([data-lg-intensity="clear"], :not([data-lg-intensity])):not(.dark):not([data-theme="dark"]):not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) .lg-prism-splash__prism {
   border-color: rgba(136, 170, 214, 0.44);
   background: linear-gradient(
     145deg,
@@ -379,7 +379,7 @@ html[data-lg-intensity="clear"]:not(.dark):not([data-theme="dark"]):not([data-lg
   backdrop-filter: blur(10px) saturate(var(--lg-glass-saturate, 126%)) brightness(var(--lg-glass-brightness, 100%));
 }
 
-html:is(.dark, [data-theme="dark"])[data-lg-intensity="clear"]:not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) .lg-prism-splash__prism {
+html:is(.dark, [data-theme="dark"]):is([data-lg-intensity="clear"], :not([data-lg-intensity])):not([data-lg-reduced-transparency="1"]):not([data-lg-quality="lite"]):not([data-lg-quality="minimal"]) .lg-prism-splash__prism {
   border-color: rgba(165, 208, 255, 0.24);
   background: linear-gradient(
     145deg,

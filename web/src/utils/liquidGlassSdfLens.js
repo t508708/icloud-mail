@@ -19,7 +19,7 @@ export const SDF_LENS_TEXTURE_MAX_PIXELS = 262_144, SDF_LENS_MAX_TEXTURE_DIM = 2
 export const GLASS_INTENSITY_STORAGE_KEY = "icloud-admin-glass-intensity";
 export const GLASS_INTENSITY_CHANGE_EVENT = "icloud:glass-intensity-change";
 export const GLASS_INTENSITY_CHOICES = Object.freeze(["clear", "tinted", "solid"]);
-export const DEFAULT_GLASS_INTENSITY = "tinted";
+export const DEFAULT_GLASS_INTENSITY = "clear";
 const intensityStorageWindows = new WeakSet();
 
 // An unset root keeps the original capability path until preferences are initialized.
@@ -393,7 +393,7 @@ export function createSdfLensRegistry({ doc, maxActiveSdfSlots = SDF_LENS_MAX_AC
     const domChroma = targetDoc?.documentElement?.getAttribute?.("data-lg-chroma-mode");
     const defaultChromaForSurface = edgeOptics === "vivid" ? (CHROMA_MODE_CHOICES.includes(domChroma) ? domChroma : "real") : (domChroma === "off" ? "off" : "sim");
     const chromaMode = CHROMA_MODE_CHOICES.includes(rawOptions.chromaMode) ? rawOptions.chromaMode : defaultChromaForSurface;
-    const optical = resolveIntensityOpticalProfile(rawOptions.intensity || readRootGlassIntensity(targetDoc), presetName, { isMobile, isDark, edgeOptics, chromaMode, morph: Boolean(rawOptions.morph) });
+    const optical = resolveIntensityOpticalProfile(rawOptions.intensity || readRootGlassIntensity(targetDoc) || DEFAULT_GLASS_INTENSITY, presetName, { isMobile, isDark, edgeOptics, chromaMode, morph: Boolean(rawOptions.morph) });
     const width = quantizeLensDimension(rawOptions.width ?? 320, 2, 16, 16384);
     const height = quantizeLensDimension(rawOptions.height ?? 120, 2, 16, 16384);
     const requestedScale = round2(normalizeLensScale(rawOptions.scale ?? preset.targetScale));

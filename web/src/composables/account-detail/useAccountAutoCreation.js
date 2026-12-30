@@ -183,6 +183,12 @@ export function useAccountAutoCreation({
     if (isAutoCreationUnready(item)) return tt("加载中…", "Loading…");
     if (account.value && !account.value.enabled) return tt("主号已停用", "Account Disabled");
     if (!item?.enabled) {
+      if (String(item?.lastError || "").trim()) {
+        return tt("异常已暂停", "Paused on Error");
+      }
+      if (Number(account.value?.aliasCount ?? 0) >= 750) {
+        return tt("已达上限", "Capacity Full");
+      }
       return hasExplicitAutoCreationPauseHistory(item)
         ? tt("手动暂停中", "Manually Paused")
         : tt("未开启", "Off");
@@ -199,7 +205,12 @@ export function useAccountAutoCreation({
   }
 
   function autoCreationStatusType(item) {
-    if (isAutoCreationUnready(item) || !item?.enabled) return "info";
+    if (isAutoCreationUnready(item)) return "info";
+    if (!item?.enabled) {
+      if (String(item?.lastError || "").trim()) return "danger";
+      if (Number(account.value?.aliasCount ?? 0) >= 750) return "success";
+      return "info";
+    }
     if (isAutoCreationRateLimited(item)) return "warning";
     return STATUS_TYPES[normalizedAutoCreationStatus(item)] || "success";
   }
