@@ -224,7 +224,7 @@ func adminResourceRoutePolicy(method, route string) adminResourcePolicy {
 		return adminResourcePolicy{permissions: []string{adminPermissionManageAccount}, global: true}
 	case "POST /accounts", "POST /accounts/device-onboard", "POST /groups", "PATCH /groups/:id", "DELETE /groups/:id", "POST /archive/gc", "PUT /pool/accounts/:id", "POST /pool/accounts/:id/enroll-missing", "POST /pool/accounts/auto-enroll-all", "POST /pool/members", "PATCH /pool/members/:id", "POST /pool/leases/:leaseID/release", "POST /pool/leases/:leaseID/commit":
 		return adminPolicy(adminPermissionManageAccount)
-	case "POST /aliases/rotate-all-credentials", "POST /pool/clients", "POST /pool/clients/:clientID/key", "PATCH /pool/clients/:clientID", "DELETE /pool/clients/:clientID", "PUT /pool/clients/:clientID/policy", "POST /pool/clients/:clientID/webhook/test", "POST /pool/projects/:clientID/mailboxes", "DELETE /pool/projects/:clientID/mailboxes/:aliasID":
+	case "POST /aliases/rotate-all-credentials", "POST /pool/clients", "POST /pool/clients/:clientID/key", "PATCH /pool/clients/:clientID", "DELETE /pool/clients/:clientID", "PUT /pool/clients/:clientID/policy", "POST /pool/clients/:clientID/webhook/test", "POST /pool/projects/:clientID/mailboxes", "POST /pool/projects/:clientID/mailboxes/claim", "DELETE /pool/projects/:clientID/mailboxes/:aliasID":
 		return adminPolicy(adminPermissionManageKeys)
 	case "DELETE /aliases/batch", "PATCH /aliases/group", "POST /pool/aliases/batch", "POST /pool/aliases/batch/jobs/:operationID/reconcile":
 		return adminPolicy(adminPermissionWriteHMEFamily)

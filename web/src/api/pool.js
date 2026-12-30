@@ -68,6 +68,11 @@ export function buildPoolSharedMailboxesPath(clientId, options = {}) {
   return `/pool/projects/${encodedClient}/mailboxes${qs ? `?${qs}` : ""}`;
 }
 
+export function buildPoolSharedMailboxesClaimPath(clientId) {
+  const encodedClient = encodeURIComponent(String(clientId ?? "").trim());
+  return `/pool/projects/${encodedClient}/mailboxes/claim`;
+}
+
 export function buildPoolAccountsPath(options = {}) {
   const qs = buildPoolSearchParams({}, options, POOL_ACCOUNTS_SORT_KEYS);
   return qs ? `/pool/accounts?${qs}` : "/pool/accounts";

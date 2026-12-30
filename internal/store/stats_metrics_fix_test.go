@@ -181,7 +181,7 @@ func TestPoolDashboardStatsIncludesSuspendedAndLeaseExclusion(t *testing.T) {
 				return &stubRows{cols: []string{"t", "a", "l", "u", "p"}, data: [][]driver.Value{{int64(100), int64(60), int64(2), int64(20), int64(3)}}}, nil
 			case strings.Contains(q, "FROM pool_suspended_members"):
 				return &stubRows{cols: []string{"cnt"}, data: [][]driver.Value{{int64(15)}}}, nil
-			case strings.Contains(q, "FROM pool_project_aliases"):
+			case strings.Contains(q, "FROM pool_leases WHERE lease_mode='shared'"):
 				return &stubRows{cols: []string{"cnt"}, data: [][]driver.Value{{int64(4)}}}, nil
 			case strings.Contains(q, "FROM pool_clients"):
 				return &stubRows{cols: []string{"t", "e"}, data: [][]driver.Value{{int64(5), int64(3)}}}, nil
@@ -324,7 +324,7 @@ func TestCommercialPoolUsageActiveIntervalsAndLiveOccupied(t *testing.T) {
 				return &stubRows{cols: []string{"id", "m", "b"}}, nil
 			case strings.Contains(q, "lease_activity"):
 				return &stubRows{cols: []string{"id", "a", "t", "tc", "cw", "rw", "c7", "clw", "cl7"}}, nil
-			case strings.Contains(q, "FROM pool_project_aliases"):
+			case strings.Contains(q, "FROM pool_leases WHERE lease_mode='shared'"):
 				return &stubRows{cols: []string{"id", "n"}}, nil
 			case strings.Contains(q, "FROM pool_webhook_deliveries"):
 				return &stubRows{cols: []string{"id", "d24", "f24", "d7", "dw", "fw"}}, nil

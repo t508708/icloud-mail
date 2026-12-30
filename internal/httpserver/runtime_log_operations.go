@@ -36,6 +36,7 @@ var additionalHTTPOperations = map[string]string{
 	"DELETE /accounts/:id/apple-device/devices/:device_id": "取消信任单台关联设备",
 	"POST /aliases/export-credentials":                     "导出隐私邮箱凭据",
 	"POST /aliases/:id/reveal":                             "读取隐私邮箱凭据",
+	"POST /pool/projects/:clientID/mailboxes/claim":        "领取并导出项目共用邮箱",
 	"GET /system/metrics":                                  "读取系统运行指标",
 	"GET /system/self-check":                               "读取系统自检结果",
 	"GET /system/version":                                  "读取系统版本",

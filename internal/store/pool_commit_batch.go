@@ -43,7 +43,15 @@ func (s *Store) CommitPoolLeases(ctx context.Context, clientID string, ids []str
 	}
 	now := s.now().UTC()
 	byID := make(map[string]PoolLease, len(ids))
+	exclusiveIDs := make([]string, 0, len(ids))
 	for _, v := range locked {
+		if v.LeaseMode == PoolClientModeShared {
+			if v.State != "used" {
+				return nil, ErrPoolClosed
+			}
+			byID[v.ID] = v
+			continue
+		}
 		if v.State != "used" {
 			if v.State != "leased" || !now.Before(v.ExpiresAt) || v.AliasID == 0 {
 				return nil, ErrPoolClosed
@@ -51,23 +59,26 @@ func (s *Store) CommitPoolLeases(ctx context.Context, clientID string, ids []str
 			v.State, v.UpdatedAt = "used", now
 		}
 		byID[v.ID] = v
+		exclusiveIDs = append(exclusiveIDs, v.ID)
 	}
-	_, err = s.txExecContext(ctx, tx, `WITH changed AS (
-		UPDATE pool_leases SET state='used',updated_at=$3
-		WHERE client_id=$1 AND id=ANY($2::text[]) AND state='leased' RETURNING alias_id
-	), live AS (
-		UPDATE pool_members SET state='used',updated_at=$3,paused_reason='',paused_reason_updated_at=0
-		WHERE alias_id IN (SELECT alias_id FROM changed)
-	), suspended AS (
-		UPDATE pool_suspended_members SET state='used',updated_at=$3,paused_reason='',paused_reason_updated_at=0
-		WHERE alias_id IN (SELECT alias_id FROM changed)
-	)
-	INSERT INTO pool_consumed_addresses(address_normalized,first_lease_id,consumed_at)
-	SELECT lower(trim(address)),id,CASE WHEN state='used' THEN updated_at ELSE $3 END
-	FROM pool_leases WHERE client_id=$1 AND id=ANY($2::text[]) AND trim(address)<>''
-	ORDER BY lower(trim(address)),id ON CONFLICT(address_normalized) DO NOTHING`, clientID, ids, timestamp(now))
-	if err != nil {
-		return nil, err
+	if len(exclusiveIDs) > 0 {
+		_, err = s.txExecContext(ctx, tx, `WITH changed AS (
+			UPDATE pool_leases SET state='used',updated_at=$3
+			WHERE client_id=$1 AND id=ANY($2::text[]) AND lease_mode='exclusive' AND state='leased' RETURNING alias_id
+		), live AS (
+			UPDATE pool_members SET state='used',updated_at=$3,paused_reason='',paused_reason_updated_at=0
+			WHERE alias_id IN (SELECT alias_id FROM changed)
+		), suspended AS (
+			UPDATE pool_suspended_members SET state='used',updated_at=$3,paused_reason='',paused_reason_updated_at=0
+			WHERE alias_id IN (SELECT alias_id FROM changed)
+		)
+		INSERT INTO pool_consumed_addresses(address_normalized,first_lease_id,consumed_at)
+		SELECT lower(trim(address)),id,CASE WHEN state='used' THEN updated_at ELSE $3 END
+		FROM pool_leases WHERE client_id=$1 AND id=ANY($2::text[]) AND lease_mode='exclusive' AND trim(address)<>''
+		ORDER BY lower(trim(address)),id ON CONFLICT(address_normalized) DO NOTHING`, clientID, exclusiveIDs, timestamp(now))
+		if err != nil {
+			return nil, err
+		}
 	}
 	leases := make([]PoolLease, len(ids))
 	for i, id := range ids {

@@ -46,6 +46,7 @@ const AUDIT_ACTION_PAIRS = Object.freeze({
   pool_client_create: ["创建项目客户端", "Create Pool Client"],
   pool_client_update: ["更新项目客户端", "Update Pool Client"],
   pool_project_share: ["共享项目邮箱", "Share Project Mailbox"],
+  pool_project_claim: ["领取共用邮箱", "Claim Project Mailboxes"],
   pool_project_unshare: ["取消共享邮箱", "Unshare Project Mailbox"],
   archive_gc: ["整理归档邮件", "Compact Archive"],
   "archive.prune": ["清理归档空间", "Clean Up Archive"],

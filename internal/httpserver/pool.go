@@ -139,6 +139,7 @@ func (s *Server) registerAdminPoolRoutes(api *gin.RouterGroup) {
 	api.GET("/commercial-report", s.adminPoolCommercialReport)
 	api.GET("/projects/:clientID/mailboxes", poolNoStore, s.adminPoolProjectMailboxes)
 	api.POST("/projects/:clientID/mailboxes", poolNoStore, s.adminLinkPoolProjectMailboxes)
+	api.POST("/projects/:clientID/mailboxes/claim", poolNoStore, s.adminClaimPoolProjectMailboxes)
 	api.DELETE("/projects/:clientID/mailboxes/:aliasID", s.adminUnlinkPoolProjectMailbox)
 }
 
@@ -216,13 +217,18 @@ func (s *Server) claimStore() poolClaimStore {
 
 func (s *Server) poolClaim(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
-	input := store.PoolClaim{Count: 1, TTLSeconds: 1800}
+	client := poolClient(c)
+	defaultTTL := 1800
+	if client.Mode == store.PoolClientModeShared {
+		defaultTTL = 0
+	}
+	input := store.PoolClaim{Count: 1, TTLSeconds: defaultTTL}
 	if !decodeAdminAPIJSON(c, &input) {
 		return
 	}
-	client := poolClient(c)
 	clientID := client.ID
 	input.TokenHash = client.TokenHash
+	input.Mode = client.Mode
 	claimStore := s.claimStore()
 	var (
 		leases       []store.PoolLease
@@ -327,6 +333,26 @@ func (s *Server) poolLeasePayloadWithAlias(c *gin.Context, lease store.PoolLease
 		lease.GroupLabel = alias.GroupName
 		lease.GroupLabelEN = alias.GroupName
 		result["lease"] = lease
+	}
+	if lease.LeaseMode == store.PoolClientModeShared {
+		if s.cipher == nil {
+			return nil, errors.New("cipher unavailable for shared project otp token")
+		}
+		projectToken, err := s.cipher.ProjectOTPToken(alias.ID, alias.APIKeyHash, lease.ClientID)
+		if err != nil {
+			return nil, err
+		}
+		projectOTPPath := (&url.URL{Path: "/api/v1/otp", RawQuery: (url.Values{"token": {projectToken}}).Encode()}).String()
+		s.rememberPublicationAlias(c, alias)
+		s.rememberPublicationLease(c, lease)
+		result["mailbox"] = gin.H{
+			"alias_id":           alias.ID,
+			"email":              alias.Address,
+			"credential_version": alias.CredentialVersion,
+			"otp_path":           projectOTPPath,
+			"code_path":          "/api/v1/pool/leases/" + lease.ID + "/code",
+		}
+		return result, nil
 	}
 	dto, err := s.adminAPIAliasFromDomain(alias, c)
 	if err != nil {
@@ -823,13 +849,14 @@ func (s *Server) adminPoolClients(c *gin.Context) {
 func (s *Server) adminCreatePoolClient(c *gin.Context) {
 	var input struct {
 		Project       string `json:"project"`
+		Mode          string `json:"mode"`
 		SenderFilter  string `json:"sender_filter"`
 		SubjectFilter string `json:"subject_filter"`
 	}
 	if !decodeAdminAPIJSON(c, &input) {
 		return
 	}
-	client, token, err := s.store.CreatePoolClientWithRules(c.Request.Context(), input.Project, input.SenderFilter, input.SubjectFilter)
+	client, token, err := s.store.CreatePoolClientWithRulesAndMode(c.Request.Context(), input.Project, input.SenderFilter, input.SubjectFilter, input.Mode)
 	if err != nil {
 		s.poolError(c, err)
 		return
@@ -842,6 +869,7 @@ func (s *Server) adminUpdatePoolClient(c *gin.Context) {
 	var input struct {
 		Enabled       bool    `json:"enabled"`
 		Rotate        bool    `json:"rotate"`
+		Mode          *string `json:"mode"`
 		SenderFilter  *string `json:"sender_filter"`
 		SubjectFilter *string `json:"subject_filter"`
 	}
@@ -857,7 +885,7 @@ func (s *Server) adminUpdatePoolClient(c *gin.Context) {
 		defer finishDrain()
 		c.Set(publicationCommittedKey, true)
 	}
-	token, err := s.store.UpdatePoolClientWithRules(c.Request.Context(), clientID, input.Enabled, input.Rotate, input.SenderFilter, input.SubjectFilter)
+	token, err := s.store.UpdatePoolClientWithRulesAndMode(c.Request.Context(), clientID, input.Enabled, input.Rotate, input.SenderFilter, input.SubjectFilter, input.Mode)
 	if err != nil {
 		s.poolError(c, err)
 		return

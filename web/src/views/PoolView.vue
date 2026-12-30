@@ -37,7 +37,7 @@
 
         <el-tab-pane :label="tt('项目密钥', 'API Keys')" name="clients">
           <PoolClientsTab
-            v-model:project-name="projectName" :filter-keyword="clientSearchKeyword"
+            v-model:project-name="projectName" v-model:project-mode="projectMode" :filter-keyword="clientSearchKeyword"
             :sort-by="clientSortBy" :sort-order="clientSortOrder" :clients="clients" :clients-loaded="clientsLoaded"
             :project-overviews="projectOverviews" :pool-available="poolAvailable"
             :usage-days="usageDays" :usage-summary-loaded="usageSummaryLoaded"
@@ -51,13 +51,13 @@
 
         <el-tab-pane :label="t('poolSec.tabs.shared', {}, '项目共用邮箱')" name="shared">
           <PoolSharedTab
-            v-model:shared-client-id="sharedClientId" v-model:shared-account-id="sharedAccountId" v-model:shared-page="sharedPage"
+            v-model:shared-client-id="sharedClientId" v-model:shared-account-id="sharedAccountId" v-model:shared-claim-count="sharedClaimCount" v-model:shared-page="sharedPage"
             :clients="clients" :shared-accounts="sharedAccounts" :shared-accounts-loading="sharedAccountsLoading"
             :shared-mailboxes="sharedMailboxes" :shared-page-size="sharedPageSize" :sort-by="sharedSortBy" :sort-order="sharedSortOrder"
-            :shared-loading="sharedLoading" :shared-exporting="sharedExporting" :shared-has-selection="sharedHasSelection"
+            :shared-loading="sharedLoading" :shared-exporting="sharedExporting" :shared-claiming="sharedClaiming" :shared-has-selection="sharedHasSelection"
             :shared-can-associate="sharedCanAssociate" :search-shared-accounts="searchSharedAccounts" :loading="loading" :busy="busy"
             @size-change="changeSharedPageSize" @sort-change="changeSharedSort" @change-selection="changeSharedSelection"
-            @bind-mailboxes="bindSharedMailboxes" @download-mailboxes="downloadSharedProjectScopedMailboxes"
+            @claim-mailboxes="claimAndExportSharedMailboxes" @download-mailboxes="downloadSharedProjectScopedMailboxes"
             @remove-mailbox="removeSharedMailbox" @reload-mailboxes="loadSharedMailboxes()" @open-inbox="openInboxDrawer"
           />
         </el-tab-pane>
@@ -227,16 +227,16 @@ async function mutate(fn) {
 }
 
 const {
-  projectName, secretOpen, secretTitle, secret, inboxDrawer, ruleDialogOpen, ruleForm,
+  projectName, projectMode, secretOpen, secretTitle, secret, inboxDrawer, ruleDialogOpen, ruleForm,
   openInboxDrawer, openCreateClientRuleDialog, openEditClientRuleDialog, applyPresetToRuleForm,
   submitClientRuleDialog, createClient, updateClient, copyClientKey, deleteClient, showCredentials, copySecret,
 } = usePoolClientActions({ request, attempt, mutate, isAlive: isPoolViewActive });
 
 const {
-  sharedClientId, sharedAccountId, sharedAccounts, sharedAccountsLoading, sharedMailboxes,
-  sharedPage, sharedPageSize, sharedSortBy, sharedSortOrder, sharedLoading, sharedExporting,
+  sharedClientId, sharedAccountId, sharedClaimCount, sharedAccounts, sharedAccountsLoading, sharedMailboxes,
+  sharedPage, sharedPageSize, sharedSortBy, sharedSortOrder, sharedLoading, sharedExporting, sharedClaiming,
   sharedHasSelection, sharedCanAssociate, searchSharedAccounts, loadSharedContext, loadSharedMailboxes,
-  changeSharedSelection, changeSharedPageSize, changeSharedSort, bindSharedMailboxes, removeSharedMailbox,
+  changeSharedSelection, changeSharedPageSize, changeSharedSort, claimAndExportSharedMailboxes, removeSharedMailbox,
   downloadSharedProjectScopedMailboxes, abortSharedRead, disposeSharedMailboxes,
 } = usePoolSharedMailboxes({
   tab, clients, busy, error, request, mutate, isAlive: isPoolViewActive,
@@ -561,8 +561,21 @@ async function setMember(row) {
 
 async function actLease(row, action) {
   const isOrphan = action === "release" && row?.state === "used" && (!row?.alias_id || Number(row.alias_id) === 0);
-  const msg = isOrphan ? t("poolSec.messages.orphanRetireMsg") : action === "release" ? t("poolSec.messages.leaseReleaseMsg") : t("poolSec.messages.leaseCommitMsg");
-  const title = isOrphan ? t("poolSec.messages.orphanRetireTitle") : action === "release" ? t("poolSec.messages.leaseReleaseTitle") : t("poolSec.messages.leaseCommitTitle");
+  const isSharedRelease = action === "release" && row?.lease_mode === "shared";
+  const msg = isOrphan
+    ? t("poolSec.messages.orphanRetireMsg")
+    : isSharedRelease
+      ? t("poolSec.messages.sharedReleaseMsg")
+      : action === "release"
+        ? t("poolSec.messages.leaseReleaseMsg")
+        : t("poolSec.messages.leaseCommitMsg");
+  const title = isOrphan
+    ? t("poolSec.messages.orphanRetireTitle")
+    : isSharedRelease
+      ? t("poolSec.messages.sharedReleaseTitle")
+      : action === "release"
+        ? t("poolSec.messages.leaseReleaseTitle")
+        : t("poolSec.messages.leaseCommitTitle");
   await mutate(async () => {
     await ElMessageBox.confirm(msg, title);
     if (!poolViewActive) return false;

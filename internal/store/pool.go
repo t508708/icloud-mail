@@ -48,10 +48,27 @@ func (e *PoolAliasPublishBusyError) Unwrap() error {
 	return ErrPublicationDraining
 }
 
+const (
+	PoolClientModeExclusive = "exclusive"
+	PoolClientModeShared    = "shared"
+)
+
+func NormalizePoolClientMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", PoolClientModeExclusive:
+		return PoolClientModeExclusive, nil
+	case PoolClientModeShared:
+		return PoolClientModeShared, nil
+	default:
+		return "", ErrPoolInput
+	}
+}
+
 type PoolClient struct {
 	TokenHash               string     `json:"-"`
 	ID                      string     `json:"id"`
 	Project                 string     `json:"project"`
+	Mode                    string     `json:"mode"`
 	Enabled                 bool       `json:"enabled"`
 	SenderFilter            string     `json:"sender_filter"`
 	SubjectFilter           string     `json:"subject_filter"`
@@ -111,6 +128,7 @@ type PoolLease struct {
 	Project      string    `json:"project"`
 	RequestID    string    `json:"request_id"`
 	State        string    `json:"state"`
+	LeaseMode    string    `json:"lease_mode"`
 	CreatedAt    time.Time `json:"created_at"`
 	ExpiresAt    time.Time `json:"expires_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
@@ -121,6 +139,7 @@ type PoolLease struct {
 
 type PoolClaim struct {
 	TokenHash  string `json:"-"`
+	Mode       string `json:"-"`
 	RequestID  string `json:"request_id"`
 	Count      int    `json:"count"`
 	AccountID  int64  `json:"account_id"`
@@ -160,12 +179,15 @@ const poolUnconsumedAliasSQL = `NOT EXISTS (SELECT 1 FROM pool_consumed_addresse
  WHERE consumed_address.address_normalized=lower(trim(al.address)))
  AND NOT EXISTS (SELECT 1 FROM pool_leases consumed
  WHERE lower(trim(consumed.address))=lower(trim(al.address))
+ AND consumed.lease_mode='exclusive'
  AND consumed.state IN ('used','retiring','retired'))`
 
-const poolUnsharedAliasSQL = `NOT EXISTS (SELECT 1 FROM pool_project_aliases shared
- WHERE shared.alias_id=al.id)`
+const poolUnsharedAliasSQL = `al.pool_track<>'shared'
+ AND NOT EXISTS (SELECT 1 FROM pool_project_aliases shared WHERE shared.alias_id=al.id)
+ AND NOT EXISTS (SELECT 1 FROM pool_leases shared_lease WHERE shared_lease.alias_id=al.id AND shared_lease.lease_mode='shared')`
 
 const poolClaimableAliasSQL = `al.enabled=TRUE AND a.enabled=TRUE
+	AND al.pool_track IN ('unclaimed','exclusive')
 	AND NOT EXISTS (SELECT 1 FROM account_self_heal sh WHERE sh.account_id=a.id AND sh.state<>'healthy')
  AND al.credential_mode='v2' AND al.credential_version>0 AND ` + poolUnconsumedAliasSQL + ` AND ` + poolUnsharedAliasSQL
 
@@ -212,9 +234,17 @@ func (s *Store) CreatePoolClient(ctx context.Context, project string) (PoolClien
 }
 
 func (s *Store) CreatePoolClientWithRules(ctx context.Context, project, senderFilter, subjectFilter string) (PoolClient, string, error) {
+	return s.CreatePoolClientWithRulesAndMode(ctx, project, senderFilter, subjectFilter, PoolClientModeExclusive)
+}
+
+func (s *Store) CreatePoolClientWithRulesAndMode(ctx context.Context, project, senderFilter, subjectFilter, mode string) (PoolClient, string, error) {
 	project = strings.TrimSpace(project)
 	if project == "" || len(project) > 80 {
 		return PoolClient{}, "", ErrPoolInput
+	}
+	normalizedMode, err := NormalizePoolClientMode(mode)
+	if err != nil {
+		return PoolClient{}, "", err
 	}
 	senderFilter = normalizePoolFilterRule(senderFilter)
 	subjectFilter = normalizePoolFilterRule(subjectFilter)
@@ -237,6 +267,7 @@ func (s *Store) CreatePoolClientWithRules(ctx context.Context, project, senderFi
 	client := PoolClient{
 		ID:            id,
 		Project:       project,
+		Mode:          normalizedMode,
 		Enabled:       true,
 		SenderFilter:  senderFilter,
 		SubjectFilter: subjectFilter,
@@ -251,8 +282,8 @@ func (s *Store) CreatePoolClientWithRules(ctx context.Context, project, senderFi
 	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, tokenCiphertext); err != nil {
 		return PoolClient{}, "", err
 	}
-	_, err = s.txExecContext(ctx, tx, `INSERT INTO pool_clients(id,project,token_hash,token_ciphertext,enabled,sender_filter,subject_filter,created_at) VALUES(?,?,?, ?,TRUE,?,?,?)`,
-		id, project, poolTokenHash(token), tokenCiphertext, senderFilter, subjectFilter, timestamp(client.CreatedAt))
+	_, err = s.txExecContext(ctx, tx, `INSERT INTO pool_clients(id,project,mode,token_hash,token_ciphertext,enabled,sender_filter,subject_filter,created_at) VALUES(?,?,?,?,?,TRUE,?,?,?)`,
+		id, project, normalizedMode, poolTokenHash(token), tokenCiphertext, senderFilter, subjectFilter, timestamp(client.CreatedAt))
 	if isUniqueConstraintError(err) {
 		return PoolClient{}, "", ErrPoolConflict
 	}
@@ -339,10 +370,22 @@ func (s *Store) UpdatePoolClient(ctx context.Context, id string, enabled bool, r
 }
 
 func (s *Store) UpdatePoolClientWithRules(ctx context.Context, id string, enabled bool, rotate bool, senderFilter, subjectFilter *string) (string, error) {
+	return s.UpdatePoolClientWithRulesAndMode(ctx, id, enabled, rotate, senderFilter, subjectFilter, nil)
+}
+
+func (s *Store) UpdatePoolClientWithRulesAndMode(ctx context.Context, id string, enabled bool, rotate bool, senderFilter, subjectFilter, mode *string) (string, error) {
 	ctx = WithScopedMailboxInvalidation(ctx)
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return "", ErrNotFound
+	}
+	var targetMode string
+	if mode != nil {
+		var modeErr error
+		targetMode, modeErr = NormalizePoolClientMode(*mode)
+		if modeErr != nil {
+			return "", modeErr
+		}
 	}
 	token := ""
 	tokenCiphertext := ""
@@ -367,12 +410,22 @@ func (s *Store) UpdatePoolClientWithRules(ctx context.Context, id string, enable
 	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, tokenCiphertext); err != nil {
 		return "", err
 	}
-	var curSender, curSubject, oldHash string
-	if err := s.txQueryRowContext(ctx, tx, `SELECT sender_filter, subject_filter, token_hash FROM pool_clients WHERE id = ? AND deleted_at=0 FOR UPDATE`, id).Scan(&curSender, &curSubject, &oldHash); err != nil {
+	var curMode, curSender, curSubject, oldHash string
+	if err := s.txQueryRowContext(ctx, tx, `SELECT mode, sender_filter, subject_filter, token_hash FROM pool_clients WHERE id = ? AND deleted_at=0 FOR UPDATE`, id).Scan(&curMode, &curSender, &curSubject, &oldHash); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", ErrNotFound
 		}
 		return "", err
+	}
+	if mode != nil && targetMode != curMode {
+		var hasInFlight bool
+		if err := s.txQueryRowContext(ctx, tx, `SELECT EXISTS(SELECT 1 FROM pool_leases WHERE client_id = ? AND lease_mode='exclusive' AND state IN ('leased','retiring'))`, id).Scan(&hasInFlight); err != nil {
+			return "", err
+		}
+		if hasInFlight {
+			return "", ErrPoolClientHasLeases
+		}
+		curMode = targetMode
 	}
 	if senderFilter != nil {
 		curSender = normalizePoolFilterRule(*senderFilter)
@@ -380,13 +433,13 @@ func (s *Store) UpdatePoolClientWithRules(ctx context.Context, id string, enable
 	if subjectFilter != nil {
 		curSubject = normalizePoolFilterRule(*subjectFilter)
 	}
-	query := `UPDATE pool_clients SET enabled = ?, sender_filter = ?, subject_filter = ?, webhook_policy_version = CASE WHEN NOT ? THEN webhook_policy_version + 1 ELSE webhook_policy_version END WHERE id = ?`
-	args := []any{enabled, curSender, curSubject, enabled, id}
+	query := `UPDATE pool_clients SET mode = ?, enabled = ?, sender_filter = ?, subject_filter = ?, webhook_policy_version = CASE WHEN NOT ? THEN webhook_policy_version + 1 ELSE webhook_policy_version END WHERE id = ?`
+	args := []any{curMode, enabled, curSender, curSubject, enabled, id}
 	newHash := oldHash
 	if rotate {
 		newHash = poolTokenHash(token)
-		query = `UPDATE pool_clients SET enabled = ?, sender_filter = ?, subject_filter = ?, token_hash = ?, token_ciphertext = ?, webhook_policy_version = webhook_policy_version + 1 WHERE id = ?`
-		args = []any{enabled, curSender, curSubject, newHash, tokenCiphertext, id}
+		query = `UPDATE pool_clients SET mode = ?, enabled = ?, sender_filter = ?, subject_filter = ?, token_hash = ?, token_ciphertext = ?, webhook_policy_version = webhook_policy_version + 1 WHERE id = ?`
+		args = []any{curMode, enabled, curSender, curSubject, newHash, tokenCiphertext, id}
 	}
 	result, err := s.txExecContext(ctx, tx, query, args...)
 	if err != nil {
@@ -477,18 +530,21 @@ func (s *Store) ListPoolAccounts(ctx context.Context) ([]PoolAccount, error) {
 	), consumed_addrs AS (
 	 SELECT address_normalized AS addr FROM pool_consumed_addresses
 	 UNION
-	 SELECT lower(trim(address)) AS addr FROM pool_leases WHERE state IN ('used','retiring','retired')
+	 SELECT lower(trim(address)) AS addr FROM pool_leases WHERE lease_mode='exclusive' AND state IN ('used','retiring','retired')
 	), active_lease_aliases AS (
 	 SELECT DISTINCT alias_id FROM pool_leases
-	 WHERE alias_id IS NOT NULL AND (state='used' OR (state='leased' AND expires_at>?))
+	 WHERE alias_id IS NOT NULL AND lease_mode='exclusive' AND (state='used' OR (state='leased' AND expires_at>?))
 	), shared_aliases AS (
 	 SELECT DISTINCT alias_id FROM pool_project_aliases
+	 UNION
+	 SELECT DISTINCT alias_id FROM pool_leases WHERE alias_id IS NOT NULL AND lease_mode='shared'
 	), stats AS (
 	 SELECT
 	  al.account_id,
 	  COUNT(*) FILTER (WHERE al.enabled=TRUE AND COALESCE(al.last_sync_error,'')<>'APPLE_ALIAS_CONFIRMATION_PENDING') AS total_aliases_cnt,
 	  COUNT(*) FILTER (WHERE m.alias_id IS NOT NULL) AS in_pool_cnt,
 	  COUNT(*) FILTER (WHERE m.state='available' AND al.enabled=TRUE AND a.enabled=TRUE
+	   AND al.pool_track IN ('unclaimed','exclusive')
 	   AND ua.account_id IS NULL AND al.credential_mode='v2' AND al.credential_version>0
 	   AND ca.addr IS NULL AND sa.alias_id IS NULL AND ala.alias_id IS NULL) AS available_cnt,
 	  COUNT(*) FILTER (WHERE m.state='used') AS used_cnt,
@@ -496,6 +552,7 @@ func (s *Store) ListPoolAccounts(ctx context.Context) ([]PoolAccount, error) {
 	  COUNT(*) FILTER (WHERE m.state='paused') AS paused_cnt,
 	  COUNT(*) FILTER (WHERE sm.alias_id IS NOT NULL) AS suspended_cnt,
 	  COUNT(*) FILTER (WHERE m.alias_id IS NULL AND a.enabled=TRUE AND al.enabled=TRUE
+	   AND al.pool_track IN ('unclaimed','exclusive')
 	   AND al.credential_mode='v2' AND al.credential_version>0
 	   AND COALESCE(al.last_sync_error,'')<>'APPLE_ALIAS_CONFIRMATION_PENDING'
 	   AND ca.addr IS NULL AND sa.alias_id IS NULL) AS unenrolled_eligible_cnt
@@ -549,34 +606,76 @@ func (s *Store) ListPoolAccounts(ctx context.Context) ([]PoolAccount, error) {
 // availability count that uses the same alias predicates as ClaimPool. The
 // snapshot is advisory; ClaimPool rechecks it atomically before leasing.
 func (s *Store) ListPoolClaimableAccounts(ctx context.Context) ([]PoolClaimableAccount, error) {
-	rows, err := s.queryContext(ctx, `WITH unhealthy_accounts AS (
-		SELECT DISTINCT account_id FROM account_self_heal WHERE state<>'healthy'
-	), consumed_addrs AS (
-		SELECT address_normalized AS addr FROM pool_consumed_addresses
-		UNION
-		SELECT lower(trim(address)) AS addr FROM pool_leases WHERE state IN ('used','retiring','retired')
-	), shared_aliases AS (
-		SELECT DISTINCT alias_id FROM pool_project_aliases
-	), claimable_counts AS (
-		SELECT al.account_id, COUNT(m.alias_id) AS available_cnt
-		FROM pool_members m
-		JOIN aliases al ON al.id=m.alias_id
-		JOIN accounts a ON a.id=al.account_id
-		LEFT JOIN unhealthy_accounts ua ON ua.account_id=a.id
-		LEFT JOIN consumed_addrs ca ON ca.addr=lower(trim(al.address))
-		LEFT JOIN shared_aliases sa ON sa.alias_id=al.id
-		WHERE m.state='available' AND a.enabled=TRUE AND al.enabled=TRUE
-		  AND ua.account_id IS NULL
-		  AND al.credential_mode='v2' AND al.credential_version>0
-		  AND ca.addr IS NULL AND sa.alias_id IS NULL
-		GROUP BY al.account_id
+	return s.ListPoolClaimableAccountsForClient(ctx, "", PoolClientModeExclusive)
+}
+
+func (s *Store) ListPoolClaimableAccountsForClient(ctx context.Context, clientID, mode string) ([]PoolClaimableAccount, error) {
+	var (
+		rows *sql.Rows
+		err  error
 	)
-	SELECT a.id, COALESCE(cc.available_cnt, 0)
-		FROM accounts a
-		LEFT JOIN account_mailbox_settings ms ON ms.account_id=a.id
-		LEFT JOIN claimable_counts cc ON cc.account_id=a.id
-		WHERE a.enabled=TRUE AND COALESCE(ms.mailbox_type,'icloud')='icloud'
-		ORDER BY a.id`)
+	if mode == PoolClientModeShared && strings.TrimSpace(clientID) != "" {
+		rows, err = s.queryContext(ctx, `WITH unhealthy_accounts AS (
+			SELECT DISTINCT account_id FROM account_self_heal WHERE state<>'healthy'
+		), consumed_addrs AS (
+			SELECT address_normalized AS addr FROM pool_consumed_addresses
+			UNION
+			SELECT lower(trim(address)) AS addr FROM pool_leases WHERE lease_mode='exclusive' AND state IN ('used','retiring','retired')
+		), claimable_counts AS (
+			SELECT al.account_id, COUNT(al.id) AS available_cnt
+			FROM aliases al
+			JOIN accounts a ON a.id=al.account_id
+			LEFT JOIN unhealthy_accounts ua ON ua.account_id=a.id
+			LEFT JOIN consumed_addrs ca ON ca.addr=lower(trim(al.address))
+			WHERE a.enabled=TRUE AND al.enabled=TRUE
+			  AND ua.account_id IS NULL
+			  AND al.credential_mode='v2' AND al.credential_version>0 AND al.credential_ciphertext<>''
+			  AND COALESCE(al.last_sync_error,'')<>'APPLE_ALIAS_CONFIRMATION_PENDING'
+			  AND al.pool_track IN ('unclaimed','shared')
+			  AND ca.addr IS NULL
+			  AND NOT EXISTS (SELECT 1 FROM pool_leases pl WHERE pl.client_id=? AND pl.alias_id=al.id AND pl.lease_mode='shared')
+			  AND NOT EXISTS (SELECT 1 FROM pool_leases ret WHERE ret.alias_id=al.id AND ret.state='retiring')
+			GROUP BY al.account_id
+		)
+		SELECT a.id, COALESCE(cc.available_cnt, 0)
+			FROM accounts a
+			LEFT JOIN account_mailbox_settings ms ON ms.account_id=a.id
+			LEFT JOIN claimable_counts cc ON cc.account_id=a.id
+			WHERE a.enabled=TRUE AND COALESCE(ms.mailbox_type,'icloud')='icloud'
+			ORDER BY a.id`, clientID)
+	} else {
+		rows, err = s.queryContext(ctx, `WITH unhealthy_accounts AS (
+			SELECT DISTINCT account_id FROM account_self_heal WHERE state<>'healthy'
+		), consumed_addrs AS (
+			SELECT address_normalized AS addr FROM pool_consumed_addresses
+			UNION
+			SELECT lower(trim(address)) AS addr FROM pool_leases WHERE lease_mode='exclusive' AND state IN ('used','retiring','retired')
+		), shared_aliases AS (
+			SELECT DISTINCT alias_id FROM pool_project_aliases
+			UNION
+			SELECT DISTINCT alias_id FROM pool_leases WHERE alias_id IS NOT NULL AND lease_mode='shared'
+		), claimable_counts AS (
+			SELECT al.account_id, COUNT(m.alias_id) AS available_cnt
+			FROM pool_members m
+			JOIN aliases al ON al.id=m.alias_id
+			JOIN accounts a ON a.id=al.account_id
+			LEFT JOIN unhealthy_accounts ua ON ua.account_id=a.id
+			LEFT JOIN consumed_addrs ca ON ca.addr=lower(trim(al.address))
+			LEFT JOIN shared_aliases sa ON sa.alias_id=al.id
+			WHERE m.state='available' AND a.enabled=TRUE AND al.enabled=TRUE
+			  AND al.pool_track IN ('unclaimed','exclusive')
+			  AND ua.account_id IS NULL
+			  AND al.credential_mode='v2' AND al.credential_version>0
+			  AND ca.addr IS NULL AND sa.alias_id IS NULL
+			GROUP BY al.account_id
+		)
+		SELECT a.id, COALESCE(cc.available_cnt, 0)
+			FROM accounts a
+			LEFT JOIN account_mailbox_settings ms ON ms.account_id=a.id
+			LEFT JOIN claimable_counts cc ON cc.account_id=a.id
+			WHERE a.enabled=TRUE AND COALESCE(ms.mailbox_type,'icloud')='icloud'
+			ORDER BY a.id`)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -881,9 +980,11 @@ func (s *Store) ListPoolMembers(ctx context.Context, state, search string, limit
 	if err := s.queryRowContext(ctx, `WITH consumed_addrs AS (
 	 SELECT address_normalized AS addr FROM pool_consumed_addresses
 	 UNION
-	 SELECT lower(trim(address)) AS addr FROM pool_leases WHERE state IN ('used','retiring','retired')
+	 SELECT lower(trim(address)) AS addr FROM pool_leases WHERE lease_mode='exclusive' AND state IN ('used','retiring','retired')
 	), shared_aliases AS (
 	 SELECT DISTINCT alias_id FROM pool_project_aliases
+	 UNION
+	 SELECT DISTINCT alias_id FROM pool_leases WHERE alias_id IS NOT NULL AND lease_mode='shared'
 	)
 	SELECT
 	 (SELECT COUNT(*) FROM aliases),
@@ -898,6 +999,7 @@ func (s *Store) ListPoolMembers(ctx context.Context, state, search string, limit
 	  LEFT JOIN shared_aliases sa ON sa.alias_id=al.id
 	  WHERE m.alias_id IS NULL AND sm.alias_id IS NULL
 	    AND a.enabled=TRUE AND al.enabled=TRUE
+	    AND al.pool_track IN ('unclaimed','exclusive')
 	    AND COALESCE(ms.mailbox_type,'icloud')='icloud'
 	    AND al.credential_mode='v2' AND al.credential_version>0
 	    AND COALESCE(al.last_sync_error,'')<>'APPLE_ALIAS_CONFIRMATION_PENDING'
@@ -911,11 +1013,13 @@ func (s *Store) ListPoolMembers(ctx context.Context, state, search string, limit
 	), consumed_addrs AS (
 	 SELECT address_normalized AS addr FROM pool_consumed_addresses
 	 UNION
-	 SELECT lower(trim(address)) AS addr FROM pool_leases WHERE state IN ('used','retiring','retired')
+	 SELECT lower(trim(address)) AS addr FROM pool_leases WHERE lease_mode='exclusive' AND state IN ('used','retiring','retired')
 	), shared_aliases AS (
 	 SELECT DISTINCT alias_id FROM pool_project_aliases
+	 UNION
+	 SELECT DISTINCT alias_id FROM pool_leases WHERE alias_id IS NOT NULL AND lease_mode='shared'
 	) `
-	const claimableAntiJoinSQL = `al.enabled=TRUE AND a.enabled=TRUE AND ua.account_id IS NULL AND al.credential_mode='v2' AND al.credential_version>0 AND ca.addr IS NULL AND sa.alias_id IS NULL`
+	const claimableAntiJoinSQL = `al.enabled=TRUE AND a.enabled=TRUE AND al.pool_track IN ('unclaimed','exclusive') AND ua.account_id IS NULL AND al.credential_mode='v2' AND al.credential_version>0 AND ca.addr IS NULL AND sa.alias_id IS NULL`
 	where := ` FROM pool_members m JOIN aliases al ON al.id=m.alias_id JOIN accounts a ON a.id=al.account_id
 	 LEFT JOIN mail_groups g ON g.id=al.group_id
 	 LEFT JOIN unhealthy_accounts ua ON ua.account_id=a.id
@@ -1042,13 +1146,16 @@ func (s *Store) LookupAliasPoolStates(ctx context.Context, aliasIDs []int64) (ma
 	return result, nil
 }
 
-const poolLeaseSelect = `SELECT l.id,COALESCE(l.alias_id,0),l.address,l.client_id,c.project,l.request_id,l.state,l.created_at,l.expires_at,l.updated_at
+const poolLeaseSelect = `SELECT l.id,COALESCE(l.alias_id,0),l.address,l.client_id,c.project,l.request_id,l.state,l.lease_mode,l.created_at,l.expires_at,l.updated_at
  FROM pool_leases l JOIN pool_clients c ON c.id=l.client_id `
 
 func scanPoolLease(row rowScanner) (PoolLease, error) {
 	var v PoolLease
 	var created, expires, updated int64
-	err := row.Scan(&v.ID, &v.AliasID, &v.Address, &v.ClientID, &v.Project, &v.RequestID, &v.State, &created, &expires, &updated)
+	err := row.Scan(&v.ID, &v.AliasID, &v.Address, &v.ClientID, &v.Project, &v.RequestID, &v.State, &v.LeaseMode, &created, &expires, &updated)
+	if v.LeaseMode == "" {
+		v.LeaseMode = PoolClientModeExclusive
+	}
 	v.CreatedAt = time.Unix(0, created).UTC()
 	v.ExpiresAt = time.Unix(0, expires).UTC()
 	v.UpdatedAt = time.Unix(0, updated).UTC()
@@ -1335,7 +1442,7 @@ func (s *Store) enrollPoolBatch(ctx context.Context, ids []int64) error {
 // leased pool_leases using the pool_lease_expiry(state, expires_at) index.
 func (s *Store) NextPoolLeaseExpiry(ctx context.Context) (time.Time, bool, error) {
 	var next sql.NullInt64
-	if err := s.queryRowContext(ctx, `SELECT MIN(expires_at) FROM pool_leases WHERE state='leased'`).Scan(&next); err != nil {
+	if err := s.queryRowContext(ctx, `SELECT MIN(expires_at) FROM pool_leases WHERE lease_mode='exclusive' AND state='leased' AND expires_at>0`).Scan(&next); err != nil {
 		return time.Time{}, false, err
 	}
 	if !next.Valid || next.Int64 <= 0 {
@@ -1354,7 +1461,7 @@ func (s *Store) RefreshPoolWithStats(ctx context.Context) (int, error) {
 
 func (s *Store) expireDuePoolLeases(ctx context.Context) (int, error) {
 	rows, err := s.queryContext(ctx, `SELECT l.id FROM pool_leases l
-		WHERE l.state='leased' AND l.expires_at<=?
+		WHERE l.lease_mode='exclusive' AND l.state='leased' AND l.expires_at<=?
 		AND NOT EXISTS (
 			SELECT 1 FROM credential_publish_leases cpl
 			WHERE cpl.expires_at>? AND (

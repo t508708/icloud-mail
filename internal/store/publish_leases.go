@@ -809,6 +809,8 @@ func (s *Store) EndPublicationDrain(ctx context.Context, token string) error {
 func (s *Store) PoolProjectPublicationIdentity(ctx context.Context, clientID string, aliasID int64) (string, int64, error) {
 	var key string
 	var revision int64
-	err := s.queryRowContext(ctx, `SELECT c.token_hash,COALESCE(p.binding_revision,0) FROM pool_clients c LEFT JOIN pool_project_aliases p ON p.client_id=c.id AND p.alias_id=? WHERE c.id=? AND c.enabled=TRUE`, aliasID, clientID).Scan(&key, &revision)
+	err := s.queryRowContext(ctx, `SELECT c.token_hash,
+		GREATEST(COALESCE(p.binding_revision,0), CASE WHEN EXISTS(SELECT 1 FROM pool_leases l WHERE l.client_id=c.id AND l.alias_id=? AND l.state='used') THEN 1 ELSE 0 END)
+		FROM pool_clients c LEFT JOIN pool_project_aliases p ON p.client_id=c.id AND p.alias_id=? WHERE c.id=? AND c.enabled=TRUE`, aliasID, aliasID, clientID).Scan(&key, &revision)
 	return key, revision, err
 }

@@ -179,9 +179,12 @@ func pruneDeadPoolAccountPickers() {
 
 const poolAccountPickerRefreshSQL = `SELECT m.account_id, count(*) AS avail
 FROM pool_members m
+JOIN aliases al ON al.id = m.alias_id
 JOIN accounts a ON a.id = m.account_id
 WHERE m.state = 'available'
   AND a.enabled = TRUE
+  AND al.enabled = TRUE
+  AND al.pool_track IN ('unclaimed', 'exclusive')
   AND a.last_sync_status = 'ok'
   AND NOT EXISTS (SELECT 1 FROM account_self_heal sh WHERE sh.account_id = a.id AND sh.state <> 'healthy')
   AND NOT EXISTS (SELECT 1 FROM account_mailbox_settings ms WHERE ms.account_id = a.id AND ms.mailbox_type <> 'icloud')

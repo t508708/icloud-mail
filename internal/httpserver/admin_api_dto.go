@@ -455,7 +455,8 @@ func adminAPICredentialPublicationRequired(c *gin.Context) bool {
 		case "/accounts/:id/sync", "/accounts/:id/aliases", "/accounts/:id/aliases/create-now",
 			"/accounts/:id/aliases/random", "/accounts/:id/aliases/batch",
 			"/accounts/:id/aliases/sync", "/aliases/export-credentials", "/aliases/:id/reveal",
-			"/aliases/:id/rotate-key", "/aliases/:id/rotate-credentials", "/aliases/:id/messages/sync", "/pool/clients", "/pool/clients/:clientID/key":
+			"/aliases/:id/rotate-key", "/aliases/:id/rotate-credentials", "/aliases/:id/messages/sync", "/pool/clients", "/pool/clients/:clientID/key",
+			"/pool/projects/:clientID/mailboxes/claim":
 			return true
 		}
 	case http.MethodPatch:

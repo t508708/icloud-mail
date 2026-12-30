@@ -189,7 +189,7 @@ func TestGetPoolProjectOverviewsCalculatesAvailabilityLimitsAndActivity(t *testi
 	lastClaim := now.Add(-4 * time.Hour)
 	expiredAt := now.Add(-1 * time.Hour)
 	clientCols := []string{
-		"id", "project", "enabled", "sender_filter", "subject_filter",
+		"id", "project", "mode", "enabled", "sender_filter", "subject_filter",
 		"expires_at", "request_rate", "daily_claim_limit", "active_lease_limit", "daily_delivery_limit",
 		"webhook_enabled", "webhook_url", "webhook_secret_ciphertext", "created_at",
 	}
@@ -200,16 +200,29 @@ func TestGetPoolProjectOverviewsCalculatesAvailabilityLimitsAndActivity(t *testi
 				switch {
 				case strings.Contains(q, "FROM pool_members m") && strings.Contains(q, "m.state = 'available'"):
 					return &stubRows{cols: []string{"cnt"}, data: [][]driver.Value{{poolAvail}}}, nil
+				case strings.Contains(q, "FROM aliases al") && strings.Contains(q, "al.pool_track IN ('unclaimed', 'shared')"):
+					return &stubRows{cols: []string{"cnt"}, data: [][]driver.Value{{poolAvail}}}, nil
 				case strings.Contains(q, "FROM pool_clients WHERE deleted_at=0"):
 					return &stubRows{
 						cols: clientCols,
 						data: [][]driver.Value{
-							{"cli_chat", "chatgpt", true, "", "", int64(0), int64(0), int64(0), int64(0), int64(0), true, "https://hook.example/chat", "enc", now.Add(-72 * time.Hour).UnixNano()},
-							{"cli_daily", "daily-capped", true, "", "", int64(0), int64(0), int64(20), int64(0), int64(0), false, "", "", now.Add(-48 * time.Hour).UnixNano()},
-							{"cli_active", "active-capped", true, "", "", int64(0), int64(0), int64(0), int64(50), int64(0), false, "", "", now.Add(-36 * time.Hour).UnixNano()},
-							{"cli_off", "disabled-proj", false, "", "", int64(0), int64(0), int64(0), int64(0), int64(0), false, "", "", now.Add(-24 * time.Hour).UnixNano()},
-							{"cli_exp", "expired-proj", true, "", "", expiredAt.UnixNano(), int64(0), int64(0), int64(0), int64(0), false, "", "", now.Add(-12 * time.Hour).UnixNano()},
+							{"cli_chat", "chatgpt", "exclusive", true, "", "", int64(0), int64(0), int64(0), int64(0), int64(0), true, "https://hook.example/chat", "enc", now.Add(-72 * time.Hour).UnixNano()},
+							{"cli_daily", "daily-capped", "exclusive", true, "", "", int64(0), int64(0), int64(20), int64(0), int64(0), false, "", "", now.Add(-48 * time.Hour).UnixNano()},
+							{"cli_active", "active-capped", "exclusive", true, "", "", int64(0), int64(0), int64(0), int64(50), int64(0), false, "", "", now.Add(-36 * time.Hour).UnixNano()},
+							{"cli_off", "disabled-proj", "exclusive", false, "", "", int64(0), int64(0), int64(0), int64(0), int64(0), false, "", "", now.Add(-24 * time.Hour).UnixNano()},
+							{"cli_exp", "expired-proj", "exclusive", true, "", "", expiredAt.UnixNano(), int64(0), int64(0), int64(0), int64(0), false, "", "", now.Add(-12 * time.Hour).UnixNano()},
 						},
+					}, nil
+				case strings.Contains(q, "WHERE l.lease_mode = 'shared'") && strings.Contains(q, "COUNT(DISTINCT l.alias_id)"):
+					if strings.Contains(q, "AND l.state = 'used'") {
+						return &stubRows{
+							cols: []string{"client_id", "cnt"},
+							data: [][]driver.Value{{"cli_chat", int64(12)}},
+						}, nil
+					}
+					return &stubRows{
+						cols: []string{"client_id", "cnt"},
+						data: [][]driver.Value{},
 					}, nil
 				case strings.Contains(q, "FROM pool_leases l"):
 					return &stubRows{
@@ -219,11 +232,6 @@ func TestGetPoolProjectOverviewsCalculatesAvailabilityLimitsAndActivity(t *testi
 							{"cli_daily", int64(10), int64(0), int64(0), int64(10), int64(10), int64(15), int64(15), int64(15), int64(15), lastClaim.UnixNano()},
 							{"cli_active", int64(48), int64(0), int64(2), int64(50), int64(48), int64(50), int64(1), int64(1), int64(1), lastClaim.UnixNano()},
 						},
-					}, nil
-				case strings.Contains(q, "FROM pool_project_aliases p"):
-					return &stubRows{
-						cols: []string{"client_id", "cnt"},
-						data: [][]driver.Value{{"cli_chat", int64(12)}},
 					}, nil
 				case strings.Contains(q, "FROM pool_client_daily_stats"):
 					return &stubRows{

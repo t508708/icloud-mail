@@ -185,7 +185,17 @@
               />
             </template>
             <template #default="{ row }">
-              <span>{{ resolveLeaseProjectName(row) }}</span>
+              <div class="pool-lease-project-cell">
+                <span>{{ resolveLeaseProjectName(row) }}</span>
+                <el-tag
+                  v-if="row.lease_mode === 'shared'"
+                  size="small"
+                  type="success"
+                  effect="plain"
+                >
+                  {{ t("poolSec.clients.modeSharedTag", {}, "共用") }}
+                </el-tag>
+              </div>
             </template>
           </el-table-column>
           <el-table-column width="105">
@@ -217,7 +227,13 @@
             <template #default="{ row }">
               <div class="pool-tabular">{{ formatPoolDate(row.created_at) }}</div>
               <small class="pool-subnote pool-tabular">
-                {{ row.state === "used" ? t("poolSec.leases.committedNote", {}, "已确认使用") : formatPoolDate(row.expires_at) }}
+                {{
+                  row.lease_mode === "shared" && row.state === "used"
+                    ? t("poolSec.leases.sharedNeverExpiresNote", {}, "永不过期（共用持有）")
+                    : row.state === "used"
+                      ? t("poolSec.leases.committedNote", {}, "已确认使用")
+                      : formatPoolDate(row.expires_at)
+                }}
               </small>
             </template>
           </el-table-column>
@@ -274,7 +290,16 @@
                 </el-button>
                 <template v-if="row.state === 'used'">
                   <el-button
-                    v-if="hasValidLeaseAlias(row)"
+                    v-if="row.lease_mode === 'shared' && hasValidLeaseAlias(row)"
+                    link
+                    type="danger"
+                    :disabled="busy"
+                    @click="emit('act-lease', row, 'release')"
+                  >
+                    {{ t("poolSec.shared.unbindBtn", {}, "退租") }}
+                  </el-button>
+                  <el-button
+                    v-else-if="hasValidLeaseAlias(row)"
                     link
                     @click="emit('show-credentials', row.alias_id)"
                   >
@@ -661,5 +686,11 @@ if (typeof watch === "function") {
   .pool-toolbar { position: relative !important; top: auto !important; z-index: 2; }
 }
 .pool-subnote { color: var(--text-secondary); }
+.pool-lease-project-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
 .pool-tabular { font-variant-numeric: tabular-nums lining-nums; }
 </style>

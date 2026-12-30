@@ -40,8 +40,15 @@ func (s *Store) ClaimPool(ctx context.Context, clientID string, input PoolClaim)
 	return s.claimPool(ctx, clientID, input, nil)
 }
 
+var errPoolSwitchToShared = errors.New("switch to shared pool claim")
+
 func (s *Store) claimPool(ctx context.Context, clientID string, input PoolClaim, intent *PoolIntentRequest) ([]PoolLease, error) {
-	if len(input.RequestID) < 8 || len(input.RequestID) > 128 || input.Count < 1 || input.Count > 50 || input.TTLSeconds < 60 || input.TTLSeconds > 86400 || input.AccountID < 0 || input.GroupID < 0 {
+	if len(input.RequestID) < 8 || len(input.RequestID) > 128 || input.Count < 1 || input.Count > 50 ||
+		input.TTLSeconds < 0 || (input.TTLSeconds > 0 && (input.TTLSeconds < 60 || input.TTLSeconds > 86400)) ||
+		input.AccountID < 0 || input.GroupID < 0 {
+		return nil, ErrPoolInput
+	}
+	if input.Mode == PoolClientModeExclusive && input.TTLSeconds == 0 {
 		return nil, ErrPoolInput
 	}
 	for _, r := range input.RequestID {
@@ -57,7 +64,44 @@ func (s *Store) claimPool(ctx context.Context, clientID string, input PoolClaim,
 	var excludedAccounts map[int64]struct{}
 
 	for attempt := 0; attempt <= len(poolBusyRetryWindows); attempt++ {
+		if input.Mode == PoolClientModeShared {
+			leases, contended, err := s.claimSharedPoolAttempt(ctx, clientID, input, intent, fingerprint)
+			if err == nil {
+				return leases, nil
+			}
+			if !contended {
+				return nil, err
+			}
+			if attempt == len(poolBusyRetryWindows) {
+				return nil, ErrPoolBusy
+			}
+			wait := poolBusyBackoff(attempt)
+			if wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				case <-timer.C:
+				}
+			}
+			continue
+		}
 		leases, contended, triedPreferred, err := s.claimPoolAttempt(ctx, picker, clientID, input, intent, fingerprint, excludedAccounts)
+		if errors.Is(err, errPoolSwitchToShared) {
+			input.Mode = PoolClientModeShared
+			leases, contended, err = s.claimSharedPoolAttempt(ctx, clientID, input, intent, fingerprint)
+			if err == nil {
+				return leases, nil
+			}
+			if !contended {
+				return nil, err
+			}
+			if attempt == len(poolBusyRetryWindows) {
+				return nil, ErrPoolBusy
+			}
+			continue
+		}
 		if err == nil {
 			return leases, nil
 		}
@@ -127,16 +171,16 @@ func (s *Store) claimPoolAttempt(
 	// a fresh READ COMMITTED snapshot to see the preceding claimant's commit.
 	var enabled bool
 	var expires int64
-	var project, dbTokenHash string
+	var project, mode, dbTokenHash string
 	// Internal claims without a bearer credential need only the policy fields.
-	columns := "enabled,expires_at,project"
-	dest := []any{&enabled, &expires, &project}
+	columns := "enabled,expires_at,project,mode"
+	dest := []any{&enabled, &expires, &project, &mode}
 	if input.TokenHash != "" {
 		columns += ",token_hash"
 		dest = append(dest, &dbTokenHash)
 	}
 	err = s.txQueryRowContext(scopedCtx, tx, `WITH client AS MATERIALIZED (
-		SELECT enabled,expires_at,project,token_hash,daily_claim_limit,active_lease_limit
+		SELECT enabled,expires_at,project,mode,token_hash,daily_claim_limit,active_lease_limit
 		FROM pool_clients WHERE id=$1 FOR SHARE
 	), locks AS MATERIALIZED (
 		SELECT *, pg_advisory_xact_lock(701,hashtext($1::text || ':' || $2::text)),
@@ -149,6 +193,12 @@ func (s *Store) claimPoolAttempt(
 	SELECT `+columns+` FROM locks`, clientID, input.RequestID, poolHistoryGate, credPublishGlobalKey).Scan(dest...)
 	if err != nil {
 		return nil, false, nil, err
+	}
+	if mode == PoolClientModeShared {
+		return nil, false, nil, errPoolSwitchToShared
+	}
+	if input.TTLSeconds < 60 || input.TTLSeconds > 86400 {
+		return nil, false, nil, ErrPoolInput
 	}
 	if input.TokenHash != "" && subtle.ConstantTimeCompare([]byte(dbTokenHash), []byte(input.TokenHash)) != 1 {
 		s.InvalidatePoolClientScope(clientID, input.TokenHash, dbTokenHash)
@@ -424,8 +474,8 @@ func (s *Store) claimPoolAttempt(
 		UPDATE pool_members m SET state='leased',updated_at=$9 FROM rotated r
 		WHERE m.alias_id=r.id AND m.state='available' RETURNING m.alias_id,r.address
 	), issued AS (
-		INSERT INTO pool_leases(id,alias_id,address,client_id,request_id,state,created_at,expires_at,updated_at)
-		SELECT t.lease_id,m.alias_id,m.address,q.client_id,q.request_id,'leased',$9,$14,$9
+		INSERT INTO pool_leases(id,alias_id,address,client_id,request_id,state,lease_mode,created_at,expires_at,updated_at)
+		SELECT t.lease_id,m.alias_id,m.address,q.client_id,q.request_id,'leased','exclusive',$9,$14,$9
 		FROM members m JOIN unnest($1::bigint[],$10::text[]) AS t(id,lease_id) ON t.id=m.alias_id
 		CROSS JOIN request q RETURNING *
 	), stats AS (
@@ -434,8 +484,8 @@ func (s *Store) claimPoolAttempt(
 		ON CONFLICT(client_id,day_utc,stripe) DO UPDATE
 		SET claims_count=pool_client_daily_stats.claims_count+excluded.claims_count
 	)
-	SELECT id,alias_id,address,client_id,$17::text,request_id,state,created_at,expires_at,updated_at FROM issued
-	UNION ALL SELECT '',id,'','','','','',0,0,0 FROM busy ORDER BY 1`, args...)
+	SELECT id,alias_id,address,client_id,$17::text,request_id,state,lease_mode,created_at,expires_at,updated_at FROM issued
+	UNION ALL SELECT '',id,'','','','','','',0,0,0 FROM busy ORDER BY 1`, args...)
 	if err != nil {
 		return nil, false, nil, err
 	}
@@ -530,11 +580,11 @@ func (b *poolCredentialBatch) args(now int64) []any {
 const rotatePoolBatchSQL = `rotated AS (
 	UPDATE aliases al SET credential_ciphertext=t.ciphertext,api_key_hash=t.key_hash,api_key_prefix=t.prefix,
 		imap_password_hash=t.password_hash,oauth_client_id=t.client,refresh_token_hash=t.refresh,
-		credential_version=t.version+1,credential_mode='v2',updated_at=$9
+		credential_version=t.version+1,credential_mode='v2',pool_track='exclusive',updated_at=$9
 	FROM unnest($1::bigint[],$2::bigint[],$3::text[],$4::bytea[],$5::text[],$6::bytea[],$7::text[],$8::bytea[])
 		AS t(id,version,ciphertext,key_hash,prefix,password_hash,client,refresh)
 	JOIN eligible e ON e.id=t.id
-	WHERE al.id=t.id AND al.credential_version=t.version RETURNING al.id,al.address
+	WHERE al.id=t.id AND al.credential_version=t.version AND al.pool_track IN ('unclaimed','exclusive') RETURNING al.id,al.address
 ), cleared AS (
 	DELETE FROM pending_alias_api_keys WHERE alias_id IN (SELECT id FROM rotated)
 )`
@@ -658,6 +708,40 @@ func (s *Store) actPoolLeaseTx(ctx context.Context, tx *sql.Tx, id, clientID, ac
 		}
 		return res, nil
 	}
+	if v.LeaseMode == PoolClientModeShared {
+		switch action {
+		case "commit":
+			if v.State == "used" {
+				return res, nil
+			}
+			return res, ErrPoolClosed
+		case "renew":
+			if v.State == "used" {
+				return res, nil
+			}
+			return res, ErrPoolClosed
+		case "expire":
+			return res, ErrPoolClosed
+		case "release":
+			if v.State == "released" {
+				return res, nil
+			}
+			if v.State != "used" && v.State != "leased" {
+				return res, ErrPoolClosed
+			}
+			if _, err := s.txExecContext(ctx, tx, `UPDATE pool_leases SET state='released',updated_at=? WHERE id=?`, timestamp(now), v.ID); err != nil {
+				return res, err
+			}
+			if v.AliasID > 0 {
+				if _, err := s.txExecContext(ctx, tx, `DELETE FROM pool_project_aliases WHERE client_id=? AND alias_id=?`, v.ClientID, v.AliasID); err != nil {
+					return res, err
+				}
+			}
+			v.State, v.UpdatedAt = "released", now
+			res.lease = v
+			return res, nil
+		}
+	}
 	if action == "release" && v.State == "released" || action == "commit" && v.State == "used" || action == "expire" && v.State == "expired" {
 		if action == "commit" {
 			if err := s.recordPoolConsumedAddressTx(ctx, tx, v.Address, v.ID, timestamp(v.UpdatedAt)); err != nil {
@@ -724,7 +808,7 @@ func (s *Store) actPoolLeaseTx(ctx context.Context, tx *sql.Tx, id, clientID, ac
 		v.ExpiresAt = now.Add(time.Duration(ttl) * time.Second)
 	case "release", "expire":
 		var shared bool
-		if err = s.txQueryRowContext(ctx, tx, `SELECT EXISTS(SELECT 1 FROM pool_project_aliases WHERE alias_id=?)`, alias.ID).Scan(&shared); err != nil {
+		if err = s.txQueryRowContext(ctx, tx, `SELECT EXISTS(SELECT 1 FROM pool_project_aliases WHERE alias_id=?) OR EXISTS(SELECT 1 FROM pool_leases WHERE alias_id=? AND lease_mode='shared') OR EXISTS(SELECT 1 FROM aliases WHERE id=? AND pool_track='shared')`, alias.ID, alias.ID, alias.ID).Scan(&shared); err != nil {
 			return res, err
 		}
 		if shared {
@@ -766,7 +850,7 @@ func (s *Store) actPoolLeaseTx(ctx context.Context, tx *sql.Tx, id, clientID, ac
 			var consumed bool
 			if err = s.txQueryRowContext(ctx, tx, `SELECT EXISTS(SELECT 1 FROM pool_consumed_addresses
 				WHERE address_normalized=lower(trim(?))) OR EXISTS(SELECT 1 FROM pool_leases
-				WHERE lower(trim(address))=lower(trim(?)) AND state IN ('used','retiring','retired'))`, alias.Address, alias.Address).Scan(&consumed); err != nil {
+				WHERE lease_mode='exclusive' AND lower(trim(address))=lower(trim(?)) AND state IN ('used','retiring','retired'))`, alias.Address, alias.Address).Scan(&consumed); err != nil {
 				return res, err
 			}
 			if consumed {

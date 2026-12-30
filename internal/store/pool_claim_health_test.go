@@ -213,8 +213,8 @@ func TestClaimPoolHealthPrioritizesSyncedAccountsSQLStructure(t *testing.T) {
 			}, nil
 		case strings.Contains(q, "FROM pool_clients WHERE id=$1 FOR SHARE"):
 			return &stubRows{
-				cols: []string{"enabled", "expires_at", "project"},
-				data: [][]driver.Value{{true, int64(0), "proj-alpha"}},
+				cols: []string{"enabled", "expires_at", "project", "mode"},
+				data: [][]driver.Value{{true, int64(0), "proj-alpha", "exclusive"}},
 			}, nil
 		case strings.Contains(q, "healthy_candidates AS MATERIALIZED"):
 			mu.Lock()
@@ -247,10 +247,10 @@ func TestClaimPoolHealthPrioritizesSyncedAccountsSQLStructure(t *testing.T) {
 				t.Fatalf("unexpected leaseIDs arg: %#v", args[9].Value)
 			}
 			return &stubRows{
-				cols: []string{"id", "alias_id", "address", "client_id", "project", "request_id", "state", "created_at", "expires_at", "updated_at"},
+				cols: []string{"id", "alias_id", "address", "client_id", "project", "request_id", "state", "lease_mode", "created_at", "expires_at", "updated_at"},
 				data: [][]driver.Value{
-					{leaseIDs[0], ids[0], "healthy-1@icloud.com", "client-1", "proj-alpha", "req-health-001", "leased", nowTS, expTS, nowTS},
-					{leaseIDs[1], ids[1], "healthy-2@icloud.com", "client-1", "proj-alpha", "req-health-001", "leased", nowTS, expTS, nowTS},
+					{leaseIDs[0], ids[0], "healthy-1@icloud.com", "client-1", "proj-alpha", "req-health-001", "leased", "exclusive", nowTS, expTS, nowTS},
+					{leaseIDs[1], ids[1], "healthy-2@icloud.com", "client-1", "proj-alpha", "req-health-001", "leased", "exclusive", nowTS, expTS, nowTS},
 				},
 			}, nil
 		default:
@@ -315,8 +315,8 @@ func TestClaimPoolHealthConcurrentClaimsAndBusyCompatibility(t *testing.T) {
 			}, nil
 		case strings.Contains(q, "FROM pool_clients WHERE id=$1 FOR SHARE"):
 			return &stubRows{
-				cols: []string{"enabled", "expires_at", "project"},
-				data: [][]driver.Value{{true, int64(0), "proj-conc"}},
+				cols: []string{"enabled", "expires_at", "project", "mode"},
+				data: [][]driver.Value{{true, int64(0), "proj-conc", "exclusive"}},
 			}, nil
 		case strings.Contains(q, "healthy_candidates AS MATERIALIZED"):
 			reqID, _ := args[1].Value.(string)
@@ -353,9 +353,9 @@ func TestClaimPoolHealthConcurrentClaimsAndBusyCompatibility(t *testing.T) {
 			leaseIDs := args[9].Value.([]string)
 			reqID := args[11].Value.(string)
 			return &stubRows{
-				cols: []string{"id", "alias_id", "address", "client_id", "project", "request_id", "state", "created_at", "expires_at", "updated_at"},
+				cols: []string{"id", "alias_id", "address", "client_id", "project", "request_id", "state", "lease_mode", "created_at", "expires_at", "updated_at"},
 				data: [][]driver.Value{
-					{leaseIDs[0], ids[0], fmt.Sprintf("a%d@icloud.com", ids[0]), "client-conc", "proj-conc", reqID, "leased", nowTS, expTS, nowTS},
+					{leaseIDs[0], ids[0], fmt.Sprintf("a%d@icloud.com", ids[0]), "client-conc", "proj-conc", reqID, "leased", "exclusive", nowTS, expTS, nowTS},
 				},
 			}, nil
 		default:
@@ -538,8 +538,8 @@ func TestClaimPoolSkipLockedContentionRetryAndBusy(t *testing.T) {
 				}, nil
 			case strings.Contains(q, "FROM pool_clients WHERE id=$1 FOR SHARE"):
 				return &stubRows{
-					cols: []string{"enabled", "expires_at", "project"},
-					data: [][]driver.Value{{true, int64(0), "proj-retry"}},
+					cols: []string{"enabled", "expires_at", "project", "mode"},
+					data: [][]driver.Value{{true, int64(0), "proj-retry", "exclusive"}},
 				}, nil
 			case strings.Contains(q, "healthy_candidates AS MATERIALIZED"):
 				n := attempts.Add(1)
@@ -576,9 +576,9 @@ func TestClaimPoolSkipLockedContentionRetryAndBusy(t *testing.T) {
 				ids := args[0].Value.([]int64)
 				leaseIDs := args[9].Value.([]string)
 				return &stubRows{
-					cols: []string{"id", "alias_id", "address", "client_id", "project", "request_id", "state", "created_at", "expires_at", "updated_at"},
+					cols: []string{"id", "alias_id", "address", "client_id", "project", "request_id", "state", "lease_mode", "created_at", "expires_at", "updated_at"},
 					data: [][]driver.Value{
-						{leaseIDs[0], ids[0], "recovered@icloud.com", "client-r", "proj-retry", "req-retry-001", "leased", nowTS, expTS, nowTS},
+						{leaseIDs[0], ids[0], "recovered@icloud.com", "client-r", "proj-retry", "req-retry-001", "leased", "exclusive", nowTS, expTS, nowTS},
 					},
 				}, nil
 			default:
@@ -627,8 +627,8 @@ func TestClaimPoolSkipLockedContentionRetryAndBusy(t *testing.T) {
 				}, nil
 			case strings.Contains(q, "FROM pool_clients WHERE id=$1 FOR SHARE"):
 				return &stubRows{
-					cols: []string{"enabled", "expires_at", "project"},
-					data: [][]driver.Value{{true, int64(0), "proj-busy"}},
+					cols: []string{"enabled", "expires_at", "project", "mode"},
+					data: [][]driver.Value{{true, int64(0), "proj-busy", "exclusive"}},
 				}, nil
 			case strings.Contains(q, "healthy_candidates AS MATERIALIZED"):
 				attempts.Add(1)
@@ -722,9 +722,9 @@ func TestPoolClaimActPoolLeaseReleaseAndCommitScopedInvalidation(t *testing.T) {
 			switch {
 			case strings.Contains(q, "FROM pool_leases l"):
 				return &stubRows{
-					cols: []string{"id", "alias_id", "address", "client_id", "project", "request_id", "state", "created_at", "expires_at", "updated_at"},
+					cols: []string{"id", "alias_id", "address", "client_id", "project", "request_id", "state", "lease_mode", "created_at", "expires_at", "updated_at"},
 					data: [][]driver.Value{
-						{"lease-001", int64(301), "a301@icloud.com", "client-1", "proj-1", "req-001", "leased", nowTS, expTS, nowTS},
+						{"lease-001", int64(301), "a301@icloud.com", "client-1", "proj-1", "req-001", "leased", "exclusive", nowTS, expTS, nowTS},
 					},
 				}, nil
 			case strings.Contains(q, "SELECT account_id FROM aliases WHERE id="):

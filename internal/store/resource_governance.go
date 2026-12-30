@@ -361,7 +361,7 @@ func (s *Store) PoolResourceUsage(ctx context.Context, clientID string, days int
 				r.ClaimsInWindow = v[6]
 				r.Claims7d = v[7]
 			}},
-		{`SELECT client_id,COUNT(*) FROM pool_project_aliases WHERE (?='' OR client_id=?) GROUP BY client_id`, []any{clientID, clientID}, func(r *PoolUsageSnapshot, v []int64) { r.SharedAliases = v[0] }},
+		{`SELECT client_id,COUNT(*) FROM pool_leases WHERE lease_mode='shared' AND state='used' AND (?='' OR client_id=?) GROUP BY client_id`, []any{clientID, clientID}, func(r *PoolUsageSnapshot, v []int64) { r.SharedAliases = v[0] }},
 		{`SELECT client_id,
 		 SUM(CASE WHEN day_utc>=? THEN claims_count ELSE 0 END),
 		 SUM(CASE WHEN day_utc>=? THEN claims_count ELSE 0 END),

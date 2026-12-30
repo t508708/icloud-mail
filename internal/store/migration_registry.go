@@ -12,7 +12,7 @@ import (
 
 const (
 	schemaRuntimeGuardSlug       = "schema_runtime_guard_v1"
-	currentSchemaContentRevision = "rc20-2026-12-29-v1"
+	currentSchemaContentRevision = "rc21-2026-12-30-shared-pool-v1"
 )
 
 type schemaRevision struct {
@@ -64,6 +64,7 @@ var orderedSchemaRevisions = []schemaRevision{
 	{"system_default_proxy_config", (*Store).migrateSystemDefaultProxyConfig},
 	{"pool_members_account_id", (*Store).migratePoolMembersAccountID},
 	{"pool_members_sync_triggers_schema_safe", (*Store).migratePoolMembersSyncTriggersSchemaSafe},
+	{"shared_pool_redesign", (*Store).migrateSharedPoolRedesign},
 	{schemaRuntimeGuardSlug, (*Store).migrateSchemaRuntimeGuardV1},
 }
 
@@ -90,7 +91,10 @@ func revisionInfo(i int) SchemaMigrationRevision {
 
 func (s *Store) recordSchemaRevision(ctx context.Context, tx *sql.Tx, i int) error {
 	r := revisionInfo(i)
-	_, err := s.txExecContext(ctx, tx, `INSERT INTO schema_migration_revisions(revision,slug,description,checksum,applied_at) VALUES(?,?,?,?,?) ON CONFLICT(revision) DO UPDATE SET checksum=excluded.checksum,applied_at=excluded.applied_at`, r.Revision, r.Slug, r.Description, r.Checksum, timestamp(s.now()))
+	if _, err := s.txExecContext(ctx, tx, `DELETE FROM schema_migration_revisions WHERE slug=? AND revision<>?`, r.Slug, r.Revision); err != nil {
+		return err
+	}
+	_, err := s.txExecContext(ctx, tx, `INSERT INTO schema_migration_revisions(revision,slug,description,checksum,applied_at) VALUES(?,?,?,?,?) ON CONFLICT(revision) DO UPDATE SET slug=excluded.slug,description=excluded.description,checksum=excluded.checksum,applied_at=excluded.applied_at`, r.Revision, r.Slug, r.Description, r.Checksum, timestamp(s.now()))
 	return err
 }
 

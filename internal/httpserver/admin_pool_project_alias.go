@@ -10,6 +10,45 @@ import (
 	"icloud-api/internal/store"
 )
 
+type projectMailboxDTO struct {
+	store.PoolProjectAlias
+	ProjectOTPURLPath string `json:"project_otp_url_path,omitempty"`
+}
+
+func (s *Server) buildProjectMailboxDTOs(c *gin.Context, clientID string, links []store.PoolProjectAlias) ([]projectMailboxDTO, bool) {
+	if err := s.rememberAdminProjectPublication(c, clientID, links); err != nil {
+		if errors.Is(err, store.ErrPublicationDraining) || errors.Is(err, store.ErrNotFound) {
+			s.rejectCredentialPublication(c, true)
+		} else {
+			s.poolError(c, err)
+		}
+		return nil, false
+	}
+	items := make([]projectMailboxDTO, 0, len(links))
+	for _, link := range links {
+		apiKeyHash := link.APIKeyHash
+		if len(apiKeyHash) == 0 {
+			alias, lookupErr := s.store.GetAlias(c.Request.Context(), link.AliasID)
+			if lookupErr != nil {
+				s.poolError(c, lookupErr)
+				return nil, false
+			}
+			apiKeyHash = alias.APIKeyHash
+		}
+		token, err := s.cipher.ProjectOTPToken(link.AliasID, apiKeyHash, clientID)
+		if err != nil {
+			s.writeAdminAPIInternalError(c, err)
+			return nil, false
+		}
+		projectPath := (&url.URL{Path: "/api/v1/otp", RawQuery: (url.Values{"token": {token}}).Encode()}).String()
+		items = append(items, projectMailboxDTO{
+			PoolProjectAlias:  link,
+			ProjectOTPURLPath: projectPath,
+		})
+	}
+	return items, true
+}
+
 func (s *Server) adminPoolProjectMailboxes(c *gin.Context) {
 	if _, ok := adminListSort(c, "pool/mailboxes"); !ok {
 		return
@@ -32,39 +71,9 @@ func (s *Server) adminPoolProjectMailboxes(c *gin.Context) {
 		s.poolError(c, err)
 		return
 	}
-	if err := s.rememberAdminProjectPublication(c, clientID, page.Items); err != nil {
-		if errors.Is(err, store.ErrPublicationDraining) || errors.Is(err, store.ErrNotFound) {
-			s.rejectCredentialPublication(c, true)
-		} else {
-			s.poolError(c, err)
-		}
+	items, ok := s.buildProjectMailboxDTOs(c, clientID, page.Items)
+	if !ok {
 		return
-	}
-	type projectMailboxDTO struct {
-		store.PoolProjectAlias
-		ProjectOTPURLPath string `json:"project_otp_url_path,omitempty"`
-	}
-	items := make([]projectMailboxDTO, 0, len(page.Items))
-	for _, link := range page.Items {
-		apiKeyHash := link.APIKeyHash
-		if len(apiKeyHash) == 0 {
-			alias, lookupErr := s.store.GetAlias(c.Request.Context(), link.AliasID)
-			if lookupErr != nil {
-				s.poolError(c, lookupErr)
-				return
-			}
-			apiKeyHash = alias.APIKeyHash
-		}
-		token, err := s.cipher.ProjectOTPToken(link.AliasID, apiKeyHash, clientID)
-		if err != nil {
-			s.writeAdminAPIInternalError(c, err)
-			return
-		}
-		projectPath := (&url.URL{Path: "/api/v1/otp", RawQuery: (url.Values{"token": {token}}).Encode()}).String()
-		items = append(items, projectMailboxDTO{
-			PoolProjectAlias:  link,
-			ProjectOTPURLPath: projectPath,
-		})
 	}
 	c.Header("Cache-Control", "no-store")
 	writeAdminAPIData(c, http.StatusOK, gin.H{"items": items, "total": page.Total})
@@ -85,6 +94,48 @@ func (s *Server) adminLinkPoolProjectMailboxes(c *gin.Context) {
 	session := mustSession(c)
 	s.audit(c, &session.AdminID, session.Username, "pool_project_share", "account", strconv.FormatInt(input.AccountID, 10), "success", strconv.Itoa(added))
 	writeAdminAPIData(c, http.StatusOK, gin.H{"linked": linked, "added": added})
+}
+
+func (s *Server) adminClaimPoolProjectMailboxes(c *gin.Context) {
+	var input struct {
+		AccountID int64 `json:"account_id"`
+		Count     *int  `json:"count"`
+	}
+	if !decodeAdminAPIJSON(c, &input) {
+		return
+	}
+	if input.AccountID < 0 {
+		s.poolError(c, store.ErrPoolInput)
+		return
+	}
+	requestedCount := 0
+	if input.Count != nil {
+		if *input.Count <= 0 {
+			s.poolError(c, store.ErrPoolInput)
+			return
+		}
+		requestedCount = *input.Count
+	}
+	clientID := c.Param("clientID")
+	res, err := s.store.ClaimPoolProjectAliases(c.Request.Context(), clientID, input.AccountID, requestedCount)
+	if err != nil {
+		s.poolError(c, err)
+		return
+	}
+	items, ok := s.buildProjectMailboxDTOs(c, clientID, res.Items)
+	if !ok {
+		return
+	}
+	session := mustSession(c)
+	s.audit(c, &session.AdminID, session.Username, "pool_project_claim", "project", clientID, "success", strconv.Itoa(res.Added))
+	c.Header("Cache-Control", "no-store")
+	writeAdminAPIData(c, http.StatusOK, gin.H{
+		"requested": res.Requested,
+		"added":     res.Added,
+		"linked":    res.Linked,
+		"available": res.Available,
+		"items":     items,
+	})
 }
 
 func (s *Server) adminUnlinkPoolProjectMailbox(c *gin.Context) {

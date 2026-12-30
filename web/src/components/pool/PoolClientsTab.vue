@@ -7,6 +7,16 @@
         maxlength="80"
         @update:model-value="emit('update:projectName', $event)"
       />
+      <el-select
+        :model-value="projectMode"
+        class="pool-mode-select"
+        teleported
+        popper-class="pool-lease-filter-popper"
+        @update:model-value="emit('update:projectMode', $event)"
+      >
+        <el-option value="shared" :label="t('poolSec.clients.modeSharedOption', {}, '共用模式（跨项目并发）')" />
+        <el-option value="exclusive" :label="t('poolSec.clients.modeExclusiveOption', {}, '独占模式（买断独享）')" />
+      </el-select>
       <el-button type="primary" :loading="busy" @click="emit('create-client')">
         {{ t("poolSec.clients.createKeyBtn", {}, "创建项目 Key") }}
       </el-button>
@@ -176,7 +186,20 @@
             </template>
             <template #default="{ row }">
               <div class="pool-client-title">
-                <span>{{ row.project }}</span>
+                <div class="pool-client-title__row">
+                  <span>{{ row.project }}</span>
+                  <el-tag
+                    size="small"
+                    effect="plain"
+                    :type="(row.mode || 'exclusive') === 'shared' ? 'success' : 'info'"
+                  >
+                    {{
+                      (row.mode || 'exclusive') === 'shared'
+                        ? t('poolSec.clients.modeSharedTag', {}, '共用')
+                        : t('poolSec.clients.modeExclusiveTag', {}, '独占')
+                    }}
+                  </el-tag>
+                </div>
                 <small v-if="row.id != null" class="field-help pool-tabular">ID: {{ row.id }}</small>
               </div>
             </template>
@@ -396,6 +419,7 @@ const props = defineProps({
   usageDays: { type: Number, default: 7 },
   usageSummaryLoaded: { type: Boolean, default: false },
   projectName: { type: String, default: "" },
+  projectMode: { type: String, default: "shared" },
   filterKeyword: { type: String, default: "" },
   sortBy: { type: String, default: "" },
   sortOrder: { type: String, default: "" },
@@ -416,6 +440,7 @@ const isInitialLoading = computed(
 
 const emit = defineEmits([
   "update:projectName",
+  "update:projectMode",
   "update:filterKeyword",
   "sort-change",
   "create-client",
@@ -819,6 +844,15 @@ if (typeof watch === "function") {
   line-height: 1.5;
 }
 .pool-danger-item { color: var(--el-color-danger); }
+.pool-mode-select {
+  width: 210px;
+}
+.pool-client-title__row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
 .pool-tabular {
   font-variant-numeric: tabular-nums lining-nums;
 }

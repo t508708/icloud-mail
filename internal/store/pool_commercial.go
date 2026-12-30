@@ -79,6 +79,7 @@ type PoolDailyUsageItem struct {
 type PoolProjectOverview struct {
 	ClientID                 string     `json:"client_id"`
 	Project                  string     `json:"project"`
+	Mode                     string     `json:"mode"`
 	Enabled                  bool       `json:"enabled"`
 	Expired                  bool       `json:"expired"`
 	WebhookEnabled           bool       `json:"webhook_enabled"`
@@ -174,7 +175,7 @@ func (s *Store) migratePoolCommercial(ctx context.Context, tx *sql.Tx) error {
 	return s.migratePoolDailyStatsStripes(ctx, tx)
 }
 
-const poolClientSelectCols = `id, project, enabled, sender_filter, subject_filter,
+const poolClientSelectCols = `id, project, mode, enabled, sender_filter, subject_filter,
 	expires_at, request_rate, daily_claim_limit, active_lease_limit, daily_delivery_limit,
 	webhook_enabled, webhook_url, webhook_secret_ciphertext, created_at`
 
@@ -183,12 +184,15 @@ func scanPoolClientRow(row rowScanner) (PoolClient, error) {
 	var expiresTS, createdTS int64
 	var secretCipher string
 	err := row.Scan(
-		&v.ID, &v.Project, &v.Enabled, &v.SenderFilter, &v.SubjectFilter,
+		&v.ID, &v.Project, &v.Mode, &v.Enabled, &v.SenderFilter, &v.SubjectFilter,
 		&expiresTS, &v.RequestRate, &v.DailyClaimLimit, &v.ActiveLeaseLimit, &v.DailyDeliveryLimit,
 		&v.WebhookEnabled, &v.WebhookURL, &secretCipher, &createdTS,
 	)
 	if err != nil {
 		return PoolClient{}, err
+	}
+	if v.Mode == "" {
+		v.Mode = PoolClientModeExclusive
 	}
 	v.CreatedAt = time.Unix(0, createdTS).UTC()
 	if expiresTS > 0 {
@@ -564,10 +568,6 @@ func (s *Store) GetPoolUsageSummary(ctx context.Context, clientID string, days i
 		GROUP BY l.client_id`, withFilter()...); err != nil {
 		return nil, err
 	}
-	sharedFilter := ""
-	if clientID != "" {
-		sharedFilter = ` AND p.client_id = ?`
-	}
 	sharedByClient := make(map[string]int)
 	if err := s.scanPoolUsageRows(ctx, "pool usage shared aliases", func(rows rowScanner) error {
 		var id string
@@ -578,11 +578,11 @@ func (s *Store) GetPoolUsageSummary(ctx context.Context, clientID string, days i
 		sharedByClient[id] = count
 		return nil
 	}, `
-		SELECT p.client_id, COUNT(*) FROM pool_project_aliases p
-		JOIN aliases al ON al.id = p.alias_id
+		SELECT l.client_id, COUNT(DISTINCT l.alias_id) FROM pool_leases l
+		JOIN aliases al ON al.id = l.alias_id
 		JOIN accounts a ON a.id = al.account_id
-		WHERE al.enabled = TRUE AND a.enabled = TRUE`+sharedFilter+`
-		GROUP BY p.client_id`, withFilter()...); err != nil {
+		WHERE l.lease_mode = 'shared' AND l.state = 'used' AND al.enabled = TRUE AND a.enabled = TRUE`+usedFilter+`
+		GROUP BY l.client_id`, withFilter()...); err != nil {
 		return nil, err
 	}
 	type usageKey struct {
@@ -809,10 +809,50 @@ func (s *Store) GetPoolProjectOverviews(ctx context.Context, clientID string, da
 	if clientID != "" {
 		plainFilter = ` AND client_id = ?`
 	}
-	sharedFilter := ""
-	if clientID != "" {
-		sharedFilter = ` AND p.client_id = ?`
+	var sharedPoolAvailable int
+	if err := s.queryRowContext(ctx, `
+		SELECT COUNT(*) FROM aliases al
+		JOIN accounts a ON a.id = al.account_id
+		LEFT JOIN account_mailbox_settings ms ON ms.account_id = a.id
+		WHERE a.enabled = TRUE AND al.enabled = TRUE
+		  AND al.credential_mode = 'v2' AND al.credential_version > 0 AND al.credential_ciphertext <> ''
+		  AND COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'
+		  AND COALESCE(ms.mailbox_type, 'icloud') = 'icloud'
+		  AND al.pool_track IN ('unclaimed', 'shared')
+		  AND NOT EXISTS (SELECT 1 FROM account_self_heal sh WHERE sh.account_id = a.id AND sh.state <> 'healthy')
+		  AND `+poolUnconsumedAliasSQL+`
+		  AND NOT EXISTS (SELECT 1 FROM pool_leases retiring WHERE retiring.alias_id = al.id AND retiring.state = 'retiring')`).Scan(&sharedPoolAvailable); err != nil {
+		return 0, nil, fmt.Errorf("pool project overview shared available count: %w", err)
 	}
+
+	sharedClaimedByClient := make(map[string]int, len(clients))
+	if err := s.scanPoolUsageRows(ctx, "pool project overview shared claimed aliases", func(rows rowScanner) error {
+		var id string
+		var cnt int
+		if err := rows.Scan(&id, &cnt); err != nil {
+			return err
+		}
+		sharedClaimedByClient[id] = cnt
+		return nil
+	}, `
+		SELECT l.client_id, COUNT(DISTINCT l.alias_id)
+		FROM pool_leases l
+		JOIN aliases al ON al.id = l.alias_id
+		JOIN accounts a ON a.id = al.account_id
+		LEFT JOIN account_mailbox_settings ms ON ms.account_id = a.id
+		WHERE l.lease_mode = 'shared'
+		  AND a.enabled = TRUE AND al.enabled = TRUE
+		  AND al.credential_mode = 'v2' AND al.credential_version > 0 AND al.credential_ciphertext <> ''
+		  AND COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'
+		  AND COALESCE(ms.mailbox_type, 'icloud') = 'icloud'
+		  AND al.pool_track IN ('unclaimed', 'shared')
+		  AND NOT EXISTS (SELECT 1 FROM account_self_heal sh WHERE sh.account_id = a.id AND sh.state <> 'healthy')
+		  AND `+poolUnconsumedAliasSQL+`
+		  AND NOT EXISTS (SELECT 1 FROM pool_leases retiring WHERE retiring.alias_id = al.id AND retiring.state = 'retiring')`+filter+`
+		GROUP BY l.client_id`, withFilter()...); err != nil {
+		return 0, nil, err
+	}
+
 	sharedByClient := make(map[string]int, len(clients))
 	if err := s.scanPoolUsageRows(ctx, "pool project overview shared aliases", func(rows rowScanner) error {
 		var id string
@@ -823,17 +863,18 @@ func (s *Store) GetPoolProjectOverviews(ctx context.Context, clientID string, da
 		sharedByClient[id] = cnt
 		return nil
 	}, `
-		SELECT p.client_id, COUNT(*)
-		FROM pool_project_aliases p
-		JOIN aliases al ON al.id = p.alias_id
+		SELECT l.client_id, COUNT(DISTINCT l.alias_id)
+		FROM pool_leases l
+		JOIN aliases al ON al.id = l.alias_id
 		JOIN accounts a ON a.id = al.account_id
 		LEFT JOIN account_mailbox_settings ms ON ms.account_id = a.id
-		WHERE a.enabled = TRUE AND al.enabled = TRUE
+		WHERE l.lease_mode = 'shared' AND l.state = 'used'
+		  AND a.enabled = TRUE AND al.enabled = TRUE
 		  AND al.credential_mode = 'v2' AND al.credential_version > 0 AND al.credential_ciphertext <> ''
 		  AND COALESCE(al.last_sync_error, '') <> 'APPLE_ALIAS_CONFIRMATION_PENDING'
 		  AND COALESCE(ms.mailbox_type, 'icloud') = 'icloud'
-		  AND NOT EXISTS (SELECT 1 FROM pool_leases retiring WHERE retiring.alias_id = al.id AND retiring.state = 'retiring')`+sharedFilter+`
-		GROUP BY p.client_id`, withFilter()...); err != nil {
+		  AND NOT EXISTS (SELECT 1 FROM pool_leases retiring WHERE retiring.alias_id = al.id AND retiring.state = 'retiring')`+filter+`
+		GROUP BY l.client_id`, withFilter()...); err != nil {
 		return 0, nil, err
 	}
 
@@ -895,7 +936,12 @@ func (s *Store) GetPoolProjectOverviews(ctx context.Context, clientID string, da
 		claimsWindow, whDelivered, whFailed := counts[0], counts[1], counts[2]
 		expired := c.ExpiresAt != nil && !now.Before(*c.ExpiresAt)
 
+		projPoolAvailable := poolAvailable
 		claimable := poolAvailable
+		if c.Mode == PoolClientModeShared {
+			projPoolAvailable = sharedPoolAvailable
+			claimable = max(0, sharedPoolAvailable-sharedClaimedByClient[c.ID])
+		}
 		limitReason := ""
 		if !c.Enabled {
 			claimable = 0
@@ -931,10 +977,11 @@ func (s *Store) GetPoolProjectOverviews(ctx context.Context, clientID string, da
 		overviews = append(overviews, PoolProjectOverview{
 			ClientID:                 c.ID,
 			Project:                  c.Project,
+			Mode:                     c.Mode,
 			Enabled:                  c.Enabled,
 			Expired:                  expired,
 			WebhookEnabled:           c.WebhookEnabled,
-			PoolAvailable:            poolAvailable,
+			PoolAvailable:            projPoolAvailable,
 			ClaimableNow:             claimable,
 			ClaimableLimitReason:     limitReason,
 			UsedActive:               la.usedActive,
